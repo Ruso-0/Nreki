@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [12.5.2] - 2026-11-27
 
 Fixes from a field report: a Claude Code session on a real Vite + React project (NREKI 12.3.0 from `npx`, VS Code on Windows), checked finding by finding against the code and that project's files. Each fix has a regression test in `tests/field-report-20261127.test.ts` (20 of its first 28 tests fail on 12.5.1; the other 8 test new modules or are controls) and, for the audit round, `tests/audit-12-5-2-fixes.test.ts`.
 
