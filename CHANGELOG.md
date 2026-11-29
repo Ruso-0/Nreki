@@ -1,5 +1,9 @@
 # Changelog
 
+## [12.6.2] - 2026-11-29
+
+- GitHub Actions now prepares the Tree-sitter WASM grammars after `npm ci` so tests can run from a clean checkout.
+
 ## [12.6.1] - 2026-11-29
 
 Supply-chain & dependency hygiene:
