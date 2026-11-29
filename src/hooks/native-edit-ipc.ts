@@ -25,7 +25,7 @@ const MAX_BYTES = 4 * 1024 * 1024;
 const requestSchema = z.object({
     token: z.string().regex(/^[a-f0-9]{64}$/),
     tool_name: z.string().max(40),
-    tool_input: z.record(z.unknown()),
+    tool_input: z.record(z.string(), z.unknown()),
 });
 
 /** Project-bound address; metadata cannot redirect the hook to arbitrary sockets. */

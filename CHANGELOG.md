@@ -1,5 +1,12 @@
 # Changelog
 
+## [12.6.1] - 2026-11-29
+
+Supply-chain & dependency hygiene:
+
+- **Zero install-time lifecycle scripts (`allowScripts` clean).** All 12 Tree-sitter `.wasm` grammars are already shipped inside `wasm/` in the published tarball, so `"postinstall": "node scripts/download-wasm.js"` has been replaced with `"prepack": "node scripts/download-wasm.js"` and `tree-sitter-wasms` moved to `devDependencies`. Installing `nreki` now runs zero install scripts (`hasInstallScript: false`, no npm `allowScripts` warning) and skips downloading ~35 MB of duplicate upstream `.wasm` files.
+- **Zero `npm audit` vulnerabilities.** Upgraded `@modelcontextprotocol/sdk` (`^1.32.2`), `zod` (`^4.6.7`, updating `native-edit-ipc` `z.record` to explicit 2-arg key/value form), `@typescript-eslint/parser` (`^8.74.0`), `eslint` (`^9.39.5`), `picomatch` (`^4.0.7`), `vitest` (`^4.1.12`), and `csv-parse` (`^7.0.3`), resolving all reported advisories across production and development dependency trees.
+
 ## [12.6.0] - 2026-11-29
 
 Field-report audit round across two live projects (`HTML/CSS/IIFE vanilla JS` + `React/TypeScript/Vite`) and opt-in Voyage `rerank-3` integration:

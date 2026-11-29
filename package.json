@@ -1,6 +1,6 @@
 {
   "name": "nreki",
-  "version": "12.6.0",
+  "version": "12.6.1",
   "publishConfig": {
     "access": "public"
   },
@@ -16,7 +16,7 @@
     "dev": "tsx src/index.ts",
     "test": "vitest run",
     "test:watch": "vitest",
-    "postinstall": "node scripts/download-wasm.js",
+    "prepack": "node scripts/download-wasm.js",
     "lint": "tsc --noEmit",
     "typecheck:tests": "tsc -p tsconfig.test.json",
     "benchmark:spectral": "tsx tests/benchmark-spectral.ts",
@@ -61,29 +61,29 @@
   "author": "Jherson Eddie Tintaya Holguin (https://github.com/Ruso-0)",
   "license": "Apache-2.0",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.23.1",
-    "@typescript-eslint/parser": "8.59.0",
-    "chokidar": "4.0.3",
-    "eslint": "9.39.4",
-    "eslint-plugin-jsx-a11y": "6.10.2",
-    "eslint-plugin-react": "7.37.5",
-    "eslint-plugin-react-hooks": "7.1.1",
-    "picomatch": "4.0.3",
-    "sql.js": "1.14.1",
-    "tiktoken": "1.0.22",
-    "tree-sitter-wasms": "0.1.13",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@typescript-eslint/parser": "^8.74.0",
+    "chokidar": "^4.0.3",
+    "eslint": "^9.39.5",
+    "eslint-plugin-jsx-a11y": "^6.10.2",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "picomatch": "^4.0.7",
+    "sql.js": "^1.14.1",
+    "tiktoken": "^1.0.22",
     "typescript": "^5.9.3",
     "web-tree-sitter": "0.24.7",
-    "zod": "3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",
     "@types/picomatch": "^4.0.2",
-    "csv-parse": "6.2.1",
+    "csv-parse": "^7.0.3",
     "marked": "^18.0.3",
+    "tree-sitter-wasms": "0.1.13",
     "tsx": "^4.19.3",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.1"
+    "vitest": "^4.1.12"
   },
   "files": [
     "bin/",
@@ -91,7 +91,6 @@
     "src/",
     "wasm/",
     "templates/",
-    "scripts/download-wasm.js",
     "README.md",
     "LICENSE",
     "CHANGELOG.md",

@@ -1,6 +1,7 @@
 /**
- * download-wasm.js — Postinstall script to fetch Tree-sitter WASM grammars.
- * Copies grammars from the tree-sitter-wasms npm package into the wasm/ directory.
+ * download-wasm.js — Prepack script to vendor Tree-sitter WASM grammars.
+ * Copies grammars from the tree-sitter-wasms devDependency into wasm/ before packing;
+ * end users receive wasm/*.wasm directly in the published tarball with zero install scripts.
  */
 
 import { existsSync, mkdirSync, copyFileSync, readdirSync } from "fs";
