@@ -10,6 +10,7 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { onDiskCase, onDiskCaseUnder } from "./path-case.js";
+import { renameOverOrDiscard, writeExclusiveTemp } from "./file-traits.js";
 
 // ─── Sensitive File Blocklist ───────────────────────────────────────
 
@@ -120,13 +121,8 @@ export function writeStateFile(root: string, target: string, data: string | Uint
     if (why) throw new Error(`not writing ${path.relative(root, target)}: ${why} (NREKI never writes its own files through one)`);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const tmp = `${target}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    try {
-        fs.writeFileSync(tmp, data, { flag: "wx" });
-        fs.renameSync(tmp, target);
-    } catch (err) {
-        try { fs.unlinkSync(tmp); } catch { /* not created */ }
-        throw err;
-    }
+    writeExclusiveTemp(tmp, data);
+    renameOverOrDiscard(tmp, target);
 }
 
 /** Deletes one of NREKI's own files (see writeStateFile); false when refused or absent. */

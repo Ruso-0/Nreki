@@ -13,6 +13,45 @@
 import fs from "fs";
 import { createHash } from "crypto";
 
+/** An interrupted write can leave a partial file. Only clean a temp we actually created. */
+export function writeExclusiveTemp(tmp: string, data: string | Uint8Array, mode?: number): void {
+    const fd = fs.openSync(tmp, "wx", mode);
+    try {
+        try {
+            fs.writeFileSync(fd, data);
+        } finally {
+            fs.closeSync(fd);
+        }
+    } catch (err) {
+        try { fs.unlinkSync(tmp); } catch { /* best effort after a disk failure */ }
+        throw err;
+    }
+}
+
+/**
+ * Rename `tmp` over `target`. Windows refuses (EPERM/EBUSY/EACCES) while another
+ * process has `target` open, e.g. a virus scan of the file just written: retried
+ * for up to ~100 ms. On failure the temporary is deleted before the error is
+ * rethrown; a 1.5 MB `.nreki.db.<hex>.tmp` once stayed in a project root for days.
+ */
+export function renameOverOrDiscard(tmp: string, target: string): void {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            fs.renameSync(tmp, target);
+            return;
+        } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            const transient = process.platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES");
+            if (transient && attempt < 5) {
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+                continue;
+            }
+            try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+            throw err;
+        }
+    }
+}
+
 export interface FileTraits {
     /** File starts with the UTF-8 BOM (EF BB BF). */
     bom: boolean;

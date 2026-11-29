@@ -439,9 +439,9 @@ export class NrekiEngine {
 
     // ─── Search (delegated to SearchEngine) ─────────────────────────
 
-    async search(query: string, limit: number = 10) {
+    async search(query: string, limit: number = 10, options?: { phrase?: string; rerank?: boolean }) {
         await this.ensureIndexed();
-        return this.searcher.search(query, limit);
+        return this.searcher.search(query, limit, options);
     }
 
     // ─── Compression ───────────────────────────────────────────────

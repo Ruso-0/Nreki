@@ -3,6 +3,7 @@
  */
 
 import path from "path";
+import { TOP_LEVEL } from "../../patch-target.js";
 import type { McpToolResponse, CodeParams, RouterDependencies } from "../../router.js";
 import type { NrekiInterceptResult } from "../../kernel/nreki-kernel.js";
 import { estimateTokens } from "../../utils/token-estimator.js";
@@ -242,12 +243,12 @@ export async function handleEdit(
                         // approach missed multiline exports (Prettier formatting) entirely.
                         // detectSignatureChange (already used at L206) + oldRawCode/newRawCode
                         // (already in semanticEdit result) = zero extra I/O, zero parser.
-                        let sigChanged = false;
-                        if (mode === "replace" || mode === "patch") {
+                        let sigChanged = symbol === TOP_LEVEL;
+                        if (!sigChanged && (mode === "replace" || mode === "patch")) {
                             if (result.oldRawCode && result.newRawCode !== undefined) {
                                 const oldExported = result.oldRawCode.trim().startsWith("export");
-                                const newExported = result.newRawCode.trim().startsWith("export");
-                                if (oldExported !== newExported || (oldExported && detectSignatureChange(result.oldRawCode, result.newRawCode))) {
+                                const mayExport = oldExported || /\bexport\b/.test(result.newRawCode);
+                                if (mayExport && detectSignatureChange(result.oldRawCode, result.newRawCode)) {
                                     sigChanged = true;
                                 }
                             }
@@ -260,7 +261,7 @@ export async function handleEdit(
                             return {
                                 content: [{
                                     type: "text" as const,
-                                    text: `Edit blocked: signature change affects ${allDependents.length} files. ` +
+                                    text: `Edit blocked: ${symbol === TOP_LEVEL ? "file-scope patch" : "signature change"} affects ${allDependents.length} files. ` +
                                         `Validating this cascade exceeds safe limits. ` +
                                         `Use batch_edit to migrate callers explicitly.`
                                 }],
@@ -344,7 +345,7 @@ export async function handleEdit(
         );
 
         let blastRadiusWarning = "";
-        if (result.oldRawCode && result.newRawCode !== undefined && (mode === "replace" || mode === "patch")) {
+        if (symbol !== TOP_LEVEL && result.oldRawCode && result.newRawCode !== undefined && (mode === "replace" || mode === "patch")) {
             try {
                 const sigChanged = result.newRawCode === ""
                     ? result.oldRawCode.trim().startsWith("export")
@@ -613,6 +614,7 @@ export async function handleBatchEdit(
                         for (const edit of batchOps) {
                             if (edit.mode && edit.mode !== "replace" && edit.mode !== "patch") continue;
                             if (isLspFile(edit.path)) continue; // the importer cap below is TypeScript's
+                            if (edit.symbol === TOP_LEVEL) { sigChanged = true; break; }
                             const key = `${safePath(engine.getProjectRoot(), edit.path)}::${edit.symbol}`;
                             const oldRaw = result.oldRawCodes?.get(key);
                             const newRaw = result.newRawCodes?.get(key);
@@ -655,7 +657,7 @@ export async function handleBatchEdit(
                                     type: "text" as const,
                                     text:
                                         `## Batch Edit: BLOCKED\n\n` +
-                                        `Signature change affects ${allDepSet.size} importer(s) outside this batch ` +
+                                        `${batchOps.some(e => e.symbol === TOP_LEVEL) ? "File-scope patch" : "Signature change"} affects ${allDepSet.size} importer(s) outside this batch ` +
                                         `(hologram mode validates at most ${DEPENDENT_CHECK_CAP}). ` +
                                         `Add the affected callers to the batch until ≤ ${DEPENDENT_CHECK_CAP} remain outside, ` +
                                         `or split the change. No files were modified.`,
@@ -739,18 +741,19 @@ export async function handleBatchEdit(
         let blastRadiusWarning = "";
         if (result.oldRawCodes && result.newRawCodes) {
             try {
-                const changedSymbols: string[] = [];
+                const changedSymbols = new Set<string>();
                 for (const edit of batchOps) {
+                    if (edit.symbol === TOP_LEVEL) continue;
                     if (edit.mode && edit.mode !== "replace" && edit.mode !== "patch") continue;
                     const key = `${safePath(engine.getProjectRoot(), edit.path)}::${edit.symbol}`;
                     const oldRaw = result.oldRawCodes.get(key);
                     const newRaw = result.newRawCodes.get(key);
                     if (oldRaw && newRaw !== undefined) {
                         const changed = newRaw === "" ? oldRaw.trim().startsWith("export") : detectSignatureChange(oldRaw, newRaw);
-                        if (changed) changedSymbols.push(edit.symbol);
+                        if (changed) changedSymbols.add(edit.symbol);
                     }
                 }
-                if (changedSymbols.length > 0) {
+                if (changedSymbols.size > 0) {
                     const allDependents = new Set<string>();
                     for (const filePath of result.files) {
                         try {
@@ -762,7 +765,7 @@ export async function handleBatchEdit(
 
                     const importers = [...allDependents];
                     blastRadiusWarning = formatBlastRadius(
-                        `Signature changed: ${changedSymbols.join(", ")}`,
+                        `Signature changed: ${[...changedSymbols].join(", ")}`,
                         importers,
                         verifiedImporters(importers, {
                             kernelRan: useKernel && !!batchKernelResult,

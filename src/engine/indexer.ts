@@ -163,18 +163,33 @@ export class IndexPipeline {
     }
 
     private async indexAstChunks(filePath: string, content: string): Promise<ParseResult | null> {
-        const result = await this.parser.parse(filePath, content);
+        const isHtml = path.extname(filePath).toLowerCase() === ".html";
+        const result = await this.parser.parse(filePath, content, "index");
         await this.initCore();
         const lines = content.split("\n");
         const totalLines = lines.length;
         const fileHeader = this.extractFileHeaderComment(lines);
 
-        // Track lines covered by AST chunks (1-based)
+        const lineStart = new Array<number>(totalLines);
+        for (let i = 0, off = 0; i < totalLines; i++) {
+            lineStart[i] = off;
+            off += lines[i].length + 1;
+        }
+
+        // An inline HTML ID can cover only part of its line. Keep the whole
+        // physical line searchable, including adjacent markup and visible text.
+        const htmlBounds = isHtml ? lines.map((line, i) => ({
+            first: lineStart[i] + line.length - line.trimStart().length,
+            end: lineStart[i] + line.trimEnd().length,
+        })) : null;
         const covered = new Uint8Array(totalLines + 1);
         for (const chunk of result.chunks) {
             const s = Math.max(1, chunk.startLine);
             const e = Math.min(totalLines, chunk.endLine);
-            for (let ln = s; ln <= e; ln++) covered[ln] = 1;
+            for (let ln = s; ln <= e; ln++) {
+                const bounds = htmlBounds?.[ln - 1];
+                if (!bounds || (chunk.startIndex <= bounds.first && chunk.endIndex >= bounds.end)) covered[ln] = 1;
+            }
         }
 
         const chunkData: Array<{
@@ -213,17 +228,13 @@ export class IndexPipeline {
         // Capture uncovered top-level line ranges (imports, headers, JSDoc blocks,
         // module-level calls like server.tool(...) / describe(...)) so fast_grep
         // and searchRawCode achieve 100% lexical coverage of the file.
-        // lineStart[i] = UTF-16 offset of 0-based line i in `content` (same unit
-        // as the parser's startIndex/endIndex).
-        const lineStart = new Array<number>(totalLines);
-        for (let i = 0, off = 0; i < totalLines; i++) {
-            lineStart[i] = off;
-            off += lines[i].length + 1;
-        }
         let gapStart = 0;
         for (let ln = 1; ln <= totalLines + 1; ln++) {
             const isUncovered = ln <= totalLines && covered[ln] === 0;
-            if (isUncovered) {
+            // Break long HTML gaps on a line boundary so the dense index embeds
+            // text beyond the first excerpt of a class-only page.
+            const full = isHtml && gapStart > 0 && lineStart[ln - 1] - lineStart[gapStart - 1] >= 2000;
+            if (isUncovered && !full) {
                 if (gapStart === 0) gapStart = ln;
             } else if (gapStart > 0) {
                 const gapEnd = ln - 1;
@@ -252,7 +263,7 @@ export class IndexPipeline {
                         contextComment: gapStart === 1 ? fileHeader : "",
                     });
                 }
-                gapStart = 0;
+                gapStart = isUncovered ? ln : 0;
             }
         }
 
@@ -353,7 +364,7 @@ export class IndexPipeline {
         }
 
         await this.initCore();
-        this.db.save();
+        this.db.saveIndexChanges();
         return { indexed, skipped, errors };
     }
 

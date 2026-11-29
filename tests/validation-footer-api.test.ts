@@ -231,3 +231,41 @@ describe("buildValidationBanner: the comparison's three outcomes", () => {
         expect(banner).not.toContain(REDUNDANT);
     });
 });
+
+describe("file-scope patches and signature reports through the handlers", () => {
+    it("commits a private helper and reports a genuine signature change once for two patches", async () => {
+        const { dir, deps } = fileModeProject({
+            "src/beat.ts": "export function applyBeat(i: number): number { return i; }\n",
+            "src/caller.ts": "import { applyBeat } from './beat'; export const sample = applyBeat(2);\n",
+        }, { "src/beat.ts": ["src/caller.ts"] });
+        const edit = { path: "src/beat.ts", symbol: "applyBeat", mode: "patch" } as const;
+        const unchanged = await handleBatchEdit({ action: "batch_edit", edits: [
+            { ...edit, search_text: "export function", replace_text: "// heading\nlet offset = 0;\nexport function" },
+            { ...edit, search_text: "return i;", replace_text: "return i + offset;" },
+        ] }, deps);
+        expect(unchanged.isError, textOf(unchanged)).not.toBe(true);
+        expect(textOf(unchanged)).not.toContain("Signature changed:");
+        const changed = await handleBatchEdit({ action: "batch_edit", edits: [
+            { ...edit, search_text: "i: number", replace_text: "i: number, n = 0" },
+            { ...edit, search_text: "return i + offset;", replace_text: "return i + offset + n;" },
+        ] }, deps);
+        expect(changed.isError, textOf(changed)).not.toBe(true);
+        expect(textOf(changed)).toContain("Signature changed: applyBeat.");
+        expect(fs.readFileSync(path.join(dir, "src/beat.ts"), "utf8")).toContain("i: number, n = 0");
+    });
+
+    it.each(["edit", "batch_edit"] as const)("passes %s file-scope patches through Layer 2 before disk", async action => {
+        const source = "import { price } from './price';\nprice(1);\n";
+        const { dir, deps } = fileModeProject({
+            "src/main.ts": source,
+            "src/price.ts": "export function price(amount: number) { return amount; }\n",
+        }, {});
+        const op = { path: "src/main.ts", symbol: "<top-level>", mode: "patch",
+            search_text: "price(1);", replace_text: "price('invalid');" } as const;
+        const response = action === "edit" ? await handleEdit({ action, ...op }, deps)
+            : await handleBatchEdit({ action, edits: [op] }, deps);
+        expect(response.isError).toBe(true);
+        expect(textOf(response)).toMatch(/TS2345|not assignable/);
+        expect(fs.readFileSync(path.join(dir, "src/main.ts"), "utf8")).toBe(source);
+    });
+});

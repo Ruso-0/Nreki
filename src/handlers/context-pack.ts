@@ -202,13 +202,16 @@ export function splitTaskIssues(task: string): string[] {
  * hits, the file where they meet (see meetingFile).
  */
 async function searchTask(
-    engine: NrekiEngine, root: string, issues: string[], scope: Scope,
+    engine: NrekiEngine, root: string, issues: string[], scope: Scope, allowRerank: boolean,
 ): Promise<{ hits: ChunkRecord[]; files: Set<string>; empty: string[]; primary: Set<string>; epicenters: Set<string> }> {
     // A scope drops hits: ask for more, keep the first k inside it.
     const find = async (query: string, k: number): Promise<SearchResult[]> => {
         // Dense embeddings already understand Spanish; keep their input unchanged.
         const searchQuery = resolveVoyageConfig() ? query : expandSpanishContextQuery(query);
-        const found = await engine.search(searchQuery, scope ? k * 3 : k);
+        const limit = scope ? k * 3 : k;
+        const found = allowRerank && searchQuery === query
+            ? await engine.search(query, limit)
+            : await engine.search(searchQuery, limit, { phrase: query, rerank: allowRerank });
         return (scope ? found.filter(r => scope(r.path)) : found).slice(0, k);
     };
     const primary = new Set<string>();
@@ -835,7 +838,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     if (picked.length > 0 && unnamed.length > 0) {
         conceptual = true;
         searched = unnamed;
-        const { hits, files, empty, primary, epicenters } = await searchTask(engine, root, unnamed, effectiveScope);
+        const { hits, files, empty, primary, epicenters } = await searchTask(engine, root, unnamed, effectiveScope, issueCount === 1);
         for (const f of primary) primarySearch.add(f);
         for (const e of epicenters) epicenterSearch.add(e);
         unfound = empty;
@@ -887,7 +890,13 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         viaOccurrence = true;
         // Innermost first (a method before its class), production before tests.
         enclosing.sort((a, b) => order(a, b) || (a.end_line - a.start_line) - (b.end_line - b.start_line));
-        for (const c of enclosing.slice(0, 4)) take(c, "occurrence", 1);
+        for (const c of enclosing.slice(0, 4)) {
+            // Grep hits omit node_type. Recover it for selected HTML IDs so a
+            // short opening tag cannot authorize replacing the whole element.
+            const indexed = /\.html$/i.test(c.path) ? (await engine.getChunksBySymbolExact(c.symbol_name, true))
+                .find(row => row.path === c.path && row.start_line === c.start_line && row.raw_code === c.raw_code) : undefined;
+            take(indexed ?? c, "occurrence", 1);
+        }
     }
 
     // 4. Nothing named at all: concept search (BM25 + Voyage when enabled).
@@ -895,7 +904,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     if (picked.length === 0) {
         viaSearch = true;
         searched = issueTexts;
-        const { hits, empty, primary, epicenters } = await searchTask(engine, root, issueTexts, effectiveScope);
+        const { hits, empty, primary, epicenters } = await searchTask(engine, root, issueTexts, effectiveScope, issueCount === 1);
         for (const f of primary) primarySearch.add(f);
         for (const e of epicenters) epicenterSearch.add(e);
         unfound = empty;
@@ -981,7 +990,9 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
             const fallbackPointer = `${c.raw_code.split("\n")[0]}\n// … ${lineCount} lines: compress focus:"${name}"`;
             let body: string;
             let codeForImports: string | null = null;
-            if (lineCount <= VERBATIM_MAX_LINES) {
+            if (c.node_type === "html_anchor") {
+                body = `${c.raw_code}\n// full body: compress focus:"${name}"`;
+            } else if (lineCount <= VERBATIM_MAX_LINES) {
                 body = c.raw_code;
                 codeForImports = c.raw_code;
             } else if (p.via === "search" || p.via === "occurrence") {
@@ -1012,7 +1023,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
             const names = shownByFile.get(file) ?? [];
             // A symbol cut to its first line or a partial window was not read whole: it must not unlock a blind replace.
             const symKey = c.qualified_name || c.symbol_name;
-            if (symKey && lineCount <= VERBATIM_MAX_LINES) names.push(symKey);
+            if (symKey && c.node_type !== "html_anchor" && lineCount <= VERBATIM_MAX_LINES) names.push(symKey);
             shownByFile.set(file, names);
             if (!secondaryOnly && fileText !== null && codeForImports !== null) {
                 shownCode.push({ file, text: fileText, code: codeForImports });

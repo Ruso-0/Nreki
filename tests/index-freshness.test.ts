@@ -3,6 +3,9 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { NrekiEngine } from "../src/engine.js";
+import { NrekiDB } from "../src/database.js";
+import { handleContext } from "../src/handlers/context-pack.js";
+import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
 import type { RouterDependencies } from "../src/router.js";
 
@@ -102,6 +105,82 @@ afterEach(() => {
     vi.restoreAllMocks();
     for (const engine of engines.splice(0)) engine.shutdown();
     for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe("compact HTML indexing", () => {
+    it("bounds deep nesting while keeping IDs, full editable class symbols and inline sibling text", async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-html-compact-"));
+        roots.push(root);
+        const file = path.join(root, "page.html");
+        const wrappers = Array.from({ length: 90 }, (_, i) => `<div id="n${i}" class="wrap${i}">`);
+        const html = ["<!doctype html>", ...wrappers,
+            '<span id="leaf">niño</span><b>INLINE_NEEDLE</b>', ...wrappers.map(() => "</div>")].join("\n");
+        fs.writeFileSync(file, html);
+        const engine = open(root);
+        const chunks = (await engine.indexFile(file))!.chunks;
+        expect(chunks.find(chunk => chunk.symbolName === "n0")?.rawCode).toBe(wrappers[0]);
+        expect(chunks.find(chunk => chunk.symbolName === "leaf")?.rawCode).toBe('<span id="leaf">niño</span>');
+        expect(chunks.reduce((n, c) => n + c.rawCode.length, 0)).toBeLessThan(html.length);
+        expect((await engine.getParser().parse(file, html)).chunks.find(c => c.symbolName === "wrap0")?.rawCode).toContain("INLINE_NEEDLE");
+        const found = await handleFastGrep({ action: "fast_grep", query: "INLINE_NEEDLE" }, { engine } as RouterDependencies);
+        expect(found.content[0].text).toContain("(L92)");
+        expect((await engine.search("INLINE_NEEDLE", 5)).some(row => row.rawCode.includes("INLINE_NEEDLE"))).toBe(true);
+    });
+
+    it("marks a compact HTML ID as partial for both a named lookup and an attribute occurrence", async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-html-anchor-"));
+        roots.push(root);
+        const file = path.join(root, "view.html");
+        const html = ['<section id="heroContainer" data-hook="animationSignal">', ...Array(160).fill("<p>row</p>"), "</section>"].join("\n");
+        fs.writeFileSync(file, html);
+        const engine = open(root);
+        const enforcer = new CognitiveEnforcer(root);
+        const read = vi.spyOn(enforcer, "registerFocusedSymbols");
+        for (const query of ["Inspect heroContainer", "Inspect animationSignal"]) {
+            const out = await handleContext({ action: "context", query }, { engine, enforcer } as RouterDependencies);
+            expect(out.content[0].text).toContain('full body: compress focus:"heroContainer"');
+            expect(out.content[0].text).not.toContain("current and complete code");
+            expect(read.mock.calls.flatMap(([, names]) => names)).not.toContain("heroContainer");
+        }
+    });
+
+    it("stores an indented CRLF element once and preserves inline siblings, IDs and adjacent text", async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-html-inline-"));
+        roots.push(root);
+        const file = path.join(root, "compact.html");
+        const lines = ['  <p id="one">solo</p>  ', '<p id="a">A</p><b id="b">B</b>outside'];
+        fs.writeFileSync(file, lines.join("\r\n"));
+        const engine = open(root);
+        expect((await engine.fastGrep("solo")).map(hit => hit.symbol_name)).toEqual(["one"]);
+        expect((await engine.fastGrep('</p><b id="b">B</b>outside')).some(hit => hit.start_line === 2)).toBe(true);
+        expect((await engine.fastGrep('id="b"')).some(hit => hit.symbol_name === "b")).toBe(true);
+    });
+
+    it("persists deletion of a file-only row, but skips writes when a reopened index is unchanged", async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-idle-index-"));
+        roots.push(root);
+        const source = path.join(root, "keep.ts");
+        fs.writeFileSync(source, "export const kept = 1;");
+        const first = open(root);
+        await first.ensureIndexed();
+        first.shutdown();
+        const stale = path.join(root, "removed.ts");
+        const persisted = new NrekiDB(path.join(root, ".nreki.db"), root);
+        await persisted.initialize();
+        persisted.upsertFile(stale, "old-source");
+        persisted.close();
+
+        const engine = open(root);
+        const saves = vi.spyOn(NrekiDB.prototype, "save");
+        expect((await engine.indexDirectory(root)).indexed).toBe(0);
+        expect(saves).toHaveBeenCalledTimes(1);
+        await engine.indexDirectory(root);
+        expect(saves).toHaveBeenCalledTimes(1);
+        fs.writeFileSync(source, "export const changed = 2;");
+        await engine.indexFile(source);
+        await engine.indexDirectory(root);
+        expect(saves).toHaveBeenCalledTimes(2);
+    });
 });
 
 describe("persisted index freshness", () => {

@@ -200,10 +200,13 @@ NREKI_SEMANTIC=voyage              # explicit opt-in (required)
 NREKI_VOYAGE_API_KEY=pa-...        # or VOYAGE_API_KEY
 NREKI_VOYAGE_MODEL=voyage-code-4   # optional, default shown
 NREKI_VOYAGE_MAX_TOKENS=20000000   # optional per-process embedding budget
+NREKI_VOYAGE_RERANK=1              # optional extra request on ambiguous searches, off by default
+NREKI_VOYAGE_RERANK_MODEL=rerank-3 # optional model override
 ```
 
 - A `VOYAGE_API_KEY` exported for another tool does **not** enable it; `NREKI_SEMANTIC=voyage` does.
-- **What is sent:** every indexed code chunk (project-relative path, its comments, up to 6,000 characters of code) is embedded **once**, in the background, and the vector is stored locally in `.nreki.db`. Unchanged chunks are never re-sent, also after a restart; an edited file re-sends only its changed chunks. Each `search` sends only the query. Sensitive paths (`.env`, keys, `.ssh`, …) are never sent; secrets hard-coded in ordinary source files would be.
+- **What is sent:** eligible chunks are embedded once in the background (relative path, comments and up to 6,000 characters of code). Vectors persist locally in `.nreki.db` across restarts. Searches send the query. Sensitive paths are excluded and recognized secret patterns are redacted.
+- With `NREKI_VOYAGE_RERANK=1`, ambiguous searches can also send up to 20 candidate excerpts of 1,200 characters each to Voyage. The order is cached in RAM. Multi-issue `context` skips this step. Timeouts (1.8 s), service errors and rate limits retain the local hybrid ranking. Set the flag to `0` or `off` to disable it. Run `node --import tsx scripts/benchmark-voyage-rerank.mjs --live` to measure cold queries and warm repeats on a labeled synthetic corpus using your Voyage key.
 - **Cost:** about one token per 3.5 characters of code, once. A 1M-token repository is roughly $0.12 at voyage-code-4's list price, inside the free tier Voyage gives each account.
 - **How results change:** the dense ranking is fused with BM25 (reciprocal-rank fusion), so a chunk BM25 never retrieved can surface. Until indexing finishes, and whenever Voyage is unreachable (2.5 s timeout) or the key is rejected, search answers from BM25 alone and logs the reason once.
 - Check Voyage's terms for data retention/training; on self-serve accounts, opting out of training requires a payment method on file.

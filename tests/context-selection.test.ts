@@ -130,6 +130,15 @@ describe("context: which code it picks", () => {
         } finally { search.mockRestore(); vi.unstubAllEnvs(); }
     });
 
+    it("skips reranking each separate issue of a multi-issue context call", async () => {
+        const search = vi.spyOn(engine, "search").mockResolvedValue([]);
+        try {
+            await handleContext({ action: "context", query: PROSE_TASK, path: "src" }, deps);
+            expect(search.mock.calls.length).toBeGreaterThanOrEqual(2);
+            expect(search.mock.calls.every(([, , options]) => options?.rerank === false)).toBe(true);
+        } finally { search.mockRestore(); }
+    });
+
     it("recalls all three independent Spanish issues in English-only code", async () => {
         vi.stubEnv("NREKI_SEMANTIC", "");
         try {

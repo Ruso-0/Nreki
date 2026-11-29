@@ -15,6 +15,7 @@
 import initSqlJs, { type Database as SqlJsDatabase, type Statement as SqlJsStatement } from "sql.js";
 import crypto from "crypto";
 import fs from "fs";
+import { renameOverOrDiscard, writeExclusiveTemp } from "./utils/file-traits.js";
 import path from "path";
 import { logger } from "./utils/logger.js";
 import { escapeRegExp } from "./utils/imports.js";
@@ -23,30 +24,6 @@ import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 
 // ─── Motores de Búsqueda (Segregación de Dominio) ───
 import { KeywordIndex } from "./search/keyword-index.js";
-
-/**
- * Rename `tmp` over `target`. Windows refuses (EPERM/EBUSY/EACCES) while another
- * process has `target` open, e.g. a virus scan of the file just written: retried
- * for up to ~100 ms. On failure the temporary is deleted before the error is
- * rethrown; a 1.5 MB `.nreki.db.<hex>.tmp` once stayed in a project root for days.
- */
-function renameOverOrDiscard(tmp: string, target: string): void {
-    for (let attempt = 0; ; attempt++) {
-        try {
-            fs.renameSync(tmp, target);
-            return;
-        } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code;
-            const transient = process.platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES");
-            if (transient && attempt < 5) {
-                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-                continue;
-            }
-            try { fs.unlinkSync(tmp); } catch { /* already gone */ }
-            throw err;
-        }
-    }
-}
 
 /** An ISO time ("…T…Z") in the text form SQLite's datetime('now') writes ("YYYY-MM-DD HH:MM:SS", UTC). */
 export function toSqliteUtc(iso: string): string {
@@ -144,6 +121,7 @@ export class NrekiDB {
     private projectRoot: string | null;
     /** Bumped on every chunk insert/delete: cheap staleness check for RAM caches (vector index). */
     private _chunkGeneration = 0;
+    private savedChunkGeneration = 0;
     /** In-memory identifier index: file path → unique identifiers in that file's raw code. */
     private rawIdentsByFile = new Map<string, Set<string>>();
     private rawIdentsLoaded = false;
@@ -250,16 +228,17 @@ export class NrekiDB {
         // without the bump, DBs indexed by 12.0.0 keep their old chunk set
         // forever because unchanged files never re-index).
         // Bumped again for qualified_name (engram matching in search, C-02).
-        const PARSER_SCHEMA_VERSION = 6;
+        const PARSER_SCHEMA_VERSION = 7;
         const storedSchema = parseInt(this.getMetadata("parser_schema_version") ?? "0", 10);
         if (storedSchema < PARSER_SCHEMA_VERSION) {
-            if (storedSchema > 0) {
-                logger.warn(
-                    `[NREKI] Parser schema upgrade (v${storedSchema} -> v${PARSER_SCHEMA_VERSION}). ` +
-                    `Forcing full AST reindex.`
-                );
+            if (storedSchema === 6) {
+                // Only HTML changed in v7. Reconcile it on its next walk, keeping
+                // unrelated chunk IDs, engrams and content-addressed embeddings.
+                this.db.run("UPDATE files SET hash = '' WHERE LOWER(path) LIKE '%.html'");
+                this._chunkGeneration++;
+            } else {
+                this.wipeAllIndexedData();
             }
-            this.wipeAllIndexedData();
             this.setMetadata("parser_schema_version", String(PARSER_SCHEMA_VERSION));
         }
 
@@ -812,6 +791,11 @@ export class NrekiDB {
         this.save();
     }
 
+    /** Directory reconciliation also flushes a pending incremental source edit. */
+    saveIndexChanges(): void {
+        if (this.savedChunkGeneration !== this._chunkGeneration) this.save();
+    }
+
     /** Persist database and vector index to disk. */
     save(): void {
         if (!this.db) return;
@@ -835,6 +819,13 @@ export class NrekiDB {
             catch (err) { logger.warn(`[NREKI] Could not merge memory written by another NREKI process: ${err}`); }
         }
         this.releaseCachedStatements();
+        // Reclaim large dead-page runs (e.g. after v6 -> v7 HTML chunk compaction)
+        // before exporting the WASM image; header PRAGMAs are O(1).
+        try {
+            const free = Number(this.db.exec("PRAGMA freelist_count")[0]?.values[0]?.[0] ?? 0);
+            const pages = Number(this.db.exec("PRAGMA page_count")[0]?.values[0]?.[0] ?? 0);
+            if (free >= 256 && free * 4 >= pages) this.db.run("VACUUM");
+        } catch { /* best-effort compaction */ }
         const data = this.db.export();
         const buffer = Buffer.from(data);
         const dir = path.dirname(this.dbPath);
@@ -846,9 +837,10 @@ export class NrekiDB {
         const tmpDb = `${this.dbPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
         // `wx`: never through a link planted at the temporary's name. The rename
         // replaces a link at .nreki.db itself; it does not follow it.
-        fs.writeFileSync(tmpDb, buffer, { flag: "wx" });
+        writeExclusiveTemp(tmpDb, buffer);
         renameOverOrDiscard(tmpDb, this.dbPath);
         this.diskStamp = this.stampOnDisk();
+        this.savedChunkGeneration = this._chunkGeneration;
         this.dirtyEngrams.clear();
         this.memoryKeysDirty.clear();
     }
@@ -931,6 +923,7 @@ export class NrekiDB {
         stmt.reset();
         stmt.bind([filePath, hash]);
         stmt.step();
+        this._chunkGeneration++;
         this._hasIndexedFiles = true;
     }
 
@@ -991,6 +984,7 @@ export class NrekiDB {
         delFiles.reset();
         delFiles.bind([filePath]);
         delFiles.step();
+        if (ids.length === 0 && this.db.getRowsModified() > 0) this._chunkGeneration++;
         this._hasIndexedFiles = false;
         this.fastGrepCacheInvalidationHook?.(filePath);
     }
@@ -1229,7 +1223,7 @@ export class NrekiDB {
         else if (normalized.includes("/lib/") || normalized.includes("/core/")) boost = 1.2;
 
         if (nodeType === "top_level") boost *= 0.85;
-        else if (nodeType === "class") boost *= 0.9;
+        else if (nodeType === "class" || nodeType === "html_anchor") boost *= 0.9;
         return boost;
     }
 
@@ -1280,6 +1274,7 @@ export class NrekiDB {
     searchKeywordOnly(
         queryText: string,
         limit: number = 10,
+        phraseText: string = queryText,
     ): HybridSearchResult[] {
         this.ensureKeywordIndex();
         const kwResults = this.kwIndex.search(queryText, Math.max(limit * 4, 40));
@@ -1305,6 +1300,22 @@ export class NrekiDB {
         }
 
         results.sort((a, b) => b.rrf_score - a.rrf_score);
+        // Check only the strongest candidates for a short, literal multiword label.
+        const phrase = phraseText.trim();
+        if (phrase.length <= 120 && /^[\p{L}\p{N}]+(?:\s+[\p{L}\p{N}]+){1,9}$/u.test(phrase) &&
+            new Set(this.kwIndex.tokenize(phrase)).size >= 2) {
+            const words = phrase.split(/\s+/).join("\\s+");
+            const exact = new RegExp("(?<![\\p{L}\\p{N}_])" + words + "(?![\\p{L}\\p{N}_])", "iu");
+            const visible = new RegExp(">\\s*" + words + "\\s*<|(?:aria-label|placeholder|title)\\s*=\\s*[\"']" +
+                words + "[\"']|>\\s*\\{[^{}<>]{0,180}[\"']" + words + "[\"'][^{}<>]{0,180}\\}\\s*<", "iu");
+            for (const row of results.slice(0, 40)) {
+                if (exact.test(row.raw_code)) {
+                    const isMarkup = /\.(?:html?|[jt]sx|vue|svelte)$/i.test(row.path);
+                    row.rrf_score *= isMarkup && visible.test(row.raw_code) ? 1.65 : 1.30;
+                }
+            }
+            results.sort((a, b) => b.rrf_score - a.rrf_score);
+        }
         return results.slice(0, limit);
     }
 

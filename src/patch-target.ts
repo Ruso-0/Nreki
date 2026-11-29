@@ -1,0 +1,97 @@
+import type { ParsedChunk, ParseResult } from "./parser.js";
+import { detectEol } from "./utils/file-traits.js";
+
+export const TOP_LEVEL = "<top-level>";
+
+/** Locate a unique patch in original coordinates and preserve the file's indentation and EOL. */
+export function matchPatch(symbolContent: string, symbolName: string, searchText: string | undefined,
+    replaceText: string | undefined, eol: "\n" | "\r\n"): { start: number; text: string; replacement: string } {
+    if (!searchText || searchText.length < 2) {
+        throw new Error(
+            `[NREKI] Patch mode requires 'search_text' of at least 2 characters.`
+        );
+    }
+
+    // Adapt search text to target file's line endings (CRLF vs LF) to prevent indexOf mismatch
+    const isCRLF = eol === "\r\n";
+    const normSearchText = isCRLF ? searchText.replace(/(?<!\r)\n/g, '\r\n') : searchText.replace(/\r\n/g, '\n');
+    const normReplaceText = replaceText ? (isCRLF ? replaceText.replace(/(?<!\r)\n/g, '\r\n') : replaceText.replace(/\r\n/g, '\n')) : "";
+
+    // AUDIT FIX (Patch 3 / v10.5.8): Tolerant Patch — two-tier matching.
+    // Tier 1: exact match (fast path). Tier 2: indent-tolerant fuzzy match
+    // when the agent's search_text has stale indent but unique content.
+    const first = symbolContent.indexOf(normSearchText);
+    let occurrences = first < 0 ? 0 : symbolContent.indexOf(normSearchText, first + 1) < 0 ? 1 : 2;
+    let finalSearchText = normSearchText;
+    let finalReplaceText = normReplaceText;
+
+    if (occurrences === 0) {
+        // Callback form avoids V8 substitution patterns in the replacement.
+        const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, m => "\\" + m);
+        const lines = normSearchText.split(isCRLF ? "\r\n" : "\n");
+        const flexiblePattern = lines.map(line => {
+            const trimmed = line.trimStart();
+            return trimmed ? `[ \\t]*${escapeRegExp(trimmed)}` : `[ \\t]*`;
+        }).join(isCRLF ? "\\r\\n" : "\\n");
+
+        const fuzzyRegex = new RegExp(flexiblePattern, "g");
+        const firstMatch = fuzzyRegex.exec(symbolContent);
+        if (firstMatch) {
+            // Include a second match that overlaps later lines of the first.
+            // Starting inside its initial indentation would rediscover the same anchor.
+            fuzzyRegex.lastIndex = firstMatch.index + /^[ \t]*/.exec(firstMatch[0])![0].length + 1;
+            occurrences = fuzzyRegex.test(symbolContent) ? 2 : 1;
+            finalSearchText = firstMatch[0];
+            const origIndentMatch = finalSearchText.match(/^[ \t]*/);
+            const origIndent = origIndentMatch ? origIndentMatch[0] : "";
+            const searchIndentMatch = normSearchText.match(/^[ \t]*/);
+            const searchIndent = searchIndentMatch ? searchIndentMatch[0] : "";
+
+            if (normReplaceText) {
+                const replaceLines = normReplaceText.split(isCRLF ? "\r\n" : "\n");
+                finalReplaceText = replaceLines.map(line => {
+                    if (line.startsWith(searchIndent)) {
+                        return origIndent + line.slice(searchIndent.length);
+                    }
+                    return line;
+                }).join(isCRLF ? "\r\n" : "\n");
+            }
+        }
+    }
+
+    if (occurrences === 0) {
+        const preview = symbolContent.length > 300
+            ? symbolContent.substring(0, 300) + "..."
+            : symbolContent;
+        throw new Error(
+            `[NREKI] Patch failed: Exact or indentation-tolerant match not found inside symbol "${symbolName}".\n` +
+            `Target AST content starts with:\n\`\`\`\n${preview}\n\`\`\``
+        );
+    }
+    if (occurrences > 1) {
+        throw new Error(
+            `[NREKI] Patch ambiguous: "${searchText}" found ${occurrences} times or more ` +
+            `inside "${symbolName}". Provide more surrounding context to disambiguate.`
+        );
+    }
+    return { start: symbolContent.indexOf(finalSearchText), text: finalSearchText, replacement: finalReplaceText };
+}
+
+/** File-scope edits use the matched span, so disjoint edits retain their original coordinates. */
+export function topLevelPatchTarget(file: ParseResult, content: string, mode: string | undefined,
+    search: string | undefined): ParsedChunk {
+    if (mode !== "patch") throw new Error('Use mode:"patch" for <top-level>.');
+    if (file.language === "unsupported") throw new Error("Unsupported file type for syntax validation.");
+    if (!search?.trim()) throw new Error("A <top-level> patch requires a non-blank search_text.");
+    const match = matchPatch(content, TOP_LEVEL, search, undefined, detectEol(content));
+    const end = match.start + match.text.length;
+    // In code, named declarations must pass their normal symbol-level signature checks.
+    // Markup, style and JSON have no callable signatures and often repeat selector/key names.
+    if (!["html", "css", "json"].includes(file.language)) {
+        const named = file.chunks.find(c => c.startIndex < end && match.start < c.endIndex);
+        if (named) throw new Error(`<top-level> overlaps symbol "${named.symbolName}". Target that symbol directly.`);
+    }
+    const startLine = content.slice(0, match.start).split("\n").length;
+    return { symbolName: TOP_LEVEL, nodeType: "top_level", shorthand: "", rawCode: match.text,
+        startIndex: match.start, endIndex: end, startLine, endLine: startLine + match.text.split("\n").length - 1 };
+}

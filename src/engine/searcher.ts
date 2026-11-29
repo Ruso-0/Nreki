@@ -40,7 +40,7 @@ export class SearchEngine {
         private getVectors: () => VectorIndex | null = () => null,
     ) {}
 
-    async search(query: string, limit: number = 10): Promise<SearchResult[]> {
+    async search(query: string, limit: number = 10, options?: { phrase?: string; rerank?: boolean }): Promise<SearchResult[]> {
         // 1. Fetch deep pool (5x limit, min 40) to overcome Semantic Dilution
         const fetchLimit = Math.max(limit * 5, 40);
         await this.initCore();
@@ -49,13 +49,31 @@ export class SearchEngine {
         // natural prose; expand Spanish hints only on the lexical BM25 side so
         // English source files compete fairly with Spanish-commented files.
         const lexicalQuery = vectors ? expandSpanishContextQuery(query) : query;
-        let rawResults = this.db.searchKeywordOnly(lexicalQuery, fetchLimit);
+        let rawResults = this.db.searchKeywordOnly(lexicalQuery, fetchLimit, options?.phrase ?? query);
 
         // Opt-in dense recall (NREKI_SEMANTIC=voyage): finds chunks that share no
         // words with the query. Any failure (no vectors yet, offline) keeps BM25.
         if (vectors) {
             const dense = await vectors.searchQuery(query, fetchLimit);
-            if (dense && dense.length > 0) rawResults = this.fuseDense(rawResults, dense, lexicalQuery, fetchLimit);
+            if (dense?.length) {
+                const lexicalHead = rawResults[0];
+                const consensus = lexicalHead && lexicalHead.id === dense[0].id;
+                const reranker = options?.rerank === false ? undefined : vectors.reranker;
+                // Even matching symbol names can have two equally plausible definitions.
+                const clearSymbol = reranker && consensus && lexicalHead.rrf_score > 1.1 * (rawResults[1]?.rrf_score ?? 0) &&
+                    this.db.matchingSymbolIds(query, [lexicalHead]).has(lexicalHead.id);
+                rawResults = this.fuseDense(rawResults, dense, lexicalQuery, fetchLimit);
+                if (reranker && !clearSymbol && rawResults.length > 2) {
+                    const ids = await reranker.rank(query, rawResults, this.db.chunkGeneration);
+                    if (ids) {
+                        const votes = new Map(ids.map((id, i) => [id, 0.8 / (RRF_K + i + 1)]));
+                        for (const row of rawResults) {
+                            row.rrf_score += (votes.get(row.id) ?? 0) * this.db.pathBoost(row.path, row.node_type);
+                        }
+                        rawResults.sort((a, b) => b.rrf_score - a.rrf_score);
+                    }
+                }
+            }
         } else if (process.env.VOYAGE_API_KEY && !process.env.NREKI_SEMANTIC) {
             voyageLogOnce("hint", "info",
                 "[NREKI] VOYAGE_API_KEY is set but the Voyage semantic index is OFF. Set NREKI_SEMANTIC=voyage to opt in.");

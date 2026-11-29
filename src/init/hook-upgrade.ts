@@ -1,5 +1,5 @@
 /**
- * hook-upgrade.ts — upgrade the stock NREKI enforcer hook when the server starts.
+ * Check installed stock enforcers. Server startup only reports available upgrades.
  *
  * The old check rewrote `.claude/hooks/nreki-enforcer.mjs` whenever it did not
  * contain "cwdPosix": any file at that path, including a hook the user wrote,
@@ -17,7 +17,7 @@ import { unsafeWriteTarget } from "../utils/path-jail.js";
 
 export const HOOK_REL_PATH = path.join(".claude", "hooks", "nreki-enforcer.mjs");
 
-export type HookUpgrade = "absent" | "current" | "upgraded" | "not-nreki" | "unsafe-path";
+export type HookUpgrade = "absent" | "current" | "available" | "upgraded" | "not-nreki" | "unsafe-path";
 
 /** The `nreki-enforcer:vN` tag of a hook file, or null when it carries none. */
 export function hookVersion(text: string): number | null {
@@ -25,7 +25,7 @@ export function hookVersion(text: string): number | null {
     return m ? Number(m[1]) : null;
 }
 
-export function upgradeEnforcerHook(cwd: string, upstreamHook: () => string): HookUpgrade {
+export function upgradeEnforcerHook(cwd: string, upstreamHook: () => string, checkOnly = false): HookUpgrade {
     const hookPath = path.join(cwd, HOOK_REL_PATH);
     if (unsafeWriteTarget(cwd, HOOK_REL_PATH)) return fs.existsSync(hookPath) ? "unsafe-path" : "absent";
     if (!fs.existsSync(hookPath)) return "absent";
@@ -40,6 +40,7 @@ export function upgradeEnforcerHook(cwd: string, upstreamHook: () => string): Ho
     // that, v5 added native-edit validation, v6 shell dumps and de-duplication.
     const isStockV1 = mine === null && current.includes("/^(Write|Edit|Replace)(File)?$/i");
     if (mine === null && !isStockV1) return "not-nreki";
+    if (checkOnly) return "available";
     fs.writeFileSync(hookPath, up, "utf-8");
     return "upgraded";
 }

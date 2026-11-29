@@ -14,14 +14,18 @@ import { availableVoyageKey } from "../utils/voyage-key.js";
 
 const VOYAGE_URL = "https://api.voyageai.com/v1/embeddings";
 
-export interface VoyageConfig { apiKey: string; model: string }
+export interface VoyageConfig { apiKey: string; model: string; rerankModel?: string }
 
 export function resolveVoyageConfig(env: NodeJS.ProcessEnv = process.env): VoyageConfig | null {
     if ((env.NREKI_SEMANTIC ?? "").trim().toLowerCase() !== "voyage") return null;
     // Environment first, then the key `nreki init` saved in ~/.nreki/voyage.key.
     const apiKey = availableVoyageKey(env)?.key ?? "";
     if (!apiKey) return null;
-    return { apiKey, model: (env.NREKI_VOYAGE_MODEL || "voyage-code-4").trim() };
+    const rerank = /^(1|on|true)$/i.test((env.NREKI_VOYAGE_RERANK ?? "").trim());
+    return {
+        apiKey, model: env.NREKI_VOYAGE_MODEL?.trim() || "voyage-code-4",
+        ...(rerank ? { rerankModel: env.NREKI_VOYAGE_RERANK_MODEL?.trim() || "rerank-3" } : {}),
+    };
 }
 
 export type EmbedResult =

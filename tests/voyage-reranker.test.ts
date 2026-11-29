@@ -1,0 +1,160 @@
+import { afterEach, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { NrekiDB } from "../src/database.js";
+import { SearchEngine } from "../src/engine/searcher.js";
+import { VoyageReranker } from "../src/search/reranker.js";
+import { VectorIndex } from "../src/search/vector-index.js";
+import { resolveVoyageConfig } from "../src/search/voyage.js";
+
+const root = path.resolve(os.tmpdir(), "rerank-fixture");
+const candidates = ["src/view.tsx", ".env.local", "src/dialog.ts", "../escape.ts", "docs/guide.md"]
+    .map((file, i) => ({
+        id: i, path: path.resolve(root, file), symbol_name: "show",
+        raw_code: 'const password = "canary-private-value";\n' + "x".repeat(1800) + " show certificate",
+    }));
+const ordered = () => Response.json({ data: [2, 1, 0].map((index, i) => ({ index, relevance_score: 1 - i / 3 })) });
+const client = () => new VoyageReranker("dummy-key", "rerank-3", root);
+
+afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+});
+
+it("requires semantic and reranking opt-ins, and respects the rerank model override", () => {
+    const env = { NREKI_VOYAGE_API_KEY: "key", NREKI_SEMANTIC: "voyage" };
+    expect(resolveVoyageConfig({ ...env, NREKI_SEMANTIC: "", NREKI_VOYAGE_RERANK: "1" })).toBeNull();
+    for (const flag of ["", "0", "off", "false"]) {
+        expect(resolveVoyageConfig({ ...env, NREKI_VOYAGE_RERANK: flag })?.rerankModel).toBeUndefined();
+    }
+    expect(resolveVoyageConfig({ ...env, NREKI_VOYAGE_RERANK: "1" })?.rerankModel).toBe("rerank-3");
+    expect(resolveVoyageConfig({ ...env, NREKI_VOYAGE_RERANK: "on", NREKI_VOYAGE_RERANK_MODEL: "rerank-3-lite" })?.rerankModel).toBe("rerank-3-lite");
+});
+
+it("redacts before cutting, drops private/outside paths, maps IDs, coalesces and invalidates changed pools", async () => {
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => ordered());
+    vi.stubGlobal("fetch", fetch);
+    const c = client();
+    const q = 'show certificate\nconst password = "canary-query-value"';
+    expect(await c.rank(q, candidates.slice(0, 3), 1)).toBeNull();
+    const pending = c.rank(q, candidates, 1);
+    expect(await c.rank("different task", candidates, 1)).toBeNull();
+    expect(await Promise.all([pending, c.rank(q, candidates, 1)])).toEqual([[4, 2, 0], [4, 2, 0]]);
+    expect(await c.rank(q, candidates, 1)).toEqual([4, 2, 0]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = fetch.mock.calls[0];
+    expect(url).toBe("https://api.voyageai.com/v1/rerank");
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    const body = JSON.parse(String(init.body)) as { documents: string[]; model: string };
+    expect(body.model).toBe("rerank-3");
+    expect(body.documents).toHaveLength(3);
+    expect(body.documents.every(d => d.length <= 1200)).toBe(true);
+    for (const secret of ["canary-", ".env.local", "escape.ts", root]) expect(String(init.body)).not.toContain(secret);
+    await c.rank(q, candidates, 2);
+    await c.rank(q, [...candidates].reverse(), 2);
+    expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("honors both Retry-After and the RPM/TPM quota without queueing a retry", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn()
+        .mockResolvedValueOnce(new Response("3 RPM and 1K TPM", { status: 429, headers: { "retry-after": "70" } }))
+        .mockImplementation(async () => ordered());
+    vi.stubGlobal("fetch", fetch);
+    const c = client();
+    expect(await c.rank("query", candidates, 1)).toBeNull();
+    vi.advanceTimersByTime(65_000);
+    const tiny = candidates.map(r => ({ ...r, raw_code: "tiny" }));
+    expect(await c.rank("query", tiny, 2)).toBeNull();
+    vi.advanceTimersByTime(5001);
+    expect(await c.rank("query", candidates, 2)).toBeNull(); // exceeds 1K TPM
+    expect(await c.rank("query", tiny, 2)).toEqual([4, 2, 0]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("ignores invalid rankings and falls back after a timeout", async () => {
+    const fetch = vi.fn()
+        .mockResolvedValueOnce(Response.json({ data: [0, 0, 0].map(index => ({ index, relevance_score: 1 })) }))
+        .mockImplementationOnce(async (_url: string, init: RequestInit) => {
+            return new Promise<Response>((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal?.reason)));
+        });
+    vi.stubGlobal("fetch", fetch);
+    const c = client();
+    expect(await c.rank("query", candidates, 1)).toBeNull();
+    const controller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    const pending = c.rank("query", candidates, 1);
+    expect(timeout).toHaveBeenCalledWith(1800);
+    controller.abort(new DOMException("deadline", "TimeoutError"));
+    expect(await pending).toBeNull();
+    expect(await c.rank("another query", candidates, 1)).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("fuses a rerank vote with the path prior, skips symbol consensus and preserves scores on failure", async () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-ranks-"));
+    const db = new NrekiDB(path.join(temp, "fixture.db"), temp);
+    const fetch = vi.fn(async () => ordered());
+    vi.stubGlobal("fetch", fetch);
+    try {
+        await db.initialize();
+        const rows = ["src/view.ts", "src/widget.ts", "docs/note.ts"].map((rel, i) => {
+            const name = ["showDialog", "renderCard", "addNote"][i];
+            return db.insertChunk(path.join(temp, rel), "", "common word " + name, "function", 1, 1, 0, 50, name);
+        });
+        const vectors = new VectorIndex(db, { model: "voyage-code-4", apiKey: "dummy", rerankModel: "rerank-3" }, temp);
+        vi.spyOn(vectors, "searchQuery").mockResolvedValue(rows.map((id, i) => ({ id, score: 1 - .01 * i })));
+        const engine = new SearchEngine(db, async () => ({ tiers: new Map(), inDegree: new Map(), importedBy: new Map() }),
+            () => temp, async () => {}, () => vectors);
+        expect((await engine.search("showDialog"))[0].symbolName).toBe("showDialog");
+        expect(fetch).not.toHaveBeenCalled();
+        const closeScores = db.getChunksByIds(rows).map(row =>
+            ({ ...row, rrf_score: row.id === rows[0] ? 1.05 : 1 }));
+        vi.spyOn(db, "searchKeywordOnly").mockReturnValueOnce(closeScores);
+        await engine.search("showDialog");
+        expect(fetch).toHaveBeenCalledTimes(1);
+        fetch.mockClear();
+        const baseline = await engine.search("common word", 3, { rerank: false });
+        const reranked = await engine.search("common word", 3);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(reranked[0].path).toContain(path.sep + "src" + path.sep);
+        expect(reranked[0].score).toBeGreaterThan(baseline[0].score);
+        fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+        const fallback = await engine.search("COMMON WORD", 3);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(fallback).toEqual(baseline);
+    } finally {
+        db.close();
+        fs.rmSync(temp, { recursive: true, force: true });
+    }
+});
+
+it("promotes exact visible text, attribute and JSX expression over an equally frequent prose literal", async () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-phrases-"));
+    const db = new NrekiDB(path.join(temp, "fixture.db"), temp);
+    try {
+        await db.initialize();
+        const q = "Ver constancia completa";
+        const code = [
+            '<button title="Ver constancia completa" />',
+            "<button>{expanded ? 'Cerrar' : 'Ver constancia completa'}</button>",
+            "<button>Ver constancia completa</button>",
+            "'Ver constancia completa';",
+        ];
+        const ids = code.map((s, i) => db.insertChunk(path.join(temp, i + ".tsx"), "", s, "function", 1, 1));
+        const neutral = new Map(db.searchKeywordOnly(q, 5, "").map(r => [r.id, r.rrf_score]));
+        expect([...neutral.keys()][0]).toBe(ids[3]);
+        const scored = db.searchKeywordOnly(q, 5);
+        for (const row of scored) {
+            const factor = row.id === ids[3] ? 1.30 : 1.65;
+            expect(row.rrf_score / neutral.get(row.id)!).toBeCloseTo(factor);
+        }
+        expect(scored[0].id).not.toBe(ids[3]);
+        expect(db.searchKeywordOnly("expanded", 5)).toEqual(db.searchKeywordOnly("expanded", 5, ""));
+    } finally {
+        db.close();
+        fs.rmSync(temp, { recursive: true, force: true });
+    }
+});

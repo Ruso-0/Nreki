@@ -39,6 +39,7 @@ import {
     type NavigateParams,
     type CodeParams,
     type GuardParams,
+    type McpToolResponse,
 } from "./router.js";
 import { wrapWithCircuitBreaker } from "./middleware/circuit-breaker.js";
 import { CognitiveEnforcer } from "./hooks/cognitive-enforcer.js";
@@ -391,7 +392,7 @@ interface WorkspaceRuntime {
     source: WorkspaceSource;
     deps: RouterDependencies;
     liveBooted: boolean;
-    /** Session marker, native-edit endpoint and hook upgrade (may run before connect). */
+    /** Session marker, native-edit endpoint and installed-hook check. */
     bootLive: () => Promise<void>;
     /** File watcher and WASM preload: only once the transport is connected (v11.2.1). */
     startBackground: () => void;
@@ -404,6 +405,7 @@ let liveTransportConnected = false;
 let transportReady = false;
 let clientRootDirs: string[] = [];
 let switchChain: Promise<void> = Promise.resolve();
+const activeCalls = new Set<Promise<void>>();
 let rootsSync: Promise<void> | null = null;
 
 async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource): Promise<WorkspaceRuntime> {
@@ -519,7 +521,13 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                     }
                     if (process.env.NREKI_NATIVE_PREFLIGHT === "1") {
                         try {
-                            nativeEdits = await startNativeEditServer(root, request => validateNativeEdit(request, deps));
+                            nativeEdits = await startNativeEditServer(root, async request => {
+                                const { pending } = await queueWorkspace(async () => ({
+                                    pending: closed ? Promise.resolve({ status: "deny" as const, error: "Workspace closed." })
+                                        : trackWorkspaceCall(validateNativeEdit(request, deps)),
+                                }));
+                                return pending;
+                            });
                         } catch (ipcErr) {
                             logger.warn(`Native edit IPC server unavailable (falling back to session-only marker): ${(ipcErr as Error).message}`);
                         }
@@ -543,12 +551,12 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 }
             } catch { /* never block boot */ }
 
-            // ─── AUTO-PATCH SECURITY HOOK (v10.x) ───
+            // A read-only session may point at a committed hook or a worktree.
             try {
                 const upgrade = upgradeEnforcerHook(root, () => fs.readFileSync(
                     new URL("../templates/hooks/nreki-enforcer.mjs", import.meta.url), "utf-8",
-                ));
-                if (upgrade === "upgraded") logger.info("Auto-patched legacy nreki-enforcer hook for security.");
+                ), true);
+                if (upgrade === "available") logger.warn("A newer enforcer hook is available. Update it with nreki init --project --agent claude.");
                 if (upgrade === "unsafe-path") logger.warn(".claude/hooks/nreki-enforcer.mjs is a symbolic link or leaves the project: not upgraded.");
             } catch { /* Fail silently, never block boot */ }
         },
@@ -600,31 +608,37 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
     return runtime;
 }
 
-function switchWorkspace(targetDir: string, source: WorkspaceSource): Promise<void> {
-    const next = switchChain.then(async () => {
-        const resolved = path.resolve(targetDir);
-        if (currentWorkspace && sameDir(currentWorkspace.root, resolved)) {
-            if (liveTransportConnected && !currentWorkspace.liveBooted) {
-                await currentWorkspace.bootLive();
-            }
-            if (transportReady) currentWorkspace.startBackground();
-            return;
-        }
-        if (currentWorkspace) {
-            currentWorkspace.shutdown();
-            currentWorkspace = null;
-        }
-        currentWorkspace = await buildWorkspaceRuntime(resolved, source);
-        if (liveTransportConnected) {
+function queueWorkspace<T>(action: () => Promise<T>): Promise<T> {
+    const next = switchChain.then(action);
+    switchChain = next.then(() => {}, (err) => logger.error(`Workspace setup failed: ${String(err)}`));
+    return next;
+}
+
+function trackWorkspaceCall<T>(pending: Promise<T>): Promise<T> {
+    const finished = pending.then(() => {}, () => {});
+    activeCalls.add(finished);
+    void finished.then(() => activeCalls.delete(finished));
+    return pending;
+}
+
+async function switchWorkspace(targetDir: string, source: WorkspaceSource): Promise<void> {
+    const resolved = path.resolve(targetDir);
+    if (currentWorkspace && sameDir(currentWorkspace.root, resolved)) {
+        if (liveTransportConnected && !currentWorkspace.liveBooted) {
             await currentWorkspace.bootLive();
         }
         if (transportReady) currentWorkspace.startBackground();
-        logger.info(`Workspace bound to ${resolved}`);
-    });
-    switchChain = next.catch((err) => {
-        logger.error(`Workspace switch failed: ${(err as Error).message}`);
-    });
-    return next;
+        return;
+    }
+    // Handlers share process.cwd() and the current engine. Calls in one root
+    // can overlap, but the next root must wait for them before closing the DB.
+    await Promise.allSettled(activeCalls);
+    currentWorkspace?.shutdown();
+    currentWorkspace = null;
+    currentWorkspace = await buildWorkspaceRuntime(resolved, source);
+    if (liveTransportConnected) await currentWorkspace.bootLive();
+    if (transportReady) currentWorkspace.startBackground();
+    logger.info(`Workspace bound to ${resolved}`);
 }
 
 /**
@@ -681,7 +695,7 @@ const server = new McpServer({
     version: VERSION,
 }, {
     instructions: 'Start tasks with nreki_navigate action:"context" query:"<task>".\n'
-        + 'Use native Edit for single-file changes; use nreki_code action:"batch_edit" when changing signatures across files or renaming, including every affected caller in the same batch.\n'
+        + 'Use native Edit for simple single-file changes (HTML/CSS/JSON/Markdown included). Use nreki_code action:"batch_edit" for multi-file changes, signatures with callers, or renames (prepare_refactor first). Outside symbols, patch a unique anchor with symbol:"<top-level>".\n'
         + 'batch_edit rejects new errors before writing; follow its [Validated] footer and run required tests/checkers.',
 });
 
@@ -701,19 +715,34 @@ const MISSING_WORKSPACE = "NREKI was started outside a workspace without MCP roo
 
 /** The dependencies of the workspace this call runs in, or why there is none. */
 async function resolveWorkspaceDeps(rawArgs: Record<string, unknown>): Promise<RouterDependencies | string> {
-    if (rootsSync) await rootsSync;
-    await switchChain;
     if (!pinnedByEnv) {
         let requested: string | null = null;
         const explicit = optStr(rawArgs.project_root)?.trim();
         if (explicit) {
             const d = decideProjectRoot(explicit);
+            if (d.kind === "ignore") return d.reason.replace(/^NREKI_PROJECT_ROOT\b/, "project_root");
             if (d.kind === "apply") requested = d.dir;
-        } else if (!currentWorkspace) {
+        } else {
             const firstEditPath = Array.isArray(rawArgs.edits) && rawArgs.edits[0] && typeof rawArgs.edits[0] === "object"
                 ? optStr((rawArgs.edits[0] as Record<string, unknown>).path)
                 : undefined;
-            requested = inferProjectRootFromPath(optStr(rawArgs.path) ?? firstEditPath);
+            const targetPath = optStr(rawArgs.path) ?? firstEditPath;
+            const relative = currentWorkspace && targetPath && path.isAbsolute(targetPath)
+                ? path.relative(currentWorkspace.root, targetPath) : "";
+            const outside = relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative);
+            if (targetPath && path.isAbsolute(targetPath) && (!currentWorkspace || outside) &&
+                (!currentWorkspace || !isSameOrInside(targetPath, currentWorkspace.root))) {
+                if (clientRootDirs.length) {
+                    // A root supplied by the editor need not contain a project marker.
+                    requested = clientRootDirs.find(dir => isSameOrInside(targetPath, dir)) ?? null;
+                    if (!requested) return "The absolute path is outside the workspace folders your editor shared with NREKI.";
+                } else if (!currentWorkspace || currentWorkspace.source === "explicit" || currentWorkspace.source === "guess") {
+                    requested = inferProjectRootFromPath(targetPath);
+                    if (!requested) return "Cannot infer a project for this absolute path. Pass an existing project_root.";
+                } else {
+                    return `NREKI is bound to ${currentWorkspace.root}. The absolute path is outside that project.`;
+                }
+            }
         }
         if (requested) {
             const target = workspaceTarget(requested);
@@ -726,6 +755,28 @@ async function resolveWorkspaceDeps(rawArgs: Record<string, unknown>): Promise<R
 
 function workspaceError(text: string) {
     return { isError: true, content: [{ type: "text" as const, text }] };
+}
+
+async function withWorkspace(args: Record<string, unknown>, run: (deps: RouterDependencies) => Promise<McpToolResponse>): Promise<McpToolResponse> {
+    if (rootsSync) await rootsSync;
+    // Only admission is queued. Releasing the queue once the handler starts
+    // keeps parallel searches in a single workspace concurrent.
+    const { pending, label } = await queueWorkspace(async () => {
+        const deps = await resolveWorkspaceDeps(args);
+        if (typeof deps === "string") return { pending: Promise.resolve(workspaceError(deps)), label: "" };
+        const showRoot = clientRootDirs.length > 1 || currentWorkspace?.source === "explicit" || currentWorkspace?.source === "roots";
+        let label = "";
+        if (showRoot && ["context", "search", "fast_grep"].includes(String(args.action))) {
+            const root = deps.engine.getProjectRoot();
+            const name = path.basename(root);
+            const ambiguous = clientRootDirs.filter(dir => path.basename(dir) === name).length > 1;
+            label = `[Workspace: ${JSON.stringify(ambiguous ? root : name)}]\n`;
+        }
+        return { pending: trackWorkspaceCall(run(deps)), label };
+    });
+    const response = await pending;
+    if (label && response.content[0]) response.content[0].text = label + response.content[0].text;
+    return response;
 }
 
 server.registerTool(
@@ -745,10 +796,8 @@ server.registerTool(
             project_root: z.string().optional(),
         }).passthrough(),
     },
-    async (args) => {
+    (args) => withWorkspace(args, async (activeDeps) => {
         const a: Record<string, unknown> = args;
-        const activeDeps = await resolveWorkspaceDeps(a);
-        if (typeof activeDeps === "string") return workspaceError(activeDeps);
         const params: NavigateParams = {
             action: args.action, query: args.query, symbol: args.symbol, path: args.path, limit: args.limit,
             include_raw: optBool(a.include_raw), kind: optStr(a.kind), signatures: optBool(a.signatures),
@@ -764,7 +813,7 @@ server.registerTool(
             () => handleNavigate(args.action, params, activeDeps),
             undefined, undefined, activeDeps.chronos,
         );
-    },
+    }),
 );
 
 // ─── Tool 2: nreki_code ───────────────────────────────────────────────
@@ -801,10 +850,8 @@ server.registerTool(
             project_root: z.string().optional(),
         }).passthrough(),
     },
-    async (args) => {
+    (args) => withWorkspace(args, async (activeDeps) => {
         const a: Record<string, unknown> = args;
-        const activeDeps = await resolveWorkspaceDeps(a);
-        if (typeof activeDeps === "string") return workspaceError(activeDeps);
         const params: CodeParams = {
             action: args.action, path: args.path, symbol: args.symbol, focus: args.focus, mode: args.mode,
             new_code: args.new_code, search_text: args.search_text, replace_text: args.replace_text,
@@ -822,7 +869,7 @@ server.registerTool(
             args.symbol ?? args.edits?.[0]?.symbol,
             activeDeps.chronos,
         );
-    },
+    }),
 );
 
 // ─── Tool 3: nreki_guard ──────────────────────────────────────────────
@@ -842,10 +889,8 @@ server.registerTool(
             project_root: z.string().optional(),
         }).passthrough(),
     },
-    async (args) => {
+    (args) => withWorkspace(args, async (activeDeps) => {
         const a: Record<string, unknown> = args;
-        const activeDeps = await resolveWorkspaceDeps(a);
-        if (typeof activeDeps === "string") return workspaceError(activeDeps);
         const { action, text, index, path: guardPath, symbol } = args;
         const params: GuardParams = { action, text, index, id: optStr(a.id), path: guardPath, symbol };
         return wrapWithCircuitBreaker(
@@ -855,7 +900,7 @@ server.registerTool(
             () => handleGuard(action, params, activeDeps),
             undefined, undefined, activeDeps.chronos,
         );
-    },
+    }),
 );
 
 // ─── Server Startup ─────────────────────────────────────────────────
@@ -909,11 +954,13 @@ async function main(): Promise<void> {
         if (!server.server.getClientCapabilities()?.roots) return;
         try {
             const res = await server.server.listRoots({}, { timeout: 2500 });
-            clientRootDirs = pickRootsFromMcpRoots(res?.roots).filter((dir) => !isNonProjectLaunchDir(dir));
-            const current = currentWorkspace;
-            if (clientRootDirs.length === 0) return;
-            if (current && clientRootDirs.some((r) => isSameOrInside(current.root, r))) return;
-            await switchWorkspace(clientRootDirs[0], "roots");
+            await queueWorkspace(async () => {
+                clientRootDirs = pickRootsFromMcpRoots(res?.roots).filter((dir) => !isNonProjectLaunchDir(dir));
+                const current = currentWorkspace;
+                if (clientRootDirs.length === 0) return;
+                if (current && clientRootDirs.some((r) => isSameOrInside(current.root, r))) return;
+                await switchWorkspace(clientRootDirs[0], "roots");
+            });
         } catch (err) {
             logger.warn(`MCP roots/list unavailable: ${(err as Error).message}`);
         }

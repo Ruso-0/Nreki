@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -483,6 +484,53 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
         expect(fs.readdirSync(path.join(home, ".claude"))).toEqual([]);
     }, 120_000);
 
+    it("routes concurrent absolute paths to their shared roots and labels later searches", async () => {
+        const fileA = path.join(projectA, "alpha.ts");
+        const fileB = path.join(projectB, "beta.ts");
+        fs.writeFileSync(fileA, ALPHA);
+        fs.writeFileSync(fileB, BETA);
+        const server = await startBuiltServer(projectA, [projectA, projectB]);
+        try {
+            const probes = [[fileB, "beta.ts", "betaJaguarBeacon"], [fileA, "alpha.ts", "alphaCondorBeacon"],
+                [fileB, "beta.ts", "betaJaguarBeacon"]];
+            const results = await Promise.all(probes.map(([file]) =>
+                navigate(server.client, { action: "outline", path: file })));
+            for (const [i, result] of results.entries()) {
+                expect(result.isError, result.text).toBe(false);
+                expect(result.text).toContain(probes[i][2]);
+            }
+            const found = await navigate(server.client, { action: "fast_grep", query: "betaJaguarBeacon" });
+            expect(found.text).toContain(`[Workspace: ${JSON.stringify(path.basename(projectB))}]`);
+            expect(found.text).toContain("beta.ts");
+            const denied = await navigate(server.client, { action: "outline", path: path.join(home, "outside.ts") });
+            expect(denied.isError).toBe(true);
+        } finally { await server.close(); }
+    }, 120_000);
+
+    it("preserves a committed legacy hook during context, search and read", async (ctx) => {
+        const git = (...args: string[]) => spawnSync("git", args, { cwd: projectA, encoding: "utf8" });
+        if (git("init", "-q").status !== 0) ctx.skip("git unavailable");
+        const hook = path.join(projectA, ".claude", "hooks", "nreki-enforcer.mjs");
+        fs.mkdirSync(path.dirname(hook), { recursive: true });
+        const legacy = "// nreki-enforcer:v5\n";
+        fs.writeFileSync(hook, legacy);
+        fs.writeFileSync(path.join(projectA, "alpha.ts"), ALPHA);
+        expect(git("add", ".").status).toBe(0);
+        expect(git("-c", "user.name=NREKI", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
+            "commit", "-qm", "fixture").status).toBe(0);
+        const server = await startBuiltServer(projectA, null);
+        try {
+            for (const action of ["context", "search"]) {
+                const r = await navigate(server.client, { action, query: "alphaCondorBeacon" });
+                expect(r.isError, r.text).toBe(false);
+            }
+            const read = await server.client.callTool({ name: "nreki_code", arguments: { action: "read", path: "alpha.ts" } });
+            expect(read.isError).not.toBe(true);
+        } finally { await server.close(); }
+        expect(fs.readFileSync(hook, "utf8")).toBe(legacy);
+        expect(git("status", "--short").stdout.trim()).toBe("");
+    }, 120_000);
+
     it("started inside a project (Claude Code), a project_root outside it is refused", async () => {
         fs.writeFileSync(path.join(projectA, "package.json"), "{}\n");
         fs.writeFileSync(path.join(projectA, "alpha.ts"), ALPHA);
@@ -493,6 +541,12 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
             const refused = await navigate(server.client, { action: "fast_grep", query: "betaJaguarBeacon", project_root: projectB });
             expect(refused.isError).toBe(true);
             expect(refused.text).toContain("the project it was started in");
+
+            const outside = await navigate(server.client, {
+                action: "context", path: path.join(projectB, "beta.ts"), query: "betaJaguarBeacon",
+            });
+            expect(outside.isError).toBe(true);
+            expect(outside.text).toContain("outside that project");
 
             // Naming the project it already serves is fine.
             expect(await navigateUntil(server.client,

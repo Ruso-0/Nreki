@@ -10,6 +10,7 @@
  */
 
 import crypto from "crypto";
+import { VoyageReranker } from "./reranker.js";
 import path from "path";
 import type { EmbeddingSource, NrekiDB } from "../database.js";
 import { isSensitivePath } from "../utils/path-jail.js";
@@ -53,6 +54,7 @@ const sleep = (ms: number) => new Promise<void>(resolve => {
 });
 
 export class VectorIndex {
+    readonly reranker?: VoyageReranker;
     private ids: number[] = [];
     private matrix = new Int8Array(0);
     private dim = 0;
@@ -89,6 +91,7 @@ export class VectorIndex {
         private readonly projectRoot: string,
         options: VectorIndexOptions = {},
     ) {
+        if (cfg.rerankModel) this.reranker = new VoyageReranker(cfg.apiKey, cfg.rerankModel, projectRoot);
         const budget = Number((options.env ?? process.env).NREKI_VOYAGE_MAX_TOKENS);
         this.tokenBudget = budget > 0 ? budget : DEFAULT_TOKEN_BUDGET;
         this.onStored = options.onStored ?? (() => {});
@@ -110,7 +113,7 @@ export class VectorIndex {
         if (code.replace(/\s+/g, "").length < 40) return null;
         const rel = path.relative(this.projectRoot, c.path).split(path.sep).join("/");
         if (!rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) return null;
-        const limit = c.node_type === "class" ? CLASS_HEADER_CHARS : BODY_CHARS;
+        const limit = c.node_type === "class" || c.node_type === "html_anchor" ? CLASS_HEADER_CHARS : BODY_CHARS;
         // Redacted before the cut, so a key block split by the limit is still blanked.
         return [rel, redactSecrets((c.context_comment ?? "").trim()), redactSecrets(code).slice(0, limit)].filter(Boolean).join("\n");
     }
@@ -154,7 +157,7 @@ export class VectorIndex {
                 }
                 voyageLogOnce("privacy", "info",
                     `[NREKI] Voyage semantic index ON (${this.cfg.model}): every code chunk (path, comments, up to ` +
-                    `${BODY_CHARS} chars) is sent once to api.voyageai.com; searches send only the query. Sensitive paths are excluded.`);
+                    `${BODY_CHARS} chars) is sent once to api.voyageai.com; sensitive paths are excluded. ${this.reranker ? "Reranking also sends candidate excerpts." : "Searches send only the query."}`);
                 logger.info(`[NREKI] Voyage: embedding ${todo.length} chunk(s), ~${estTokens.toLocaleString("en-US")} tokens.`);
 
                 let done = 0;
@@ -339,6 +342,7 @@ export class VectorIndex {
         }
         this.ensureLoaded();
         if (this.ids.length === 0) return null;
+        query = redactSecrets(query);
         let q = this.queryCache.get(query);
         if (!q) {
             // A limited account has no request to spare this minute: answer with

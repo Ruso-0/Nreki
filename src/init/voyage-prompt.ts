@@ -40,8 +40,8 @@ export interface DialogTexts {
 }
 
 const PRIVACY = {
-    es: "El código del proyecto se envía una vez a Voyage AI para indexarlo; las búsquedas solo envían la consulta. Las rutas sensibles (.env, claves) se excluyen.",
-    en: "The project's code is sent once to Voyage AI to be indexed; searches send only the query. Sensitive paths (.env, keys) are excluded.",
+    es: "El código del proyecto se envía una vez a Voyage AI para indexarlo. Las búsquedas envían la consulta y, si activas el reranking por separado, fragmentos de los resultados. Las rutas sensibles (.env, claves) se excluyen.",
+    en: "The project's code is sent once to Voyage AI to be indexed. Searches send the query and, if reranking is separately enabled, candidate excerpts. Sensitive paths (.env, keys) are excluded.",
 };
 
 export function isSpanish(locale: string = defaultLocale()): boolean {

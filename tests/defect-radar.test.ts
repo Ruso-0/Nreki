@@ -24,6 +24,12 @@ describe("Defect Radar (Parasitic)", () => {
         expect(runDefectRadar(`try { doMath(); } catch (e) { }`).some(d => d.id === 'swallowed-error')).toBe(true);
     });
 
+    it("sees code after a URL even when a comment contains a quote", () => {
+        const raw = 'const u = "https://example.test/a/*b"; /* " */ try { load(u); } catch {}';
+        expect(runDefectRadar(raw).map(d => d.id)).toContain("swallowed-error");
+        expect(runDefectRadar('const label = "https://example.test catch {}";')).toEqual([]);
+    });
+
     it("detects type-escape-any including positional generics", () => {
         expect(runDefectRadar(`const x = y as any;`).some(d => d.id === 'type-escape-any')).toBe(true);
         expect(runDefectRadar(`function foo(x: any) {}`).some(d => d.id === 'type-escape-any')).toBe(true);

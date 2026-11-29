@@ -13,12 +13,14 @@
  */
 
 import fs from "fs";
+import * as ts from "typescript";
+import { matchPatch, topLevelPatchTarget, TOP_LEVEL } from "./patch-target.js";
 import path from "path";
 import { ASTParser, type ParsedChunk, normalizeWebSymbol } from "./parser.js";
 import { AstSandbox } from "./ast-sandbox.js";
 import { estimateTokens } from "./utils/token-estimator.js";
 import { readSource } from "./utils/read-source.js";
-import { readSourceForEdit, captureFileTraits, withTraits, applyModeTraits, detectEol } from "./utils/file-traits.js";
+import { readSourceForEdit, captureFileTraits, withTraits, applyModeTraits, detectEol, renameOverOrDiscard, writeExclusiveTemp } from "./utils/file-traits.js";
 import { findNewSuppressions, antiSweepMessage } from "./utils/suppression-guard.js";
 import { saveBackup, getBackupPath } from "./undo.js";
 import { extractSignature, cleanSignature, extractImports, extractExports } from "./repo-map.js";
@@ -54,9 +56,9 @@ export interface EditResult {
 function atomicWritePreservingTraits(filePath: string, content: string): void {
     const traits = captureFileTraits(filePath);
     const tmpPath = `${filePath}.nreki-${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmpPath, withTraits(content, traits), { encoding: "utf-8", flag: "wx" });
+    writeExclusiveTemp(tmpPath, withTraits(content, traits), traits.mode);
     applyModeTraits(tmpPath, traits);
-    fs.renameSync(tmpPath, filePath);
+    renameOverOrDiscard(tmpPath, filePath);
 }
 
 /** True if the file on disk still holds exactly `expected` (BOM-insensitive). */
@@ -367,77 +369,8 @@ export function applySemanticSplice(
 
     // ─── PHANTOM SCALPEL: Symbol-Scoped Patching (v9.0) ─────────
     if (mode === "patch") {
-        if (!searchText || searchText.length < 2) {
-            throw new Error(
-                `[NREKI] Patch mode requires 'search_text' of at least 2 characters.`
-            );
-        }
-
-        const symbolContent = content.substring(startIdx, endIdx);
-
-        // Adapt search text to target file's line endings (CRLF vs LF) to prevent indexOf mismatch
-        const isCRLF = eol === "\r\n";
-        const normSearchText = isCRLF ? searchText.replace(/(?<!\r)\n/g, '\r\n') : searchText.replace(/\r\n/g, '\n');
-        const normReplaceText = replaceText ? (isCRLF ? replaceText.replace(/(?<!\r)\n/g, '\r\n') : replaceText.replace(/\r\n/g, '\n')) : "";
-
-        // AUDIT FIX (Patch 3 / v10.5.8): Tolerant Patch — two-tier matching.
-        // Tier 1: exact match (fast path). Tier 2: indent-tolerant fuzzy match
-        // when the agent's search_text has stale indent but unique content.
-        let occurrences = symbolContent.split(normSearchText).length - 1;
-        let finalSearchText = normSearchText;
-        let finalReplaceText = normReplaceText;
-
-        if (occurrences === 0) {
-            // Callback form avoids V8 substitution patterns in the replacement.
-            const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, m => "\\" + m);
-            const lines = normSearchText.split(isCRLF ? "\r\n" : "\n");
-            const flexiblePattern = lines.map(line => {
-                const trimmed = line.trimStart();
-                return trimmed ? `[ \\t]*${escapeRegExp(trimmed)}` : `[ \\t]*`;
-            }).join(isCRLF ? "\\r\\n" : "\\n");
-
-            const fuzzyRegex = new RegExp(flexiblePattern, "g");
-            const matches = symbolContent.match(fuzzyRegex) || [];
-            occurrences = matches.length;
-            const firstMatch = matches[0];
-            if (occurrences === 1 && firstMatch !== undefined) {
-                finalSearchText = firstMatch;
-                const origIndentMatch = finalSearchText.match(/^[ \t]*/);
-                const origIndent = origIndentMatch ? origIndentMatch[0] : "";
-                const searchIndentMatch = normSearchText.match(/^[ \t]*/);
-                const searchIndent = searchIndentMatch ? searchIndentMatch[0] : "";
-
-                if (normReplaceText) {
-                    const replaceLines = normReplaceText.split(isCRLF ? "\r\n" : "\n");
-                    finalReplaceText = replaceLines.map(line => {
-                        if (line.startsWith(searchIndent)) {
-                            return origIndent + line.slice(searchIndent.length);
-                        }
-                        return line;
-                    }).join(isCRLF ? "\r\n" : "\n");
-                }
-            }
-        }
-
-        if (occurrences === 0) {
-            const preview = symbolContent.length > 300
-                ? symbolContent.substring(0, 300) + "..."
-                : symbolContent;
-            throw new Error(
-                `[NREKI] Patch failed: Exact or indentation-tolerant match not found inside symbol "${target.symbolName}".\n` +
-                `Target AST content starts with:\n\`\`\`\n${preview}\n\`\`\``
-            );
-        }
-        if (occurrences > 1) {
-            throw new Error(
-                `[NREKI] Patch ambiguous: "${searchText}" found ${occurrences} times ` +
-                `inside "${target.symbolName}". Provide more surrounding context to disambiguate.`
-            );
-        }
-
-        // split/join bypasses V8 substitution patterns (safe: occurrences === 1).
-        const patchedRawCode = symbolContent.split(finalSearchText).join(finalReplaceText);
-
+        const { start, text, replacement } = matchPatch(rawCode, target.symbolName, searchText, replaceText, eol);
+        const patchedRawCode = rawCode.slice(0, start) + replacement + rawCode.slice(start + text.length);
         return {
             newContent: content.slice(0, startIdx) + patchedRawCode + content.slice(endIdx),
             newRawCode: patchedRawCode,
@@ -550,9 +483,26 @@ export function applySemanticSplice(
  * Compares cleaned signatures (keyword-stripped) of old and new code.
  */
 export function detectSignatureChange(oldRawCode: string, newCode: string): boolean {
-    const oldSig = cleanSignature(extractSignature(oldRawCode));
-    const newSig = cleanSignature(extractSignature(newCode));
-    return oldSig !== newSig;
+    const oldSig = extractSignature(oldRawCode);
+    const newSig = extractSignature(newCode);
+    if (oldSig === newSig) return false;
+
+    // A patch can prepend a comment or helper before a JS/TS function.
+    // Resolve the declaration in syntax, so text in comments or strings cannot mask a rename.
+    const fn = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([$\w]+)/.exec(oldSig);
+    if (fn) {
+        // With the function still first, its changed header is already conclusive.
+        const firstFn = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([$\w]+)/.exec(newSig);
+        if (firstFn?.[1] === fn[1]) return true;
+        const file = ts.createSourceFile("edit.tsx", newCode, ts.ScriptTarget.Latest, false, ts.ScriptKind.TSX);
+        const matches = file.statements.filter(ts.isFunctionDeclaration).filter(s => s.name?.text === fn[1]);
+        if (matches.length !== 1) return true;
+        // An additional exported declaration also changes the public surface.
+        if (file.statements.some(s => s !== matches[0] && (ts.isExportDeclaration(s) || ts.isExportAssignment(s) ||
+            (ts.canHaveModifiers(s) && ts.getModifiers(s)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))))) return true;
+        return oldSig !== extractSignature(matches[0].getText(file));
+    }
+    return /^export\b/.test(oldSig) !== /^export\b/.test(newSig) || cleanSignature(oldSig) !== cleanSignature(newSig);
 }
 
 // ─── Batch Edit ACID ────────────────────────────────────────────────
@@ -687,7 +637,18 @@ export async function batchSemanticEdit(
         // ─── PHASE A: Cluster edits by AST node identity (startIndex) ───
         const chunkGroups = new Map<number, { chunk: ParsedChunk; edits: BatchEditOp[] }>();
 
+        const filePatches: Array<{ chunk: ParsedChunk; edits: BatchEditOp[] }> = [];
         for (const edit of fileEdits) {
+            if (edit.symbol === TOP_LEVEL) {
+                try {
+                    const chunk = topLevelPatchTarget(parseResult, virtualCode, edit.mode, edit.search_text);
+                    filePatches.push({ chunk, edits: [edit] });
+                } catch (err) {
+                    return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                        error: `${edit.path}: ${(err as Error).message}` };
+                }
+                continue;
+            }
             // v10.18.1: normalize web symbols IN-PLACE so downstream
             // oldRawCodes/newRawCodes keys (built from chunk.symbolName)
             // align with handleBatchEdit's blast-radius lookup
@@ -729,7 +690,12 @@ export async function batchSemanticEdit(
             chunkGroups.set(chunk.startIndex, group);
         }
 
-        const uniqueChunks = Array.from(chunkGroups.values());
+        // A named insert/delete can extend to adjacent lines beyond the AST range.
+        if (filePatches.length && fileEdits.some(edit => edit.mode !== "patch")) {
+            return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                error: 'Combine <top-level> only with mode:"patch" edits in the same file.' };
+        }
+        const uniqueChunks = [...chunkGroups.values(), ...filePatches];
 
         // ─── PHASE B: Structural & ACID validation ───
 
@@ -1009,14 +975,14 @@ export async function batchSemanticEdit(
                     }
                 }
 
-                fs.writeFileSync(tmpPath, withTraits(virtualContent, traits), { encoding: "utf-8", flag: "wx" });
+                writeExclusiveTemp(tmpPath, withTraits(virtualContent, traits), traits.mode);
                 applyModeTraits(tmpPath, traits);
                 tmpFiles.set(filePath, tmpPath);
             }
 
             // PHASE 2: COMMIT — Atomic POSIX inode rename
             for (const [filePath, tmpPath] of tmpFiles.entries()) {
-                fs.renameSync(tmpPath, filePath);
+                renameOverOrDiscard(tmpPath, filePath);
                 renamedFiles.push(filePath);
                 writtenFiles.push(path.relative(projectRoot, filePath));
             }
@@ -1031,7 +997,7 @@ export async function batchSemanticEdit(
                         // file is left truncated. Write to tmp then rename.
                         const tmpRollback = donePath + ".rollback-" + crypto.randomBytes(4).toString("hex");
                         fs.copyFileSync(backupPath, tmpRollback);
-                        fs.renameSync(tmpRollback, donePath);
+                        renameOverOrDiscard(tmpRollback, donePath);
                     } catch {}
                 }
             }
@@ -1066,7 +1032,7 @@ export async function batchSemanticEdit(
     }
     if (!topologyChanged) {
         for (const edit of edits) {
-            if (edit.mode && edit.mode !== "replace" && edit.mode !== "patch") continue;
+            if (edit.symbol === TOP_LEVEL || (edit.mode && edit.mode !== "replace" && edit.mode !== "patch")) continue;
             const key = `${safePath(projectRoot, edit.path)}::${edit.symbol}`;
             const oldRaw = oldRawCodes.get(key);
             const newRaw = newRawCodes.get(key);
@@ -1133,6 +1099,15 @@ export async function semanticEdit(
 
     // Parse to get AST chunks
     const parseResult = await parser.parse(filePath, content);
+
+    if (symbolName === TOP_LEVEL) {
+        try {
+            parseResult.chunks = [topLevelPatchTarget(parseResult, content, mode, searchText)];
+        } catch (err) {
+            return { success: false, filePath, symbolName, oldLines: 0, newLines: 0, tokensAvoided: 0,
+                syntaxValid: false, error: (err as Error).message };
+        }
+    }
 
     if (parseResult.chunks.length === 0) {
         return {
@@ -1441,7 +1416,7 @@ export async function semanticEdit(
     const tokensAvoided = Math.max(0, fullFileTokens + symbolTokens - newCodeTokens);
 
     let topologyChanged = false;
-    if (rawCode && (spliceRes.newRawCode === "" || (spliceRes.newRawCode && detectSignatureChange(rawCode, spliceRes.newRawCode)))) {
+    if (symbolName !== TOP_LEVEL && rawCode && (spliceRes.newRawCode === "" || (spliceRes.newRawCode && detectSignatureChange(rawCode, spliceRes.newRawCode)))) {
         topologyChanged = true;
     }
     if (!topologyChanged) {

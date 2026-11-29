@@ -715,7 +715,7 @@ function unregisterGlobalCodexToml(home: string, dryRun: boolean): McpAction | n
 
 function buildGlobalAgentsRule(): string {
     const base = readTemplate("AGENTS.md").replace(/\s+$/, "");
-    return `${base}\n- Global MCP: on your first \`nreki_navigate\`, \`nreki_code\`, or \`nreki_guard\` call in a session, include \`project_root:"<absolute workspace path>"\` so NREKI binds to the active workspace.\n`;
+    return `${base}\n- Global MCP: on your first \`nreki_navigate\`, \`nreki_code\`, or \`nreki_guard\` call and whenever switching project folders, include \`project_root:"<absolute workspace path>"\` so NREKI binds to the active workspace.\n`;
 }
 
 function buildGlobalCursorRule(): string {
@@ -726,7 +726,7 @@ alwaysApply: true
 ---
 
 ${body}
-- Workspace binding: on your first \`nreki_navigate\` call in a session, pass \`project_root:"<absolute workspace path>"\` if needed.
+- Workspace binding: on your first \`nreki_navigate\` call and whenever switching project folders, pass \`project_root:"<absolute workspace path>"\` if needed.
 `;
 }
 

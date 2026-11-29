@@ -24,7 +24,7 @@ import { getPinnedText } from "../pin-memory.js";
 import { repoMapToText } from "../repo-map.js";
 import { extractDependencies, cleanSignature, isSensitiveSignature, escapeRegExp } from "../utils/imports.js";
 import { logger } from "../utils/logger.js";
-import { runDefectRadar } from "../utils/defect-radar.js";
+import { runDefectRadar, stripForRadar } from "../utils/defect-radar.js";
 import { engramHash, isImmortalEngram, placeEngrams } from "../utils/engram-identity.js";
 import { isSecondaryPath } from "../utils/file-filter.js";
 import { splitQualifiedName } from "../utils/qualified-name.js";
@@ -364,17 +364,13 @@ export async function handleReferences(
 
 // ─── Outline ────────────────────────────────────────────────────────
 
-function computeTriageRisk(name: string, rawCode: string, linesCount: number): string {
-    if (!rawCode) return "[LOW]";
+function computeTriageRisk(name: string, cleanCode: string, linesCount: number): string {
+    if (!cleanCode) return "[LOW]";
     let score = 0;
     const reasons: string[] = [];
     if (linesCount <= 3) { score -= 2; }
     else if (linesCount > 50) { score += 3; reasons.push(">50L"); }
     else if (linesCount > 20) { score += 1; }
-    const cleanCode = rawCode
-        .replace(/\/\*[\s\S]*?\*\//g, "")
-        .replace(/\/\/[^\n]*/g, "")
-        .replace(/(["'`])(?:(?!\1)[^\\]|\\.)*\1/g, "");
     const branches = (cleanCode.match(/\b(if|else|switch|case|catch|for|while)\b/g) || []).length +
                      (cleanCode.match(/(?<!\?)\?(?!\.|:|\?)/g) || []).length;
     if (branches > 6) { score += 3; reasons.push(`${branches} branches`); }
@@ -471,6 +467,7 @@ export async function handleOutline(
     const invalidatedCount = placement.invalidated.length;
 
     const lowRiskSymbols: string[] = [];
+    const highRiskSymbols: typeof symbols = [];
 
     // v10.7.0 (NREKI Way): Ghost Oracle pre-fetch. Entry files are exempt —
     // they're referenced by the runtime/test-runner, not by the import graph,
@@ -494,7 +491,9 @@ export async function handleOutline(
     for (const [symIndex, sym] of symbols.entries()) {
         const exported = sym.exportedAs ? ` [${sym.exportedAs}]` : "";
         const linesCount = sym.endLine - sym.startLine + 1;
-        const riskTag = computeTriageRisk(sym.name, sym.body, linesCount);
+        const stripped = stripForRadar(sym.body);
+        const riskTag = computeTriageRisk(sym.name, stripped, linesCount);
+        if (riskTag.startsWith("[HIGH")) highRiskSymbols.push(sym);
 
         // Engrams are matched by qualified name + body hash (utils/engram-identity);
         // "ASSERT…" engrams survive body changes (v10.7.0).
@@ -507,7 +506,7 @@ export async function handleOutline(
                 : null;
 
         // v10.7.0: parasitic defect radar + ghost tag rendered inline.
-        const defects = runDefectRadar(sym.body);
+        const defects = runDefectRadar(sym.body, stripped);
         const defectTag = defects.length > 0
             ? ` ⚠️ [${defects.map(d => d.label).join(", ")}]`
             : "";
@@ -541,12 +540,6 @@ export async function handleOutline(
         lines.push("");
         lines.push(`*Tip: Read multiple high-risk symbols in one call: nreki_code action:"compress" focus:"func1, func2, func3"*`);
     }
-
-    const highRiskSymbols = symbols.filter((sym) => {
-        const linesCount = sym.endLine - sym.startLine + 1;
-        const tag = computeTriageRisk(sym.name, sym.body, linesCount);
-        return tag.startsWith("[HIGH");
-    });
 
     // ─── DYNAMIC RISK EXPANSION (v10.x) ───
     // Sprint 8.0 control arm (eval-only): FOVEAL_OFF=1 lifts the triage-risk

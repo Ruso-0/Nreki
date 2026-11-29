@@ -495,7 +495,7 @@ export class ASTParser {
      * - nodeType: class, func, method, etc.
      * - startLine/endLine: location in the original file
      */
-    async parse(filePath: string, content: string): Promise<ParseResult> {
+    async parse(filePath: string, content: string, purpose: "symbols" | "index" = "symbols"): Promise<ParseResult> {
         await this.initialize();
 
         const ext = path.extname(filePath).toLowerCase();
@@ -564,8 +564,8 @@ export class ASTParser {
                 if (ext === ".html") {
                     const attrCapture = match.captures.find(c => c.name === "attr_name");
                     if (!attrCapture) continue;
-                    const attrText = attrCapture.node.text;
-                    if (attrText !== "id" && attrText !== "class") continue;
+                    const attrText = attrCapture.node.text.toLowerCase();
+                    if (attrText !== "id" && (purpose === "index" || attrText !== "class")) continue;
                 }
 
                 // JSON filter: ONLY top-level pairs (prevents nested blowup)
@@ -581,7 +581,13 @@ export class ASTParser {
                     symbolName = normalizeWebSymbol(symbolName, ext);
                 }
 
-                const node = mainCapture.node;
+                let node = mainCapture.node;
+                // Keep compact ID anchors in the persistent index. The edit/outline parser
+                // still returns the complete element under both its ID and class.
+                if (purpose === "index" && ext === ".html" && node.firstNamedChild &&
+                    (node.endIndex - node.startIndex > 2500 || node.namedChildren.some(child => child.type.endsWith("element")))) {
+                    node = node.firstNamedChild;
+                }
 
                 if (mainCapture.name === "var_decl" && node.parent?.type !== "program") continue;
                 if (mainCapture.name === "export_var_decl" && node.parent?.type !== "program") continue;
@@ -626,7 +632,7 @@ export class ASTParser {
                 }
 
                 const rawCode = node.text;
-                const nodeType = this.normalizeNodeType(mainCapture.name);
+                const nodeType = node !== mainCapture.node ? "html_anchor" : this.normalizeNodeType(mainCapture.name);
                 const startLine = node.startPosition.row + 1; // 1-indexed
                 const endLine = node.endPosition.row + 1;
 

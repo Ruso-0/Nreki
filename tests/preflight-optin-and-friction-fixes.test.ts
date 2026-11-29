@@ -372,8 +372,12 @@ describe("Claude Code token-friction & preflight opt-in regressions", () => {
         expect(claudeMd).toMatch(/native\s+`?Edit`?/i);
         expect(skillMd).toMatch(/native\s+`?Edit`?/i);
 
-        // AGENTS.md (Codex) remains untouched
-        expect(agentsMd).toMatch(everyChangePattern);
+        for (const template of [agentsMd, claudeMd, skillMd]) {
+            expect(template).not.toMatch(everyChangePattern);
+            expect(template).toMatch(/native\s+`?Edit`?/i);
+            expect(template).toContain('symbol:"<top-level>"');
+            expect(template).toContain("multi-file");
+        }
 
         // Check MCP server instructions and handleContext header
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-instr-"));

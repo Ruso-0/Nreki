@@ -59,15 +59,15 @@ export const INLINE_DETECTORS: readonly InlineDetector[] = [
 ];
 
 export function stripForRadar(rawCode: string): string {
-    return rawCode
-        .replace(/\/\*[\s\S]*?\*\//g, "")
-        .replace(/\/\/[^\n]*/g, "")
-        .replace(/(["'`])(?:(?!\1)[^\\]|\\.)*\1/g, '""');
+    // Match tokens left-to-right. Comment markers in a string and quotes in a
+    // comment then belong to the token that started first.
+    const tokens = /"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|`(?:\\[\s\S]|[^`\\])*`|\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g;
+    return rawCode.replace(tokens, token => token.startsWith("/") ? " " : '""');
 }
 
-export function runDefectRadar(rawCode: string): Defect[] {
+export function runDefectRadar(rawCode: string, stripped?: string): Defect[] {
     if (/\/\/\s*nreki-hunt:\s*disable/.test(rawCode)) return [];
-    const cleanCode = stripForRadar(rawCode);
+    const cleanCode = stripped ?? stripForRadar(rawCode);
     const defects: Defect[] = [];
     for (const detector of INLINE_DETECTORS) {
         if (detector.match && detector.match(cleanCode)) {
