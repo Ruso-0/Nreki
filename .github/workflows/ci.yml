@@ -18,6 +18,8 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - name: Prepare Tree-sitter grammars
+        run: node scripts/download-wasm.js
       - run: npm audit --audit-level=high || true
       - run: npm run lint
       - run: npm run typecheck:tests
