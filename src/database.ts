@@ -179,7 +179,14 @@ export class NrekiDB {
     async initialize(): Promise<void> {
         if (this._ready) return;
         if (!this.initPromise) {
-            this.initPromise = this._init();
+            this.initPromise = this._init().catch(error => {
+                this.initPromise = null;
+                this._ready = false;
+                this.closed = true;
+                this.releaseCachedStatements();
+                this.db?.close();
+                throw error;
+            });
         }
         await this.initPromise;
         this.closed = false;
@@ -219,27 +226,30 @@ export class NrekiDB {
         }
 
         // ─── Schema Version Gate ──────────────────────────────────────
-        // Force full reindex when parser/index format changes between
-        // versions. Users on older schema get a clean slate without
-        // manual .nreki.db deletion. Bumped in v10.18.1.
-        // Bumped in v10.20.0 (symbol_io table added).
-        // Bumped in v11.0.0 (embeddings amputated, .vec file deprecated).
-        // Bumped in v12.1.0 (top_level gap chunks + persisted context_comment:
-        // without the bump, DBs indexed by 12.0.0 keep their old chunk set
-        // forever because unchanged files never re-index).
-        // Bumped again for qualified_name (engram matching in search, C-02).
-        const PARSER_SCHEMA_VERSION = 7;
+        // Invalidate files whose parser output changed even if their source is unchanged.
+        const PARSER_SCHEMA_VERSION = 8;
         const storedSchema = parseInt(this.getMetadata("parser_schema_version") ?? "0", 10);
         if (storedSchema < PARSER_SCHEMA_VERSION) {
-            if (storedSchema === 6) {
-                // Only HTML changed in v7. Reconcile it on its next walk, keeping
-                // unrelated chunk IDs, engrams and content-addressed embeddings.
-                this.db.run("UPDATE files SET hash = '' WHERE LOWER(path) LIKE '%.html'");
-                this._chunkGeneration++;
-            } else {
-                this.wipeAllIndexedData();
+            this.db.run("BEGIN TRANSACTION");
+            try {
+                if (storedSchema < 6) {
+                    this.wipeAllIndexedData();
+                } else {
+                    // v7 changed HTML; v8 changes JavaScript. The next index walk
+                    // rebuilds those files while keeping other chunks and vectors.
+                    const html = storedSchema === 6 ? " OR LOWER(path) LIKE '%.html'" : "";
+                    this.db.run(
+                        "UPDATE files SET hash = '' WHERE LOWER(path) LIKE '%.js' " +
+                        "OR LOWER(path) GLOB '*.[cm]js'" + html,
+                    );
+                }
+                this.setMetadata("parser_schema_version", String(PARSER_SCHEMA_VERSION));
+                this.db.run("COMMIT");
+            } catch (error) {
+                this.db.run("ROLLBACK");
+                throw error;
             }
-            this.setMetadata("parser_schema_version", String(PARSER_SCHEMA_VERSION));
+            if (storedSchema >= 6) this._chunkGeneration++;
         }
 
         try { this.migrateEngramKeys(); } catch (err) { logger.warn(`[NREKI] Engram key migration skipped: ${err}`); }
@@ -457,6 +467,18 @@ export class NrekiDB {
         context_comment TEXT NOT NULL DEFAULT '',
         qualified_name TEXT NOT NULL DEFAULT ''
       );
+
+      -- Several public names can share one parsed source range.
+      CREATE TABLE IF NOT EXISTS chunk_aliases (
+        alias TEXT NOT NULL,
+        chunk_id INTEGER NOT NULL,
+        PRIMARY KEY (alias, chunk_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_chunk_aliases_nocase ON chunk_aliases(alias COLLATE NOCASE);
+      CREATE INDEX IF NOT EXISTS idx_chunk_aliases_chunk ON chunk_aliases(chunk_id);
+      CREATE TRIGGER IF NOT EXISTS delete_chunk_aliases AFTER DELETE ON chunks BEGIN
+        DELETE FROM chunk_aliases WHERE chunk_id = old.id;
+      END;
 
       -- Token usage tracking
       CREATE TABLE IF NOT EXISTS usage_log (
@@ -1049,6 +1071,7 @@ export class NrekiDB {
             symbolName?: string;
             contextComment?: string;
             qualifiedName?: string;
+            aliases?: string[];
         }>
     ): number[] {
         this.db.run("BEGIN TRANSACTION");
@@ -1072,6 +1095,9 @@ export class NrekiDB {
                     chunk.qualifiedName ?? "",
                 );
                 insertedIds.push(id);
+                for (const alias of chunk.aliases ?? []) {
+                    this.db.run("INSERT INTO chunk_aliases (alias, chunk_id) VALUES (?, ?)", [alias, id]);
+                }
             }
             this.db.run("COMMIT");
             return insertedIds;
@@ -1531,13 +1557,16 @@ export class NrekiDB {
      */
     getChunksBySymbolExact(symbolName: string, exact: boolean = true): ChunkRecord[] {
         if (!this._ready) return [];
-        const sql = exact
-            ? "SELECT id, path, shorthand, raw_code, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name FROM chunks WHERE symbol_name = ?"
-            : "SELECT id, path, shorthand, raw_code, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name FROM chunks WHERE symbol_name = ? COLLATE NOCASE";
+        const match = exact ? "= ?" : "= ? COLLATE NOCASE";
+        const sql = `SELECT id, path, shorthand, raw_code, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name
+            FROM chunks WHERE id IN (
+                SELECT id FROM chunks WHERE symbol_name ${match}
+                UNION SELECT chunk_id FROM chunk_aliases WHERE alias ${match}
+            )`;
         const stmt = this.db.prepare(sql);
         const results: ChunkRecord[] = [];
         try {
-            stmt.bind([symbolName]);
+            stmt.bind([symbolName, symbolName]);
             while (stmt.step()) {
                 const row = stmt.getAsObject() as Record<string, unknown>;
                 results.push({
@@ -1716,6 +1745,44 @@ export class NrekiDB {
         }
         return false;
     }
+
+    /** Restore the original JS gap text for multiline fast_grep, without crossing AST coverage. */
+    coalesceJavaScriptGaps(): Map<number, string> {
+        const stmt = this.db.prepare(
+            "SELECT id, path, start_index, end_index, raw_code FROM chunks " +
+            "WHERE node_type = 'top_level' AND (LOWER(path) LIKE '%.js' OR LOWER(path) GLOB '*.[cm]js') " +
+            "ORDER BY path, start_index",
+        );
+        type Gap = [id: number, path: string, start: number, end: number, raw: string];
+        const joined = new Map<number, string>();
+        let previous: Gap | undefined;
+        let firstId = 0;
+        let parts: string[] = [];
+        try {
+            while (stmt.step()) {
+                const current = stmt.get() as Gap;
+                // Each chunk excludes its final LF, retaining the CR in CRLF.
+                if (previous && current[1] === previous[1] && current[2] === previous[3] + 1) {
+                    if (parts.length === 0) {
+                        firstId = previous[0];
+                        parts.push(previous[4]);
+                    }
+                    parts.push(current[4]);
+                    joined.set(current[0], "");
+                } else if (parts.length > 0) {
+                    joined.set(firstId, parts.join("\n"));
+                    parts = [];
+                }
+                previous = current;
+            }
+            if (parts.length > 0) joined.set(firstId, parts.join("\n"));
+        } finally {
+            stmt.free();
+        }
+        return joined;
+    }
+
+
 
     exportAllChunksForCache(): FastGrepCacheRow[] {
         if (!this._ready) return [];

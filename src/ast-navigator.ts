@@ -31,6 +31,7 @@ export interface DefinitionResult {
     exportedAs: string | null;
     /** Class.method (Go: Receiver.method); equals `name` for top-level symbols. Set by getFileSymbols. */
     qualifiedName?: string;
+    aliases?: string[];
 }
 
 export interface ReferenceResult {
@@ -287,12 +288,24 @@ export async function findDefinition(
 ): Promise<DefinitionResult[]> {
     if (!symbolName.trim()) return [];
 
+    if (engine) {
+        try {
+            let chunks = await engine.getChunksBySymbolExact(symbolName, true);
+            if (chunks.length === 0) chunks = await engine.getChunksBySymbolExact(symbolName, false);
+            // The index matches both canonical names and assignment-chain aliases.
+            const matches = chunks.filter(c => kind === "any" || (NODE_TYPE_TO_KIND[c.node_type] || c.node_type) === kind);
+            if (matches.length) return matches.map(c => chunkRecordToDefinition(c, projectRoot, symbolName));
+        } catch { /* SQLite unavailable — fall through to the parser */ }
+    }
+
     // `Class.method` (also ::, #, ->): the member defined inside that container
     // (Go: whose receiver is that type). A container that is no symbol is read
     // as a module name: `money.percentOf` → percentOf in money.*.
     const qualified = splitQualifiedName(symbolName);
     if (qualified) {
         const members = await findDefinition(projectRoot, parser, qualified.member, kind, engine);
+        const direct = members.filter(m => m.name === symbolName || m.aliases?.includes(symbolName));
+        if (direct.length) return direct;
         const owners = await findDefinition(projectRoot, parser, qualified.container, "any", engine);
         if (owners.length === 0) {
             const inModule = members.filter(m => path.basename(m.filePath).replace(/\.[^.]+$/, "") === qualified.container);
@@ -302,32 +315,6 @@ export async function findDefinition(
         return members.filter(m => goReceiver.test(m.body) || owners.some(o =>
             o.filePath === m.filePath && o.startLine <= m.startLine && m.endLine <= o.endLine &&
             !(o.startLine === m.startLine && o.endLine === m.endLine)));
-    }
-
-    // Fast path: SQLite lookup if engine provided
-    if (engine) {
-        try {
-            let chunks = await engine.getChunksBySymbolExact(symbolName, true);
-            if (chunks.length === 0) {
-                chunks = await engine.getChunksBySymbolExact(symbolName, false);
-            }
-            if (chunks.length > 0) {
-                const exactFast: DefinitionResult[] = [];
-                const partialFast: DefinitionResult[] = [];
-                const lowerSymbolFast = symbolName.toLowerCase();
-                for (const chunk of chunks) {
-                    const chunkKind = NODE_TYPE_TO_KIND[chunk.node_type] || chunk.node_type;
-                    if (kind !== "any" && chunkKind !== kind) continue;
-                    const def = chunkRecordToDefinition(chunk, projectRoot, symbolName);
-                    if (chunk.symbol_name === symbolName) exactFast.push(def);
-                    else if ((chunk.symbol_name || "").toLowerCase() === lowerSymbolFast) partialFast.push(def);
-                }
-                if (exactFast.length > 0 || partialFast.length > 0) {
-                    return [...exactFast, ...partialFast];
-                }
-                // Fast path returned chunks but none passed kind filter: fall through to slow path
-            }
-        } catch { /* SQLite unavailable — fall through to slow path */ }
     }
 
     // Slow path: walk disk (original behavior, backward-compatible)
@@ -364,6 +351,7 @@ export async function findDefinition(
             const def: DefinitionResult = {
                 filePath: relPath,
                 name,
+                aliases: chunk.aliases,
                 kind: chunkKind,
                 signature: extractSignature(chunk.rawCode),
                 body: chunk.rawCode,
@@ -372,9 +360,9 @@ export async function findDefinition(
                 exportedAs: getExportStatus(chunk.rawCode, contentLines, chunk.startLine),
             };
 
-            if (name === symbolName) {
+            if (name === symbolName || chunk.aliases?.includes(symbolName)) {
                 exact.push(def);
-            } else if (name.toLowerCase() === lowerSymbol) {
+            } else if (name.toLowerCase() === lowerSymbol || chunk.aliases?.some(alias => alias.toLowerCase() === lowerSymbol)) {
                 partial.push(def);
             }
         }
@@ -487,6 +475,7 @@ export async function getFileSymbols(
             endLine: chunk.endLine,
             exportedAs: getExportStatus(chunk.rawCode, contentLines, chunk.startLine),
             qualifiedName: qualified[i] || name,
+            aliases: chunk.aliases,
         };
     });
 }

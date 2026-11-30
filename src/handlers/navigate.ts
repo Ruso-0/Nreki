@@ -490,6 +490,8 @@ export async function handleOutline(
 
     for (const [symIndex, sym] of symbols.entries()) {
         const exported = sym.exportedAs ? ` [${sym.exportedAs}]` : "";
+        const aliasNames = sym.aliases?.filter(alias => alias.includes(".") || alias.includes("[")) ?? [];
+        const aliases = aliasNames.length ? ` [aliases: ${aliasNames.join(", ")}]` : "";
         const linesCount = sym.endLine - sym.startLine + 1;
         const stripped = stripForRadar(sym.body);
         const riskTag = computeTriageRisk(sym.name, stripped, linesCount);
@@ -514,13 +516,13 @@ export async function handleOutline(
             ? " 👻 [0 ext refs]"
             : "";
 
-        if (riskTag === "[LOW]" && !hasValidEngram && !params.signatures && defects.length === 0 && !ghostTag) {
+        if (riskTag === "[LOW]" && !hasValidEngram && !params.signatures && defects.length === 0 && !ghostTag && !aliases) {
             lowRiskSymbols.push(sym.name);
             continue;
         }
 
         lines.push(
-            `- **${sym.kind}** \`${sym.name}\`${exported} ${riskTag}${defectTag}${ghostTag} - L${sym.startLine}-L${sym.endLine}`,
+            `- **${sym.kind}** \`${sym.name}\`${aliases}${exported} ${riskTag}${defectTag}${ghostTag} - L${sym.startLine}-L${sym.endLine}`,
         );
         lines.push(`  \`${sym.signature}\``);
         if (engramLine) lines.push(engramLine);

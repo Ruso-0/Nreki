@@ -185,6 +185,7 @@ export interface SpliceTarget {
     startLine: number;
     /** Language of the file. "python" makes replace/insert indentation block-aware. */
     language?: string;
+    sharedCallable?: ParsedChunk["sharedCallable"];
 }
 
 export interface SpliceResult {
@@ -202,9 +203,8 @@ export function findChunkBySymbol(
     chunks: ParsedChunk[],
     symbolName: string,
 ): ParsedChunk | null {
-    // Exact match on AST symbolName first
-    const astMatch = chunks.find(c => c.symbolName && c.symbolName === symbolName);
-    if (astMatch) return astMatch;
+    const astMatches = chunks.filter(c => (c.symbolName && c.symbolName === symbolName) || c.aliases?.includes(symbolName));
+    if (astMatches.length > 0) return astMatches.length === 1 ? astMatches[0] : null;
 
     // Fallback: regex extraction
     const regexMatch = chunks.find(c => extractName(c) === symbolName);
@@ -219,8 +219,9 @@ export function suggestSymbolCase(chunks: ParsedChunk[], symbolName: string): st
     const lower = symbolName.toLowerCase();
     const out = new Set<string>();
     for (const c of chunks) {
-        const name = c.symbolName || extractName(c);
-        if (name && name !== symbolName && name.toLowerCase() === lower) out.add(name);
+        for (const name of [c.symbolName || extractName(c), ...(c.aliases ?? [])]) {
+            if (name && name !== symbolName && name.toLowerCase() === lower) out.add(name);
+        }
     }
     return [...out];
 }
@@ -321,7 +322,10 @@ export function applySemanticSplice(
     /** End-of-line of the whole FILE. Needed when `content` is only a chunk (batch). */
     fileEol?: "\n" | "\r\n",
 ): SpliceResult {
-    const { startIndex, rawCode } = target;
+    const { startIndex, rawCode, sharedCallable } = target;
+    if (sharedCallable && mode !== "patch") {
+        throw new Error(`"${target.symbolName}" shares an assignment or declaration. Use mode:"patch" within its function.`);
+    }
     // EOL to emit: the symbol's own line ending if it spans lines, else the file's.
     // NREKI-INT-07: replace/insert used to force "\n" into CRLF files.
     const eol: "\n" | "\r\n" = rawCode.includes("\r\n") ? "\r\n"
@@ -370,6 +374,9 @@ export function applySemanticSplice(
     // ─── PHANTOM SCALPEL: Symbol-Scoped Patching (v9.0) ─────────
     if (mode === "patch") {
         const { start, text, replacement } = matchPatch(rawCode, target.symbolName, searchText, replaceText, eol);
+        if (sharedCallable && (start < sharedCallable.start || start + text.length > sharedCallable.end)) {
+            throw new Error(`Patch for "${target.symbolName}" overlaps a shared binding. Target the function itself.`);
+        }
         const patchedRawCode = rawCode.slice(0, start) + replacement + rawCode.slice(start + text.length);
         return {
             newContent: content.slice(0, startIdx) + patchedRawCode + content.slice(endIdx),
@@ -660,7 +667,7 @@ export async function batchSemanticEdit(
             // AMBIGUITY CHECK: Reject if multiple symbols share the same name.
             const allMatches = parseResult.chunks.filter(c => {
                 const name = c.symbolName || extractName(c);
-                return name === edit.symbol;
+                return name === edit.symbol || c.aliases?.includes(edit.symbol);
             });
             if (allMatches.length > 1) {
                 return {
@@ -822,6 +829,7 @@ export async function batchSemanticEdit(
                                 symbolName: symName,
                                 startLine: chunk.startLine,
                                 language: fileLanguage,
+                                sharedCallable: chunk.sharedCallable,
                             },
                             edit.new_code,
                             batchMode as EditMode,
@@ -843,6 +851,10 @@ export async function batchSemanticEdit(
                         rawCode: currentRawCode,
                         symbolName: symName,
                         startLine: chunk.startLine,
+                        sharedCallable: chunk.sharedCallable && {
+                            start: chunk.sharedCallable.start,
+                            end: chunk.sharedCallable.end + currentRawCode.length - chunk.rawCode.length,
+                        },
                     };
 
                     const spliceRes = applySemanticSplice(
@@ -1134,7 +1146,7 @@ export async function semanticEdit(
     for (const chunk of parseResult.chunks) {
         const name = chunk.symbolName || extractName(chunk);
         if (name) allNames.push(`${name} (L${chunk.startLine}-L${chunk.endLine})`);
-        if (name === symbolName) {
+        if (name === symbolName || chunk.aliases?.includes(symbolName)) {
             matches.push({ chunk, name });
         }
     }
@@ -1152,7 +1164,7 @@ export async function semanticEdit(
     if (matches.length === 0) {
         const lowerSymbol = symbolName.toLowerCase();
         const fuzzy = parseResult.chunks
-            .map((c) => ({ chunk: c, name: c.symbolName || extractName(c) }))
+            .flatMap(c => [c.symbolName || extractName(c), ...(c.aliases ?? [])].map(name => ({ name })))
             .filter((c) => c.name.toLowerCase() === lowerSymbol);
 
         if (fuzzy.length > 0) {
@@ -1273,6 +1285,7 @@ export async function semanticEdit(
                 symbolName: chunk.symbolName || extractName(chunk),
                 startLine: chunk.startLine,
                 language: detectLanguage(filePath) ?? undefined,
+                sharedCallable: chunk.sharedCallable,
             },
             newCode,
             mode,

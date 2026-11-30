@@ -9,7 +9,7 @@
  *  (Voyage: tests/voyage-vector-index.test.ts)
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -97,6 +97,119 @@ describe("index persistence: fresh vs restarted engine", () => {
         expect(gaps.length).toBe(1);
         expect(gaps[0].start_index).toBeGreaterThan(0);
         expect(content.slice(gaps[0].start_index, gaps[0].end_index)).toBe(gaps[0].raw_code);
+    });
+});
+
+describe("JavaScript top-level gaps", () => {
+    it("retries a failed v7 JavaScript rebuild after restart and reuses unrelated chunks", async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-js-retry-"));
+        const dbPath = path.join(root, ".nreki.db");
+        const js = path.join(root, "a.js");
+        const ts = path.join(root, "b.ts");
+        const jsCode = "function migrated() { return 42; }";
+        const tsCode = "export function stable() { return 42; }";
+        const legacy = new NrekiDB(dbPath, root);
+        const interrupted = new NrekiEngine({ dbPath, watchPaths: [root] });
+        const restarted = new NrekiEngine({ dbPath, watchPaths: [root] });
+        try {
+            fs.writeFileSync(js, jsCode);
+            fs.writeFileSync(ts, tsCode);
+            await legacy.initialize();
+            legacy.upsertFile(js, legacy.hashContent(jsCode));
+            const oldId = legacy.insertChunk(js, "old gap", jsCode, "top_level", 1, 1, 0, jsCode.length);
+            legacy.upsertFile(ts, legacy.hashContent(tsCode));
+            const stableId = legacy.insertChunk(ts, "stable", tsCode, "func", 1, 1, 0, tsCode.length, "stable");
+            legacy.setMetadata("parser_schema_version", "7");
+            legacy.close();
+
+            const insert = vi.spyOn(NrekiDB.prototype, "insertChunksBatch")
+                .mockImplementationOnce(() => { throw new Error("chunk write failed"); });
+            try {
+                await expect(interrupted.ensureIndexed()).rejects.toThrow("Index reconciliation failed");
+                expect(interrupted.hasFreshIndex()).toBe(false);
+                expect(insert).toHaveBeenCalledTimes(1);
+            } finally {
+                insert.mockRestore();
+                interrupted.shutdown();
+            }
+
+            const migrated = await restarted.getChunksBySymbolExact("migrated");
+            expect(migrated).toHaveLength(1);
+            expect(migrated[0]).toMatchObject({ path: js, raw_code: jsCode });
+            expect(migrated[0].id).not.toBe(oldId);
+            expect((await restarted.getChunksBySymbolExact("stable"))[0]?.id).toBe(stableId);
+        } finally {
+            legacy.close();
+            interrupted.shutdown();
+            restarted.shutdown();
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
+
+    it("bounds JS, CJS and MJS gaps on lines and preserves CRLF, Unicode and long physical lines", async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-js-gaps-"));
+        const dbPath = path.join(root, ".nreki.db");
+        const statement = (label: string, repeats: number) =>
+            `registerPlugin("${label}${"🧭".repeat(repeats)}");`;
+        const middle = statement("oversized-middle", 1_400);
+        const content = [
+            ...Array.from({ length: 4 }, (_, i) => statement(`group${i}`, 360)),
+            "function keep() { return 1; }",
+            statement("oversized", 1_400),
+            middle,
+            statement("finish", 20),
+        ].join("\r\n");
+        const files = ["sample.js", "common.cjs", "module.mjs", "keep.ts"]
+            .map(name => path.join(root, name));
+        const engine = new NrekiEngine({ dbPath, watchPaths: [root] });
+        try {
+            for (const file of files) fs.writeFileSync(file, content);
+            expect(await engine.indexDirectory(root)).toMatchObject({ indexed: 4, errors: 0 });
+            const deps = { engine } as RouterDependencies;
+            const grep = async (query: string) =>
+                (await handleFastGrep({ action: "fast_grep", query }, deps)).content[0].text;
+            const join = vi.spyOn(NrekiDB.prototype, "coalesceJavaScriptGaps");
+            try {
+                expect(await grep("group3")).toContain("Found 4 match(es)");
+                expect(join).not.toHaveBeenCalled();
+
+                const matches = await grep(`🧭");\r\n${middle}\r\nregisterPlugin("finish`);
+                expect(matches).toContain("Found 4 match(es) within 4 AST symbol(s)");
+                for (const file of files) {
+                    expect(matches).toContain(`${path.basename(file)} :: <top-level> (L6) [match spans multiple lines]`);
+                }
+                expect(join).toHaveBeenCalledTimes(1);
+                expect(await grep('🧭");\r\nfunction keep()')).toContain("No matches found");
+            } finally {
+                join.mockRestore();
+            }
+            engine.shutdown();
+
+            const db = new NrekiDB(dbPath, root);
+            await db.initialize();
+            try {
+                const ids = db.exportAllChunksForCache().map(([id]) => id);
+                const chunks = db.getChunksByIds(ids);
+                for (const file of files) {
+                    const gaps = chunks.filter(chunk => chunk.path === file && chunk.node_type === "top_level")
+                        .sort((a, b) => a.start_line - b.start_line);
+                    const ranges = gaps.map(gap => [gap.start_line, gap.end_line]);
+                    expect(ranges).toEqual(file.endsWith(".ts") ? [[1, 4], [6, 8]] : [[1, 3], [4, 4], [6, 6], [7, 7], [8, 8]]);
+                    for (const gap of gaps) {
+                        expect(content.slice(gap.start_index, gap.end_index)).toBe(gap.raw_code);
+                        if (!file.endsWith(".ts") && gap.start_line !== 6 && gap.start_line !== 7) {
+                            expect(gap.raw_code.length).toBeLessThanOrEqual(2_500);
+                        }
+                    }
+                    expect(gaps.find(gap => gap.start_line === 6)?.raw_code).toContain("oversized");
+                }
+            } finally {
+                db.close();
+            }
+        } finally {
+            engine.shutdown();
+            fs.rmSync(root, { recursive: true, force: true });
+        }
     });
 });
 

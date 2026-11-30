@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
 import fs from "fs";
 import path from "path";
@@ -30,7 +30,7 @@ describe("Parser schema version gate", () => {
         const db = new NrekiDB(testDbPath);
         await db.initialize();
 
-        expect(db.getMetadata("parser_schema_version")).toBe("7");
+        expect(db.getMetadata("parser_schema_version")).toBe("8");
     });
 
     it("Test 2: older schema triggers full wipe (chunks, sequence)", async () => {
@@ -71,7 +71,7 @@ describe("Parser schema version gate", () => {
         expect(newId).toBe(1);
 
         // Schema version actualizada
-        expect(db2.getMetadata("parser_schema_version")).toBe("7");
+        expect(db2.getMetadata("parser_schema_version")).toBe("8");
     });
 
     it("Test 3: current schema preserves data (no wipe)", async () => {
@@ -94,26 +94,56 @@ describe("Parser schema version gate", () => {
         expect(db2.getStats().total_chunks).toBe(1);
     });
 
-    it("v6 invalidates only HTML hashes and keeps vectors and signed memories", async () => {
+    it.each(["6", "7"])("selectively invalidates schema v%s and keeps vectors and signed memories", async (version) => {
         const legacy = new NrekiDB(testDbPath);
         await legacy.initialize();
         const html = path.join(path.dirname(testDbPath), "index.HTML");
         const ts = path.join(path.dirname(testDbPath), "main.ts");
-        legacy.upsertFile(html, legacy.hashContent("html"));
-        legacy.upsertFile(ts, legacy.hashContent("ts"));
+        const files = [html, ts, ...["entry.JS", "common.CJS", "module.MJS", "widget.jsx", "widget.tsx"]
+            .map(name => path.join(path.dirname(testDbPath), name))];
+        for (const file of files) legacy.upsertFile(file, legacy.hashContent(file));
         const id = legacy.insertChunk(ts, "fn", "ts", "func", 1, 1, 0, 2, "fn");
         legacy.putEmbeddings("model", [{ hash: "cached", vec: Int8Array.of(3, 4) }]);
         legacy.upsertEngram(html, "hero", "ast", "remember");
-        legacy.setMetadata("parser_schema_version", "6");
+        legacy.setMetadata("parser_schema_version", version);
         legacy.close();
 
         const current = new NrekiDB(testDbPath);
         await current.initialize();
-        expect(current.fileNeedsUpdate(html, "html")).toBe(true);
-        expect(current.fileNeedsUpdate(ts, "ts")).toBe(false);
+        expect(current.getMetadata("parser_schema_version")).toBe("8");
+        expect(files.filter(file => current.fileNeedsUpdate(file, file)).map(file => path.basename(file)))
+            .toEqual([...(version === "6" ? ["index.HTML"] : []), "entry.JS", "common.CJS", "module.MJS"]);
         expect(current.getChunksBySymbolExact("fn")[0].id).toBe(id);
         expect(current.getEmbeddings("model").get("cached")).toEqual(Int8Array.of(3, 4));
         expect(current.getEngramsForFile(html).get("hero")?.insight).toBe("remember");
+        current.close();
+    });
+
+    it("can retry initialization after the migration fails to set the schema version", async () => {
+        const legacy = new NrekiDB(testDbPath);
+        await legacy.initialize();
+        const file = path.join(path.dirname(testDbPath), "module.js");
+        const content = "module.exports = function answer() { return 42; };";
+        legacy.upsertFile(file, legacy.hashContent(content));
+        legacy.setMetadata("parser_schema_version", "7");
+        legacy.close();
+        const before = fs.readFileSync(testDbPath);
+
+        const current = new NrekiDB(testDbPath);
+        vi.spyOn(current, "setMetadata").mockImplementationOnce(key => {
+            expect(key).toBe("parser_schema_version");
+            expect(current.fileNeedsUpdate(file, content)).toBe(true);
+            throw new Error("schema write failed");
+        });
+        // Both calls share one in-flight initialization.
+        const rejected = await Promise.allSettled([current.initialize(), current.initialize()]);
+        expect(rejected.map(result => result.status)).toEqual(["rejected", "rejected"]);
+        expect(rejected[0]).toMatchObject({ reason: { message: "schema write failed" } });
+        expect(fs.readFileSync(testDbPath).equals(before)).toBe(true);
+
+        await current.initialize();
+        expect(current.getMetadata("parser_schema_version")).toBe("8");
+        expect(current.fileNeedsUpdate(file, content)).toBe(true);
         current.close();
     });
 

@@ -797,12 +797,22 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     const notSymbols: string[] = [];
     const naming = new Set<string>();
     const isCapitalized = new Set(capitalized);
-    for (const [words, strength] of [[strong.slice(0, STRONG_LOOKUPS), 2], [weak.slice(0, WEAK_LOOKUPS), 1]] as const) {
+    // Try an explicit JS assignment name before looking up its individual words.
+    const dottedNames = [...new Set(task.match(/(?<![\w$./\\-])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+(?![\w$/\\-])/g) ?? [])]
+        .filter(name => !/\.(?:[cm]?[jt]sx?|html|css|json|md|py|go)$/i.test(name));
+    const resolvedParts = new Set<string>();
+    let remainingTask = task;
+    for (const [words, strength] of [[dottedNames.slice(0, STRONG_LOOKUPS), 2], [strong.slice(0, STRONG_LOOKUPS), 2], [weak.slice(0, WEAK_LOOKUPS), 1]] as const) {
         for (const word of words) {
-            const defs = (await engine.getChunksBySymbolExact(word, true)).filter(c => c.symbol_name === word && inScope(c.path));
+            if (resolvedParts.has(word) && !new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`).test(remainingTask)) continue;
+            const defs = (await engine.getChunksBySymbolExact(word, true)).filter(c => inScope(c.path));
             if (defs.length === 0) {
                 if (strength === 2) notSymbols.push(word);
                 continue;
+            }
+            if (word.includes(".")) {
+                for (const part of word.split(".")) resolvedParts.add(part);
+                remainingTask = remainingTask.replace(new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`, "g"), "$1 ");
             }
             defs.sort(order);
             // A plain word defined in many places is a word, not a reference.
@@ -857,7 +867,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         // no symbol here is usually a product or library name found in comments.
         if (!/^[a-z][a-z0-9]*[A-Z_]/.test(word) && !/_/.test(word)) continue;
         const hits = await engine.fastGrep(word, 60);
-        const whole = new RegExp(`(^|[^\\w$])${word.replace(/\$/g, "\\$")}(?![\\w$])`);
+        const whole = new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`);
         const at: string[] = [];
         const lines = new Set<string>();
         for (const h of hits) {

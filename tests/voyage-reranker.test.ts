@@ -57,6 +57,45 @@ it("redacts before cutting, drops private/outside paths, maps IDs, coalesces and
     expect(fetch).toHaveBeenCalledTimes(3);
 });
 
+it("centers on translated HTTP terms and exact references after redaction, within the existing cap", async () => {
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => ordered());
+    vi.stubGlobal("fetch", fetch);
+    const apiKey = "pa-" + "a".repeat(48);
+    const rawCode = [
+        "// prefix-marker",
+        "function redirected() { return header; }",
+        "res.clearCookieBackup = logger.clearCookie;",
+        "// Ver completa constancia",
+        " ".repeat(1600),
+        "res.redirect = function redirect() {",
+        `    const apiKey = "${apiKey}";`,
+        '    response.setHeader("Location", url);',
+        "};",
+        " ".repeat(1600),
+        "res.clearCookie = function clearCookie() {};",
+        'const label = "Ver constancia completa";',
+        "archivo: { datos: unaFuncion; }",
+    ].join("\n");
+    const pool = candidates.map(row => ({ ...row, raw_code: rawCode }));
+    const reranker = client();
+    const localized = "¿Dónde se redirige con una cabecera?";
+    const literal = "¿Dónde se muestra «Ver constancia completa»?";
+    const symbol = "¿Dónde se usa res.clearCookie?";
+    const noise = "¿Dónde se hace esto con los datos en el archivo?";
+    for (const query of [localized, literal, symbol, noise]) await reranker.rank(query, pool, 1);
+    const requests = fetch.mock.calls.map(([, init]) => JSON.parse(String(init.body)) as { query: string; documents: string[] });
+    expect(requests.map(({ query }) => query)).toEqual([localized, literal, symbol, noise]);
+    for (const { documents } of requests) {
+        expect(documents.every(doc => doc.length <= 1200 && !doc.includes(apiKey))).toBe(true);
+    }
+    expect(requests[0].documents[0]).toContain("res.redirect = function redirect");
+    expect(requests[0].documents[0]).toContain("<redacted>");
+    expect(requests[0].documents[0]).not.toContain("prefix-marker");
+    expect(requests[1].documents[0]).toContain('const label = "Ver constancia completa"');
+    expect(requests[2].documents[0]).toContain("res.clearCookie = function clearCookie");
+    expect(requests[3].documents[0]).toContain("prefix-marker");
+});
+
 it("honors both Retry-After and the RPM/TPM quota without queueing a retry", async () => {
     vi.useFakeTimers();
     const fetch = vi.fn()

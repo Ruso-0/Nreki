@@ -108,6 +108,22 @@ describe("context: which code it picks", () => {
         expect(expandSpanishContextQuery("Resume terminal session on compiler error")).toBe("Resume terminal session on compiler error");
     });
 
+    it("adds bounded HTTP search hints while preserving English prose and code references", () => {
+        const query = "¿Cómo redirige la petición y copia el encabezado de la respuesta?";
+        expect(expandSpanishContextQuery(query)).toBe(query + " redirect location request header response");
+        const unchanged = [
+            "Redirect the response with a routing header or a template for this vista",
+            "Fix `cabecera` in src/rutas.ts and rename ruta_id",
+            "Rename req.cabecera and app.rutas",
+        ];
+        for (const text of unchanged) expect(expandSpanishContextQuery(text)).toBe(text);
+        const long = "cabecera redirigir enrutador ruta peticion respuesta protocolo estatico parametro puerto navegador cifrado factura";
+        const hints = expandSpanishContextQuery(long).slice(long.length + 1).split(" ");
+        expect(hints).toHaveLength(16);
+        expect(hints).toContain("tls");
+        expect(hints).not.toContain("invoice");
+    });
+
     it("finds English-only invoice rounding from Spanish using local BM25", async () => {
         vi.stubEnv("NREKI_SEMANTIC", "");
         try {

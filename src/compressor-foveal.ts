@@ -177,8 +177,16 @@ export async function tfcCompress(
 
     const rawFoci = focusInput.split(",").map(s => normalizeWebSymbol(s.trim(), ext)).filter(Boolean);
     const foveas = new Set<ParsedChunk>();
+    const isPlainJs = [".js", ".cjs", ".mjs"].includes(ext);
 
     for (const raw of rawFoci) {
+        if (isPlainJs) {
+            const direct = parseResult.chunks.filter(c => c.symbolName === raw || c.aliases?.includes(raw));
+            if (direct.length > 0) {
+                for (const chunk of direct) foveas.add(chunk);
+                continue;
+            }
+        }
         // `Class.method` (also ::, #, ->): that member; else match its member name.
         const qualified = splitQualifiedName(raw);
         if (qualified) {
@@ -188,6 +196,9 @@ export async function tfcCompress(
                 continue;
             }
         }
+        if (isPlainJs && (
+            (qualified && qualified.container !== path.basename(filePath, ext)) || raw.includes("[")
+        )) continue;
         const focus = (qualified?.member ?? raw).toLowerCase();
         const matches = parseResult.chunks.filter(c =>
             c.symbolName.toLowerCase() === focus ||
@@ -210,9 +221,14 @@ export async function tfcCompress(
 
     for (const f of foveas) {
         foveaNames.add(f.symbolName);
+        for (const alias of f.aliases ?? []) foveaNames.add(alias);
         const idx = chunkIndex.get(f);
         const qName = (idx !== undefined ? chunkQualified[idx] : "") || f.symbolName;
         if (qName) qualifiedFoveaNames.add(qName);
+        for (const alias of f.aliases ?? []) {
+            // A bare name must not authorize editing a different receiver's member.
+            if (alias.includes(".") || alias.includes("[")) qualifiedFoveaNames.add(alias);
+        }
         const refs = extractCausalRefs(f.rawCode + "\n" + f.shorthand);
         for (const r of refs) foveaUses.add(r);
     }
@@ -236,7 +252,7 @@ export async function tfcCompress(
 
         if (isUpstream) {
             upstreamNames.add(chunk.symbolName || "anonymous");
-        } else if (foveaUses.has(chunk.symbolName)) {
+        } else if (foveaUses.has(chunk.symbolName) || chunk.aliases?.some(alias => foveaUses.has(alias))) {
             downstream.add(chunk);
         } else {
             // Dark matter: orthogonal logic. Only count lines, no Set needed.

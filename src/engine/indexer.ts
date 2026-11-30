@@ -163,7 +163,9 @@ export class IndexPipeline {
     }
 
     private async indexAstChunks(filePath: string, content: string): Promise<ParseResult | null> {
-        const isHtml = path.extname(filePath).toLowerCase() === ".html";
+        const ext = path.extname(filePath).toLowerCase();
+        const isHtml = ext === ".html";
+        const isJavaScript = /^\.[cm]?js$/.test(ext);
         const result = await this.parser.parse(filePath, content, "index");
         await this.initCore();
         const lines = content.split("\n");
@@ -176,9 +178,9 @@ export class IndexPipeline {
             off += lines[i].length + 1;
         }
 
-        // An inline HTML ID can cover only part of its line. Keep the whole
+        // An inline HTML ID or JS assignment can cover only part of its line. Keep the whole
         // physical line searchable, including adjacent markup and visible text.
-        const htmlBounds = isHtml ? lines.map((line, i) => ({
+        const lineBounds = isHtml || isJavaScript ? lines.map((line, i) => ({
             first: lineStart[i] + line.length - line.trimStart().length,
             end: lineStart[i] + line.trimEnd().length,
         })) : null;
@@ -187,7 +189,7 @@ export class IndexPipeline {
             const s = Math.max(1, chunk.startLine);
             const e = Math.min(totalLines, chunk.endLine);
             for (let ln = s; ln <= e; ln++) {
-                const bounds = htmlBounds?.[ln - 1];
+                const bounds = lineBounds?.[ln - 1];
                 if (!bounds || (chunk.startIndex <= bounds.first && chunk.endIndex >= bounds.end)) covered[ln] = 1;
             }
         }
@@ -202,6 +204,7 @@ export class IndexPipeline {
             startIndex: number;
             endIndex: number;
             symbolName: string;
+            aliases?: string[];
             contextComment?: string;
             qualifiedName?: string;
         }> = [];
@@ -221,6 +224,7 @@ export class IndexPipeline {
                 startIndex: chunk.startIndex,
                 endIndex: chunk.endIndex,
                 symbolName: chunk.symbolName,
+                aliases: chunk.aliases,
                 contextComment,
             });
         }
@@ -231,9 +235,13 @@ export class IndexPipeline {
         let gapStart = 0;
         for (let ln = 1; ln <= totalLines + 1; ln++) {
             const isUncovered = ln <= totalLines && covered[ln] === 0;
-            // Break long HTML gaps on a line boundary so the dense index embeds
-            // text beyond the first excerpt of a class-only page.
-            const full = isHtml && gapStart > 0 && lineStart[ln - 1] - lineStart[gapStart - 1] >= 2000;
+            // Preserve the HTML cutoff. For JavaScript, stop before the next line
+            // would exceed the limit; keep an oversized line intact for lexical coverage.
+            let full = false;
+            if (isUncovered && gapStart > 0 && (isHtml || isJavaScript)) {
+                const gapLength = lineStart[ln - 1] - lineStart[gapStart - 1];
+                full = isHtml ? gapLength >= 2_000 : gapLength + lines[ln - 1].length > 2_500;
+            }
             if (isUncovered && !full) {
                 if (gapStart === 0) gapStart = ln;
             } else if (gapStart > 0) {

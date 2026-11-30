@@ -1,5 +1,13 @@
 # Changelog
 
+## [13.0.0] - 2026-11-29
+
+- **JavaScript callable bindings and aliases.** In `.js`, `.cjs`, and `.mjs`, NREKI recognizes module-level CommonJS and prototype assignments, chained bindings such as `req.get = req.header = function (...) { ... }`, literal `defineGetter` registrations, and callable `var` initializers. `search`, `context`, `outline`, `definition`, `compress`, `edit`, and `batch_edit` can resolve the named bindings. Aliases point to a single source chunk through `chunk_aliases`, and a SQLite trigger deletes them with the chunk. Shared bindings use `sharedCallable` to limit `mode:"patch"` to the callable. The retrieval index keeps adjacent JSDoc with the implementation.
+- **Bounded JavaScript gaps.** The index splits unnamed `top_level` gaps at line boundaries up to 2,500 characters, with an oversized line kept intact. `coalesceJavaScriptGaps` rejoins adjacent indexed gaps for multiline `fast_grep`, including CRLF input.
+- **Selective index migration to parser schema 8.** A transaction invalidates only `.js`, `.cjs`, and `.mjs` file hashes when upgrading from schema 7. Upgrades from schema 6 also invalidate HTML for the schema 7 change. The next index walk rebuilds affected files and reuses embeddings with matching SHA-256 hashes. Signed memories are preserved.
+- **Spanish HTTP search hints.** The bounded lexical bridge adds English terms for Spanish queries about headers, redirects, routing, requests, and related HTTP concepts. It preserves the original query passed to Voyage.
+- **Relevant Voyage reranking excerpts.** `VoyageReranker` selects a window of up to 1,200 characters after redaction. It prioritizes exact references and phrases, then looks for a region with distinct relevant terms, including translated hints.
+
 ## [12.6.2] - 2026-11-29
 
 - GitHub Actions now prepares the Tree-sitter WASM grammars after `npm ci` so tests can run from a clean checkout.

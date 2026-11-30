@@ -732,6 +732,7 @@ export class NrekiEngine {
             ? new RegExp(queryText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
             : null;
         const cache = this.fgCache;
+        const joinedGaps = queryText.includes("\n") ? this.db.coalesceJavaScriptGaps() : undefined;
         const results: FastGrepHit[] = [];
         const N = cache.size;
         const root = this.getProjectRoot();
@@ -750,8 +751,8 @@ export class NrekiEngine {
         // TAIL, so an edited src/ file could be cut off behind test noise.
         for (const wantSecondary of [false, true]) {
             for (let i = 0; i < N && results.length < limit; i++) {
-                const raw = cache.rawCodes[i];
-                // Skip tombstones when Paso C introduces them.
+                const raw = joinedGaps?.get(cache.chunkIds[i]) ?? cache.rawCodes[i];
+                // Skip dead cache slots and JavaScript gap continuations already joined above.
                 if (raw.length === 0) continue;
                 if (isSecondary(cache.paths[i]) !== wantSecondary) continue;
 

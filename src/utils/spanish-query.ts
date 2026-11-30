@@ -106,11 +106,24 @@ const SPANISH_SEARCH_TERMS = new Map<string, string[]>([
     ["habil habiles laborable laborables", "business working"],
     ["dia dias", "day days"],
     ["corte", "cutoff"],
+    // HTTP requests, headers and routing. Keep English spellings and ambiguous cognates out.
+    ["cabecera cabeceras encabezado encabezados", "header"],
+    ["redirigir redirige redirigido redireccion redirecciones", "redirect location"],
+    ["enrutador enrutadores enrutamiento", "router routing"],
+    ["ruta rutas", "route"],
+    ["peticion peticiones solicitud solicitudes", "request"],
+    ["respuesta respuestas", "response"],
+    ["protocolo protocolos", "protocol"],
+    ["estatico estatica estaticos estaticas", "static"],
+    ["parametro parametros", "parameter"],
+    ["puerto puertos escuchar", "port listen"],
+    ["navegador navegadores", "browser"],
+    ["cifrado cifrada cifrados cifradas", "encrypted tls"],
 ].flatMap(([forms, english]) => forms.split(" ").map(form => [form, english.split(" ")] as const)));
 
 /** Preserve the task and its exact names; append at most 16 distinct lexical hints. */
 export function expandSpanishContextQuery(query: string): string {
-    const prose = query.replace(/`[^`\n]*`|[\w.-]*[/\\][\w./\\-]*/g, " ")
+    const prose = query.replace(/`[^`\n]*`|[\w.-]*[/\\][\w./\\-]*|[\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)+/gu, " ")
         .normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
     const words = new Set(prose.match(/[a-z_$][a-z0-9_$]*/g) ?? []);
     const added = new Set<string>();

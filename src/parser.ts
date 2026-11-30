@@ -38,6 +38,10 @@ export interface ParsedChunk {
     endIndex: number;
     /** Symbol name extracted directly from AST name captures. */
     symbolName: string;
+    /** Alternate names sharing this exact source range. */
+    aliases?: string[];
+    /** Only this callable may be patched within a shared assignment or declaration. */
+    sharedCallable?: { start: number; end: number };
     /**
      * Type names consumed by this symbol (parameter types).
      * Populated only when nodeType is "func" or "method".
@@ -147,6 +151,19 @@ const C_QUERY = `
   (type_definition type: (struct_specifier name: (type_identifier) @struct_typedef_name) declarator: (type_identifier) @type_name) @type
   (type_definition type: (enum_specifier name: (type_identifier) @enum_typedef_name) declarator: (type_identifier) @type_name) @type
   (type_definition declarator: (function_declarator declarator: (parenthesized_declarator (pointer_declarator declarator: (type_identifier) @type_name)))) @type
+`;
+
+const JS_CALLABLE_QUERY = `
+    (program (expression_statement (assignment_expression
+      left: [(member_expression) (subscript_expression)]
+      right: [(function_expression) (generator_function) (arrow_function) (assignment_expression)])) @js_member_func)
+    (program (variable_declaration (variable_declarator
+      name: (identifier) value: [(function_expression) (generator_function) (arrow_function)]) @js_var_func))
+    (program (export_statement declaration: (variable_declaration (variable_declarator
+      name: (identifier) value: [(function_expression) (generator_function) (arrow_function)]) @js_var_func)))
+    (program (expression_statement (call_expression function: (identifier) @_getter_name
+      arguments: (arguments . (_) . (string) . [(function_expression) (arrow_function)] .))) @js_getter_func
+      (#eq? @_getter_name "defineGetter"))
 `;
 
 const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
@@ -382,6 +399,68 @@ const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     },
 };
 
+interface JsTarget {
+    full: string;
+    member: string;
+}
+
+function jsMember(owner: string, member: string): JsTarget {
+    const suffix = /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(member)
+        ? "." + member : "[" + JSON.stringify(member) + "]";
+    return { full: owner + suffix, member };
+}
+
+function jsString(node: Parser.SyntaxNode | null): string | null {
+    if (node?.type !== "string" || node.namedChildren.some(c => c.type !== "string_fragment")) return null;
+    return node.text.slice(1, -1);
+}
+
+function jsTarget(node: Parser.SyntaxNode | null): JsTarget | null {
+    if (node?.type === "identifier") return { full: node.text, member: node.text };
+    if (node?.type !== "member_expression" && node?.type !== "subscript_expression") return null;
+    if (node.childForFieldName("optional_chain")) return null;
+    const owner = jsTarget(node.childForFieldName("object"));
+    const member = node.type === "member_expression"
+        ? node.childForFieldName("property")?.text
+        : jsString(node.childForFieldName("index"));
+    return owner && member ? jsMember(owner.full, member) : null;
+}
+
+function jsCallableSymbol(capture: string, node: Parser.SyntaxNode):
+    (Pick<ParsedChunk, "symbolName" | "aliases" | "sharedCallable"> & { node: Parser.SyntaxNode }) | null {
+    if (capture === "js_var_func") {
+        const symbolName = node.childForFieldName("name")!.text;
+        const declaration = node.parent!;
+        if (declaration.namedChildren.filter(c => c.type === "variable_declarator").length === 1) {
+            const statement = declaration.parent?.type === "export_statement" ? declaration.parent : declaration;
+            return { node: statement, symbolName };
+        }
+        const value = node.childForFieldName("value")!;
+        return { node, symbolName, sharedCallable: { start: value.startIndex - node.startIndex, end: value.endIndex - node.startIndex } };
+    }
+    if (capture === "js_getter_func") {
+        const args = node.firstNamedChild?.childForFieldName("arguments")?.namedChildren.filter(c => c.type !== "comment");
+        const owner = jsTarget(args?.[0] ?? null);
+        const member = jsString(args?.[1] ?? null);
+        return owner && member ? { node, symbolName: jsMember(owner.full, member).full, aliases: [member] } : null;
+    }
+
+    let value = node.firstNamedChild;
+    const names: JsTarget[] = [];
+    while (value?.type === "assignment_expression") {
+        const target = jsTarget(value.childForFieldName("left"));
+        if (!target) return null;
+        names.push(target);
+        value = value.childForFieldName("right");
+    }
+    if (!value || !["function_expression", "generator_function", "arrow_function"].includes(value.type) || names.length === 0) return null;
+    const symbolName = names[0].full;
+    const aliases = [...new Set(names.flatMap(n => [n.full, n.member]))].filter(name => name !== symbolName);
+    const sharedCallable = names.length > 1
+        ? { start: value.startIndex - node.startIndex, end: value.endIndex - node.startIndex } : undefined;
+    return { node, symbolName, aliases, sharedCallable };
+}
+
 // ─── Parser ──────────────────────────────────────────────────────────
 
 export class ASTParser {
@@ -472,7 +551,7 @@ export class ASTParser {
         const config = LANGUAGE_CONFIGS[ext];
         if (!config) return null;
 
-        const querySrc = overrideQuery ?? config.query;
+        const querySrc = overrideQuery ?? ([".js", ".cjs", ".mjs"].includes(ext) ? config.query + JS_CALLABLE_QUERY : config.query);
 
         try {
             const query = language.query(querySrc);
@@ -559,6 +638,10 @@ export class ASTParser {
                     (c) => c.name.endsWith("_name") && c.name !== "attr_name"
                 );
                 let symbolName = nameCapture ? nameCapture.node.text : "";
+                const isJsCallableCapture = mainCapture.name.startsWith("js_");
+                const jsCallable = isJsCallableCapture ? jsCallableSymbol(mainCapture.name, mainCapture.node) : null;
+                if (isJsCallableCapture && !jsCallable) continue;
+                if (jsCallable) symbolName = jsCallable.symbolName;
 
                 // HTML filter: skip match if attr is not id/class
                 if (ext === ".html") {
@@ -581,7 +664,7 @@ export class ASTParser {
                     symbolName = normalizeWebSymbol(symbolName, ext);
                 }
 
-                let node = mainCapture.node;
+                let node = jsCallable?.node ?? mainCapture.node;
                 // Keep compact ID anchors in the persistent index. The edit/outline parser
                 // still returns the complete element under both its ID and class.
                 if (purpose === "index" && ext === ".html" && node.firstNamedChild &&
@@ -632,7 +715,8 @@ export class ASTParser {
                 }
 
                 const rawCode = node.text;
-                const nodeType = node !== mainCapture.node ? "html_anchor" : this.normalizeNodeType(mainCapture.name);
+                const nodeType = !jsCallable && node !== mainCapture.node
+                    ? "html_anchor" : this.normalizeNodeType(mainCapture.name);
                 const startLine = node.startPosition.row + 1; // 1-indexed
                 const endLine = node.endPosition.row + 1;
 
@@ -689,15 +773,25 @@ export class ASTParser {
                     produces = [symbolName];
                 }
 
+                // Retrieve the documentation with the implementation, while edits and
+                // compact signatures continue to use the callable's declaration.
+                const previous = purpose === "index" && jsCallable ? node.previousNamedSibling : null;
+                const doc = previous?.type === "comment" && previous.text.startsWith("/**")
+                    && previous.endPosition.row < node.startPosition.row
+                    && node.startPosition.row - previous.endPosition.row <= 2
+                    && previous.endIndex - previous.startIndex <= 2_000
+                    && !content.slice(previous.endIndex, node.startIndex).trim() ? previous : null;
                 result.push({
                     shorthand,
-                    rawCode,
+                    rawCode: doc ? content.slice(doc.startIndex, node.endIndex) : rawCode,
                     nodeType,
-                    startLine,
+                    startLine: doc ? doc.startPosition.row + 1 : startLine,
                     endLine,
-                    startIndex: node.startIndex,
+                    startIndex: doc?.startIndex ?? node.startIndex,
                     endIndex: node.endIndex,
                     symbolName,
+                    ...(jsCallable?.aliases?.length && { aliases: jsCallable.aliases }),
+                    ...(purpose !== "index" && jsCallable?.sharedCallable && { sharedCallable: jsCallable.sharedCallable }),
                     ...(consumes !== undefined && { consumes }),
                     ...(produces !== undefined && { produces }),
                 });
@@ -872,6 +966,9 @@ export class ASTParser {
             export_class: "class",
             arrow_func: "func",
             export_arrow_func: "func",
+            js_getter_func: "func",
+            js_member_func: "func",
+            js_var_func: "func",
             var_decl: "var",
             export_var_decl: "var",
             fwd_func: "func",

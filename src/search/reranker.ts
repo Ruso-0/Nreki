@@ -1,8 +1,84 @@
 import path from "node:path";
 import type { HybridSearchResult } from "../database.js";
 import { isSensitivePath } from "../utils/path-jail.js";
-import { redactSecrets } from "../utils/imports.js";
+import { escapeRegExp, redactSecrets } from "../utils/imports.js";
+import { codeTokenize } from "../utils/code-tokenizer.js";
+import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 import { parseRateLimits, type RateLimits } from "./voyage.js";
+
+const WORDS = /[\p{L}_$][\p{L}\p{M}\p{N}_$]*/gu;
+const WINDOW_STOPWORDS = new Set((
+    "the and for with from this that into when then else where what which who how why does did has have was are " +
+    "you your can could would will should not some use using get set make find show code file files data value " +
+    "function const let var return true false null class import export redacted " +
+    "donde cuando como cual cuales quien quienes porque para que por con las los una uno unos unas del sus sin " +
+    "sobre entre hasta desde hacia antes despues durante aunque pero sino esto esta estos estas hace hacer " +
+    "encuentra buscar busca muestra archivo archivos codigo funcion datos"
+).split(/\s+/));
+type ExcerptFocus = {
+    explicit: RegExp | null;
+    phrase: RegExp | null;
+    termPart: RegExp | null;
+    terms: Set<string>;
+};
+
+function excerptFocus(safeQuery: string): ExcerptFocus {
+    const query = safeQuery.replace(/<redacted(?: key)?>/g, "");
+    const anchors = new Set<string>();
+    const quoted = /`([^`\n]{2,120})`|"([^"\n]{2,120})"|(?<!\p{L})'([^'\n]{2,120})'(?!\p{L})|“([^”\n]{2,120})”|«([^»\n]{2,120})»/gu;
+    for (const [, code, double, single, curly, guillemet] of query.matchAll(quoted)) {
+        anchors.add((code ?? double ?? single ?? curly ?? guillemet).trim());
+    }
+    for (const [word] of query.matchAll(/[\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)*/gu)) {
+        if (word.length >= 3 && /[a-z][A-Z]|[._$]/.test(word)) anchors.add(word);
+    }
+    const exact = [...anchors].filter(Boolean).map(escapeRegExp).join("|");
+    const phrase = query.trim();
+    const words = codeTokenize(expandSpanishContextQuery(query).normalize("NFD").replace(/\p{M}/gu, ""));
+    const terms = new Set(words.filter(word => word.length >= 3 && !/^\d+$/.test(word) && !WINDOW_STOPWORDS.has(word)));
+    return {
+        explicit: exact ? new RegExp("(?<![\\p{L}\\p{N}_$])(?:" + exact + ")(?![\\p{L}\\p{N}_$])", "iu") : null,
+        phrase: terms.size >= 2 && phrase.length <= 160 ? new RegExp(escapeRegExp(phrase), "iu") : null,
+        termPart: terms.size > 0 ? new RegExp([...terms].map(escapeRegExp).join("|"), "iu") : null,
+        terms,
+    };
+}
+
+function selectExcerpt(body: string, length: number, focus: ExcerptFocus): string {
+    if (body.length <= length) return body;
+    const lead = Math.min(300, Math.floor(length / 3));
+    const exact = focus.explicit?.exec(body) ?? focus.phrase?.exec(body);
+    let offset = exact?.index ?? 0;
+    if (!exact && focus.termPart) {
+        // Use distinct terms to favor a relevant region over repeated boilerplate.
+        const hits: Array<{ at: number; term: string }> = [];
+        const counts = new Map<string, number>();
+        let left = 0;
+        let best = 0;
+        for (const match of body.matchAll(WORDS)) {
+            const word = match[0].normalize("NFD").replace(/\p{M}/gu, "");
+            if (!focus.termPart.test(word)) continue;
+            const at = match.index;
+            for (const term of codeTokenize(word)) {
+                if (!focus.terms.has(term)) continue;
+                hits.push({ at, term });
+                counts.set(term, (counts.get(term) ?? 0) + 1);
+            }
+            while (left < hits.length && at - hits[left].at > length - lead - 1) {
+                const term = hits[left++].term;
+                const remaining = counts.get(term)! - 1;
+                if (remaining) counts.set(term, remaining);
+                else counts.delete(term);
+            }
+            if (counts.size <= best) continue;
+            best = counts.size;
+            offset = hits[left].at;
+            if (best === focus.terms.size) break;
+        }
+    }
+    const start = Math.min(Math.max(0, offset - lead), body.length - length);
+    return body.slice(start, start + length);
+}
 
 const POOL = 20;
 const DOCUMENT_CHARS = 1200;
@@ -34,13 +110,11 @@ export class VoyageReranker {
         if (this.pending) return this.pending.key === key ? this.pending.result : null;
         if (Date.now() < this.nextRequestAt) return null;
 
-        const needle = safeQuery.toLowerCase();
+        const focus = excerptFocus(safeQuery);
         const documents = pool.map(({ row, rel }) => {
             const header = redactSecrets([rel, row.symbol_name].filter(Boolean).join(" ")).slice(0, 220);
             const body = redactSecrets(row.raw_code);
-            const match = body.toLowerCase().indexOf(needle);
-            const start = Math.max(0, match - 300);
-            return header + "\n" + body.slice(start, start + DOCUMENT_CHARS - header.length - 1);
+            return header + "\n" + selectExcerpt(body, DOCUMENT_CHARS - header.length - 1, focus);
         });
         // Voyage bills each (query, document) pair. UTF-8 bytes bound token count conservatively.
         const bytes = documents.reduce((n, d) => n + Buffer.byteLength(d) + Buffer.byteLength(safeQuery), 0);
