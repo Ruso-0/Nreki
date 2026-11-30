@@ -599,7 +599,7 @@ export class NrekiDB {
         symbolName: string = "",
         contextComment: string = "",
     ): string {
-        const posixPath = filePath.replace(/\\/g, "/");
+        const posixPath = this.searchPath(filePath).replace(/\\/g, "/");
         const segments = posixPath.split("/").filter(Boolean).slice(-3);
         const baseStem = path.basename(posixPath, path.extname(posixPath));
         const pathTokens = `${segments.join(" ")} ${baseStem} ${baseStem}`;
@@ -1216,18 +1216,21 @@ export class NrekiDB {
         return this.getPathBoost(filePath, nodeType);
     }
 
+    /** Lexical terms and ranking use project-relative paths for files in this workspace. */
+    private searchPath(filePath: string): string {
+        if (!this.projectRoot || !path.isAbsolute(filePath)) return filePath;
+        const relative = path.relative(this.projectRoot, filePath);
+        if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) return filePath;
+        return relative;
+    }
+
     /**
      * Apply path-based weighting: boost src/, penalize scripts/tests/docs/node_modules/.
      * Matched against the path RELATIVE to the project root: on the absolute path a
      * root such as ~/test/app or D:/docs/app put every file in the same bucket.
      */
     private getPathBoost(filePath: string, nodeType: string = ""): number {
-        let p = filePath;
-        if (this.projectRoot) {
-            const rel = path.relative(this.projectRoot, filePath);
-            if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) p = rel;
-        }
-        const normalized = "/" + p.replace(/\\/g, "/").toLowerCase();
+        const normalized = "/" + this.searchPath(filePath).replace(/\\/g, "/").toLowerCase();
         let boost = 1.0;
         if (normalized.includes("/node_modules/")) boost = 0.2;
         else if (normalized.includes("/dist/") || normalized.includes("/build/")) boost = 0.35;

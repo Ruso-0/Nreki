@@ -257,6 +257,31 @@ describe("NrekiDB: schema upgrade wipe and path boosts", () => {
         expect(res[0].rrf_score / res[1].rrf_score).toBeGreaterThan(2);
     });
 
+    it("indexes only project-relative path terms on insertion and after restart", async () => {
+        const root = path.join(tmp, "hostprefix", "nreki-clinic-4HHaDe");
+        const dbPath = path.join(tmp, "lexical-paths.db");
+        const manifest = path.join(root, "manifest.json");
+        const nested = path.join(root, "billing", "handler.ts");
+        const checkPaths = (db: NrekiDB) => {
+            expect(db.searchKeywordOnly("Corrige el redondeo de facturas")).toEqual([]);
+            expect(db.searchKeywordOnly("hostprefix")).toEqual([]);
+            expect(db.searchKeywordOnly("manifest").map(hit => hit.path)).toEqual([manifest]);
+            expect(db.searchKeywordOnly("billing").map(hit => hit.path)).toEqual([nested]);
+        };
+        const fresh = new NrekiDB(dbPath, root);
+        await fresh.initialize();
+        try {
+            fresh.searchKeywordOnly("manifest"); // Load the index before the incremental inserts.
+            fresh.insertChunk(manifest, "{}", "{}", "top_level", 1, 1);
+            fresh.insertChunk(nested, "handle()", "function handle() {}", "function", 1, 1);
+            checkPaths(fresh);
+        } finally { fresh.close(); }
+
+        const reopened = new NrekiDB(dbPath, root);
+        await reopened.initialize();
+        try { checkPaths(reopened); } finally { reopened.close(); }
+    });
+
     it("builds the BM25 index lazily from the stored rows", async () => {
         const dbPath = path.join(tmp, "lazy.db");
         const db1 = new NrekiDB(dbPath, tmp);
