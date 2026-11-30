@@ -373,19 +373,22 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
     const BETA = "export function betaJaguarBeacon(): number { return 9; }\n";
 
     /** The built server started in `cwd`; `roots` = null for a client without MCP roots. */
-    async function startBuiltServer(cwd: string, roots: string[] | null) {
+    async function startBuiltServer(cwd: string, roots: string[] | null, preload?: string) {
         const builtServer = path.join(repoRoot, "dist", "index.js");
         if (!fs.existsSync(builtServer)) throw new Error("Run npm run build before the built-server test.");
         const transport = new StdioClientTransport({
             command: process.execPath,
-            args: [builtServer],
+            args: preload ? ["--require", preload, builtServer] : [builtServer],
             cwd,
             env: {
                 ...getDefaultEnvironment(),
+                VITEST: preload ? "" : "true",
                 HOME: home,
                 USERPROFILE: home,
                 NREKI_PROJECT_ROOT: "",
                 NREKI_TRUST_DIR: process.env.NREKI_TRUST_DIR ?? "",
+                ...(preload ? { NREKI_VOYAGE_API_KEY: "fake-test-key", NREKI_VOYAGE_MODEL: "fixture-embed",
+                    NREKI_VOYAGE_RERANK_MODEL: "fixture-rerank" } : {}),
             },
             stderr: "ignore",
         });
@@ -453,6 +456,55 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
 
         // The global plugin folder stayed clean (no .nreki.db or .nreki created there).
         expect(fs.readdirSync(pluginFolder)).toEqual([]);
+    }, 120_000);
+
+    it.each(["project_root", "roots/list"])("retains Voyage settings and isolates indexes when %s changes workspaces", async binding => {
+        const launch = path.join(home, ".gemini", "config", "plugins", "nreki");
+        fs.mkdirSync(launch, { recursive: true });
+        fs.writeFileSync(path.join(projectA, "alpha.ts"), ALPHA);
+        fs.writeFileSync(path.join(projectB, "beta.ts"), BETA);
+        // Preload before the built CLI starts. This process has no network transport.
+        const preload = path.join(home, "voyage-fixture.cjs");
+        fs.writeFileSync(preload, `globalThis.fetch = async (url, options) => {
+            const body = JSON.parse(options.body);
+            if (url === "https://api.voyageai.com/v1/embeddings" && body.model === "fixture-embed") {
+                if (body.input_type === "query" && body.input[0].includes("rate limited")) {
+                    return new Response("", {status: 429});
+                }
+                return Response.json({data: body.input.map((_, index) => ({index, embedding: [1, 0]}))});
+            }
+            throw new Error("unexpected fixture request");
+        };`);
+        const byRoots = binding === "roots/list";
+        const server = await startBuiltServer(launch, byRoots ? [projectA] : null, preload);
+        const status = async () => {
+            const r = await server.client.callTool({ name: "nreki_guard", arguments: { action: "status" } });
+            return (r.content as Array<{ text: string }>).map(c => c.text).join("\n");
+        };
+        try {
+            for (const [root, marker, old] of [[projectA, "alphaCondorBeacon", "betaJaguarBeacon"],
+                [projectB, "betaJaguarBeacon", "alphaCondorBeacon"]]) {
+                if (byRoots && root === projectB) await server.setRoots([projectB]);
+                const direct = await navigate(server.client, { action: "context", query: marker, ...(byRoots ? {} : { project_root: root }) });
+                expect(direct.isError, direct.text).toBe(false);
+                expect(direct.text).toContain(marker);
+                expect(direct.text).not.toContain("[dense:");
+                expect(await status()).toContain("no queries yet");
+                const retrieved = await navigateUntil(server.client, { action: "search", query: "beacon calculation" }, "[dense: fixture-embed]");
+                expect(retrieved).toContain("[dense: fixture-embed]");
+                expect(retrieved).toContain(marker);
+                expect(retrieved).not.toContain(old);
+                const report = await status();
+                expect(report).toContain("fixture-embed (2d) + fixture-rerank");
+                expect(report).toContain("1/1 eligible chunks");
+                const failed = await navigate(server.client, { action: "search", query: "rate limited beacon" });
+                expect(failed.text).toContain("[BM25 fallback: HTTP 429 (rate limited)]");
+                expect(await status()).toContain("last query: [BM25 fallback: HTTP 429 (rate limited)]");
+            }
+        } finally {
+            await server.close();
+        }
+        expect(fs.readdirSync(launch)).toEqual([]);
     }, 120_000);
 
     it("without MCP roots waits for project_root and refuses the home, hidden and system folders", async () => {

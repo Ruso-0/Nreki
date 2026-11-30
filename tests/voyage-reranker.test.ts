@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { NrekiDB } from "../src/database.js";
-import { SearchEngine } from "../src/engine/searcher.js";
+import { formatSearchProvenance, SearchEngine } from "../src/engine/searcher.js";
 import { VoyageReranker } from "../src/search/reranker.js";
 import { VectorIndex } from "../src/search/vector-index.js";
 import { resolveVoyageConfig } from "../src/search/voyage.js";
@@ -113,6 +113,23 @@ it("honors both Retry-After and the RPM/TPM quota without queueing a retry", asy
     expect(fetch).toHaveBeenCalledTimes(2);
 });
 
+it("keeps rerank diagnostics with each request, including callers sharing a failed HTTP response", async () => {
+    let finish!: (response: Response) => void;
+    const fetch = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
+    vi.stubGlobal("fetch", fetch);
+    const reranker = client();
+    const first: { reason?: string } = {}, same: { reason?: string } = {}, busy: { reason?: string } = {};
+    const pending = reranker.rank("request", candidates, 1, first);
+    const shared = reranker.rank("request", candidates, 1, same);
+    expect(await reranker.rank("other request", candidates, 1, busy)).toBeNull();
+    finish(new Response(null, { status: 503 }));
+    expect(await Promise.all([pending, shared])).toEqual([null, null]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(first.reason).toBe("HTTP 503");
+    expect(same).toEqual(first);
+    expect(busy.reason).toBe("another rerank is in progress");
+});
+
 it("ignores invalid rankings and falls back after a timeout", async () => {
     const fetch = vi.fn()
         .mockResolvedValueOnce(Response.json({ data: [0, 0, 0].map(index => ({ index, relevance_score: 1 })) }))
@@ -157,11 +174,17 @@ it("fuses a rerank vote with the path prior, skips symbol consensus and preserve
         fetch.mockClear();
         const baseline = await engine.search("common word", 3, { rerank: false });
         const reranked = await engine.search("common word", 3);
+        expect(engine.getLastProvenance(reranked)).toMatchObject({ mode: "dense+rerank", model: "voyage-code-4", rerankModel: "rerank-3" });
         expect(fetch).toHaveBeenCalledTimes(1);
         expect(reranked[0].path).toContain(path.sep + "src" + path.sep);
         expect(reranked[0].score).toBeGreaterThan(baseline[0].score);
         fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
         const fallback = await engine.search("COMMON WORD", 3);
+        expect(engine.getLastProvenance(fallback)?.mode).toBe("dense");
+        expect(formatSearchProvenance(engine.getLastProvenance(fallback))).toBe("[dense: voyage-code-4] [rerank fallback: HTTP 503]");
+        expect(formatSearchProvenance(engine.getTelemetry().lastQuery)).toBe(formatSearchProvenance(engine.getLastProvenance(fallback)));
+        expect(formatSearchProvenance(engine.getLastProvenance(baseline))).toBe("[dense: voyage-code-4]");
+        expect(engine.getTelemetry().rerankedQueries).toBe(2);
         expect(fetch).toHaveBeenCalledTimes(2);
         expect(fallback).toEqual(baseline);
     } finally {

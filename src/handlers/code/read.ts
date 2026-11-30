@@ -13,6 +13,7 @@ import { readSource } from "../../utils/read-source.js";
 import { extractDependencies, cleanSignature, isSensitiveSignature } from "../../utils/imports.js";
 import { tfcCompress } from "../../compressor-foveal.js";
 import { validatePath } from "../../utils/path-guard.js";
+import { visibleEngramsForFile } from "../../utils/engram-identity.js";
 
 // ─── Honest compression labels ──────────────────────────────────────
 //
@@ -28,8 +29,8 @@ function percentFewer(before: number, after: number): number {
 }
 
 /** What an AdvancedCompressor output contains, in tokens, plainly. */
-function describeAdvanced(result: AdvancedCompressionResult, originalTokens: number): { label: string; skeleton: boolean } {
-    const outTokens = estimateTokens(result.compressed);
+function describeAdvanced(result: AdvancedCompressionResult, originalTokens: number,
+    outTokens = estimateTokens(result.compressed)): { label: string; skeleton: boolean } {
     const skeleton = result.breakdown.structuralReduction > 0;
     const what = !skeleton
         ? "code verbatim minus comments/docstrings/logging (whitespace normalized)"
@@ -307,6 +308,17 @@ export async function handleCompress(
 
         const focus = typeof params.focus === "string" ? params.focus : undefined;
 
+        const engramBlock = async (content: string, focused?: ReadonlySet<string>): Promise<string> => {
+            const notes = await visibleEngramsForFile(engine, resolvedPath, content, focused);
+            return notes.map(note => `\n[Engram ${note.qualified}]: ${note.insight}`).join("");
+        };
+        const logCompression = (tool: string, code: string, saved: number, notes: string): number => {
+            const noteTokens = notes ? estimateTokens(notes) : 0;
+            const shown = estimateTokens(code) + noteTokens;
+            engine.logUsage(tool, shown, shown, Math.max(0, saved - noteTokens));
+            return shown;
+        };
+
         // Small file bypass for compress
         if (!focus) {
             const rawForBypass = readSource(resolvedPath);
@@ -315,12 +327,12 @@ export async function handleCompress(
                 engine.markFileRead(resolvedPath);
                 deps.enforcer?.registerRawRead(resolvedPath);
                 deps.chronos?.markReadUncompressed(resolvedPath);
-                const shown = estimateTokens(rawForBypass);
-                engine.logUsage("nreki_compress", shown, shown, 0);
+                const notes = await engramBlock(rawForBypass);
+                logCompression("nreki_compress", rawForBypass, 0, notes);
                 return {
                     content: [{
                         type: "text" as const,
-                        text: `${path.basename(resolvedPath)} (raw, ${bypassLineCount}L — below threshold)\n\n\`\`\`\n${rawForBypass}\n\`\`\``,
+                        text: `${path.basename(resolvedPath)} (raw, ${bypassLineCount}L — below threshold)${notes}\n\n\`\`\`\n${rawForBypass}\n\`\`\``,
                     }],
                 };
             }
@@ -337,6 +349,8 @@ export async function handleCompress(
             if (process.env.FOVEAL_OFF === "1") {
                 const rawForControl = readSource(resolvedPath);
                 engine.markFileRead(resolvedPath);
+                deps.enforcer?.registerRawRead(resolvedPath);
+                deps.chronos?.markReadUncompressed(resolvedPath);
                 return {
                     content: [{
                         type: "text" as const,
@@ -369,13 +383,7 @@ export async function handleCompress(
                 const tfcResult = tfcPayload.data;
                 engine.markFileRead(resolvedPath);
                 deps.enforcer?.registerFocusedSymbols(resolvedPath, tfcResult.zones.qualifiedFoveas);
-
-                const compressedTokens = estimateTokens(tfcResult.compressed);
-                engine.logUsage("nreki_compress_tfc",
-                    compressedTokens,
-                    compressedTokens,
-                    tfcResult.tokensSaved
-                );
+                deps.chronos?.markReadUncompressed(resolvedPath, tfcResult.zones.qualifiedFoveas);
 
                 // One header line. The char/zone statistics it carried were for
                 // humans; the agent pays them on every later request.
@@ -389,10 +397,13 @@ export async function handleCompress(
                     ? `${name} (whole file, ${content.split("\n").length}L)`
                     : `${name} [${tfcResult.zones.foveas.join(", ")}]` +
                         (tfcResult.zones.darkMatterLines > 0 ? ` — ${tfcResult.zones.darkMatterLines} unrelated lines omitted` : "");
+
+                const notes = await engramBlock(content, whole ? undefined : new Set(tfcResult.zones.qualifiedFoveas));
+                logCompression("nreki_compress_tfc", tfcResult.compressed, tfcResult.tokensSaved, notes);
                 return {
                     content: [{
                         type: "text" as const,
-                        text: `${header}\n\n\`\`\`\n${tfcResult.compressed}\n\`\`\``,
+                        text: `${header}${notes}\n\n\`\`\`\n${tfcResult.compressed}\n\`\`\``,
                     }],
                 };
             } else if (tfcPayload.kind === "shield_tripped") {
@@ -402,12 +413,12 @@ export async function handleCompress(
                 engine.markFileRead(resolvedPath);
                 deps.enforcer?.registerRawRead(resolvedPath);
                 deps.chronos?.markReadUncompressed(resolvedPath);
-                const tokens = estimateTokens(content);
-                engine.logUsage("nreki_compress_tfc", tokens, tokens, 0);
+                const notes = await engramBlock(content);
+                logCompression("nreki_compress_tfc", content, 0, notes);
                 return {
                     content: [{
                         type: "text" as const,
-                        text: `${path.basename(resolvedPath)} (whole file, ${content.split("\n").length}L: "${focus}" is most of it)\n\n\`\`\`\n${content}\n\`\`\``,
+                        text: `${path.basename(resolvedPath)} (whole file, ${content.split("\n").length}L: "${focus}" is most of it)${notes}\n\n\`\`\`\n${content}\n\`\`\``,
                     }],
                 };
             } else {
@@ -449,21 +460,14 @@ export async function handleCompress(
         if (compression_level) {
             const original = readSource(resolvedPath);
             const result = await engine.compressFileAdvanced(resolvedPath, compression_level, original);
-            const saved = result.tokensSaved;
-
-            engine.logUsage(
-                "nreki_compress",
-                estimateTokens(result.compressed),
-                estimateTokens(result.compressed),
-                saved,
-            );
-
-            const described = describeAdvanced(result, estimateTokens(original));
+            const notes = await engramBlock(original);
+            const shown = logCompression("nreki_compress", result.compressed, result.tokensSaved, notes);
+            const described = describeAdvanced(result, estimateTokens(original), shown);
             return {
                 content: [{
                     type: "text" as const,
                     text:
-                        `${path.basename(resolvedPath)} (${compression_level}) — ${described.label}.\n` +
+                        `${path.basename(resolvedPath)} (${compression_level}) — ${described.label}.${notes}\n` +
                         (described.skeleton ? `${SKELETON_HINT}\n` : "") + `\n` +
                         `\`\`\`\n${result.compressed}\n\`\`\``,
                 }],
@@ -475,24 +479,17 @@ export async function handleCompress(
             : 1;
 
         const result = await engine.compressFile(resolvedPath, tier, focus);
-        const saved = result.tokensSaved;
-        const outTokens = estimateTokens(result.compressed);
-
-        engine.logUsage(
-            "nreki_compress",
-            outTokens,
-            outTokens,
-            saved,
-        );
-
-        const originalTokens = estimateTokens(readSource(resolvedPath));
+        const original = readSource(resolvedPath);
+        const notes = await engramBlock(original);
+        const outTokens = logCompression("nreki_compress", result.compressed, result.tokensSaved, notes);
+        const originalTokens = estimateTokens(original);
         return {
             content: [{
                 type: "text" as const,
                 text:
                     `${path.basename(resolvedPath)} (tier ${tier}, ${result.chunksFound} chunks) — ${TIER_LABEL[tier]}. ` +
                     `${originalTokens.toLocaleString()} → ${outTokens.toLocaleString()} tokens ` +
-                    `(${percentFewer(originalTokens, outTokens)}% fewer).\n${SKELETON_HINT}\n\n` +
+                    `(${percentFewer(originalTokens, outTokens)}% fewer).${notes}\n${SKELETON_HINT}\n\n` +
                     `\`\`\`\n${result.compressed}\n\`\`\``,
             }],
         };

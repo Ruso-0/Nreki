@@ -177,6 +177,15 @@ function detectLanguage(filePath: string): string | null {
 
 // ─── Pure Functions (shared by single edit + batch edit) ────────────
 
+/** Resolve CSS against literal AST selectors. A unique patch anchor can select a media override. */
+function cssTargets(chunks: ParsedChunk[], name: string, anchor?: string): ParsedChunk[] {
+    const matches = chunks.filter(c => c.cssName === name || c.aliases?.includes(name) || c.symbolName === name);
+    if (matches.length < 2 || !anchor) return matches;
+    const text = anchor.replace(/\r\n/g, "\n");
+    const withAnchor = matches.filter(c => c.rawCode.replace(/\r\n/g, "\n").includes(text));
+    return withAnchor.length === 1 ? withAnchor : matches;
+}
+
 export interface SpliceTarget {
     startIndex: number;
     endIndex: number;
@@ -662,10 +671,12 @@ export async function batchSemanticEdit(
             // (built from edit.symbol). Without in-place mutation,
             // signature changes on .css/.json/.html files would evade
             // detection silently.
-            edit.symbol = normalizeWebSymbol(edit.symbol, ext);
+            if (ext !== ".css") edit.symbol = normalizeWebSymbol(edit.symbol, ext);
 
             // AMBIGUITY CHECK: Reject if multiple symbols share the same name.
-            const allMatches = parseResult.chunks.filter(c => {
+            const allMatches = ext === ".css"
+                ? cssTargets(parseResult.chunks, edit.symbol, edit.mode === "patch" ? edit.search_text : undefined)
+                : parseResult.chunks.filter(c => {
                 const name = c.symbolName || extractName(c);
                 return name === edit.symbol || c.aliases?.includes(edit.symbol);
             });
@@ -673,11 +684,12 @@ export async function batchSemanticEdit(
                 return {
                     success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
                     error: `Ambiguous batch edit: ${allMatches.length} symbols named "${edit.symbol}" in ${edit.path}. ` +
-                           `Name the one you mean as Class.${edit.symbol}, or use nreki_navigate action:"outline".`,
+                           (ext === ".css" ? "Use the selector from outline or a unique patch anchor." :
+                               `Name the one you mean as Class.${edit.symbol}, or use nreki_navigate action:"outline".`),
                 };
             }
 
-            const chunk = allMatches[0] || findChunkBySymbol(parseResult.chunks, edit.symbol);
+            const chunk = allMatches[0] || (ext === ".css" ? null : findChunkBySymbol(parseResult.chunks, edit.symbol));
             if (!chunk) {
                 const available = parseResult.chunks
                     .map(c => c.symbolName || extractName(c))
@@ -692,6 +704,7 @@ export async function batchSemanticEdit(
                 };
             }
 
+            if (ext === ".css") edit.symbol = chunk.cssName || chunk.symbolName;
             const group = chunkGroups.get(chunk.startIndex) || { chunk, edits: [] };
             group.edits.push(edit);
             chunkGroups.set(chunk.startIndex, group);
@@ -1137,7 +1150,8 @@ export async function semanticEdit(
     // v10.18.1: normalize web symbols at API boundary so LLM-supplied
     // ".foo" / '"key"' match parser-normalized chunk.symbolName.
     const ext = path.extname(filePath).toLowerCase();
-    symbolName = normalizeWebSymbol(symbolName, ext);
+    if (ext !== ".css") symbolName = normalizeWebSymbol(symbolName, ext);
+    const css = ext === ".css" ? cssTargets(parseResult.chunks, symbolName, mode === "patch" ? searchText : undefined) : undefined;
 
     // Find matching chunks by name (prefer AST symbolName, fallback to regex)
     const matches: Array<{ chunk: ParsedChunk; name: string }> = [];
@@ -1146,13 +1160,13 @@ export async function semanticEdit(
     for (const chunk of parseResult.chunks) {
         const name = chunk.symbolName || extractName(chunk);
         if (name) allNames.push(`${name} (L${chunk.startLine}-L${chunk.endLine})`);
-        if (name === symbolName || chunk.aliases?.includes(symbolName)) {
+        if (css ? css.includes(chunk) : name === symbolName || chunk.aliases?.includes(symbolName)) {
             matches.push({ chunk, name });
         }
     }
 
     // `Class.method` (also ::, #, ->): the member inside that container.
-    if (matches.length === 0) {
+    if (matches.length === 0 && !css) {
         const q = findQualifiedChunk(parseResult.chunks, symbolName, c => c.symbolName || extractName(c));
         if (q.chunk) {
             symbolName = q.chunk.symbolName || extractName(q.chunk);
@@ -1242,7 +1256,8 @@ export async function semanticEdit(
             syntaxValid: false,
             error:
                 `Multiple symbols named "${symbolName}" found at: ${locs}. ` +
-                `Name the one you mean as Class.${symbolName}, or use nreki_navigate action:"definition".`,
+                (css ? "Use the selector from outline or a unique patch anchor." :
+                    `Name the one you mean as Class.${symbolName}, or use nreki_navigate action:"definition".`),
         };
     }
 

@@ -10,12 +10,22 @@
 import path from "path";
 import type { NrekiDB, HybridSearchResult } from "../database.js";
 import type { DependencyGraph } from "../repo-map.js";
-import type { SearchResult } from "../engine-types.js";
+import type { SearchProvenance, SearchResult } from "../engine-types.js";
 import type { DenseHit, VectorIndex } from "../search/vector-index.js";
 import { voyageLogOnce } from "../search/voyage.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
 export { resolveVoyageConfig, type VoyageConfig } from "../search/voyage.js";
+
+export function formatSearchProvenance(p?: SearchProvenance | null): string {
+    if (!p || p.mode === "bm25") return "[BM25 only]";
+    if (p.mode === "dense+rerank") return `[dense: ${p.model ?? "voyage"} + ${p.rerankModel ?? "rerank"}]`;
+    if (p.mode === "dense") {
+        const reason = p.rerankFailure ? ` [rerank fallback: ${p.rerankFailure}]` : "";
+        return `[dense: ${p.model ?? "voyage"}]${reason}`;
+    }
+    return `[BM25 fallback: ${p.fallbackReason ?? "dense unavailable"}]`;
+}
 
 /**
  * Reciprocal-rank-fusion parameters.
@@ -32,6 +42,12 @@ const DENSE_CORE_RANKS = 10;
 const DENSE_TAIL_COSINE_RATIO = 0.88;
 
 export class SearchEngine {
+    private lastProvenance: SearchProvenance | undefined;
+    private readonly provenanceByResult = new WeakMap<SearchResult[], SearchProvenance>();
+    private denseQueries = 0;
+    private rerankedQueries = 0;
+    private fallbackQueries = 0;
+
     constructor(
         private db: NrekiDB,
         private getGraphFn: () => Promise<DependencyGraph>,
@@ -39,6 +55,24 @@ export class SearchEngine {
         private initCore: () => Promise<void>,
         private getVectors: () => VectorIndex | null = () => null,
     ) {}
+
+    getLastProvenance(results?: SearchResult[]): SearchProvenance | undefined {
+        return results ? this.provenanceByResult.get(results) : this.lastProvenance;
+    }
+
+    getTelemetry(): {
+        denseQueries: number;
+        rerankedQueries: number;
+        fallbackQueries: number;
+        lastQuery?: SearchProvenance;
+    } {
+        return {
+            denseQueries: this.denseQueries,
+            rerankedQueries: this.rerankedQueries,
+            fallbackQueries: this.fallbackQueries,
+            ...(this.lastProvenance ? { lastQuery: this.lastProvenance } : {}),
+        };
+    }
 
     async search(query: string, limit: number = 10, options?: { phrase?: string; rerank?: boolean }): Promise<SearchResult[]> {
         // 1. Fetch deep pool (5x limit, min 40) to overcome Semantic Dilution
@@ -53,8 +87,10 @@ export class SearchEngine {
 
         // Opt-in dense recall (NREKI_SEMANTIC=voyage): finds chunks that share no
         // words with the query. Any failure (no vectors yet, offline) keeps BM25.
+        let provenance: SearchProvenance;
         if (vectors) {
-            const dense = await vectors.searchQuery(query, fetchLimit);
+            const diag: { fromCache: boolean; reason?: string } = { fromCache: false };
+            const dense = await vectors.searchQuery(query, fetchLimit, diag);
             if (dense?.length) {
                 const lexicalHead = rawResults[0];
                 const consensus = lexicalHead && lexicalHead.id === dense[0].id;
@@ -63,9 +99,12 @@ export class SearchEngine {
                 const clearSymbol = reranker && consensus && lexicalHead.rrf_score > 1.1 * (rawResults[1]?.rrf_score ?? 0) &&
                     this.db.matchingSymbolIds(query, [lexicalHead]).has(lexicalHead.id);
                 rawResults = this.fuseDense(rawResults, dense, lexicalQuery, fetchLimit);
+                let didRerank = false;
+                const rerankDiag: { reason?: string } = {};
                 if (reranker && !clearSymbol && rawResults.length > 2) {
-                    const ids = await reranker.rank(query, rawResults, this.db.chunkGeneration);
+                    const ids = await reranker.rank(query, rawResults, this.db.chunkGeneration, rerankDiag);
                     if (ids) {
+                        didRerank = true;
                         const votes = new Map(ids.map((id, i) => [id, 0.8 / (RRF_K + i + 1)]));
                         for (const row of rawResults) {
                             row.rrf_score += (votes.get(row.id) ?? 0) * this.db.pathBoost(row.path, row.node_type);
@@ -73,13 +112,61 @@ export class SearchEngine {
                         rawResults.sort((a, b) => b.rrf_score - a.rrf_score);
                     }
                 }
+                this.denseQueries++;
+                if (didRerank) {
+                    this.rerankedQueries++;
+                    provenance = {
+                        mode: "dense+rerank",
+                        model: vectors.model,
+                        rerankModel: vectors.rerankModel ?? "rerank-3",
+                        fromCache: diag.fromCache,
+                    };
+                } else {
+                    provenance = { mode: "dense", model: vectors.model, fromCache: diag.fromCache,
+                        ...(rerankDiag.reason ? { rerankFailure: rerankDiag.reason } : {}) };
+                }
+            } else {
+                this.fallbackQueries++;
+                provenance = {
+                    mode: "bm25-fallback",
+                    model: vectors.model,
+                    fallbackReason: diag.reason ?? "0 dense matches",
+                };
             }
-        } else if (process.env.VOYAGE_API_KEY && !process.env.NREKI_SEMANTIC) {
-            voyageLogOnce("hint", "info",
-                "[NREKI] VOYAGE_API_KEY is set but the Voyage semantic index is OFF. Set NREKI_SEMANTIC=voyage to opt in.");
+        } else if ((process.env.NREKI_SEMANTIC ?? "").trim().toLowerCase() === "voyage") {
+            this.fallbackQueries++;
+            provenance = { mode: "bm25-fallback", fallbackReason: "missing Voyage API key" };
+        } else {
+            provenance = { mode: "bm25" };
+            if (process.env.VOYAGE_API_KEY && !process.env.NREKI_SEMANTIC) {
+                voyageLogOnce("hint", "info",
+                    "[NREKI] VOYAGE_API_KEY is set but the Voyage semantic index is OFF. Set NREKI_SEMANTIC=voyage to opt in.");
+            }
         }
 
-        if (rawResults.length === 0) return [];
+        const finish = (results: SearchResult[]): SearchResult[] => {
+            this.provenanceByResult.set(results, provenance);
+            this.lastProvenance = provenance;
+            return results;
+        };
+        // An identifier alone can refer to a qualified definition or a persisted
+        // alias that tokenization never retrieved. Keep prose on its usual path.
+        const name = (options?.phrase ?? query).trim();
+        const exact = /^[\p{ID_Start}_$][\p{ID_Continue}$]*(?:\.[\p{ID_Start}_$][\p{ID_Continue}$]*|\["(?:[^"\\]|\\.)*"\])*$/u.test(name)
+            ? this.db.getChunksBySymbolExact(name) : [];
+        const exactRows = new Set<HybridSearchResult>();
+        if (exact.length) {
+            const candidates = new Map(rawResults.map(row => [row.id, row]));
+            for (const definition of exact) {
+                let row = candidates.get(definition.id);
+                if (!row) {
+                    row = { ...definition, rrf_score: 0 };
+                    rawResults.push(row);
+                }
+                exactRows.add(row);
+            }
+        }
+        if (rawResults.length === 0) return finish([]);
 
         // 2. Load Topological Graph (cached after first call)
         const graph = await this.getGraphFn();
@@ -93,6 +180,7 @@ export class SearchEngine {
 
         // 4. Apply Tectonic Relevance Scoring + per-file diversity
         const scoredResults = this.applyTectonicRelevanceScoring(rawResults, graph, epicenters, projectRoot);
+        const exactResults = scoredResults.filter((_, i) => exactRows.has(rawResults[i]));
         scoredResults.sort((a, b) => b.score - a.score);
 
         // Per-file diminishing returns so a single large file with many methods
@@ -106,7 +194,12 @@ export class SearchEngine {
         }
         scoredResults.sort((a, b) => b.score - a.score);
 
-        return scoredResults.slice(0, limit);
+        if (exactResults.length) {
+            const priority = scoredResults[0].score + 1;
+            for (const definition of exactResults) definition.score += priority;
+            scoredResults.sort((a, b) => b.score - a.score);
+        }
+        return finish(scoredResults.slice(0, limit));
     }
 
     /**

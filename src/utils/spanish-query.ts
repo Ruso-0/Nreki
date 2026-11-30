@@ -119,6 +119,15 @@ const SPANISH_SEARCH_TERMS = new Map<string, string[]>([
     ["puerto puertos escuchar", "port listen"],
     ["navegador navegadores", "browser"],
     ["cifrado cifrada cifrados cifradas", "encrypted tls"],
+    // Layout, CSS, responsive UI & verification pages
+    ["diseno disenos maquetacion", "layout design"],
+    ["columna columnas rejilla cuadricula", "column columns grid"],
+    ["estilo estilos hoja hojas", "style styles css stylesheet"],
+    ["escritorio movil moviles celular", "desktop mobile responsive"],
+    ["ancho altura margen relleno espaciado", "width height margin padding gap"],
+    ["boton botones", "button buttons"],
+    ["formulario formularios", "form forms"],
+    ["verificar", "verify check"],
 ].flatMap(([forms, english]) => forms.split(" ").map(form => [form, english.split(" ")] as const)));
 
 /** Preserve the task and its exact names; append at most 16 distinct lexical hints. */

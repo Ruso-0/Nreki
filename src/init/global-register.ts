@@ -46,7 +46,7 @@ export interface GlobalRegisterOptions {
     home?: string;
     /** Version pinned in MCP launch commands. */
     version: string;
-    /** true = set NREKI_SEMANTIC=voyage; false = remove it; undefined = preserve. */
+    /** true = set NREKI_SEMANTIC=voyage; false = set it to off; undefined = preserve. */
     voyage?: boolean;
     /** Overwrite foreign `nreki` entries and rewrite NREKI blocks. */
     force?: boolean;
@@ -396,7 +396,6 @@ function upsertGlobalJsonMcp(
                 ...(isPlainObject(existingObj.env) ? existingObj.env : {}),
                 ...(isPlainObject(freshEntry.env) ? freshEntry.env : {}),
             };
-            if (opts.voyage === false) delete env.NREKI_SEMANTIC;
             if (Object.keys(env).length > 0) merged.env = env;
             else delete merged.env;
             next = merged;
@@ -637,7 +636,7 @@ function registerGlobalCodexToml(home: string, opts: GlobalRegisterOptions): Mcp
             }
         }
     }
-    if (opts.voyage === true) envLines.unshift(`NREKI_SEMANTIC = "voyage"`);
+    if (opts.voyage !== undefined) envLines.unshift(`NREKI_SEMANTIC = "${opts.voyage ? "voyage" : "off"}"`);
 
     const { command, args } = launchCommand(opts.version, opts.platform);
     const section: string[] = [
@@ -647,7 +646,7 @@ function registerGlobalCodexToml(home: string, opts: GlobalRegisterOptions): Mcp
         `args = [${args.map((a) => JSON.stringify(a)).join(", ")}]`,
         "startup_timeout_sec = 120",
         "tool_timeout_sec = 120",
-        `env_vars = ["NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY"]`,
+        `env_vars = ["NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY", "NREKI_SEMANTIC", "NREKI_VOYAGE_RERANK"]`,
         ...keptMain.filter((l) => l.trim() !== ""),
     ];
     if (envLines.length > 0) section.push("", "[mcp_servers.nreki.env]", ...envLines);
@@ -735,12 +734,13 @@ export function registerGlobalAgent(agent: GlobalAgent, opts: GlobalRegisterOpti
     const force = opts.force === true;
     const dryRun = opts.dryRun === true;
     const { command, args } = launchCommand(opts.version, opts.platform);
+    const semanticEnv = opts.voyage === undefined ? {} : { NREKI_SEMANTIC: opts.voyage ? "voyage" : "off" };
     const actions: McpAction[] = [];
 
     switch (agent) {
         case "claude": {
             const entry: Record<string, unknown> = { type: "stdio", command, args };
-            if (opts.voyage === true) entry.env = { NREKI_SEMANTIC: "voyage" };
+            if (opts.voyage !== undefined) entry.env = semanticEnv;
             actions.push(upsertGlobalJsonMcp(home, path.join(home, ".claude.json"), "mcpServers", entry, opts));
             actions.push(upsertMarkdownBlock(home, path.join(home, ".claude", "CLAUDE.md"), readTemplate("CLAUDE.md"), "# NREKI ACTIVE", force, dryRun));
             actions.push(writeOwnedFile(home, path.join(home, ".claude", "skills", "nreki-optimizer", "SKILL.md"), readTemplate("SKILL.md"), force, dryRun));
@@ -769,7 +769,7 @@ export function registerGlobalAgent(agent: GlobalAgent, opts: GlobalRegisterOpti
             }, null, 2) + "\n";
 
             const entry: Record<string, unknown> = { command, args };
-            if (opts.voyage === true) entry.env = { NREKI_SEMANTIC: "voyage" };
+            if (opts.voyage !== undefined) entry.env = semanticEnv;
 
             actions.push(writeOwnedFile(home, path.join(pluginDir, "plugin.json"), manifest, force, dryRun));
             actions.push(upsertGlobalJsonMcp(home, path.join(pluginDir, "mcp_config.json"), "mcpServers", entry, opts));
@@ -780,7 +780,7 @@ export function registerGlobalAgent(agent: GlobalAgent, opts: GlobalRegisterOpti
         }
         case "cursor": {
             const entry: Record<string, unknown> = { command, args };
-            if (opts.voyage === true) entry.env = { NREKI_SEMANTIC: "voyage" };
+            if (opts.voyage !== undefined) entry.env = semanticEnv;
             actions.push(upsertGlobalJsonMcp(home, path.join(home, ".cursor", "mcp.json"), "mcpServers", entry, opts));
             actions.push(writeOwnedFile(home, path.join(home, ".cursor", "rules", "nreki.mdc"), buildGlobalCursorRule(), force, dryRun));
             return actions;
@@ -797,7 +797,7 @@ export function registerGlobalAgent(agent: GlobalAgent, opts: GlobalRegisterOpti
                 args,
                 env: {
                     NREKI_PROJECT_ROOT: "${workspaceFolder}",
-                    ...(opts.voyage === true ? { NREKI_SEMANTIC: "voyage" } : {}),
+                    ...semanticEnv,
                 },
             };
             const mcpJsonAbs = path.join(vscodeUserDir(home, opts.platform), "mcp.json");

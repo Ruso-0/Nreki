@@ -123,28 +123,16 @@ export interface GuardParams {
 
 // ─── Context Heartbeat Middleware ────────────────────────────────────
 
-/**
- * Context Heartbeat - Session State Re-injection.
- *
- * Re-injects a 4-layer session state every ~15 tool calls to survive
- * Claude Code's context compaction. Injects memory ABOVE the tool result
- * (respects U-shaped attention curve in transformer models).
- *
- * Only fires during read-only actions (read, search, map, status,
- * definition, references, outline). Never during edit, undo, or filter_output.
- *
- * Layers:
- * 1. Plan File - Anchored plan document (PLAN.md, schemas, constraints)
- * 2. Scratchpad - Claude's progress notes
- * 3. Recent Edits - Files modified in this session
- * 4. Circuit Breaker - Active escalation alerts
- */
+const deliveredPins = new WeakMap<RouterDependencies["engine"], string>();
+const memoryActions = new Set(["context", "compress", "fast_grep", "read", "search", "map", "status", "definition", "references", "outline"]);
+
+/** Append changed pins on the next read and refresh session memory after the configured token drift. */
 export function applyContextHeartbeat(
     action: string,
     response: McpToolResponse,
     deps: RouterDependencies,
 ): McpToolResponse {
-    if (response.isError || !response.content || response.content[0]?.type !== "text") {
+    if (!memoryActions.has(action) || response.isError || !response.content || response.content[0]?.type !== "text") {
         return response;
     }
 
@@ -186,116 +174,112 @@ export function applyContextHeartbeat(
         const envThreshold = parseInt(process.env.NREKI_DRIFT_THRESHOLD || "0", 10);
         const TOKEN_DRIFT_THRESHOLD = envThreshold > 0 ? envThreshold : 50000;
 
-        if (driftDelta >= TOKEN_DRIFT_THRESHOLD) {
-            const safeActions = [
-                "read", "search", "map", "status",
-                "definition", "references", "outline",
-            ];
-
-            if (safeActions.includes(action)) {
-                let memoryPayload = "";
-
-                // LAYER 1: Plan File
-                const rawPlanPath = deps.engine.getMetadata("nreki_master_plan");
-                // PATH JAIL: Validate plan path before reading.
-                // Without this, a prompt injection can set the plan to /etc/shadow
-                // and NREKI exfiltrates it into Claude's context every 15 calls.
-                let planPath: string | null = null;
-                if (rawPlanPath) {
-                    try {
-                        planPath = safePath(deps.engine.getProjectRoot(), rawPlanPath);
-                    } catch {
-                        planPath = null; // Path jail blocked — skip plan injection
-                    }
-                }
-                if (planPath && fs.existsSync(planPath)) {
-                    let planContent: string;
-                    try { planContent = readSource(planPath); } catch { planContent = ""; }
-
-                    if (planContent && planContent.length < 15000) {
-                        // PRESSURE LEVEL 2: Truncate plan to summary
-                        if (pressure > 0.7) {
-                            const head = planContent.slice(0, 500);
-                            const tail = planContent.slice(-200);
-                            planContent = `${head}\n...[TRUNCATED — context pressure ${(pressure * 100).toFixed(0)}%]...\n${tail}`;
-                        }
-                        memoryPayload += `<nreki_plan file="${escapeXml(path.basename(planPath))}">\n${planContent}\n</nreki_plan>\n\n`;
-                    } else if (planContent) {
-                        memoryPayload +=
-                            `<nreki_plan file="${escapeXml(path.basename(planPath))}" status="too_large">\n` +
-                            `Plan exceeds 15,000 chars (${planContent.length.toLocaleString()}). ` +
-                            `Summarize or split, then re-anchor with nreki_guard action:"set_plan".\n</nreki_plan>\n\n`;
-                    }
-                }
-
-                // LAYER 2: Scratchpad
-                const scratchpad = deps.engine.getMetadata("nreki_scratchpad");
-                if (scratchpad) {
-                    memoryPayload +=
-                        `<nreki_scratchpad>\n${scratchpad}\n</nreki_scratchpad>\n\n`;
-                }
-
-                // LAYER 2b: Pinned Rules
-                try {
-                    const pinnedText = getPinnedText(deps.engine.getProjectRoot());
-                    if (pinnedText) {
-                        memoryPayload += `${pinnedText}\n\n`;
-                    }
-                } catch {
-                    // getPinnedText may fail - skip gracefully
-                }
-
-                // LAYER 3: Recent Edits
-                const history = deps.circuitBreaker.getState().history;
-                const recentEdits = new Set<string>();
-                const scanWindow = Math.max(0, history.length - 15);
-                for (let i = history.length - 1; i >= scanWindow; i--) {
-                    const record = history[i];
-                    if (
-                        record.filePath &&
-                        !record.errorHash
-                    ) {
-                        recentEdits.add(path.basename(record.filePath));
-                    }
-                }
-                if (recentEdits.size > 0) {
-                    memoryPayload +=
-                        `Recent edits: ${Array.from(recentEdits).join(", ")}.\n\n`;
-                }
-
-                // LAYER 4: Circuit Breaker Alert
-                const cbState = deps.circuitBreaker.getState();
-                if (cbState.escalationLevel > 0) {
-                    const target =
-                        cbState.lastTrippedSymbol ||
-                        cbState.lastTrippedFile ||
-                        "a critical component";
-                    memoryPayload +=
-                        `Circuit breaker LEVEL ${cbState.escalationLevel}: "Break & Build" on \`${target}\`. Do not deviate.\n\n`;
-                }
-
-                // TOP-INJECTION: State ABOVE, tool result BELOW
-                if (memoryPayload.trim().length > 0) {
-                    const newResponse = {
-                        ...response,
-                        content: [...response.content],
-                    };
-                    const originalText = response.content[0].text;
-
-                    // Prompt Cache Physics: dynamic heartbeat goes AFTER static content
-                    newResponse.content[0] = {
-                        type: "text" as const,
-                        text: originalText + "\n\n<nreki_heartbeat drift=\"" + driftDelta.toLocaleString() + "\">\n" + memoryPayload + "</nreki_heartbeat>",
-                    };
-
-                    deps.engine.setMetadata(
-                        "nreki_plan_last_drift",
-                        String(currentDrift),
-                    );
-
-                    return newResponse;
-                }
+        const pinRoot = deps.engine.getProjectRoot?.();
+        const pinnedText = pinRoot ? getPinnedText(pinRoot) : "";
+        const pinsAlreadyShown = action === "map" && response.content[0].text.includes(pinnedText);
+        const newPins = pinnedText && deliveredPins.get(deps.engine) !== pinnedText;
+        deliveredPins.set(deps.engine, pinnedText);
+        if (driftDelta < TOKEN_DRIFT_THRESHOLD) {
+            if (newPins && !pinsAlreadyShown) {
+                const [first, ...rest] = response.content;
+                return { ...response, content: [{ ...first, text: first.text + "\n\n" + pinnedText }, ...rest] };
             }
+            return response;
+        }
+        let memoryPayload = "";
+
+        // LAYER 1: Plan File
+        const rawPlanPath = deps.engine.getMetadata("nreki_master_plan");
+        // PATH JAIL: Validate plan path before reading.
+        // Without this, a prompt injection can set the plan to /etc/shadow
+        // and NREKI exfiltrates it into Claude's context every 15 calls.
+        let planPath: string | null = null;
+        if (rawPlanPath) {
+            try {
+                planPath = safePath(deps.engine.getProjectRoot(), rawPlanPath);
+            } catch {
+                planPath = null; // Path jail blocked — skip plan injection
+            }
+        }
+        if (planPath && fs.existsSync(planPath)) {
+            let planContent: string;
+            try { planContent = readSource(planPath); } catch { planContent = ""; }
+
+            if (planContent && planContent.length < 15000) {
+                // PRESSURE LEVEL 2: Truncate plan to summary
+                if (pressure > 0.7) {
+                    const head = planContent.slice(0, 500);
+                    const tail = planContent.slice(-200);
+                    planContent = `${head}\n...[TRUNCATED — context pressure ${(pressure * 100).toFixed(0)}%]...\n${tail}`;
+                }
+                memoryPayload += `<nreki_plan file="${escapeXml(path.basename(planPath))}">\n${planContent}\n</nreki_plan>\n\n`;
+            } else if (planContent) {
+                memoryPayload +=
+                    `<nreki_plan file="${escapeXml(path.basename(planPath))}" status="too_large">\n` +
+                    `Plan exceeds 15,000 chars (${planContent.length.toLocaleString()}). ` +
+                    `Summarize or split, then re-anchor with nreki_guard action:"set_plan".\n</nreki_plan>\n\n`;
+            }
+        }
+
+        // LAYER 2: Scratchpad
+        const scratchpad = deps.engine.getMetadata("nreki_scratchpad");
+        if (scratchpad) {
+            memoryPayload +=
+                `<nreki_scratchpad>\n${scratchpad}\n</nreki_scratchpad>\n\n`;
+        }
+
+        // LAYER 2b: Pinned Rules
+        if (pinnedText && !pinsAlreadyShown) memoryPayload += `${pinnedText}\n\n`;
+
+        // LAYER 3: Recent Edits
+        const history = deps.circuitBreaker.getState().history;
+        const recentEdits = new Set<string>();
+        const scanWindow = Math.max(0, history.length - 15);
+        for (let i = history.length - 1; i >= scanWindow; i--) {
+            const record = history[i];
+            if (
+                record.filePath &&
+                !record.errorHash
+            ) {
+                recentEdits.add(path.basename(record.filePath));
+            }
+        }
+        if (recentEdits.size > 0) {
+            memoryPayload +=
+                `Recent edits: ${Array.from(recentEdits).join(", ")}.\n\n`;
+        }
+
+        // LAYER 4: Circuit Breaker Alert
+        const cbState = deps.circuitBreaker.getState();
+        if (cbState.escalationLevel > 0) {
+            const target =
+                cbState.lastTrippedSymbol ||
+                cbState.lastTrippedFile ||
+                "a critical component";
+            memoryPayload +=
+                `Circuit breaker LEVEL ${cbState.escalationLevel}: "Break & Build" on \`${target}\`. Do not deviate.\n\n`;
+        }
+
+        // TOP-INJECTION: State ABOVE, tool result BELOW
+        if (memoryPayload.trim().length > 0) {
+            const newResponse = {
+                ...response,
+                content: [...response.content],
+            };
+            const originalText = response.content[0].text;
+
+            // Prompt Cache Physics: dynamic heartbeat goes AFTER static content
+            newResponse.content[0] = {
+                type: "text" as const,
+                text: originalText + "\n\n<nreki_heartbeat drift=\"" + driftDelta.toLocaleString() + "\">\n" + memoryPayload + "</nreki_heartbeat>",
+            };
+
+            deps.engine.setMetadata(
+                "nreki_plan_last_drift",
+                String(currentDrift),
+            );
+
+            return newResponse;
         }
     } catch {
         // Fail silently - never break the core tool response

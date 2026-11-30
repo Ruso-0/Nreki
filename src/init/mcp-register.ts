@@ -40,7 +40,7 @@ export interface McpRegisterOptions {
     cwd: string;
     /** NREKI version pinned in the launch command. */
     version: string;
-    /** true: set NREKI_SEMANTIC=voyage; false: remove it; undefined: keep what is there. */
+    /** true: set NREKI_SEMANTIC=voyage; false: set it to off; undefined: keep what is there. */
     voyage?: boolean;
     /** Replace an entry named `nreki` that NREKI did not write. */
     force?: boolean;
@@ -129,19 +129,18 @@ function freshJsonEntry(host: JsonHost, opts: McpRegisterOptions): Record<string
     const env: Record<string, string> = {};
     if (host === "cursor") env.NREKI_PROJECT_ROOT = path.resolve(opts.cwd);
     if (host === "copilot") env.NREKI_PROJECT_ROOT = "${workspaceFolder}";
-    if (opts.voyage === true) env.NREKI_SEMANTIC = "voyage";
+    if (opts.voyage !== undefined) env.NREKI_SEMANTIC = opts.voyage ? "voyage" : "off";
     if (Object.keys(env).length > 0) entry.env = env;
     return entry;
 }
 
 /** Overlay NREKI's fields on an entry it wrote before, keeping the user's additions. */
-function mergeJsonEntry(existing: Record<string, unknown>, fresh: Record<string, unknown>, voyage: boolean | undefined): Record<string, unknown> {
+function mergeJsonEntry(existing: Record<string, unknown>, fresh: Record<string, unknown>): Record<string, unknown> {
     const merged: Record<string, unknown> = { ...existing, ...fresh };
     const env: Record<string, unknown> = {
         ...(isPlainObject(existing.env) ? existing.env : {}),
         ...(isPlainObject(fresh.env) ? fresh.env : {}),
     };
-    if (voyage === false) delete env.NREKI_SEMANTIC;
     if (Object.keys(env).length > 0) merged.env = env;
     else delete merged.env;
     return merged;
@@ -199,7 +198,7 @@ function registerJson(host: JsonHost, opts: McpRegisterOptions): McpAction {
         if (!ours && !opts.force) {
             return { path: rel, op: "skipped", note: "a \"nreki\" entry NREKI did not write is present (use --force to replace it)" };
         }
-        next = ours ? mergeJsonEntry(existing as Record<string, unknown>, fresh, opts.voyage) : fresh;
+        next = ours ? mergeJsonEntry(existing as Record<string, unknown>, fresh) : fresh;
         if (canonical(existing) === canonical(next)) {
             return { path: rel, op: "skipped", note: `already registered (nreki@${opts.version})` };
         }
@@ -347,7 +346,7 @@ function codexSection(opts: McpRegisterOptions, keptMain: string[], envLines: st
         `cwd = ${tomlString(path.resolve(opts.cwd))}`,
         "startup_timeout_sec = 120",
         "tool_timeout_sec = 120",
-        `env_vars = ["NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY"]`,
+        `env_vars = ["NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY", "NREKI_SEMANTIC", "NREKI_VOYAGE_RERANK"]`,
         ...keptMain,
     ];
     if (envLines.length > 0) out.push("", "[mcp_servers.nreki.env]", ...envLines);
@@ -396,7 +395,7 @@ function registerCodex(opts: McpRegisterOptions): McpAction {
             }
         }
     }
-    if (opts.voyage === true) envLines.unshift(`NREKI_SEMANTIC = "voyage"`);
+    if (opts.voyage !== undefined) envLines.unshift(`NREKI_SEMANTIC = "${opts.voyage ? "voyage" : "off"}"`);
 
     const section = codexSection(opts, keptMain.filter((l) => l.trim() !== ""), envLines, subtables);
     let outLines: string[];

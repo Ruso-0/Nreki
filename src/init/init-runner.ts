@@ -74,7 +74,7 @@ export interface InitOptions {
     dryRun?: boolean;
     /** Register NREKI as an MCP server for each agent (default true; `--no-mcp` turns it off). */
     mcp?: boolean;
-    /** `--voyage` sets NREKI_SEMANTIC=voyage in the registrations, `--no-voyage` removes it. */
+    /** `--voyage` sets NREKI_SEMANTIC=voyage in the registrations, `--no-voyage` sets it to off. */
     voyage?: boolean;
     /** Version pinned in the registrations. Defaults to this package's version. */
     version?: string;
@@ -684,7 +684,7 @@ export function runInit(opts: InitOptions = {}): InitResult {
             );
         }
         if (opts.voyage === undefined && availableVoyageKey() !== null) {
-            notes.push("A Voyage key is saved: run `npx nreki init --voyage` to enable semantic search globally.");
+            notes.push("A NREKI-specific key enables Voyage by default. Use --no-voyage to keep local search, or --voyage to use a generic VOYAGE_API_KEY.");
         }
         return { agent: agents[0] ?? "generic", agents, reason, actions, notes };
     }
@@ -738,7 +738,7 @@ export function runInit(opts: InitOptions = {}): InitResult {
             notes.push(`${machineSpecific.join(" and ")} hold${machineSpecific.length === 1 ? "s" : ""} this computer's path to the project: keep ${machineSpecific.length === 1 ? "it" : "them"} out of git.`);
         }
         if (opts.voyage === undefined && availableVoyageKey() !== null) {
-            notes.push("A Voyage key is set: add --voyage to turn on semantic search for this project (its code is sent to Voyage once to be indexed).");
+            notes.push("A NREKI-specific key enables Voyage by default. Use --no-voyage to keep local search, or --voyage to use a generic VOYAGE_API_KEY.");
         }
     }
 

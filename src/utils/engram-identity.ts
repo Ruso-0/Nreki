@@ -11,6 +11,44 @@
 
 import crypto from "crypto";
 import type { ParsedChunk } from "../parser.js";
+import type { NrekiEngine } from "../engine.js";
+
+export interface VisibleEngram {
+    qualified: string;
+    startLine: number;
+    endLine: number;
+    startIndex: number;
+    endIndex: number;
+    body: string;
+    insight: string;
+}
+
+/** Resolve notes against this version of the source without changing persistent memory. */
+export async function visibleEngramsForFile(
+    engine: Pick<NrekiEngine, "getEngramsForFile" | "getParser">,
+    filePath: string,
+    content: string,
+    focus?: ReadonlySet<string>,
+): Promise<VisibleEngram[]> {
+    const stored = engine.getEngramsForFile?.(filePath);
+    if (!content || !stored?.size) return [];
+    const { chunks } = await engine.getParser().parse(filePath, content);
+    const names = qualifiedNames(chunks);
+    const symbols = chunks.map((c, i) => ({
+        qualified: names[i], bare: c.symbolName, body: c.rawCode, startLine: c.startLine,
+    }));
+    const focused = focus && chunks.filter((_, i) => focus.has(names[i]));
+    const visible: VisibleEngram[] = [];
+    for (const [index, insights] of placeEngrams(symbols, stored).shown) {
+        const c = chunks[index];
+        if (focused && !focused.some(p => p.startIndex <= c.startIndex && p.endIndex >= c.endIndex)) continue;
+        for (const insight of new Set(insights)) {
+            visible.push({ qualified: names[index], startLine: c.startLine, endLine: c.endLine,
+                startIndex: c.startIndex, endIndex: c.endIndex, body: c.rawCode, insight });
+        }
+    }
+    return visible;
+}
 
 /** An engram is printed in every outline of its file: keep it to an invariant. */
 export const ENGRAM_MAX_CHARS = 500;
@@ -34,6 +72,7 @@ export function qualifiedNames(chunks: ReadonlyArray<ParsedChunk>): string[] {
     const span = (c: ParsedChunk) => c.endIndex - c.startIndex;
     const named = chunks.filter(c => c.symbolName && c.nodeType !== "top_level" && c.nodeType !== "file");
     return chunks.map(c => {
+        if (c.cssName) return c.cssName;
         if (!c.symbolName) return "";
         let parent: ParsedChunk | undefined;
         for (const p of named) {
@@ -51,6 +90,7 @@ export interface EngramSymbol {
     qualified: string;
     /** Bare name — matches engrams saved before qualified keys existed. */
     bare: string;
+    aliases?: readonly string[];
     body: string;
     startLine: number;
 }
@@ -61,7 +101,7 @@ export type EngramTarget = { ok: true; symbol: EngramSymbol } | { ok: false; err
 export function resolveEngramTarget(symbols: ReadonlyArray<EngramSymbol>, requested: string): EngramTarget {
     const want = requested.trim();
     let hits = symbols.filter(s => s.qualified === want);
-    if (hits.length === 0) hits = symbols.filter(s => s.bare === want);
+    if (hits.length === 0) hits = symbols.filter(s => s.bare === want || s.aliases?.includes(want));
     if (hits.length === 0) {
         const lower = want.toLowerCase();
         const near = [...new Set(symbols.filter(s => s.qualified.toLowerCase().includes(lower)).map(s => s.qualified))].slice(0, 5);
@@ -113,8 +153,11 @@ export function placeEngrams(symbols: ReadonlyArray<EngramSymbol>, stored: Reado
         if (legacy) candidates = indexesWhere(s => s.bare === key);
         if (candidates.length === 0) continue;
 
-        const exact = candidates.find(i => hashes[i] === memory.astHash);
-        const owner = exact ?? (isImmortalEngram(memory.insight) ? candidates[0] : undefined);
+        const matching = candidates.filter(i => hashes[i] === memory.astHash);
+        // Old databases store just "run". Leave the note untouched until its owner
+        // can be identified, even when several classes have a byte-identical body.
+        if (legacy && new Set((matching.length ? matching : candidates).map(i => symbols[i].qualified)).size > 1) continue;
+        const owner = matching[0] ?? (isImmortalEngram(memory.insight) ? candidates[0] : undefined);
         if (owner === undefined) {
             placement.invalidated.push(key);
             placement.invalidatedAt.add(candidates[0]);

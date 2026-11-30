@@ -298,6 +298,12 @@ describe("Voyage semantic index (opt-in)", () => {
         const index = new VectorIndex(db, { apiKey: "k", model: "voyage-code-4" }, dir, { retryBaseMs: 1 });
         await index.sync();
         expect(index.coverage()).toEqual({ embedded: 1, total: 1 });
+        expect(index.inspect().lastIndexFailure).toBeUndefined();
+
+        db.insertChunk(path.join(dir, "large.ts"), "fn", FILES["src/guard/limits.ts"], "function", 1, 4, 0, 10, "large");
+        const limited = new VectorIndex(db, { apiKey: "k", model: "voyage-code-4" }, dir, { env: { NREKI_VOYAGE_MAX_TOKENS: "1" } });
+        await limited.sync();
+        expect(limited.inspect()).toMatchObject({ lastIndexFailure: "embedding token budget exceeded", pendingChunks: 1 });
     });
 
     it("adapts to an account limited to 3 RPM / 10K TPM: smaller batches, paced, everything embedded", async () => {

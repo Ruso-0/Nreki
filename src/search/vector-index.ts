@@ -84,6 +84,8 @@ export class VectorIndex {
     /** Tokens still to embed in the running sync (for the time estimate). */
     private pendingTokens = 0;
     private lastFailure = "";
+    private cacheHitCount = 0;
+    private counts = { eligibleChunks: 0, uniqueVectors: 0, skippedShort: 0, skippedExcluded: 0 };
 
     constructor(
         private readonly db: NrekiDB,
@@ -105,25 +107,66 @@ export class VectorIndex {
         return this.cfg.model;
     }
 
+    get rerankModel(): string | undefined {
+        return this.cfg.rerankModel;
+    }
+
     /** What represents a chunk: where it lives, its comments, then its code. null = not embedded. */
     embedText(c: EmbeddingSource): string | null {
-        if (isSensitivePath(c.path)) return null;
+        const input = this.embeddingInput(c);
+        return "text" in input ? input.text : null;
+    }
+
+    private embeddingInput(c: EmbeddingSource): { text: string } | { skipped: "skippedShort" | "skippedExcluded" } {
+        const rel = path.relative(this.projectRoot, c.path).split(path.sep).join("/");
+        if (isSensitivePath(c.path) || !rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
+            return { skipped: "skippedExcluded" };
+        }
         // Import lines say little about what a file does; gap chunks are mostly imports.
         const code = c.node_type === "top_level" ? c.raw_code.replace(/^\s*import\b[^\n]*$/gm, "").trim() : c.raw_code;
-        if (code.replace(/\s+/g, "").length < 40) return null;
-        const rel = path.relative(this.projectRoot, c.path).split(path.sep).join("/");
-        if (!rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) return null;
+        if (code.replace(/\s+/g, "").length < 40) return { skipped: "skippedShort" };
         const limit = c.node_type === "class" || c.node_type === "html_anchor" ? CLASS_HEADER_CHARS : BODY_CHARS;
         // Redacted before the cut, so a key block split by the limit is still blanked.
-        return [rel, redactSecrets((c.context_comment ?? "").trim()), redactSecrets(code).slice(0, limit)].filter(Boolean).join("\n");
+        return { text: [rel, redactSecrets((c.context_comment ?? "").trim()), redactSecrets(code).slice(0, limit)].filter(Boolean).join("\n") };
     }
 
     /** Chunks with a vector / chunks eligible for one. */
     coverage(): { embedded: number; total: number } {
         this.ensureLoaded();
-        let total = 0;
-        for (const src of this.db.getEmbeddingSources()) if (this.embedText(src)) total++;
-        return { embedded: this.ids.length, total };
+        return { embedded: this.ids.length, total: this.counts.eligibleChunks };
+    }
+
+    /** Detailed chunk & vector accounting so status can explain every non-embedded chunk. */
+    inspect(): {
+        model: string;
+        rerankModel?: string;
+        dim: number;
+        syncing: boolean;
+        totalChunks: number;
+        eligibleChunks: number;
+        embeddedChunks: number;
+        uniqueVectors: number;
+        pendingChunks: number;
+        skippedShort: number;
+        skippedExcluded: number;
+        cacheHits: number;
+        lastIndexFailure?: string;
+    } {
+        this.ensureLoaded();
+        const { eligibleChunks, skippedShort, skippedExcluded } = this.counts;
+        const embeddedChunks = this.ids.length;
+        return {
+            model: this.cfg.model,
+            ...(this.cfg.rerankModel ? { rerankModel: this.cfg.rerankModel } : {}),
+            dim: this.dim,
+            syncing: this.syncing !== null && !this.stopped,
+            totalChunks: eligibleChunks + skippedShort + skippedExcluded,
+            ...this.counts,
+            embeddedChunks,
+            pendingChunks: eligibleChunks - embeddedChunks,
+            cacheHits: this.cacheHitCount,
+            ...(this.lastFailure ? { lastIndexFailure: this.lastFailure } : {}),
+        };
     }
 
     /** Embed every chunk that has no vector yet. Concurrent calls coalesce; never throws. */
@@ -146,10 +189,12 @@ export class VectorIndex {
         let mutated = false;
         do {
             this.syncAgain = false;
+            this.lastFailure = "";
             const todo = this.missing();
             if (todo.length > 0) {
                 const estTokens = Math.ceil(todo.reduce((n, t) => n + t.text.length, 0) / CHARS_PER_TOKEN);
                 if (estTokens > this.tokenBudget) {
+                    this.lastFailure = "embedding token budget exceeded";
                     voyageLogOnce("budget", "warn",
                         `[NREKI] Voyage indexing skipped: ~${estTokens.toLocaleString("en-US")} tokens left to embed exceeds ` +
                         `the budget (NREKI_VOYAGE_MAX_TOKENS, default ${DEFAULT_TOKEN_BUDGET.toLocaleString("en-US")}).`);
@@ -244,7 +289,10 @@ export class VectorIndex {
             if (this.stopped) return null;
             this.sent.push({ at: Date.now(), tokens });
             const res = await voyageEmbed(this.cfg, texts, "document", BATCH_TIMEOUT_MS);
-            if (res.ok) return res.vectors;
+            if (res.ok) {
+                this.lastFailure = "";
+                return res.vectors;
+            }
             this.lastFailure = res.reason;
             if (!res.retryable) {
                 voyageLogOnce(`index-fatal-${res.reason}`, "warn",
@@ -312,28 +360,38 @@ export class VectorIndex {
         const stored = this.db.getEmbeddings(this.cfg.model);
         const ids: number[] = [];
         const rows: Int8Array[] = [];
+        const hashes = new Set<string>();
+        const counts = { eligibleChunks: 0, uniqueVectors: 0, skippedShort: 0, skippedExcluded: 0 };
         let dim = 0;
         for (const src of this.db.getEmbeddingSources()) {
-            const text = this.embedText(src);
-            if (!text) continue;
-            const vec = stored.get(sha(text));
+            const input = this.embeddingInput(src);
+            if ("skipped" in input) {
+                counts[input.skipped]++;
+                continue;
+            }
+            counts.eligibleChunks++;
+            const hash = sha(input.text);
+            const vec = stored.get(hash);
             if (!vec) continue;
             if (dim === 0) dim = vec.length;
             if (vec.length !== dim) continue;
             ids.push(src.id);
             rows.push(vec);
+            hashes.add(hash);
         }
         const matrix = new Int8Array(ids.length * dim);
         rows.forEach((r, i) => matrix.set(r, i * dim));
         this.ids = ids;
         this.matrix = matrix;
         this.dim = dim;
+        counts.uniqueVectors = hashes.size;
+        this.counts = counts;
         this.loadedGeneration = this.db.chunkGeneration;
         this.loadedStoreVersion = this.storeVersion;
     }
 
     /** Dense top-k for a query, or null when unavailable (no vectors yet, offline, timeout). */
-    async searchQuery(query: string, k: number): Promise<DenseHit[] | null> {
+    async searchQuery(query: string, k: number, diagnostic: { fromCache: boolean; reason?: string } = { fromCache: false }): Promise<DenseHit[] | null> {
         if (this.syncing && !this.stopped && this.syncWaitMs > 0) {
             this.ensureLoaded();
             if (this.ids.length === 0 || this.pendingTokens > 0) {
@@ -341,19 +399,34 @@ export class VectorIndex {
             }
         }
         this.ensureLoaded();
-        if (this.ids.length === 0) return null;
+        if (this.ids.length === 0) {
+            const reason = this.syncing && !this.stopped
+                ? "indexing in progress"
+                : this.lastFailure
+                    ? `indexing error: ${this.lastFailure}`
+                    : "0 vectors indexed";
+            diagnostic.reason = reason;
+            return null;
+        }
         query = redactSecrets(query);
         let q = this.queryCache.get(query);
-        if (!q) {
+        if (q) {
+            diagnostic.fromCache = true;
+            this.cacheHitCount++;
+        } else {
             // A limited account has no request to spare this minute: answer with
             // BM25 now instead of spending one on a 429.
             const qTokens = estimateTokens([query]);
-            if (!this.hasRoom(qTokens)) return null;
+            if (!this.hasRoom(qTokens)) {
+                diagnostic.reason = "rate limit window full";
+                return null;
+            }
             this.sent.push({ at: Date.now(), tokens: qTokens });
             const res = await voyageEmbed(this.cfg, [query], "query", QUERY_TIMEOUT_MS);
             if (!res.ok) {
                 if (res.limits) this.adoptLimits(res.limits);
                 voyageLogOnce(`query-${res.reason}`, "warn", `[NREKI] Voyage query failed (${res.reason}); using BM25 only.`);
+                diagnostic.reason = res.reason;
                 return null;
             }
             const raw = res.vectors[0];
@@ -367,7 +440,11 @@ export class VectorIndex {
                 if (oldest !== undefined) this.queryCache.delete(oldest);
             }
         }
-        if (q.length !== this.dim) return null;
+        if (q.length !== this.dim) {
+            this.queryCache.delete(query);
+            diagnostic.reason = "vector dimension mismatch";
+            return null;
+        }
 
         const n = this.ids.length;
         const dim = this.dim;

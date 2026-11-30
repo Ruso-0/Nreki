@@ -167,12 +167,12 @@ describe("batchSemanticEdit — web symbols + key leak regression", () => {
         const result = await batchSemanticEdit(ops, parser, sandbox, tmpDir, true);
         expect(result.success).toBe(true);
 
-        // After normalization, edit.symbol must equal "alpha" (mutated in-place).
-        expect(ops[0].symbol).toBe("alpha");
+        // Both the operation and snapshots use the exact selector.
+        expect(ops[0].symbol).toBe(".alpha");
 
         // oldRawCodes/newRawCodes must contain entries keyed with "alpha",
         // matching what handleBatchEdit's blast-radius lookup will use.
-        const expectedKey = `${cssPath}::alpha`;
+        const expectedKey = `${cssPath}::.alpha`;
         expect(result.oldRawCodes?.has(expectedKey)).toBe(true);
         expect(result.newRawCodes?.has(expectedKey)).toBe(true);
     });
@@ -187,5 +187,27 @@ describe("batchSemanticEdit — web symbols + key leak regression", () => {
         }];
         const result = await batchSemanticEdit(ops, parser, sandbox, tmpDir, true);
         expect(result.success).toBe(true);
+    });
+
+    it("distinguishes id and class, and disambiguates only a unique media patch anchor", async () => {
+        const source = ".panel { color: red; }\n#panel { color: red; }\n@media (min-width: 10px) { .panel { margin: 1px; color: red; } }\n";
+        const file = writeTmp("selectors.css", source);
+        const probe = (symbol: string, find: string, replace: string) =>
+            semanticEdit(file, symbol, undefined, parser, sandbox, tmpDir, "patch", true, find, replace);
+        expect((await probe(".absent", "color: red", "color: blue")).success).toBe(false);
+        expect((await probe(".panel", "color: red", "color: blue")).success).toBe(false);
+        const selected = await probe(".panel", "margin: 1px", "margin: 2px");
+        expect(selected.newContent).toBe(source.replace("margin: 1px", "margin: 2px"));
+        const id = await probe("#panel", "color: red", "color: blue");
+        expect(id.newContent).toBe(source.replace("#panel { color: red;", "#panel { color: blue;"));
+        const qualified = "@media (min-width: 10px) { .panel }";
+        const op: BatchEditOp = { path: file, symbol: qualified, mode: "patch", search_text: "color: red", replace_text: "color: green" };
+        const batch = await batchSemanticEdit([op], parser, sandbox, tmpDir, true);
+        expect(batch.success).toBe(true);
+        expect(batch.vfs?.get(file)).toBe(source.replace("margin: 1px; color: red", "margin: 1px; color: green"));
+        expect(batch.oldRawCodes?.has(`${file}::${qualified}`)).toBe(true);
+        const wrongFile = writeTmp("only-id.css", "#panel { color: red; }");
+        const wrong = await batchSemanticEdit([{ ...op, path: wrongFile, symbol: ".panel" }], parser, sandbox, tmpDir, true);
+        expect(wrong.success).toBe(false);
     });
 });

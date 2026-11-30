@@ -38,6 +38,8 @@ export interface ParsedChunk {
     endIndex: number;
     /** Symbol name extracted directly from AST name captures. */
     symbolName: string;
+    /** Exact CSS selector, including enclosing conditional rules when present. */
+    cssName?: string;
     /** Alternate names sharing this exact source range. */
     aliases?: string[];
     /** Only this callable may be patched within a shared assignment or declaration. */
@@ -781,8 +783,21 @@ export class ASTParser {
                     && node.startPosition.row - previous.endPosition.row <= 2
                     && previous.endIndex - previous.startIndex <= 2_000
                     && !content.slice(previous.endIndex, node.startIndex).trim() ? previous : null;
+                const selector = ext === ".css" && node.type === "rule_set" ? nameCapture?.node.text.trim() : undefined;
+                let cssName = selector;
+                if (selector) {
+                    for (let scope = node.parent; scope; scope = scope.parent) {
+                        if (scope.type === "stylesheet" || scope.type === "block") continue;
+                        const block = scope.namedChildren.find(n => n.type === "block");
+                        if (!block) continue;
+                        const header = content.slice(scope.startIndex, block.startIndex).trim();
+                        if (header) cssName = `${header} { ${cssName} }`;
+                    }
+                }
                 result.push({
                     shorthand,
+                    ...(cssName && { cssName }),
+                    ...(selector && cssName !== selector && { aliases: [selector] }),
                     rawCode: doc ? content.slice(doc.startIndex, node.endIndex) : rawCode,
                     nodeType,
                     startLine: doc ? doc.startPosition.row + 1 : startLine,

@@ -87,7 +87,7 @@ type Candidate = Pick<HybridSearchResult, "id" | "path" | "raw_code" | "symbol_n
 
 export class VoyageReranker {
     private readonly cache = new Map<string, number[]>();
-    private pending?: { key: string; result: Promise<number[] | null> };
+    private pending?: { key: string; result: Promise<number[] | string> };
     private nextRequestAt = 0;
     private limits: RateLimits | null = null;
     private sent: Array<{ at: number; bytes: number }> = [];
@@ -95,20 +95,28 @@ export class VoyageReranker {
     constructor(private readonly apiKey: string, private readonly model: string, private readonly root: string) {}
 
     /** Ordered chunk IDs. A busy or unavailable reranker leaves the fused ranking intact. */
-    async rank(query: string, candidates: Candidate[], generation: number): Promise<number[] | null> {
+    async rank(query: string, candidates: Candidate[], generation: number, diagnostics?: { reason?: string }): Promise<number[] | null> {
+        const result = await this.rankCandidates(query, candidates, generation);
+        if (typeof result !== "string") return result;
+        if (diagnostics) diagnostics.reason = result;
+        return null;
+    }
+
+    /** A failure reason travels with the promise so coalesced calls see the same outcome. */
+    private async rankCandidates(query: string, candidates: Candidate[], generation: number): Promise<number[] | string> {
         const pool = candidates.slice(0, POOL).flatMap(row => {
             const rel = path.relative(this.root, row.path).split(path.sep).join("/");
             return !rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel) || isSensitivePath(row.path)
                 ? [] : [{ row, rel }];
         });
-        if (pool.length <= 2) return null;
+        if (pool.length <= 2) return "fewer than three eligible candidates";
         const safeQuery = redactSecrets(query).trim().slice(0, 1200);
-        if (!safeQuery) return null;
+        if (!safeQuery) return "empty query";
         const key = JSON.stringify([generation, safeQuery, pool.map(c => c.row.id)]);
         const cached = this.cache.get(key);
         if (cached) return cached;
-        if (this.pending) return this.pending.key === key ? this.pending.result : null;
-        if (Date.now() < this.nextRequestAt) return null;
+        if (this.pending) return this.pending.key === key ? this.pending.result : "another rerank is in progress";
+        if (Date.now() < this.nextRequestAt) return "waiting to retry after a previous failure";
 
         const focus = excerptFocus(safeQuery);
         const documents = pool.map(({ row, rel }) => {
@@ -121,11 +129,11 @@ export class VoyageReranker {
         const now = Date.now();
         this.sent = this.sent.filter(request => now - request.at < WINDOW_MS);
         if (this.limits && (this.sent.length >= this.limits.rpm ||
-            bytes + this.sent.reduce((sum, req) => sum + req.bytes, 0) > this.limits.tpm)) return null;
+            bytes + this.sent.reduce((sum, req) => sum + req.bytes, 0) > this.limits.tpm)) return "rate limit";
         this.sent.push({ at: now, bytes });
 
         const result = this.request(safeQuery, documents, pool.map(c => c.row.id)).then(ids => {
-            if (ids) {
+            if (typeof ids !== "string") {
                 if (this.cache.size >= 128) this.cache.delete(this.cache.keys().next().value!);
                 this.cache.set(key, ids);
             }
@@ -135,7 +143,7 @@ export class VoyageReranker {
         return result;
     }
 
-    private async request(query: string, documents: string[], ids: number[]): Promise<number[] | null> {
+    private async request(query: string, documents: string[], ids: number[]): Promise<number[] | string> {
         try {
             const response = await fetch("https://api.voyageai.com/v1/rerank", {
                 method: "POST", redirect: "error", signal: AbortSignal.timeout(1800),
@@ -151,20 +159,21 @@ export class VoyageReranker {
                 } else {
                     this.nextRequestAt = Date.now() + WINDOW_MS;
                 }
-                return null;
+                return `HTTP ${response.status}`;
             }
             const body = await response.json() as { data?: Array<{ index: number; relevance_score: number }> };
-            if (!Array.isArray(body?.data) || body.data.length !== ids.length) return null;
+            if (!Array.isArray(body?.data) || body.data.length !== ids.length) return "invalid response";
             const order = new Set<number>();
             for (const item of body.data) {
                 if (!item || !Number.isInteger(item.index) || item.index < 0 || item.index >= ids.length ||
-                    !Number.isFinite(item.relevance_score)) return null;
+                    !Number.isFinite(item.relevance_score)) return "invalid response";
                 order.add(ids[item.index]);
             }
-            return order.size === ids.length ? [...order] : null;
-        } catch {
+            return order.size === ids.length ? [...order] : "invalid response";
+        } catch (err) {
             this.nextRequestAt = Date.now() + WINDOW_MS;
-            return null;
+            if (err instanceof SyntaxError) return "invalid response";
+            return err instanceof Error && /^(?:Timeout|Abort)Error$/.test(err.name) ? "timeout" : "network error";
         }
     }
 }

@@ -38,6 +38,9 @@ import { escapeRegExp, extractDependencies, isSensitiveSignature } from "../util
 import { goPackageHolds, jsDeclarationSite, jsImportBindings, pythonModuleHolds } from "../utils/import-origin.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 import { resolveVoyageConfig } from "../search/voyage.js";
+import { formatSearchProvenance } from "../engine/searcher.js";
+import { indexedCssRules, linkedStylesheetRules, resolveWebSelectorDefs, webMentions } from "./context-web.js";
+import { visibleEngramsForFile, type VisibleEngram } from "../utils/engram-identity.js";
 
 export { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
@@ -142,7 +145,7 @@ interface Picked {
  */
 export function extractTaskIdentifiers(rawTask: string): { strong: string[]; weak: string[]; pathHints: string[]; capitalized: string[] } {
     // "Configuración" was cut at the accent into "Configuraci" + "n".
-    const task = rawTask.normalize("NFD").replace(/\p{M}/gu, "");
+    const task = webMentions(rawTask).rest.normalize("NFD").replace(/\p{M}/gu, "");
     const strong = new Set<string>();
     const weak = new Set<string>();
     const capitalized = new Set<string>();
@@ -166,7 +169,8 @@ export function extractTaskIdentifiers(rawTask: string): { strong: string[]; wea
             weak.add(w);
         }
     }
-    const pathHints = [...new Set((task.match(/[\w.-]*[/\\-][\w./\\-]*/g) ?? [])
+    const pathHints = [...new Set((task.match(/(?:[.#])?[\w.-]*[/\\-][\w./\\-]*/g) ?? [])
+        .filter(h => !h.startsWith("#") && !/^\.[A-Za-z_-][\w-]*$/.test(h))
         .map(h => h.replace(/\\/g, "/").replace(/^[./]+|[./]+$/g, "").toLowerCase())
         .filter(h => h.length >= 3))];
     return { strong: [...strong], weak: [...weak], pathHints, capitalized: [...capitalized] };
@@ -202,8 +206,14 @@ export function splitTaskIssues(task: string): string[] {
  * hits, the file where they meet (see meetingFile).
  */
 async function searchTask(
-    engine: NrekiEngine, root: string, issues: string[], scope: Scope, allowRerank: boolean,
-): Promise<{ hits: ChunkRecord[]; files: Set<string>; empty: string[]; primary: Set<string>; epicenters: Set<string> }> {
+    engine: NrekiEngine, root: string, issues: string[], scope: Scope, allowRerank: boolean, modes: Set<string>,
+): Promise<{
+    hits: ChunkRecord[];
+    files: Set<string>;
+    empty: string[];
+    primary: Set<string>;
+    epicenters: Set<string>;
+}> {
     // A scope drops hits: ask for more, keep the first k inside it.
     const find = async (query: string, k: number): Promise<SearchResult[]> => {
         // Dense embeddings already understand Spanish; keep their input unchanged.
@@ -212,6 +222,7 @@ async function searchTask(
         const found = allowRerank && searchQuery === query
             ? await engine.search(query, limit)
             : await engine.search(searchQuery, limit, { phrase: query, rerank: allowRerank });
+        modes.add(formatSearchProvenance(engine.getLastSearchProvenance?.(found)));
         return (scope ? found.filter(r => scope(r.path)) : found).slice(0, k);
     };
     const primary = new Set<string>();
@@ -249,7 +260,13 @@ async function searchTask(
             epicenters.add(relOf(root, ref.meeting.path));
         }
     }
-    return { hits, files: new Set(lists.flat().map(r => r.path)), empty: issues.filter((_, i) => lists[i].length === 0), primary, epicenters };
+    return {
+        hits,
+        files: new Set(lists.flat().map(r => r.path)),
+        empty: issues.filter((_, i) => lists[i].length === 0),
+        primary,
+        epicenters,
+    };
 }
 
 /** `path` passed to context: only code under it is shown (agents pass path:"src"). Takes absolute paths. */
@@ -343,7 +360,7 @@ function focusedLargeSymbolWindow(
     const fileStart = startLine + bestStart;
     const fileEnd = startLine + winEnd;
     return {
-        body: `${lines[0]}\n// … L${fileStart}-L${fileEnd} (matched window of ${lines.length}L; full body: compress focus:"${name}")\n${slice}`,
+        body: `${lines[0]}\n// … L${fileStart}-L${fileEnd} (matched window of ${lines.length}L; mode:"patch" works directly on visible lines, or full body: compress focus:"${name}")\n${slice}`,
         matchedSlice: slice,
     };
 }
@@ -563,11 +580,12 @@ const fromSearch = (r: SearchResult): ChunkRecord => ({
 });
 
 /** The file's text, LF, when it is inside the project, not a secrets path, and readable. */
-function readFileText(root: string, file: string): string | null {
+function readFileText(root: string, file: string, normalize = true): string | null {
     try {
         const abs = safePath(root, file);
         if (isSensitivePath(abs)) return null;
-        return readSource(abs).replace(/\r\n/g, "\n");
+        const source = readSource(abs);
+        return normalize ? source.replace(/\r\n/g, "\n") : source;
     } catch {
         return null;
     }
@@ -619,8 +637,8 @@ async function importedHelpers(
     engine: NrekiEngine, root: string, file: string, fileText: string, code: string,
     skipFiles: Set<string>, seen: Set<string>,
     allowDef: (def: ChunkRecord) => Promise<boolean>,
-): Promise<string[]> {
-    const out: string[] = [];
+): Promise<Array<{ text: string; definition?: ChunkRecord }>> {
+    const out: Array<{ text: string; definition?: ChunkRecord }> = [];
     const used = usedImports(root, file, fileText, code);
     // Functions the code calls first, in the order it calls them; types and
     // constants after. Import order put the 3-line function holding a bug last.
@@ -633,11 +651,12 @@ async function importedHelpers(
     used.sort((a, b) => firstUse(a.localName) - firstUse(b.localName));
     for (const dep of used) {
         const symbol = dep.symbol.replace(/^type\s+/, "");
-        if (seen.has(symbol)) continue;
         const defs = (await engine.getChunksBySymbolExact(symbol, true)).filter(c =>
             c.symbol_name === symbol && !skipFiles.has(relOf(root, c.path)) && dep.holds(relOf(root, c.path)));
         if (defs.length !== 1) continue;
         const def = defs[0];
+        const key = chunkLocation(def);
+        if (seen.has(key)) continue;
         if (isSensitivePath(def.path) || isSensitiveSignature(def.raw_code)) continue;
         if (!(await allowDef(def))) continue;
         const defLines = def.end_line - def.start_line + 1;
@@ -647,18 +666,22 @@ async function importedHelpers(
             if (!isCalled && def.node_type !== "interface" && def.node_type !== "type") continue;
             const sigLine = def.raw_code.replace(/\r\n/g, "\n").split("\n")[0]?.replace(/\s*\{\s*$/, "").trim();
             if (!sigLine) continue;
-            seen.add(symbol);
-            out.push(`// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias} (${defLines}L; signature)\n${sigLine}`);
+            seen.add(key);
+            out.push({ text: `// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias} (${defLines}L; signature)\n${sigLine}` });
             continue;
         }
-        seen.add(symbol);
-        out.push(`// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias}\n${def.raw_code.replace(/\r\n/g, "\n")}`);
+        seen.add(key);
+        out.push({ definition: def, text: `// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias}\n${def.raw_code.replace(/\r\n/g, "\n")}` });
     }
     return out;
 }
 
 function relOf(root: string, p: string): string {
     return path.relative(root, p).replace(/\\/g, "/");
+}
+
+function chunkLocation(c: ChunkRecord): string {
+    return `${c.path}\u0000${c.start_line}\u0000${c.end_line}\u0000${c.symbol_name}`;
 }
 
 /** Lines listed per literal term, and literal terms per task. */
@@ -797,11 +820,29 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     const notSymbols: string[] = [];
     const naming = new Set<string>();
     const isCapitalized = new Set(capitalized);
-    // Try an explicit JS assignment name before looking up its individual words.
-    const dottedNames = [...new Set(task.match(/(?<![\w$./\\-])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+(?![\w$/\\-])/g) ?? [])]
-        .filter(name => !/\.(?:[cm]?[jt]sx?|html|css|json|md|py|go)$/i.test(name));
     const resolvedParts = new Set<string>();
-    let remainingTask = task;
+    const { selectors, rest } = webMentions(task);
+    let remainingTask = rest;
+    let cssRules: ReturnType<typeof indexedCssRules> | undefined;
+    const getCssRules = () => cssRules ??= indexedCssRules(engine, inScope);
+
+    // 1a. Explicit CSS/HTML selectors (`.contact-layout`, `#verify-card`, `` `contact-layout` ``).
+    for (const sel of selectors.slice(0, STRONG_LOOKUPS)) {
+        const defs = await resolveWebSelectorDefs(engine, sel, inScope, order, getCssRules);
+        if (defs.length === 0) continue;
+        // A 1-line HTML id anchor (`<main id="verify-page">`) shows where the section is,
+        // while the styling/logic to fix lives in CSS/JS: keep searching when only html_anchor matched.
+        const anchorOnly = defs.every(c => /\.html?$/i.test(c.path));
+        if (!anchorOnly) naming.add(sel);
+        for (const c of defs) take(c, sel, 2);
+    }
+
+    // Try an explicit JS assignment name before looking up its individual words.
+    const dottedNames = [...new Set(remainingTask.match(/(?<![\w$./\\#-])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+(?![\w$/\\-])/g) ?? [])]
+        .filter(name => !/\.(?:[cm]?[jt]sx?|html|css|json|md|py|go)$/i.test(name));
+    const conceptTerms = new Set((remainingTask.toLowerCase().match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? [])
+        .filter(w => w.length >= 3 && !GENERIC_WORDS.has(w) && !TASK_WORDS.has(w) &&
+            !/^(?:show|find|locate|where|definition|display)$/.test(w)));
     for (const [words, strength] of [[dottedNames.slice(0, STRONG_LOOKUPS), 2], [strong.slice(0, STRONG_LOOKUPS), 2], [weak.slice(0, WEAK_LOOKUPS), 1]] as const) {
         for (const word of words) {
             if (resolvedParts.has(word) && !new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`).test(remainingTask)) continue;
@@ -820,11 +861,14 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
             if (strength === 1 && defs.length > 2 && hinted.length === 0) continue;
             const kept = (hinted.length > 0 ? hinted : defs).slice(0, DEFINITIONS_PER_NAME);
             const explicit = strength === 2 ? !isCapitalized.has(word) : hinted.length > 0;
-            // A named interface or type is shown, but the behaviour to fix lives in
-            // the code that uses it: "OrderItem discounts round each line" must
-            // still be searched, or context returns the 4-line interface only.
-            const typeOnly = kept.every(c => c.node_type === "interface" || c.node_type === "type");
-            if (explicit && !typeOnly) naming.add(word);
+            // A named interface, type, HTML anchor or constant is shown, while the
+            // behaviour to fix lives in the code that uses it: "OrderItem discounts
+            // round each line" or "DAILY_LATE_FEE_CENTS charges weekends" must still
+            // be searched when the prompt describes behaviour beyond the name itself.
+            const describesBehavior = conceptTerms.size > (conceptTerms.has(word.toLowerCase()) ? 1 : 0);
+            const nonBehavioral = describesBehavior && kept.every(c =>
+                ["interface", "type", "html_anchor", "var"].includes(c.node_type));
+            if (explicit && !nonBehavioral) naming.add(word);
             for (const c of kept) take(c, word, explicit ? 2 : 1);
         }
     }
@@ -838,17 +882,20 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     const issueTexts = taskIssues.length > 0 ? taskIssues : [task];
     const issueCount = issueTexts.length;
     const mentions = (text: string, word: string): boolean =>
-        new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`).test(text);
+        word.startsWith(".") || word.startsWith("#") || word.includes("-")
+            ? new RegExp(`(^|[^\\w$-])${escapeRegExp(word)}(?![\\w$-])`).test(text)
+            : new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`).test(text);
     const unnamed = issueTexts.filter(t => ![...naming].some(w => mentions(t, w)));
     let conceptual = false;
     let searched: string[] = [];
     let unfound: string[] = [];
+    const searchModes = new Set<string>();
     const primarySearch = new Set<string>(); // project-relative POSIX paths
     const epicenterSearch = new Set<string>();
     if (picked.length > 0 && unnamed.length > 0) {
         conceptual = true;
         searched = unnamed;
-        const { hits, files, empty, primary, epicenters } = await searchTask(engine, root, unnamed, effectiveScope, issueCount === 1);
+        const { hits, files, empty, primary, epicenters } = await searchTask(engine, root, unnamed, effectiveScope, issueCount === 1, searchModes);
         for (const f of primary) primarySearch.add(f);
         for (const e of epicenters) epicenterSearch.add(e);
         unfound = empty;
@@ -914,11 +961,29 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     if (picked.length === 0) {
         viaSearch = true;
         searched = issueTexts;
-        const { hits, empty, primary, epicenters } = await searchTask(engine, root, issueTexts, effectiveScope, issueCount === 1);
+        const { hits, empty, primary, epicenters } = await searchTask(engine, root, issueTexts, effectiveScope, issueCount === 1, searchModes);
         for (const f of primary) primarySearch.add(f);
         for (const e of epicenters) epicenterSearch.add(e);
         unfound = empty;
         for (const r of hits) take(r, "search", primarySearch.has(relOf(root, r.path)) ? 0.5 : 0);
+    }
+
+    // 4b. When search landed on HTML/CSS files, pull in coupled base CSS rules
+    // (e.g. `.contact-layout` in `components.css` overridden by `@media` in
+    // `verificar.css` or used on `verificar.html`) and prune unlinked CSS tail noise.
+    if ((viaSearch || conceptual) && picked.some(p => /\.(?:html?|css)$/i.test(p.chunk.path))) {
+        const taskWords = new Set(expandSpanishContextQuery(task).normalize("NFD").replace(/\p{M}/gu, "")
+            .toLowerCase().match(/[a-z0-9]{3,}/g) ?? []);
+        const { rules, isLinked } = await linkedStylesheetRules(engine, root, picked, getCssRules,
+            file => inScope(file) ? readFileText(root, file) : null, taskWords);
+        if (isLinked) {
+            const kept = picked.filter(p => p.via !== "search" || !/\.css$/i.test(p.chunk.path) ||
+                isLinked(p.chunk.path) || (issueCount > 1 && p.rank > 0));
+            picked.length = 0;
+            seen.clear();
+            for (const p of kept) take(p.chunk, p.via, p.rank);
+        }
+        for (const rule of rules) take(rule, "css-coupled", 0.55);
     }
 
     // A method inside a class that is also in the package is shown once, in the class.
@@ -944,7 +1009,8 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     const searchLed = viaSearch || conceptual || viaOccurrence;
     const blocks: string[] = [];
     const pointers: string[] = [];
-    let used = 0;
+    // The response header, fences and edit hint are part of an explicit caller budget.
+    let used = params.token_budget === undefined ? 0 : estimateTokens(CONTEXT_EDIT_HINT) + 30;
     const shownByFile = new Map<string, string[]>();
     const wholeShown = new Set<string>();
     const shownCode: Array<{ file: string; text: string; code: string }> = [];
@@ -952,6 +1018,9 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         (expandSpanishContextQuery(task).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().match(/[a-z_$][a-z0-9_$]*/g) ?? [])
             .filter(w => w.length >= 3 && !GENERIC_WORDS.has(w) && !TASK_WORDS.has(w)),
     );
+    const engramComments = (notes: VisibleEngram[]) =>
+        notes.map(note => `\n// [Engram ${note.qualified}]: ${note.insight}`).join("");
+
     for (const [file, items] of byFile) { // file: project-relative, POSIX
         items.sort((a, b) => a.chunk.start_line - b.chunk.start_line);
         const rel = file;
@@ -966,14 +1035,17 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
                     : ` — imported by ${deps2.length} files: ${deps2.slice(0, 4).join(", ")}, …`;
             }
         } catch { /* graph unavailable: no importer line */ }
-        const fileText = readFileText(root, file);
+        const source = readFileText(root, file, false);
+        const fileText = source?.replace(/\r\n/g, "\n") ?? null;
+        const absWhole = path.resolve(root, file);
+        const notes = source ? await visibleEngramsForFile(engine, absWhole, source) : [];
         // Epicenters up to 135L whole; upstream helpers up to 80L whole; secondary tail up to 24L whole.
         const isEpicenter = epicenterSearch.has(rel);
         const secondaryOnly = items.every(p => p.via === "search" && !primarySearch.has(rel));
         if (searchLed && fileText !== null) {
             const body = fileText.trimEnd();
             const lines = body.split("\n").length;
-            const header = `// ${rel} (whole file, ${lines}L)${importers}`;
+            const header = `// ${rel} (whole file, ${lines}L)${importers}${engramComments(notes)}`;
             const cost = estimateTokens(header) + estimateTokens(body) + 2;
             const maxItemLines = items.reduce((max, p) => Math.max(max, p.chunk.end_line - p.chunk.start_line + 1), 0);
             const dominantEpicenter = isEpicenter && maxItemLines >= lines * 0.85;
@@ -983,7 +1055,6 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
                 used += cost;
                 blocks.push(`${header}\n${body}`);
                 wholeShown.add(file);
-                const absWhole = path.resolve(root, file);
                 deps.enforcer?.registerRawRead(absWhole);
                 deps.chronos?.markReadUncompressed(absWhole);
                 shownByFile.set(file, items.map(p => p.chunk.qualified_name || p.chunk.symbol_name).filter(Boolean));
@@ -994,8 +1065,13 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         for (const p of items) {
             const c = p.chunk;
             const lineCount = c.end_line - c.start_line + 1;
-            const name = c.symbol_name || "(top level)";
-            const header = `// ${rel}:L${c.start_line}-L${c.end_line}${importers}`;
+            const name = c.qualified_name || c.symbol_name || "(top level)";
+            const chunkNotes = notes.filter(note => {
+                if (lineCount > VERBATIM_MAX_LINES) return note.qualified === (c.qualified_name || c.symbol_name);
+                if (c.end_index > c.start_index) return note.startIndex >= c.start_index && note.endIndex <= c.end_index;
+                return note.startLine >= c.start_line && note.endLine <= c.end_line && c.raw_code.includes(note.body);
+            });
+            const header = `// ${rel}:L${c.start_line}-L${c.end_line}${importers}${engramComments(chunkNotes)}`;
             importers = ""; // once per file
             const fallbackPointer = `${c.raw_code.split("\n")[0]}\n// … ${lineCount} lines: compress focus:"${name}"`;
             let body: string;
@@ -1046,7 +1122,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     // Shared among the symbols shown, one round at a time: given file by file,
     // the first two symbols' types took the whole cap, and the 3-line function
     // holding the third bug was never shown (measured pair of 2026-11-14).
-    const helperSeen = new Set(kept.map(p => p.chunk.symbol_name).filter(Boolean));
+    const helperSeen = new Set(kept.map(p => chunkLocation(p.chunk)));
     // Never from a forbidden file; never a function from a module most of the
     // project imports (fault.ts, logger.ts): it crowded out the domain helpers.
     const dependentsOf = new Map<string, number>();
@@ -1064,7 +1140,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     const stripImports = (src: string): string =>
         src.replace(/^\s*import\b[\s\S]*?from\s+['"][^'"]+['"]\s*;?/gm, "")
             .split("\n").filter(l => !/^\s*(?:import|from)\s/.test(l)).join("\n");
-    const perSymbol: string[][] = [];
+    const perSymbol: Awaited<ReturnType<typeof importedHelpers>>[] = [];
     for (const { file, text, code } of shownCode) {
         perSymbol.push(await importedHelpers(engine, root, file, text, stripImports(code), wholeShown, helperSeen, allowDef));
     }
@@ -1073,10 +1149,16 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         for (const list of perSymbol) {
             const h = list[round];
             if (!h || helpers.length >= HELPERS_MAX) continue;
-            const cost = estimateTokens(h) + 1;
+            const cost = estimateTokens(h.text) + 1;
             if (used + cost > budget) continue;
             used += cost;
-            helpers.push(h);
+            helpers.push(h.text);
+            if (h.definition) {
+                const file = relOf(root, h.definition.path);
+                const names = shownByFile.get(file) ?? [];
+                names.push(h.definition.qualified_name || h.definition.symbol_name);
+                shownByFile.set(file, names);
+            }
         }
     }
 
@@ -1092,18 +1174,22 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         literals.push(line);
     }
 
+    const provBadge = [...searchModes].map(mode => ` ${mode}`).join("");
     if (blocks.length === 0 && occurrences.length === 0 && literals.length === 0) {
         return {
             content: [{
                 type: "text" as const,
-                text: `context: nothing in the index matches this task. Try fast_grep with an exact string, or search with other words.` +
+                text: `context${provBadge}: nothing in the index matches this task. Try fast_grep with an exact string, or search with other words.` +
                     (scopeNote ? ` (${scopeNote})` : ""),
             }],
         };
     }
 
     // What was shown in full counts as read for the blind-edit rule.
-    for (const [file, names] of shownByFile) deps.enforcer?.registerFocusedSymbols(file, names);
+    for (const [file, names] of shownByFile) {
+        deps.enforcer?.registerFocusedSymbols(file, names);
+        deps.chronos?.markReadUncompressed(path.resolve(root, file), names);
+    }
 
     const parts: string[] = [];
     const nSymbols = blocks.length;
@@ -1116,11 +1202,11 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         : "current code; the ones marked with a line count or listed below were not shown whole";
     const wholeNote = wholeShown.size > 0 ? ` — a "whole file" block is the complete current file: no further read of it is needed` : "";
     parts.push(nSymbols === 0
-        ? "context: no code block to show; where the text the task names appears:"
+        ? `context${provBadge}: no code block to show; where the text the task names appears:`
         : conceptual && naming.size > 0
-        ? `context (the symbols the task names, plus best search hits for the ${searched.length} of its ${issueCount} issues that name no code): ${nSymbols} block(s)${wholeNote}`
+        ? `context (the symbols the task names, plus best search hits for the ${searched.length} of its ${issueCount} issues that name no code${provBadge}): ${nSymbols} block(s)${wholeNote}`
         : viaSearch || conceptual
-            ? `context (no symbol named in the task; best search hits${issueCount > 1 ? `, each of its ${issueCount} issues searched` : ""}): ${nSymbols} block(s)${wholeNote}`
+            ? `context (no symbol named in the task; best search hits${issueCount > 1 ? `, each of its ${issueCount} issues searched` : ""}${provBadge}): ${nSymbols} block(s)${wholeNote}`
             : viaOccurrence
                 ? `context (no symbol named in the task; code holding the names it mentions): ${nSymbols} block(s) — ${holding}`
                 : `context: ${nSymbols} symbol(s) the task names — ${holding}`);

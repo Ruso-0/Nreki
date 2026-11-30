@@ -9,6 +9,7 @@ import path from "path";
 import { logger } from "./utils/logger.js";
 import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
+import { sawSymbol } from "./utils/qualified-name.js";
 
 export interface TypeDebtRecord {
     symbol: string;
@@ -41,6 +42,7 @@ export class ChronosMemory {
     private persistTimer: NodeJS.Timeout | null = null;
     private persistWarned = false;
     private uncompressedReads = new Set<string>();
+    private readonly readSymbols = new Map<string, Set<string>>();
     private lastKnownErrors: number | null = null;
 
     // CFI Weights & Decay Configuration
@@ -154,12 +156,21 @@ export class ChronosMemory {
     }
 
     // Read tracking for edit gating
-    public markReadUncompressed(filePath: string): void {
-        this.uncompressedReads.add(this.normalize(filePath));
+    public markReadUncompressed(filePath: string, symbols?: readonly string[]): void {
+        const key = this.normalize(filePath);
+        if (symbols === undefined) {
+            this.uncompressedReads.add(key);
+        } else if (symbols.length > 0) {
+            const seen = this.readSymbols.get(key) ?? new Set<string>();
+            for (const symbol of symbols) seen.add(symbol);
+            this.readSymbols.set(key, seen);
+        }
     }
 
-    public hasReadUncompressed(filePath: string): boolean {
-        return this.uncompressedReads.has(this.normalize(filePath));
+    public hasReadUncompressed(filePath: string, symbol?: string): boolean {
+        const key = this.normalize(filePath);
+        const seen = this.readSymbols.get(key);
+        return this.uncompressedReads.has(key) || (symbol !== undefined && seen !== undefined && sawSymbol(seen, symbol));
     }
 
     public isHighFriction(filePath: string): boolean {

@@ -90,6 +90,18 @@ describe("placeEngrams", () => {
         expect(p.rekeyed).toEqual([{ from: "run", to: "Beta.run" }]);
     });
 
+    it("preserves an ambiguous legacy key without assigning it to an arbitrary owner", () => {
+        const sameBody = [a, { ...b, body: a.body }];
+        for (const astHash of [engramHash(a.body), engramHash("prior body")]) {
+            for (const insight of ["legacy note", "ASSERT legacy note"]) {
+                const placement = placeEngrams(sameBody, new Map([["run", { astHash, insight }]]));
+                expect(placement.shown.size).toBe(0);
+                expect(placement.invalidated).toEqual([]);
+                expect(placement.rekeyed).toEqual([]);
+            }
+        }
+    });
+
     it("invalidates only when no symbol of that name still has the saved body; ASSERT survives", () => {
         const stale = placeEngrams([a, b], new Map([["Beta.run", { astHash: "0".repeat(64), insight: "old" }]]));
         expect(stale.invalidated).toEqual(["Beta.run"]);

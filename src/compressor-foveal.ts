@@ -175,11 +175,19 @@ export async function tfcCompress(
     // it ran identical CSS rules). JSON foci were never normalized.
     const ext = path.extname(filePath).toLowerCase();
 
-    const rawFoci = focusInput.split(",").map(s => normalizeWebSymbol(s.trim(), ext)).filter(Boolean);
+    const focusList = ext === ".css" && parseResult.chunks.some(c => c.cssName === focusInput.trim())
+        ? [focusInput] : focusInput.split(",");
+    const rawFoci = focusList.map(s => ext === ".css" ? s.trim() : normalizeWebSymbol(s.trim(), ext)).filter(Boolean);
     const foveas = new Set<ParsedChunk>();
     const isPlainJs = [".js", ".cjs", ".mjs"].includes(ext);
 
     for (const raw of rawFoci) {
+        if (ext === ".css") {
+            for (const c of parseResult.chunks) {
+                if (c.cssName === raw || c.aliases?.includes(raw) || c.symbolName === raw) foveas.add(c);
+            }
+            continue;
+        }
         if (isPlainJs) {
             const direct = parseResult.chunks.filter(c => c.symbolName === raw || c.aliases?.includes(raw));
             if (direct.length > 0) {

@@ -25,6 +25,7 @@ import { saveBackup } from "../src/undo.js";
 import { addPin } from "../src/pin-memory.js";
 import { quarantineFile } from "../src/utils/trust.js";
 import { handleContext } from "../src/handlers/context-pack.js";
+import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { handleEdit } from "../src/handlers/code/edit.js";
 import { buildValidationBanner } from "../src/handlers/code/validation-banner.js";
 import { goPackageHolds, pythonModuleHolds } from "../src/utils/import-origin.js";
@@ -261,6 +262,25 @@ describe("3: an imported helper is shown only from the file that declares it", (
         expect(goPackageHolds(root, "example.com/demo", "main.go")).toBe(true);
         expect(goPackageHolds(root, "example.com/demo/util", "internal/util/u.go")).toBe(false);
         expect(goPackageHolds(root, "github.com/other/util", "util/u.go")).toBe(false);
+    });
+
+    it.each([
+        ["ts", "src/entry.ts", "import { piece as bill } from './math.js';\nexport function runReport() { return bill(); }", "src/math.ts", "export function piece() { return 431; }"],
+        ["js", "src/entry.js", "import { piece as bill } from './math.js';\nexport function runReport() { return bill(); }", "src/math.js", "export function piece() { return 431; }"],
+        ["py", "app/entry.py", "from .math import piece as bill\ndef runReport():\n    return bill()\n", "app/math.py", "def piece():\n    return 431\n"],
+        ["go", "entry.go", 'package main\nimport "example.com/demo/billing"\nfunc runReport() int { return billing.Piece() }', "billing/math.go", "package billing\nfunc Piece() int { return 431 }"],
+    ])("registers the complete one-hop %s helper in its declaring file", async (_lang, entry, caller, file, helper) => {
+        const { dir, engine } = await indexed({ [entry]: caller, [file]: helper, "go.mod": "module example.com/demo\n\ngo 1.22\n" });
+        const enforcer = new CognitiveEnforcer(dir);
+        const chronos = new ChronosMemory(dir);
+        const register = vi.spyOn(enforcer, "registerFocusedSymbols");
+        const text = textOf(await handleContext({ action: "context", query: "runReport()" }, { engine, enforcer, chronos } as RouterDependencies));
+        expect(text).toContain("what that code imports");
+        expect(text).toContain("return 431");
+        expect(register.mock.calls.some(([registered, names]) =>
+            path.resolve(dir, registered) === path.resolve(dir, file) && names.some(n => n.toLowerCase() === "piece"))).toBe(true);
+        expect(chronos.hasReadUncompressed(file, _lang === "go" ? "Piece" : "piece")).toBe(true);
+        expect(chronos.hasReadUncompressed(file)).toBe(false);
     });
 });
 

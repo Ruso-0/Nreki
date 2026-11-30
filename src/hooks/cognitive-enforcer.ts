@@ -7,7 +7,7 @@
 import fs from "fs";
 import path from "path";
 import { quarantineFile, signState, verifyState } from "../utils/trust.js";
-import { memberName, splitQualifiedName } from "../utils/qualified-name.js";
+import { sawSymbol } from "../utils/qualified-name.js";
 import { writeStateFile } from "../utils/path-jail.js";
 import { caseInsensitiveFs } from "../utils/path-case.js";
 
@@ -42,25 +42,6 @@ interface FilePassport {
     outlined: boolean;
     rawRead: boolean;
     focusedSymbols: Set<string>;
-}
-
-/**
- * Was `symbol` read? Read `redeem`, edit `RecoveryCodes.redeem`: yes, the bare
- * read showed it. Read `RecoveryCodes.redeem`, edit `redeem`: yes (the edit
- * refuses a bare name that two classes define). Read `RecoveryCodes.redeem`,
- * edit `InviteCodes.redeem`: no — a read used to register the bare member too,
- * which unlocked every class's `redeem`.
- */
-function sawSymbol(pass: FilePassport, symbol: string): boolean {
-    if (pass.focusedSymbols.has(symbol)) return true;
-    const q = splitQualifiedName(symbol);
-    if (q) {
-        return pass.focusedSymbols.has(q.member)
-            || pass.focusedSymbols.has(q.container)
-            || pass.focusedSymbols.has(`${q.container}.${q.member}`);
-    }
-    for (const seen of pass.focusedSymbols) if (memberName(seen) === symbol) return true;
-    return false;
 }
 
 interface EnforcerState {
@@ -191,7 +172,7 @@ export class CognitiveEnforcer {
                 // here and stays permissive (the edit itself reports it).
                 if (this.isSmallFile(p, fs.statSync(p).size)) return { blocked: false };
                 const pass = this.getPassport(p);
-                if (!sawSymbol(pass, edit.symbol) && !pass.rawRead) {
+                if (!sawSymbol(pass.focusedSymbols, edit.symbol) && !pass.rawRead) {
                     return {
                         blocked: true,
                         errorText: `Blocked: Blind batch_edit on "${edit.symbol}" in ${edit.path}. Run compress focus:"${edit.symbol}" first.`,
@@ -256,7 +237,7 @@ export class CognitiveEnforcer {
                 }
                 return { blocked: false };
             }
-            if (!sawSymbol(passport, params.symbol) && !passport.rawRead) {
+            if (!sawSymbol(passport.focusedSymbols, params.symbol) && !passport.rawRead) {
                 return { blocked: true, errorText: `Blocked: Blind edit. Run compress focus:"${params.symbol}" first.` };
             }
         }

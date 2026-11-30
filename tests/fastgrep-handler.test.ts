@@ -166,6 +166,58 @@ describe("handleFastGrep correctness & deduplication", () => {
     });
 });
 
+describe("scoped and literal alternatives in fast_grep", () => {
+    let root: string;
+    let engine: NrekiEngine;
+    const grep = (query: string, scope?: string, limit?: number) =>
+        handleFastGrep({ action: "fast_grep", query, path: scope, limit }, { engine } as RouterDependencies);
+
+    beforeAll(async () => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-scope-"));
+        fs.mkdirSync(path.join(root, "Scoped"));
+        fs.writeFileSync(path.join(root, "common.ts"), Array.from({ length: 20 }, (_, i) =>
+            "export function f" + i + "() { return 'commonToken'; }").join("\n"));
+        fs.writeFileSync(path.join(root, "Scoped", "target.ts"), [
+            "export function target() {",
+            "  const scoped = 'commonToken Camel alpha|beta';",
+            "  const unrelated = 'camel';",
+            "  return 'FOLDED';",
+            "}",
+        ].join("\n"));
+        engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
+        await engine.ensureIndexed();
+    });
+    afterAll(() => {
+        engine.shutdown();
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    it("applies file and folder bounds before the hit limit, including directory links", async () => {
+        fs.symlinkSync(path.join(root, "Scoped"), path.join(root, "linked"), "junction");
+        for (const scope of ["Scoped", "Scoped/target.ts", "linked", "linked/target.ts"]) {
+            const text = (await grep("commonToken", scope, 1)).content[0].text;
+            expect(text).toContain("Scoped/target.ts ::");
+            expect(text).not.toContain("common.ts ::");
+        }
+        const caseVariant = await grep("commonToken", "sCoPeD", 1);
+        if (fs.existsSync(path.join(root, "sCoPeD"))) expect(caseVariant.content[0].text).toContain("Scoped/target.ts ::");
+        else expect(caseVariant.isError).toBe(true);
+        fs.symlinkSync(os.tmpdir(), path.join(root, "outside"), "junction");
+        expect((await grep("commonToken", "outside")).isError).toBe(true);
+    });
+
+    it("preserves escaped pipes and exact-case terms, and shares a small limit across alternatives", async () => {
+        const mixed = (await grep("Camel|folded")).content[0].text;
+        expect(mixed).toContain("Found 2 match(es)");
+        expect(mixed).not.toContain("const unrelated");
+        expect((await grep("alpha\\|beta|missing")).content[0].text).toContain('"alpha|beta"');
+        for (const query of ["missing\\|Camel", "Camel||folded", "|Camel|folded", "Camel|folded|", "thing{3}"]) {
+            expect((await grep(query)).content[0].text).toContain("Hint: fast_grep matches literal");
+        }
+        expect((await grep("commonToken|FOLDED", undefined, 2)).content[0].text).toContain("Scoped/target.ts ::");
+    });
+});
+
 describe("Full lexical & conceptual recall (indexAstChunks + BM25 + repo-map purpose)", () => {
     let tmpDir: string;
     let engine: NrekiEngine;
@@ -229,7 +281,16 @@ describe("Full lexical & conceptual recall (indexAstChunks + BM25 + repo-map pur
     });
 
     it("BM25 search finds file by conceptual query matching header/JSDoc and stems inflected words", async () => {
-        const deps = { engine } as unknown as RouterDependencies;
+        // Embedders with a search-only engine can omit memory and telemetry.
+        const searchOnly = {
+            initialize: engine.initialize.bind(engine),
+            ensureIndexedBackground: engine.ensureIndexedBackground.bind(engine),
+            hasFreshIndex: engine.hasFreshIndex.bind(engine),
+            search: engine.search.bind(engine),
+            getProjectRoot: engine.getProjectRoot.bind(engine),
+            logUsage: engine.logUsage.bind(engine),
+        };
+        const deps = { engine: searchOnly } as RouterDependencies;
         const res = await handleSearch(
             { action: "search", query: "what prevents a file path from escaping the project directory" },
             deps,
@@ -237,6 +298,7 @@ describe("Full lexical & conceptual recall (indexAstChunks + BM25 + repo-map pur
         const text = res.content[0].text;
         expect(text).toContain("path-jail.ts");
         expect(text).toContain("safePath");
+        expect(text).toContain("[BM25 only]");
     });
 
     it("repoMapToText includes 1-line file purpose extracted from header comment", async () => {

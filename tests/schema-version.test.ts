@@ -3,6 +3,7 @@ import { NrekiDB } from "../src/database.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import initSqlJs from "sql.js";
 
 // Tests del Schema Version Gate (v10.18.1, updated v11.0.0 amputation).
 // Diseño Black-Box: solo API pública de NrekiDB.
@@ -30,7 +31,34 @@ describe("Parser schema version gate", () => {
         const db = new NrekiDB(testDbPath);
         await db.initialize();
 
-        expect(db.getMetadata("parser_schema_version")).toBe("8");
+        expect(db.getMetadata("parser_schema_version")).toBe("9");
+    });
+
+    it.each([false, true])("indexes case-sensitive and folded qualified lookups (legacy columns missing: %s)", async legacy => {
+        const SQL = await initSqlJs();
+        if (legacy) {
+            const original = new NrekiDB(testDbPath);
+            await original.initialize();
+            original.setMetadata("test_migration_marker", "keep");
+            original.close();
+            const raw = new SQL.Database(fs.readFileSync(testDbPath));
+            raw.run("DROP INDEX idx_chunks_qualified_nocase; ALTER TABLE chunks DROP COLUMN qualified_name");
+            fs.writeFileSync(testDbPath, raw.export());
+            raw.close();
+        }
+        const db = new NrekiDB(testDbPath);
+        await db.initialize();
+        if (legacy) expect(db.getMetadata("test_migration_marker")).toBe("keep");
+        const id = db.insertChunk("/test/a.ts", "run", "run() {}", "method", 1, 1, 0, 8, "run", "", "One.run");
+        db.insertChunk("/test/b.ts", "run", "run() {}", "method", 1, 1, 0, 8, "run", "", "Two.run");
+        expect(db.getChunksBySymbolExact("One.run").map(c => c.id)).toEqual([id]);
+        expect(db.getChunksBySymbolExact("ONE.RUN")).toEqual([]);
+        expect(db.getChunksBySymbolExact("ONE.RUN", false).map(c => c.id)).toEqual([id]);
+        db.close();
+        const raw = new SQL.Database(fs.readFileSync(testDbPath));
+        const plan = raw.exec("EXPLAIN QUERY PLAN SELECT id FROM chunks WHERE qualified_name = 'ONE.RUN' COLLATE NOCASE");
+        expect(plan[0].values.flat().join(" ")).toContain("idx_chunks_qualified_nocase");
+        raw.close();
     });
 
     it("Test 2: older schema triggers full wipe (chunks, sequence)", async () => {
@@ -71,7 +99,7 @@ describe("Parser schema version gate", () => {
         expect(newId).toBe(1);
 
         // Schema version actualizada
-        expect(db2.getMetadata("parser_schema_version")).toBe("8");
+        expect(db2.getMetadata("parser_schema_version")).toBe("9");
     });
 
     it("Test 3: current schema preserves data (no wipe)", async () => {
@@ -94,12 +122,12 @@ describe("Parser schema version gate", () => {
         expect(db2.getStats().total_chunks).toBe(1);
     });
 
-    it.each(["6", "7"])("selectively invalidates schema v%s and keeps vectors and signed memories", async (version) => {
+    it.each(["6", "7", "8"])("selectively invalidates schema v%s and keeps vectors and signed memories", async (version) => {
         const legacy = new NrekiDB(testDbPath);
         await legacy.initialize();
         const html = path.join(path.dirname(testDbPath), "index.HTML");
         const ts = path.join(path.dirname(testDbPath), "main.ts");
-        const files = [html, ts, ...["entry.JS", "common.CJS", "module.MJS", "widget.jsx", "widget.tsx"]
+        const files = [html, ts, ...["style.CSS", "entry.JS", "common.CJS", "module.MJS", "widget.jsx", "widget.tsx"]
             .map(name => path.join(path.dirname(testDbPath), name))];
         for (const file of files) legacy.upsertFile(file, legacy.hashContent(file));
         const id = legacy.insertChunk(ts, "fn", "ts", "func", 1, 1, 0, 2, "fn");
@@ -110,9 +138,9 @@ describe("Parser schema version gate", () => {
 
         const current = new NrekiDB(testDbPath);
         await current.initialize();
-        expect(current.getMetadata("parser_schema_version")).toBe("8");
+        expect(current.getMetadata("parser_schema_version")).toBe("9");
         expect(files.filter(file => current.fileNeedsUpdate(file, file)).map(file => path.basename(file)))
-            .toEqual([...(version === "6" ? ["index.HTML"] : []), "entry.JS", "common.CJS", "module.MJS"]);
+            .toEqual([...(version === "6" ? ["index.HTML"] : []), "style.CSS", ...(version === "8" ? [] : ["entry.JS", "common.CJS", "module.MJS"])]);
         expect(current.getChunksBySymbolExact("fn")[0].id).toBe(id);
         expect(current.getEmbeddings("model").get("cached")).toEqual(Int8Array.of(3, 4));
         expect(current.getEngramsForFile(html).get("hero")?.insight).toBe("remember");
@@ -142,7 +170,7 @@ describe("Parser schema version gate", () => {
         expect(fs.readFileSync(testDbPath).equals(before)).toBe(true);
 
         await current.initialize();
-        expect(current.getMetadata("parser_schema_version")).toBe("8");
+        expect(current.getMetadata("parser_schema_version")).toBe("9");
         expect(current.fileNeedsUpdate(file, content)).toBe(true);
         current.close();
     });

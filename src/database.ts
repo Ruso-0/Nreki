@@ -227,7 +227,7 @@ export class NrekiDB {
 
         // ─── Schema Version Gate ──────────────────────────────────────
         // Invalidate files whose parser output changed even if their source is unchanged.
-        const PARSER_SCHEMA_VERSION = 8;
+        const PARSER_SCHEMA_VERSION = 9;
         const storedSchema = parseInt(this.getMetadata("parser_schema_version") ?? "0", 10);
         if (storedSchema < PARSER_SCHEMA_VERSION) {
             this.db.run("BEGIN TRANSACTION");
@@ -235,13 +235,11 @@ export class NrekiDB {
                 if (storedSchema < 6) {
                     this.wipeAllIndexedData();
                 } else {
-                    // v7 changed HTML; v8 changes JavaScript. The next index walk
-                    // rebuilds those files while keeping other chunks and vectors.
-                    const html = storedSchema === 6 ? " OR LOWER(path) LIKE '%.html'" : "";
-                    this.db.run(
-                        "UPDATE files SET hash = '' WHERE LOWER(path) LIKE '%.js' " +
-                        "OR LOWER(path) GLOB '*.[cm]js'" + html,
-                    );
+                    // Rebuild only file types whose parser representation changed.
+                    const types = ["LOWER(path) LIKE '%.css'"];
+                    if (storedSchema < 8) types.push("LOWER(path) LIKE '%.js'", "LOWER(path) GLOB '*.[cm]js'");
+                    if (storedSchema < 7) types.push("LOWER(path) LIKE '%.html'");
+                    this.db.run("UPDATE files SET hash = '' WHERE " + types.join(" OR "));
                 }
                 this.setMetadata("parser_schema_version", String(PARSER_SCHEMA_VERSION));
                 this.db.run("COMMIT");
@@ -492,7 +490,6 @@ export class NrekiDB {
 
       -- Indexes for common queries
       CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
-      CREATE INDEX IF NOT EXISTS idx_chunks_symbol_name ON chunks(symbol_name);
       CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage_log(timestamp);
 
       -- Metadata key-value store (embedding dimension, model name, etc.)
@@ -545,6 +542,8 @@ export class NrekiDB {
         }
 
         this.db.run(`
+            CREATE INDEX IF NOT EXISTS idx_chunks_symbol_name ON chunks(symbol_name);
+            CREATE INDEX IF NOT EXISTS idx_chunks_qualified_nocase ON chunks(qualified_name COLLATE NOCASE);
             PRAGMA cache_size = -65536;
             PRAGMA temp_store = MEMORY;
         `);
@@ -1557,16 +1556,17 @@ export class NrekiDB {
      */
     getChunksBySymbolExact(symbolName: string, exact: boolean = true): ChunkRecord[] {
         if (!this._ready) return [];
-        const match = exact ? "= ?" : "= ? COLLATE NOCASE";
+        const match = exact ? "= ?1" : "= ?1 COLLATE NOCASE";
         const sql = `SELECT id, path, shorthand, raw_code, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name
             FROM chunks WHERE id IN (
                 SELECT id FROM chunks WHERE symbol_name ${match}
+                UNION SELECT id FROM chunks WHERE qualified_name = ?1 COLLATE NOCASE ${exact ? "AND qualified_name = ?1" : ""}
                 UNION SELECT chunk_id FROM chunk_aliases WHERE alias ${match}
             )`;
         const stmt = this.db.prepare(sql);
         const results: ChunkRecord[] = [];
         try {
-            stmt.bind([symbolName, symbolName]);
+            stmt.bind([symbolName]);
             while (stmt.step()) {
                 const row = stmt.getAsObject() as Record<string, unknown>;
                 results.push({
@@ -1787,7 +1787,7 @@ export class NrekiDB {
     exportAllChunksForCache(): FastGrepCacheRow[] {
         if (!this._ready) return [];
         const stmt = this.db.prepare(
-            "SELECT id, path, symbol_name, start_line, raw_code FROM chunks ORDER BY id ASC"
+            "SELECT id, path, COALESCE(NULLIF(qualified_name, ''), symbol_name), start_line, raw_code FROM chunks ORDER BY id ASC"
         );
         const results: FastGrepCacheRow[] = [];
         try {
@@ -1816,7 +1816,7 @@ export class NrekiDB {
     exportChunksByPath(filePath: string): FastGrepCacheRow[] {
         if (!this._ready) return [];
         const stmt = this.db.prepare(
-            "SELECT id, path, symbol_name, start_line, raw_code FROM chunks WHERE path = ? ORDER BY id ASC"
+            "SELECT id, path, COALESCE(NULLIF(qualified_name, ''), symbol_name), start_line, raw_code FROM chunks WHERE path = ? ORDER BY id ASC"
         );
         const results: FastGrepCacheRow[] = [];
         try {

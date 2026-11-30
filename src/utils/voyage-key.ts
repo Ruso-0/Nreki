@@ -4,9 +4,8 @@
  * Stored outside every project, next to the trust key (~/.nreki/voyage.key,
  * 0600), so it is never committed and reaches NREKI whatever environment an MCP
  * host passes to its servers (Codex, for one, forwards only listed variables).
- * An environment variable (NREKI_VOYAGE_API_KEY, then VOYAGE_API_KEY) still
- * wins. Having a key does not turn Voyage on: a project opts in with
- * NREKI_SEMANTIC=voyage (see search/voyage.ts).
+ * NREKI_VOYAGE_API_KEY overrides the saved key. An explicitly enabled client
+ * can also use VOYAGE_API_KEY when neither NREKI-specific key is present.
  */
 
 import fs from "fs";
@@ -57,12 +56,14 @@ export function saveVoyageKey(key: string): string {
     return file;
 }
 
-/** The key NREKI would use: environment first, then the saved file. */
+/** Prefer the environment or saved key dedicated to NREKI before a generic key. */
 export function availableVoyageKey(env: NodeJS.ProcessEnv = process.env): { key: string; source: "env" | "file" } | null {
-    const fromEnv = (env.NREKI_VOYAGE_API_KEY || env.VOYAGE_API_KEY || "").trim();
-    if (fromEnv) return { key: fromEnv, source: "env" };
+    const owned = env.NREKI_VOYAGE_API_KEY?.trim();
+    if (owned) return { key: owned, source: "env" };
     const saved = readSavedVoyageKey();
-    return saved ? { key: saved, source: "file" } : null;
+    if (saved) return { key: saved, source: "file" };
+    const generic = env.VOYAGE_API_KEY?.trim();
+    return generic ? { key: generic, source: "env" } : null;
 }
 
 export type VoyageKeyCheck = { status: "valid" } | { status: "invalid"; httpStatus: number } | { status: "unreachable"; reason: string };

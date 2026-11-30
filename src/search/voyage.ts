@@ -1,16 +1,13 @@
 /**
  * voyage.ts — Minimal Voyage AI embeddings client (BYOK, opt-in).
  *
- * OFF unless the user opts in explicitly with NREKI_SEMANTIC=voyage plus a key
- * (NREKI_VOYAGE_API_KEY, else VOYAGE_API_KEY, else the key `nreki init` saved in
- * ~/.nreki/voyage.key): a VOYAGE_API_KEY exported for
- * another tool must not silently start sending this repository's code to a
- * third party. Only `float` output is requested (the one dtype the docs
- * guarantee for every model); vectors are normalized and quantized locally.
+ * A NREKI-specific key enables dense search and reranking at MCP startup.
+ * A generic VOYAGE_API_KEY alone requires explicit opt-in with NREKI_SEMANTIC=voyage.
+ * The client requests float output, then normalizes and quantizes vectors locally.
  */
 
 import { logger } from "../utils/logger.js";
-import { availableVoyageKey } from "../utils/voyage-key.js";
+import { availableVoyageKey, readSavedVoyageKey } from "../utils/voyage-key.js";
 
 const VOYAGE_URL = "https://api.voyageai.com/v1/embeddings";
 
@@ -18,7 +15,6 @@ export interface VoyageConfig { apiKey: string; model: string; rerankModel?: str
 
 export function resolveVoyageConfig(env: NodeJS.ProcessEnv = process.env): VoyageConfig | null {
     if ((env.NREKI_SEMANTIC ?? "").trim().toLowerCase() !== "voyage") return null;
-    // Environment first, then the key `nreki init` saved in ~/.nreki/voyage.key.
     const apiKey = availableVoyageKey(env)?.key ?? "";
     if (!apiKey) return null;
     const rerank = /^(1|on|true)$/i.test((env.NREKI_VOYAGE_RERANK ?? "").trim());
@@ -26,6 +22,31 @@ export function resolveVoyageConfig(env: NodeJS.ProcessEnv = process.env): Voyag
         apiKey, model: env.NREKI_VOYAGE_MODEL?.trim() || "voyage-code-4",
         ...(rerank ? { rerankModel: env.NREKI_VOYAGE_RERANK_MODEL?.trim() || "rerank-3" } : {}),
     };
+}
+
+/**
+ * Live MCP server runtime auto-activation:
+ *  - If the user saved an NREKI-specific key (`~/.nreki/voyage.key` or `NREKI_VOYAGE_API_KEY`)
+ *    and did not explicitly set `NREKI_SEMANTIC` (e.g. `off`), turn `NREKI_SEMANTIC=voyage` on
+ *    automatically so MCP hosts whose JSON omitted `env.NREKI_SEMANTIC` still use Voyage.
+ *    (A generic `VOYAGE_API_KEY` from another tool never auto-activates without opt-in.)
+ *  - When `NREKI_SEMANTIC=voyage` is active with a NREKI-specific key and `NREKI_VOYAGE_RERANK` was not
+ *    explicitly set (e.g. `0`/`off`), enable `rerank-3` (`NREKI_VOYAGE_RERANK=1`) automatically.
+ */
+export function applyAutoVoyageRuntimeDefaults(
+    env: NodeJS.ProcessEnv = process.env,
+    readSavedKey: () => string | null = readSavedVoyageKey,
+): { activatedSemantic: boolean; activatedRerank: boolean } {
+    const semantic = env.NREKI_SEMANTIC?.trim().toLowerCase();
+    if (env.VITEST || (semantic !== undefined && semantic !== "voyage") ||
+        (!env.NREKI_VOYAGE_API_KEY?.trim() && !readSavedKey())) {
+        return { activatedSemantic: false, activatedRerank: false };
+    }
+    const activatedSemantic = semantic === undefined;
+    const activatedRerank = env.NREKI_VOYAGE_RERANK === undefined;
+    if (activatedSemantic) env.NREKI_SEMANTIC = "voyage";
+    if (activatedRerank) env.NREKI_VOYAGE_RERANK = "1";
+    return { activatedSemantic, activatedRerank };
 }
 
 export type EmbedResult =
@@ -101,13 +122,18 @@ export async function voyageEmbed(
     } catch {
         return { ok: false, retryable: true, reason: "malformed JSON response" };
     }
+    const mismatch = { ok: false, retryable: false, reason: "response did not match the request" } as const;
+    if (!Array.isArray(json?.data) || json.data.length !== texts.length) return mismatch;
     const vectors: Float32Array[] = new Array(texts.length);
-    for (const [i, d] of (json.data ?? []).entries()) {
-        const at = typeof d.index === "number" ? d.index : i;
-        if (at >= 0 && at < texts.length && Array.isArray(d.embedding)) vectors[at] = new Float32Array(d.embedding);
-    }
-    for (let i = 0; i < texts.length; i++) {
-        if (!vectors[i] || vectors[i].length === 0) return { ok: false, retryable: false, reason: "response did not match the request" };
+    let dim: number | undefined;
+    for (const [i, row] of json.data.entries()) {
+        const at = row?.index ?? i;
+        const values = row?.embedding;
+        if (!Number.isInteger(at) || at < 0 || at >= texts.length || vectors[at] ||
+            !Array.isArray(values) || !values.length || !values.every(Number.isFinite)) return mismatch;
+        dim ??= values.length;
+        if (values.length !== dim) return mismatch;
+        vectors[at] = new Float32Array(values);
     }
     return { ok: true, vectors };
 }

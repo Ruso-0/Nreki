@@ -14,6 +14,30 @@ import { logger } from "../../utils/logger.js";
 import { ensureKernelBooted, processKernelResult } from "./kernel-bridge.js";
 import { buildValidationBanner, describeKernelUnavailable, type DependentsScope } from "./validation-banner.js";
 import { formatBlastRadius, verifiedImporters } from "./blast-radius.js";
+import { isImmortalEngram, visibleEngramsForFile } from "../../utils/engram-identity.js";
+
+/** Surface ASSERT invariants or stale-engram notices when an edited symbol had an anchored engram. */
+async function collectEditedEngramNotices(
+    engine: RouterDependencies["engine"],
+    file: string,
+    before?: string,
+    after?: string,
+): Promise<string[]> {
+    if (before === undefined || after === undefined || before === after) return [];
+    // An enclosing class edit can also change a method. Compare actual owners once per file.
+    try {
+        const original = await visibleEngramsForFile(engine, file, before);
+        if (!original.length) return [];
+        const current = await visibleEngramsForFile(engine, file, after);
+        return original.filter(old => !current.some(note => note.qualified === old.qualified && note.body === old.body))
+            .map(({ qualified, insight }) => isImmortalEngram(insight)
+                ? `[Engram ASSERT on ${qualified}]: ${insight}`
+                : `[Engram stale on ${qualified}]: "${insight}" — code changed; re-anchor with nreki_guard action:"engram" if still applicable.`);
+    } catch (err) {
+        logger.warn(`[ENGRAM] Could not compare edits for ${file}: ${(err as Error).message}`);
+        return ["[Engram] Could not verify anchored notes for this edit."];
+    }
+}
 
 /** Max importers type-checked per edit in file/hologram mode (unveil/check cost bound). */
 const DEPENDENT_CHECK_CAP = 50;
@@ -145,7 +169,7 @@ export async function handleEdit(
     // A patch is matched against the current source: it needs no full read first
     // (the block cost a read turn for an edit that cannot touch unseen code).
     if (mode !== "patch" && deps.chronos && deps.chronos.isHighFriction(resolvedPath)) {
-        if (!deps.chronos.hasReadUncompressed(resolvedPath)) {
+        if (!deps.chronos.hasReadUncompressed(resolvedPath, symbol)) {
             releaseFileLock(resolvedPath);
             return {
                 content: [{
@@ -391,12 +415,14 @@ export async function handleEdit(
         // Dense M2M telemetry
         logger.info(`[EDIT] ${file}::${symbol} — saved ~${result.tokensAvoided} tokens`);
 
+        const engramNotices = await collectEditedEngramNotices(engine, resolvedPath, result.baseContent, result.newContent);
         let feedback = `[OK] ${file} modified: ${symbol} (${result.oldLines}→${result.newLines} lines)`;
         if (kernelResult?.errorText) feedback += `\n${kernelResult.errorText}`;
         if (kernelResult?.warnings?.length) feedback += `\n${kernelResult.warnings.join("\n")}`;
         if (ttrdFeedback) feedback += `\n[TTRD] ${ttrdFeedback.replace(/\n/g, " ").trim()}`;
         if (blastRadiusWarning) feedback += blastRadiusWarning;
         if (bridgeGuard) feedback += bridgeGuard;
+        if (engramNotices.length > 0) feedback += `\n${engramNotices.join("\n")}`;
         feedback += "\n" + buildValidationBanner({
             kernelRan: useKernel && !!deps.kernel,
             reasonNoKernel: describeKernelUnavailable(!!deps.kernel, deps.nrekiMode),
@@ -476,12 +502,13 @@ export async function handleBatchEdit(
         }
     }
 
-    const uniquePathSet = new Set<string>();
-    const uniquePaths: string[] = [];
+    const editsByPath = new Map<string, typeof edits>();
     for (const e of edits) {
         try {
             const resolved = safePath(engine.getProjectRoot(), e.path);
-            if (!uniquePathSet.has(resolved)) { uniquePathSet.add(resolved); uniquePaths.push(resolved); }
+            const fileEdits = editsByPath.get(resolved) ?? [];
+            fileEdits.push(e);
+            editsByPath.set(resolved, fileEdits);
         } catch (err) {
             return {
                 content: [{ type: "text" as const, text: `Security error in edit path "${e.path}": ${(err as Error).message}` }],
@@ -490,7 +517,7 @@ export async function handleBatchEdit(
         }
     }
 
-    uniquePaths.sort();
+    const uniquePaths = [...editsByPath.keys()].sort();
     const acquiredLocks: string[] = [];
     for (const p of uniquePaths) {
         const lock = acquireFileLock(p, "nreki_code:batch_edit");
@@ -509,12 +536,11 @@ export async function handleBatchEdit(
     }
 
     if (deps.chronos) {
-        for (const p of uniquePaths) {
-            // Only patches for this file: matched against its source, no full read needed.
-            const onlyPatches = edits.every(e => {
-                try { return safePath(engine.getProjectRoot(), e.path) !== p || e.mode === "patch"; } catch { return true; }
-            });
-            if (!onlyPatches && deps.chronos.isHighFriction(p) && !deps.chronos.hasReadUncompressed(p)) {
+        for (const [p, fileEdits] of editsByPath) {
+            const chronos = deps.chronos;
+            if (!chronos.isHighFriction(p) || chronos.hasReadUncompressed(p)) continue;
+            const unseen = fileEdits.some(edit => edit.mode !== "patch" && !chronos.hasReadUncompressed(p, edit.symbol));
+            if (unseen) {
                 for (const rp of acquiredLocks) releaseFileLock(rp);
                 return {
                     content: [{
@@ -782,6 +808,13 @@ export async function handleBatchEdit(
 
         logger.info(`[BATCH_EDIT] ${result.fileCount} files — complete`);
 
+        const batchEngramNotices: string[] = [];
+        for (const [file, before] of result.baseContents ?? []) {
+            const notices = await collectEditedEngramNotices(engine, file, before, result.vfs?.get(file));
+            if (notices.length && result.fileCount > 1) batchEngramNotices.push(path.relative(engine.getProjectRoot(), file));
+            batchEngramNotices.push(...notices);
+        }
+
         // POSIX separators: a Windows "\" is escaped to "\\" by every JSON transport.
         let feedback = `[OK] ${result.fileCount} files modified: ${result.files.map(f => f.replace(/\\/g, "/")).join(", ")}`;
         // NREKI-GAR-02: batch_edit is the path agents are told to use, yet it dropped
@@ -791,6 +824,7 @@ export async function handleBatchEdit(
         if (batchKernelResult?.warnings?.length) feedback += `\n${batchKernelResult.warnings.join("\n")}`;
         if (batchTtrdFeedback) feedback += `\n[TTRD] ${batchTtrdFeedback.replace(/\n/g, " ").trim()}`;
         if (blastRadiusWarning) feedback += blastRadiusWarning;
+        if (batchEngramNotices.length > 0) feedback += `\n${batchEngramNotices.join("\n")}`;
         feedback += "\n" + buildValidationBanner({
             kernelRan: useKernel && !!deps.kernel,
             reasonNoKernel: describeKernelUnavailable(!!deps.kernel, deps.nrekiMode),

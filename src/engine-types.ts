@@ -90,3 +90,33 @@ export interface SessionReport {
     /** Number of auto-context injections in this session */
     autoContextInjections: number;
 }
+
+export interface SearchProvenance {
+    mode: "bm25" | "dense" | "dense+rerank" | "bm25-fallback";
+    model?: string;
+    rerankModel?: string;
+    fallbackReason?: string;
+    rerankFailure?: string;
+    fromCache?: boolean;
+}
+
+export interface SemanticStatus {
+    state: "active" | "missing-key" | "off";
+    model?: string;
+    rerankModel?: string;
+    dim?: number;
+    syncing?: boolean;
+    totalChunks: number;
+    eligibleChunks: number;
+    embeddedChunks: number;
+    uniqueVectors: number;
+    pendingChunks: number;
+    skippedShort: number;
+    skippedExcluded: number;
+    denseQueries: number;
+    rerankedQueries: number;
+    fallbackQueries: number;
+    cacheHits: number;
+    lastQuery?: SearchProvenance;
+    lastIndexFailure?: string;
+}

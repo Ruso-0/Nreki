@@ -37,8 +37,8 @@ import { VectorIndex } from "./search/vector-index.js";
 import { resolveVoyageConfig } from "./search/voyage.js";
 
 // ─── Shared types (re-exported for backward compatibility) ──────────
-export type { SearchResult, IndexStats, EngineConfig, SessionReport } from "./engine-types.js";
-import type { EngineConfig, IndexStats, SessionReport } from "./engine-types.js";
+export type { SearchResult, SearchProvenance, SemanticStatus, IndexStats, EngineConfig, SessionReport } from "./engine-types.js";
+import type { EngineConfig, IndexStats, SearchProvenance, SearchResult, SemanticStatus, SessionReport } from "./engine-types.js";
 
 // ─── Default config ──────────────────────────────────────────────────
 
@@ -444,6 +444,53 @@ export class NrekiEngine {
         return this.searcher.search(query, limit, options);
     }
 
+    getLastSearchProvenance(results?: SearchResult[]): SearchProvenance | undefined {
+        return this.searcher?.getLastProvenance(results);
+    }
+
+    getSemanticStatus(): SemanticStatus {
+        const telemetry = this.searcher?.getTelemetry() ?? { denseQueries: 0, rerankedQueries: 0, fallbackQueries: 0 };
+        if (this.vectors) {
+            const info = this.vectors.inspect();
+            return {
+                state: "active",
+                model: info.model,
+                ...(info.rerankModel ? { rerankModel: info.rerankModel } : {}),
+                dim: info.dim,
+                syncing: info.syncing,
+                totalChunks: info.totalChunks,
+                eligibleChunks: info.eligibleChunks,
+                embeddedChunks: info.embeddedChunks,
+                uniqueVectors: info.uniqueVectors,
+                pendingChunks: info.pendingChunks,
+                skippedShort: info.skippedShort,
+                skippedExcluded: info.skippedExcluded,
+                denseQueries: telemetry.denseQueries,
+                rerankedQueries: telemetry.rerankedQueries,
+                fallbackQueries: telemetry.fallbackQueries,
+                cacheHits: info.cacheHits,
+                ...(telemetry.lastQuery ? { lastQuery: telemetry.lastQuery } : {}),
+                ...(info.lastIndexFailure ? { lastIndexFailure: info.lastIndexFailure } : {}),
+            };
+        }
+        const wantedVoyage = (process.env.NREKI_SEMANTIC ?? "").trim().toLowerCase() === "voyage";
+        return {
+            state: wantedVoyage ? "missing-key" : "off",
+            totalChunks: this.getStats().totalChunks,
+            eligibleChunks: 0,
+            embeddedChunks: 0,
+            uniqueVectors: 0,
+            pendingChunks: 0,
+            skippedShort: 0,
+            skippedExcluded: 0,
+            denseQueries: telemetry.denseQueries,
+            rerankedQueries: telemetry.rerankedQueries,
+            fallbackQueries: telemetry.fallbackQueries,
+            cacheHits: 0,
+            ...(telemetry.lastQuery ? { lastQuery: telemetry.lastQuery } : {}),
+        };
+    }
+
     // ─── Compression ───────────────────────────────────────────────
 
     /** Compress a file for token-efficient reading. */
@@ -724,7 +771,7 @@ export class NrekiEngine {
      * Exact substring search via RAM-resident fgCache. `ignoreCase` matches any
      * case ("LIMPIEZA" finds "Limpieza"); it is slower, so callers ask for it.
      */
-    async fastGrep(queryText: string, limit: number = 50, opts: { ignoreCase?: boolean } = {}): Promise<FastGrepHit[]> {
+    async fastGrep(queryText: string, limit: number = 50, opts: { ignoreCase?: boolean; scopePath?: string } = {}): Promise<FastGrepHit[]> {
         await this.ensureIndexed();
         if (this.fgCache.size === 0) return [];
 
@@ -758,6 +805,10 @@ export class NrekiEngine {
 
                 // V8 SIMD memchr fast path.
                 if (anyCase ? anyCase.test(raw) : raw.indexOf(queryText) !== -1) {
+                    if (opts.scopePath) {
+                        const rel = path.relative(opts.scopePath, cache.paths[i]);
+                        if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) continue;
+                    }
                     results.push({
                         path: cache.paths[i],
                         raw_code: raw,

@@ -20,6 +20,7 @@ import { latencyTracker } from "../utils/latency-tracker.js";
 import { trackedNrekiState } from "../utils/state-hygiene.js";
 import { logger } from "../utils/logger.js";
 import { computeAudit, formatAuditReport } from "../audit.js";
+import { formatSearchProvenance } from "../engine/searcher.js";
 
 // ─── Pin ────────────────────────────────────────────────────────────
 
@@ -147,6 +148,31 @@ export async function handleStatus(
     if (process.env.NREKI_NATIVE_PREFLIGHT !== "1") {
         notes.push("  Native Edit/Write: not pre-validated (opt-in: NREKI_NATIVE_PREFLIGHT=1); batch_edit validates before writing.");
     }
+    const semantic = engine.getSemanticStatus?.();
+    const semanticLines: string[] = [];
+    if (semantic) {
+        if (semantic.state === "active") {
+            const modelDesc = `${semantic.model}${semantic.dim ? ` (${semantic.dim}d)` : ""}` +
+                (semantic.rerankModel ? ` + ${semantic.rerankModel}` : "");
+            const last = semantic.lastQuery;
+            const lastDesc = last ? formatSearchProvenance(last) : "no queries yet";
+            semanticLines.push(
+                `  Semantic: ${modelDesc} · last query: ${lastDesc}`,
+                `  Coverage: ${semantic.embeddedChunks}/${semantic.eligibleChunks} eligible chunks embedded, ${semantic.uniqueVectors} unique vectors, ` +
+                `${semantic.skippedShort} short/import-only skipped, ${semantic.skippedExcluded} excluded, ${semantic.pendingChunks} pending${semantic.syncing ? " (syncing)" : ""}`,
+                `  Queries: ${semantic.denseQueries} dense, ${semantic.rerankedQueries} reranked, ${semantic.fallbackQueries} fallback, ${semantic.cacheHits} embedding cache hits`,
+            );
+            if (semantic.lastIndexFailure && semantic.pendingChunks > 0) {
+                semanticLines.push(`  ⚠ Voyage index warning: ${semantic.lastIndexFailure}`);
+            }
+        } else if (semantic.state === "missing-key") {
+            semanticLines.push(
+                "  Semantic: [BM25 fallback: missing Voyage API key] · NREKI_SEMANTIC=voyage",
+            );
+        } else {
+            semanticLines.push("  Semantic: [BM25 only] · Voyage off");
+        }
+    }
     const indexSection = [
         "",
         "Index Status:",
@@ -154,6 +180,7 @@ export async function handleStatus(
         `  Chunks: ${stats.totalChunks}`,
         `  Compression: ${(stats.compressionRatio * 100).toFixed(1)}%`,
         `  Watched: ${stats.watchedPaths.join(", ")}`,
+        ...semanticLines,
         ...notes,
     ].join("\n");
 
@@ -421,7 +448,7 @@ export async function handleSetPlan(
                 text:
                     `## Set Plan: REJECTED (Too Large)\n\n` +
                     `Your plan is estimated at **~${planTokens.toLocaleString()} tokens**.\n` +
-                    `NREKI injects this every ~15 tool calls. A plan this large will burn ` +
+                    `NREKI resends the plan after the configured output-token threshold. A plan this large will burn ` +
                     `context rapidly and accelerate compaction instead of preventing it.\n\n` +
                     `**Action:** Summarize your \`${path.basename(resolvedPath)}\` into strict ` +
                     `bullet points (aim for < 1,500 tokens), then try again.`,
@@ -447,7 +474,7 @@ export async function handleSetPlan(
                 `**Path:** ${resolvedPath}\n` +
                 `**Cost:** ~${planTokens.toLocaleString()} tokens per heartbeat\n\n` +
                 `NREKI's Context Heartbeat is now ACTIVE. It will silently re-inject ` +
-                `these constraints every ~15 tool calls during context-gathering operations.\n\n` +
+                `these constraints during context-gathering operations after the configured output-token threshold.\n\n` +
                 `*Tip: Use \`nreki_guard action:"memorize"\` as you progress to leave notes for your future self.*`,
         }],
     };
@@ -550,7 +577,7 @@ export async function handleEngram(
     const parseResult = await parser.parse(resolvedPath, content);
     const qualified = qualifiedNames(parseResult.chunks);
     const symbols = parseResult.chunks
-        .map((c, i) => ({ qualified: qualified[i], bare: c.symbolName, body: c.rawCode, startLine: c.startLine, endLine: c.endLine }))
+        .map((c, i) => ({ qualified: qualified[i], bare: c.symbolName, aliases: c.aliases, body: c.rawCode, startLine: c.startLine, endLine: c.endLine }))
         .filter(s => s.qualified !== "");
     const target = resolveEngramTarget(symbols, symbol);
     if (!target.ok) {

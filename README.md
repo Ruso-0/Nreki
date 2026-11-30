@@ -60,7 +60,7 @@ npx nreki init --no-mcp   # instructions only
 npx nreki deinit --global # remove NREKI's global + local hooks, instructions and MCP registrations
 ```
 
-In a terminal, `init` first opens a card for your Voyage API key (optional) in your browser; without a browser it falls back to a small window on Windows, a hidden prompt elsewhere. A typed key is checked with Voyage and saved in `~/.nreki/voyage.key` (outside every project, readable only by you), and Voyage is turned on in the registrations; "No Voyage" keeps local search only. With a key already set, leave the field empty to use it. NREKI reads `NREKI_VOYAGE_API_KEY`, then `VOYAGE_API_KEY`, then that file. `--no-prompt` skips the card; it does not change where NREKI is installed.
+In a terminal, `init` first opens a card for your Voyage API key (optional) in your browser. Without a browser it falls back to a small window on Windows or a hidden prompt elsewhere. A typed key is checked with Voyage and saved in `~/.nreki/voyage.key`. "No Voyage" and `--no-voyage` keep the registration on local search, including after a restart. With a key already set, leave the field empty to use it. NREKI uses `NREKI_VOYAGE_API_KEY` first, then the saved file. An explicit opt-in can use `VOYAGE_API_KEY` when both are absent. `--no-prompt` skips the card.
 
 In a terminal `init` installs at user scope, as above. With `--project` (and when an agent runs `init`), it installs for every agent configured in the project. If there is none, it installs for the agents found on this computer (`~/.claude`, `~/.codex`, `~/.gemini/antigravity`, `~/.cursor`); if there is none either, it writes `AGENTS.md`. Then it prints what is left to do in each agent, such as approving the server in Claude Code or trusting the folder in Codex. Re-running it after an upgrade updates NREKI's own entries to the new version and keeps fields you added; an entry named `nreki` that NREKI did not write is left alone unless `--force`.
 
@@ -196,15 +196,15 @@ tracked under the Phase 8 roadmap.
 By default no code leaves the machine. `search` can optionally add semantic recall (find code by meaning, even when it shares no words with the question) with your own [Voyage AI](https://www.voyageai.com/) key:
 
 ```bash
-NREKI_SEMANTIC=voyage              # explicit opt-in (required)
-NREKI_VOYAGE_API_KEY=pa-...        # or VOYAGE_API_KEY
+NREKI_SEMANTIC=voyage              # required for a generic VOYAGE_API_KEY
+NREKI_VOYAGE_API_KEY=pa-...        # a dedicated key enables Voyage at MCP startup
 NREKI_VOYAGE_MODEL=voyage-code-4   # optional, default shown
 NREKI_VOYAGE_MAX_TOKENS=20000000   # optional per-process embedding budget
-NREKI_VOYAGE_RERANK=1              # optional extra request on ambiguous searches, off by default
+NREKI_VOYAGE_RERANK=1              # defaults to on with a NREKI-specific key
 NREKI_VOYAGE_RERANK_MODEL=rerank-3 # optional model override
 ```
 
-- A `VOYAGE_API_KEY` exported for another tool does **not** enable it; `NREKI_SEMANTIC=voyage` does.
+- A NREKI-specific key enables dense search and reranking at MCP startup. Use `NREKI_SEMANTIC=off` to keep searches local or `NREKI_VOYAGE_RERANK=0` to disable reranking. A generic `VOYAGE_API_KEY` alone requires `NREKI_SEMANTIC=voyage` for embeddings and `NREKI_VOYAGE_RERANK=1` for reranking.
 - **What is sent:** eligible chunks are embedded once in the background (relative path, comments and up to 6,000 characters of code). Vectors persist locally in `.nreki.db` across restarts. Searches send the query. Sensitive paths are excluded and recognized secret patterns are redacted.
 - With `NREKI_VOYAGE_RERANK=1`, ambiguous searches can also send up to 20 candidate excerpts of 1,200 characters each to Voyage. The order is cached in RAM. Multi-issue `context` skips this step. Timeouts (1.8 s), service errors and rate limits retain the local hybrid ranking. Set the flag to `0` or `off` to disable it. Run `node --import tsx scripts/benchmark-voyage-rerank.mjs --live` to measure cold queries and warm repeats on a labeled synthetic corpus using your Voyage key.
 - **Cost:** about one token per 3.5 characters of code, once. A 1M-token repository is roughly $0.12 at voyage-code-4's list price, inside the free tier Voyage gives each account.
@@ -225,4 +225,4 @@ Upgrading from 12.0.0 or earlier quarantines your old memory once. To restore it
 
 ## License
 
-Apache 2.0. Zero cloud dependencies. Everything runs locally in the agent's process (the opt-in Voyage reranker above is the only exception).
+Apache 2.0. NREKI runs locally, with optional Voyage embeddings and reranking.

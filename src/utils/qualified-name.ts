@@ -31,6 +31,15 @@ export function memberName(name: string): string {
     return splitQualifiedName(name)?.member ?? name;
 }
 
+/** A complete class covers its members. A qualified member covers only that owner. */
+export function sawSymbol(seen: ReadonlySet<string>, symbol: string): boolean {
+    if (seen.has(symbol)) return true;
+    const q = splitQualifiedName(symbol);
+    if (q) return seen.has(q.member) || seen.has(q.container) || seen.has(`${q.container}.${q.member}`);
+    for (const name of seen) if (memberName(name) === symbol) return true;
+    return false;
+}
+
 interface ChunkLike {
     rawCode: string;
     startIndex: number;

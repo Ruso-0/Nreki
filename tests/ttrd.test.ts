@@ -46,6 +46,21 @@ let dir: string;
 afterEach(() => { if (dir) cleanupTempProject(dir); });
 
 describe("TTRD: extractCanonicalTypes", () => {
+    it("scores the public element type of a standard collection without inheriting its library methods", async () => {
+        dir = createTempProject({ "collections.ts": "export const seed = 1;\n" });
+        const kernel = new NrekiKernel();
+        kernel.boot(dir);
+        const result = await kernel.interceptAtomicBatch([{
+            targetFile: "collections.ts",
+            proposedContent: [
+                "export const seed = 1;",
+                "export function contains(values: ReadonlySet<string>, value: string) { return values.has(value); }",
+                "export function unsafe(values: ReadonlySet<unknown>) { return values.size; }",
+            ].join("\n"),
+        }]);
+        expect(result.safe).toBe(true);
+        expect(result.regressions?.map(r => r.symbol)).toEqual(["unsafe"]);
+    });
 
     it("returns resolved types for exported functions", async () => {
         dir = createTempProject({

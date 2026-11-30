@@ -127,7 +127,7 @@ describe("NREKI_PROJECT_ROOT", () => {
             command: process.execPath,
             args: [builtServer],
             cwd: scratch,
-            env: { ...getDefaultEnvironment(), NREKI_PROJECT_ROOT: project, NREKI_TRUST_DIR: process.env.NREKI_TRUST_DIR ?? "" },
+            env: { ...getDefaultEnvironment(), VITEST: "true", NREKI_PROJECT_ROOT: project, NREKI_TRUST_DIR: process.env.NREKI_TRUST_DIR ?? "" },
             stderr: "ignore",
         });
         const client = new Client({ name: "project-root-test", version: "1" });
@@ -214,13 +214,14 @@ describe("registerMcp — JSON hosts", () => {
         expect(read(".cursor/mcp.json")).toBe("{ // my servers\n  \"mcpServers\": {}\n}\n");
     });
 
-    it("--voyage sets NREKI_SEMANTIC, --no-voyage removes it, no flag keeps it", () => {
+    it("preserves explicit Voyage opt-in and opt-out across registrations", () => {
         registerMcp("antigravity", { cwd: project, ...base, voyage: true });
         expect(readJson(MCP_CONFIG_PATH.antigravity).mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
         expect(registerMcp("antigravity", { cwd: project, ...base }).op).toBe("skipped");
         expect(readJson(MCP_CONFIG_PATH.antigravity).mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
         registerMcp("antigravity", { cwd: project, ...base, voyage: false });
-        expect(readJson(MCP_CONFIG_PATH.antigravity).mcpServers.nreki.env).toBeUndefined();
+        expect(readJson(MCP_CONFIG_PATH.antigravity).mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "off" });
+        expect(registerMcp("antigravity", { cwd: project, ...base }).op).toBe("skipped");
     });
 
     it("antigravity: .agents/mcp_config.json with the documented fields only", () => {
@@ -295,7 +296,7 @@ describe("registerMcp — codex", () => {
         expect(text).toContain(`args = ["/c", "npx", "-y", "nreki@12.3.0"]`);
         expect(text).toContain(`cwd = ${JSON.stringify(path.resolve(project))}`);
         expect(text).toContain("startup_timeout_sec = 120");
-        expect(text).toContain(`env_vars = ["NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY"]`);
+        expect(text).toContain(`env_vars = ["NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY", "NREKI_SEMANTIC", "NREKI_VOYAGE_RERANK"]`);
         expect(text).not.toContain("[mcp_servers.nreki.env]");
     });
 

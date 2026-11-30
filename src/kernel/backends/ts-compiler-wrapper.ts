@@ -985,6 +985,9 @@ export class TsCompilerWrapper {
         if (type.flags & ts.TypeFlags.Object) {
             for (const prop of type.getProperties()) {
                 const propDecl = prop.valueDeclaration || prop.declarations?.[0];
+                // The standard library declares e.g. Set.forEach's optional thisArg as any.
+                // The caller's collection element types are scored below.
+                if (propDecl && this.builderProgram?.getProgram().isSourceFileDefaultLibrary(propDecl.getSourceFile())) continue;
                 const propType = propDecl
                     ? checker.getTypeOfSymbolAtLocation(prop, propDecl)
                     : checker.getDeclaredTypeOfSymbol(prop);

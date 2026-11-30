@@ -6,6 +6,7 @@
  * Heartbeat wrapping is the router's responsibility.
  */
 
+import fs from "fs";
 import path from "path";
 import type Parser from "web-tree-sitter";
 import type { McpToolResponse, NavigateParams, RouterDependencies } from "../router.js";
@@ -30,6 +31,7 @@ import { isSecondaryPath } from "../utils/file-filter.js";
 import { splitQualifiedName } from "../utils/qualified-name.js";
 import { declaredEntries, isConventionalEntry } from "../utils/entry-points.js";
 import { ensureKernelBooted } from "./code/kernel-bridge.js";
+import { formatSearchProvenance } from "../engine/searcher.js";
 
 /** Default cap on fast_grep output lines (~4k tokens); `limit` can raise it. */
 const FAST_GREP_MAX_LINES = 120;
@@ -64,6 +66,7 @@ export async function handleSearch(
 
     const indexReady = engine.hasFreshIndex();
     const results = indexReady ? await engine.search(query, limit) : [];
+    const provenanceTag = formatSearchProvenance(engine.getLastSearchProvenance?.(results));
     if (!indexReady) {
         return {
             content: [{
@@ -81,7 +84,7 @@ export async function handleSearch(
             content: [{
                 type: "text" as const,
                 text:
-                    `No semantic results found for: "${query}"\n\n` +
+                    `No semantic results found for: "${query}" ${provenanceTag}\n\n` +
                     `Indexed ${engine.getStats().filesIndexed} files with ${engine.getStats().totalChunks} chunks.\n\n` +
                     `Fallback options:\n` +
                     `  - nreki_navigate action:"fast_grep" query:"<exact text>"  — exact substring match (RAM-resident, ~ms latency).\n` +
@@ -103,7 +106,7 @@ export async function handleSearch(
         if (!qualified && !bare) return "";
         let stored = engramsByFile.get(r.path);
         if (!stored) {
-            stored = engine.getEngramsForFile(r.path);
+            stored = engine.getEngramsForFile?.(r.path) ?? new Map();
             engramsByFile.set(r.path, stored);
         }
         if (stored.size === 0) return "";
@@ -187,7 +190,7 @@ export async function handleSearch(
 
     const fileCount = new Set(results.map(r => r.path)).size;
     const joiner = include_raw ? "\n\n" : "\n";
-    const resultText = `Search "${query}": ${results.length} results in ${fileCount} files\n\n` +
+    const resultText = `Search "${query}": ${results.length} results in ${fileCount} files ${provenanceTag}\n\n` +
         formatted.join(joiner);
 
     const searchTokens = estimateTokens(resultText);
@@ -517,12 +520,12 @@ export async function handleOutline(
             : "";
 
         if (riskTag === "[LOW]" && !hasValidEngram && !params.signatures && defects.length === 0 && !ghostTag && !aliases) {
-            lowRiskSymbols.push(sym.name);
+            lowRiskSymbols.push(sym.qualifiedName || sym.name);
             continue;
         }
 
         lines.push(
-            `- **${sym.kind}** \`${sym.name}\`${aliases}${exported} ${riskTag}${defectTag}${ghostTag} - L${sym.startLine}-L${sym.endLine}`,
+            `- **${sym.kind}** \`${sym.qualifiedName || sym.name}\`${aliases}${exported} ${riskTag}${defectTag}${ghostTag} - L${sym.startLine}-L${sym.endLine}`,
         );
         lines.push(`  \`${sym.signature}\``);
         if (engramLine) lines.push(engramLine);
@@ -1015,6 +1018,37 @@ export async function handleFastGrep(
         };
     }
 
+    const root = engine.getProjectRoot();
+    let scopeRel = "";
+    let scopePath: string | undefined;
+    const rawScope = params.path?.trim();
+    if (rawScope && rawScope !== ".") {
+        let absScope: string;
+        try {
+            absScope = safePath(root, rawScope);
+        } catch (err) {
+            return {
+                content: [{ type: "text" as const, text: `Security error: ${(err as Error).message}` }],
+                isError: true,
+            };
+        }
+        if (!fs.existsSync(absScope)) {
+            return {
+                content: [{ type: "text" as const, text: `Error: path "${rawScope}" not found.` }],
+                isError: true,
+            };
+        }
+        // Index paths use the workspace spelling, including when the root itself is a symlink.
+        try {
+            const physical = path.relative(fs.realpathSync(root), fs.realpathSync(absScope));
+            scopePath = safePath(root, physical);
+        } catch (err) {
+            return { content: [{ type: "text" as const, text: String(err) }], isError: true };
+        }
+        scopeRel = path.relative(root, absScope).replace(/\\/g, "/");
+    }
+    const runGrep = (q: string, ignoreCase: boolean) => engine.fastGrep(q, limit, { ignoreCase, scopePath });
+
     // engine.fastGrep shares the same first-use reconciliation as search.
 
     const explicitLimit = typeof params.limit === "number" ? Math.min(500, Math.max(1, params.limit)) : null;
@@ -1026,32 +1060,105 @@ export async function handleFastGrep(
     // Exact case first. With no exact hit, any case: "LIMPIEZA" found nothing in
     // a site that says "Limpieza", and the agent had to guess "impieza" (2026-11-27).
     let ignoreCase = params.ignore_case === true;
-    let chunks = await engine.fastGrep(query, limit, { ignoreCase });
+    let chunks = await runGrep(query, ignoreCase);
     let caseNote = "";
+    const pipeMatchers: RegExp[] = [];
     if (chunks.length === 0 && !ignoreCase && query.toLowerCase() !== query.toUpperCase()) {
-        chunks = await engine.fastGrep(query, limit, { ignoreCase: true });
+        chunks = await runGrep(query, true);
         if (chunks.length > 0) {
             ignoreCase = true;
             caseNote = "No exact-case match; these match ignoring case.\n";
         }
     }
 
+    // Agents frequently pass regex alternation ("verify-layout|contact-layout|...")
+    // to fast_grep. If the literal string has 0 matches, split unescaped single "|"
+    // into literal terms so the agent gets all matches in one call instead of
+    // falling back to host Grep.
+    if (chunks.length === 0 && !query.includes("\n") && query.includes("|") && !query.includes("||")) {
+        // Consume escape pairs together so only an unescaped pipe starts a new term.
+        const terms = [""];
+        for (const token of query.match(/\\.|[^\\|]+|./g) ?? []) {
+            if (token === "|") terms.push("");
+            else terms[terms.length - 1] += token === "\\|" ? "|" : token;
+        }
+        const pipeTerms = [...new Set(terms.map(t => t.trim()))];
+        if (pipeTerms.length >= 2 && pipeTerms.length <= 12 &&
+            pipeTerms.every(t => t.length >= 2) && pipeTerms.some(t => t.length >= 3)) {
+            const seenChunk = new Set<string>();
+            const merged: typeof chunks = [];
+            const matchedTerms: string[] = [];
+            const missedTerms: string[] = [];
+            const hitGroups: (typeof chunks)[] = [];
+            let anyTermFolded = params.ignore_case === true;
+            for (const term of pipeTerms) {
+                let termHits = await runGrep(term, params.ignore_case === true);
+                let termFolded = params.ignore_case === true;
+                if (termHits.length === 0 && !termFolded && term.toLowerCase() !== term.toUpperCase()) {
+                    termHits = await runGrep(term, true);
+                    if (termHits.length > 0) termFolded = true;
+                }
+                if (termHits.length > 0) {
+                    matchedTerms.push(term);
+                    if (termFolded) anyTermFolded = true;
+                    pipeMatchers.push(new RegExp(escapeRegExp(term), termFolded ? "i" : ""));
+                    hitGroups.push(termHits);
+                } else {
+                    missedTerms.push(term);
+                }
+            }
+            // Share the output limit across terms, even if the first term is very common.
+            for (let i = 0; merged.length < limit && hitGroups.some(group => i < group.length); i++) {
+                for (const group of hitGroups) {
+                    const hit = group[i];
+                    if (!hit || merged.length === limit) continue;
+                    const key = JSON.stringify([hit.path, hit.start_line, hit.symbol_name, hit.raw_code.length]);
+                    if (seenChunk.has(key)) continue;
+                    seenChunk.add(key);
+                    merged.push(hit);
+                }
+            }
+            if (merged.length > 0) {
+                chunks = merged;
+                ignoreCase = anyTermFolded;
+                const missedNote = missedTerms.length > 0
+                    ? `; 0 hits for ${missedTerms.map(t => `"${t}"`).join(", ")}`
+                    : "";
+                caseNote = `No literal match for "|"; matched any of: ${matchedTerms.map(t => `"${t}"`).join(", ")}${missedNote}.\n`;
+            }
+        }
+    }
+
+    const scopeSuffix = scopeRel ? ` in "${scopeRel}"` : "";
     if (chunks.length === 0) {
         const tried = ignoreCase || query.toLowerCase() !== query.toUpperCase() ? " (in any case)" : "";
+        const regexHint = /[|\\^$[\](){}?*+]/.test(query)
+            ? "\nHint: fast_grep matches literal substrings, not regular expressions (use term1|term2 to search several literal terms at once)."
+            : "";
         return {
-            content: [{ type: "text" as const, text: `No matches found for substring: "${query}"${tried}.` }],
+            content: [{ type: "text" as const, text: `No matches found for substring: "${query}"${scopeSuffix}${tried}.${regexHint}` }],
         };
     }
     const anyCase = ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
     /** Next match of the query in `raw` from `from`: its offset (-1 = none) and length. */
     const nextMatch = (raw: string, from: number): { at: number; len: number } => {
+        if (pipeMatchers.length) {
+            // Output reports lines once. Each term keeps its own case policy.
+            for (let start = from; start < raw.length;) {
+                const nl = raw.indexOf("\n", start);
+                const end = nl === -1 ? raw.length : nl + 1;
+                const line = raw.slice(start, end);
+                if (pipeMatchers.some(pattern => pattern.test(line))) return { at: start, len: end - start };
+                start = end;
+            }
+            return { at: -1, len: 0 };
+        }
         if (!anyCase) return { at: raw.indexOf(query, from), len: query.length };
         anyCase.lastIndex = from;
         const m = anyCase.exec(raw);
         return m ? { at: m.index, len: Math.max(1, m[0].length) } : { at: -1, len: 0 };
     };
 
-    const root = engine.getProjectRoot();
     const byFile = new Map<string, typeof chunks>();
     for (const c of chunks) {
         const arr = byFile.get(c.path) || [];
@@ -1059,7 +1166,7 @@ export async function handleFastGrep(
         byFile.set(c.path, arr);
     }
 
-    const lines = [`## Semantic Fast Grep: "${query}"${ignoreCase ? " (any case)" : ""}\n${caseNote}`];
+    const lines = [`## Semantic Fast Grep: "${query}"${scopeSuffix}${ignoreCase ? " (any case)" : ""}\n${caseNote}`];
     let matchCount = 0;
     let shownCount = 0;
     const overflow: Array<{ relPath: string; count: number }> = [];

@@ -1,5 +1,16 @@
 # Changelog
 
+## [13.1.0] - 2026-11-30
+
+- The MCP server enables `voyage-code-4` and `rerank-3` when a NREKI-owned key is available. Explicit overrides take precedence, including `init --no-voyage` across restarts. A generic `VOYAGE_API_KEY` requires opt-in. Switching workspaces keeps each index and its search counters separate.
+- Search and conceptual context report which retrieval methods supplied the results. Status shows embedding coverage, distinct vectors, skipped and pending chunks, and the last search outcome. Duplicate chunks can share a vector, and obsolete vectors are excluded from active coverage.
+- Exact lookups include qualified symbols and CommonJS aliases. Context keeps searching for implementations when a task names only a type, interface, HTML anchor or constant. HTML and CSS context follows local stylesheet links, including responsive overrides and classes used on the same element. Spanish queries can resolve layout and verification terminology.
+- Fast grep tries the literal query first, then accepts single-pipe alternatives. Each alternative keeps its own case fallback. File and directory scopes apply before the result limit and support validated links inside the workspace.
+- CSS rule identities retain their selector and enclosing conditional rules across navigation, compression, memory and edits. A unique patch anchor can select a responsive override. Parser schema 9 refreshes CSS files when upgrading from schema 8 and preserves other indexed languages.
+- Full symbol bodies, imported helpers and whole files shown by context or focused compression count toward the next edit. The enforcer and Chronos use the symbol's owner when checking prior reads. Visible windows of long symbols can be patched directly.
+- Engrams follow their owners through context, search, outline, compression and editing, including methods shown inside a class and CommonJS aliases. Successful edits report changed notes and ASSERT rules. The next read shows newly pinned rules, and the token-based heartbeat restores plans, notes and pins during navigation and compression.
+- Type regression checks distinguish a standard collection's element types from its library implementation. The npm package excludes nested local databases, prior tarballs and CI output. The CI matrix runs the package dry run and fails on npm audit findings at any severity.
+
 ## [13.0.0] - 2026-11-29
 
 - **JavaScript callable bindings and aliases.** In `.js`, `.cjs`, and `.mjs`, NREKI recognizes module-level CommonJS and prototype assignments, chained bindings such as `req.get = req.header = function (...) { ... }`, literal `defineGetter` registrations, and callable `var` initializers. `search`, `context`, `outline`, `definition`, `compress`, `edit`, and `batch_edit` can resolve the named bindings. Aliases point to a single source chunk through `chunk_aliases`, and a SQLite trigger deletes them with the chunk. Shared bindings use `sharedCallable` to limit `mode:"patch"` to the callable. The retrieval index keeps adjacent JSDoc with the implementation.

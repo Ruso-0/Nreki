@@ -378,6 +378,11 @@ if (args[0] === "init") {
 
 // ─── Dynamic Workspace Runtime (supports Global MCP + MCP roots/list) ───────
 
+{
+    const { applyAutoVoyageRuntimeDefaults } = await import("./search/voyage.js");
+    applyAutoVoyageRuntimeDefaults();
+}
+
 /**
  * Who chose the workspace. It bounds every read and write (safePath), so a tool
  * argument may only move it when the host did not choose: "env" (pinned by

@@ -77,6 +77,7 @@ describe("fixed cost paid on every request", () => {
             command: process.execPath,
             args: [path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs"), path.join(repoRoot, "src", "index.ts")],
             cwd: dir,
+            env: { VITEST: "true", NREKI_TRUST_DIR: path.join(dir, ".nreki-trust") },
             stderr: "pipe",
         });
         const client = new Client({ name: "schema-size", version: "0.0.0" });
@@ -108,7 +109,7 @@ describe("fixed cost paid on every request", () => {
         const limits: Record<string, number> = { "AGENTS.md": 550, "CLAUDE.md": 550, "SKILL.md": 800 }; // were 556 / 813 / 1,415
         for (const [file, limit] of Object.entries(limits)) {
             const text = read(file);
-            expect(tok(text), file).toBeLessThan(limit);
+            expect(tok(text.replace(/\r\n/g, "\n")), `${file} (LF)`).toBeLessThan(limit);
             expect(tok(text.replace(/\r?\n/g, "\r\n")), `${file} (CRLF)`).toBeLessThan(limit);
             for (const rule of ['action:"context"', "batch_edit", 'mode:"patch"', "80 lines", "[Validated", "redundant", "any"]) {
                 expect(text, `${file} lost "${rule}"`).toContain(rule);

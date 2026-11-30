@@ -6,6 +6,11 @@ import type { TestDisposable } from "../src/utils/test-resource-registry.js";
 // State-file signatures (utils/trust.ts) use a per-user key: keep the test
 // suite off the developer's real ~/.nreki/trust.key. Child processes inherit it.
 process.env.NREKI_TRUST_DIR ??= path.join(os.tmpdir(), "nreki-test-trust");
+// Individual Voyage tests install their own configuration and mock fetch.
+delete process.env.NREKI_SEMANTIC;
+delete process.env.NREKI_VOYAGE_RERANK;
+delete process.env.NREKI_VOYAGE_API_KEY;
+delete process.env.VOYAGE_API_KEY;
 
 declare global {
     var __NREKI_REGISTER_TEST_RESOURCE__: ((resource: TestDisposable) => void) | undefined;

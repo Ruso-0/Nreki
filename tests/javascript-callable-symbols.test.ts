@@ -8,6 +8,7 @@ import { NrekiEngine } from "../src/engine.js";
 import { NrekiDB } from "../src/database.js";
 import { handleOutline, handleSearch } from "../src/handlers/navigate.js";
 import { handleCompress } from "../src/handlers/code/read.js";
+import { handleEngram } from "../src/handlers/guard.js";
 import { batchSemanticEdit, semanticEdit } from "../src/semantic-edit.js";
 import type { RouterDependencies } from "../src/router.js";
 
@@ -90,6 +91,20 @@ describe("JavaScript callable bindings", () => {
         }
     });
 
+    it("ranks the exact Express method ahead of longer names even with a one-result limit", async () => {
+        fixture("response.js", [
+            "res.sendFile = function sendFile() { return res.send('file'); };",
+            "res.sendStatus = function sendStatus() { return res.send('status'); };",
+            "res.send = function send(body) { return String(body); };",
+        ].join("\n"));
+        const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
+        engines.push(engine);
+        await engine.ensureIndexed();
+        const [result] = await engine.search("res.send", 1);
+        expect(result.symbolName).toBe("res.send");
+        expect(result.rawCode).toContain("return String(body)");
+    });
+
     it("uses the exact method in search, outline and each focused read of a cached parse", async () => {
         const filePath = fixture("request.cjs");
         const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
@@ -116,6 +131,24 @@ describe("JavaScript callable bindings", () => {
         const missing = await handleCompress({ action: "compress", path: filePath, focus: "other.send" }, deps);
         expect(missing.isError).toBe(true);
         expect(missing.content[0].text).toContain('Symbol "other.send" not found');
+    });
+
+    it("anchors an alias returned by navigation to its canonical CommonJS binding", async () => {
+        const file = fixture("request.cjs");
+        const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
+        engines.push(engine);
+        const deps = { engine } as RouterDependencies;
+        await engine.ensureIndexed();
+        const rule = "ASSERT Match case-insensitive HTTP header names.";
+        const anchored = await handleEngram({ action: "engram", path: file, symbol: "req.header", text: rule }, deps);
+        expect(anchored.isError).not.toBe(true);
+        expect([...engine.getEngramsForFile(file).keys()]).toEqual(["req.get"]);
+        for (const focus of ["req.header", "req.get"]) {
+            const result = await handleCompress({ action: "compress", path: file, focus }, deps);
+            expect(result.content[0].text.split(rule)).toHaveLength(2);
+        }
+        const result = await handleSearch({ action: "search", query: "req.header", limit: 1 }, deps);
+        expect(result.content[0].text.split(rule)).toHaveLength(2);
     });
 
     it("persists an alias to one row and removes it with the originating file", async () => {

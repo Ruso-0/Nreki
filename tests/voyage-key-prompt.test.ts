@@ -18,7 +18,7 @@ import {
     saveVoyageKey,
     voyageKeyFile,
 } from "../src/utils/voyage-key.js";
-import { resolveVoyageConfig } from "../src/search/voyage.js";
+import { applyAutoVoyageRuntimeDefaults, resolveVoyageConfig } from "../src/search/voyage.js";
 import { askViaTerminal, dialogTexts, promptForVoyage, type DialogTexts, type VoyageChoice } from "../src/init/voyage-prompt.js";
 import { parseInitArgs } from "../src/init/init-runner.js";
 
@@ -57,16 +57,24 @@ describe("saved Voyage key", () => {
         expect(readSavedVoyageKey()).toBeNull();
     });
 
-    it("the environment wins over the saved key", () => {
+    it("prefers NREKI's environment and saved keys before another tool's key", () => {
+        const generic: NodeJS.ProcessEnv = { NREKI_VOYAGE_API_KEY: "  ", VOYAGE_API_KEY: KEY2 };
+        expect(availableVoyageKey(generic)).toEqual({ key: KEY2, source: "env" });
+        const optedIn = { ...generic, NREKI_SEMANTIC: "voyage" };
+        expect(applyAutoVoyageRuntimeDefaults(optedIn).activatedRerank).toBe(false);
+        expect(resolveVoyageConfig(optedIn)?.apiKey).toBe(KEY2);
         saveVoyageKey(KEY);
         expect(availableVoyageKey({})).toEqual({ key: KEY, source: "file" });
-        expect(availableVoyageKey({ VOYAGE_API_KEY: KEY2 })).toEqual({ key: KEY2, source: "env" });
+        applyAutoVoyageRuntimeDefaults(generic);
+        expect(resolveVoyageConfig(generic)).toEqual({ apiKey: KEY, model: "voyage-code-4", rerankModel: "rerank-3" });
         expect(availableVoyageKey({ NREKI_VOYAGE_API_KEY: KEY2, VOYAGE_API_KEY: "x" })).toEqual({ key: KEY2, source: "env" });
     });
 
-    it("a saved key does not turn Voyage on by itself: the project still opts in", () => {
+    it("does not activate a saved key in a Vitest process", () => {
         saveVoyageKey(KEY);
-        expect(resolveVoyageConfig({})).toBeNull();
+        const env = { VITEST: "true", NREKI_TEST_AUTO_VOYAGE: "1" };
+        expect(applyAutoVoyageRuntimeDefaults(env)).toEqual({ activatedSemantic: false, activatedRerank: false });
+        expect(resolveVoyageConfig(env)).toBeNull();
         expect(resolveVoyageConfig({ NREKI_SEMANTIC: "voyage" })).toEqual({ apiKey: KEY, model: "voyage-code-4" });
     });
 
@@ -200,6 +208,33 @@ describe("the Voyage box", () => {
             fs.rmSync(project, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
         }
     }, 60_000);
+
+    it.each(["--project", "--global"])("keeps a saved key off after init --no-voyage and a repeat %s install", (scope) => {
+        const project = path.join(trustDir, "project");
+        const home = path.join(trustDir, "test-home");
+        fs.mkdirSync(project);
+        fs.mkdirSync(home);
+        saveVoyageKey(KEY);
+        const env: NodeJS.ProcessEnv = { ...process.env, NREKI_USER_HOME: home, NREKI_VOYAGE_API_KEY: "", VOYAGE_API_KEY: KEY2 };
+        delete env.VITEST;
+        const init = (...flags: string[]) => {
+            const r = spawnSync(process.execPath, [tsxCli, path.join(repoRoot, "src", "index.ts"), "init",
+                scope, "--agent", "claude,codex", "--no-prompt", ...flags], { cwd: project, env, encoding: "utf8", timeout: 60_000 });
+            expect(r.status, r.stderr).toBe(0);
+        };
+        init("--no-voyage", "--dry-run");
+        expect(fs.readdirSync(project)).toEqual([]);
+        expect(fs.readdirSync(home)).toEqual([]);
+        init("--no-voyage");
+        init();
+        const dir = scope === "--global" ? home : project;
+        const json = JSON.parse(fs.readFileSync(path.join(dir, scope === "--global" ? ".claude.json" : ".mcp.json"), "utf8"));
+        expect(json.mcpServers.nreki.env.NREKI_SEMANTIC).toBe("off");
+        expect(fs.readFileSync(path.join(dir, ".codex", "config.toml"), "utf8")).toContain('NREKI_SEMANTIC = "off"');
+        const runtimeEnv = { ...env, ...json.mcpServers.nreki.env };
+        applyAutoVoyageRuntimeDefaults(runtimeEnv);
+        expect(resolveVoyageConfig(runtimeEnv)).toBeNull();
+    });
 
     it("parses --no-prompt", () => {
         expect(parseInitArgs(["--no-prompt"]).opts.prompt).toBe(false);

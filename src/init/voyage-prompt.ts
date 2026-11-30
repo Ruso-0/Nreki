@@ -40,8 +40,8 @@ export interface DialogTexts {
 }
 
 const PRIVACY = {
-    es: "El código del proyecto se envía una vez a Voyage AI para indexarlo. Las búsquedas envían la consulta y, si activas el reranking por separado, fragmentos de los resultados. Las rutas sensibles (.env, claves) se excluyen.",
-    en: "The project's code is sent once to Voyage AI to be indexed. Searches send the query and, if reranking is separately enabled, candidate excerpts. Sensitive paths (.env, keys) are excluded.",
+    es: "El código del proyecto se envía una vez a Voyage AI para indexarlo. Las búsquedas envían la consulta y, con el reranking, fragmentos de los resultados. Con una clave propia de NREKI, el reranking se activa por defecto. Para desactivarlo, usa NREKI_VOYAGE_RERANK=0. Las rutas sensibles (.env, claves) se excluyen.",
+    en: "The project's code is sent once to Voyage AI to be indexed. Searches send the query and, with reranking, candidate excerpts. Reranking defaults to on with a NREKI-specific key. Set NREKI_VOYAGE_RERANK=0 to disable it. Sensitive paths (.env, keys) are excluded.",
 };
 
 export function isSpanish(locale: string = defaultLocale()): boolean {
@@ -227,7 +227,7 @@ export interface VoyagePromptDeps {
 }
 
 export interface VoyagePromptResult {
-    /** What to put in the registrations: true = NREKI_SEMANTIC=voyage, false = remove it, undefined = no change. */
+    /** What to put in the registrations: true = NREKI_SEMANTIC=voyage, false = NREKI_SEMANTIC=off, undefined = no change. */
     voyage: boolean | undefined;
     /** Lines for the CLI to print. */
     lines: string[];
@@ -306,8 +306,8 @@ export async function promptForVoyage(deps: VoyagePromptDeps = {}): Promise<Voya
         const synced = syncEnv(choice.key);
         if (synced === "updated") {
             lines.push("Voyage: your Windows variable NREKI_VOYAGE_API_KEY was updated too. Restart your agents (Codex, Antigravity…) so they pick it up.");
-        } else if ((env.NREKI_VOYAGE_API_KEY || env.VOYAGE_API_KEY || "").trim() && (env.NREKI_VOYAGE_API_KEY || env.VOYAGE_API_KEY || "").trim() !== choice.key) {
-            lines.push("Voyage: an environment variable (NREKI_VOYAGE_API_KEY or VOYAGE_API_KEY) holds a different key and takes precedence: update or remove it.");
+        } else if (env.NREKI_VOYAGE_API_KEY?.trim() && env.NREKI_VOYAGE_API_KEY.trim() !== choice.key) {
+            lines.push("Voyage: NREKI_VOYAGE_API_KEY holds a different key and takes precedence: update or remove it.");
         }
         return { voyage: true, lines };
     }
