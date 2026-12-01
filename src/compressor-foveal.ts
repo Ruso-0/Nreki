@@ -37,6 +37,29 @@ import {
     computeCrossFileBytes,
 } from "./compressor-foveal-cross-file.js";
 
+/** Commas inside pseudo-classes, attribute values or scope wrappers belong to the selector. */
+function splitCssFoci(input: string): string[] {
+    const pieces: string[] = [];
+    let start = 0, depth = 0, quote = "";
+    for (let i = 0; i < input.length; i++) {
+        const char = input[i];
+        if (char === "\\") { i++; continue; }
+        if (quote) {
+            if (char === quote) quote = "";
+        } else if (char === '"' || char === "'") quote = char;
+        else if (input.startsWith("/*", i)) {
+            const end = input.indexOf("*/", i + 2);
+            i = end < 0 ? input.length : end + 1;
+        } else if ("([{".includes(char)) depth++;
+        else if (")]}".includes(char)) depth = Math.max(0, depth - 1);
+        else if (char === "," && depth === 0) {
+            pieces.push(input.slice(start, i));
+            start = i + 1;
+        }
+    }
+    return [...pieces, input.slice(start)];
+}
+
 // 🔥 TFC v2: TRUE LRU AST CACHE 🔥
 // Prevents re-parsing Tree-sitter when content hasn't mutated.
 // Map's insertion order + delete+set on hit = true LRU in O(1).
@@ -64,10 +87,10 @@ export interface TfcResult {
 }
 
 export type TfcResultPayload =
-    | { kind: "success"; data: TfcResult }
+    | { kind: "success"; data: TfcResult; missing?: string[] }
     /** `available`: the file's symbol names, so the caller can answer "did you mean" without another call. */
     | { kind: "not_found"; available?: string[] }
-    | { kind: "shield_tripped"; ratio: number; originalSize: number; compressedSize: number };
+    | { kind: "shield_tripped"; missing?: string[]; ratio: number; originalSize: number; compressedSize: number };
 
 const NOISE_WORDS = new Set([
     "if", "for", "while", "switch", "catch", "return", "throw", "new", "await",
@@ -175,17 +198,20 @@ export async function tfcCompress(
     // it ran identical CSS rules). JSON foci were never normalized.
     const ext = path.extname(filePath).toLowerCase();
 
-    const focusList = ext === ".css" && parseResult.chunks.some(c => c.cssName === focusInput.trim())
-        ? [focusInput] : focusInput.split(",");
+    const focusList = ext !== ".css" ? focusInput.split(",")
+        : parseResult.chunks.some(c => c.cssName === focusInput.trim() || c.aliases?.includes(focusInput.trim()))
+            ? [focusInput] : splitCssFoci(focusInput);
+    const missing = new Set<string>();
     const rawFoci = focusList.map(s => ext === ".css" ? s.trim() : normalizeWebSymbol(s.trim(), ext)).filter(Boolean);
     const foveas = new Set<ParsedChunk>();
     const isPlainJs = [".js", ".cjs", ".mjs"].includes(ext);
 
     for (const raw of rawFoci) {
         if (ext === ".css") {
-            for (const c of parseResult.chunks) {
-                if (c.cssName === raw || c.aliases?.includes(raw) || c.symbolName === raw) foveas.add(c);
-            }
+            const matches = parseResult.chunks.filter(c => c.cssName === raw || c.aliases?.includes(raw) ||
+                c.symbolName === raw || c.cssFocusNames?.includes(raw));
+            for (const match of matches) foveas.add(match);
+            if (!matches.length) missing.add(raw);
             continue;
         }
         if (isPlainJs) {
@@ -206,13 +232,17 @@ export async function tfcCompress(
         }
         if (isPlainJs && (
             (qualified && qualified.container !== path.basename(filePath, ext)) || raw.includes("[")
-        )) continue;
+        )) {
+            missing.add(raw);
+            continue;
+        }
         const focus = (qualified?.member ?? raw).toLowerCase();
         const matches = parseResult.chunks.filter(c =>
             c.symbolName.toLowerCase() === focus ||
             c.symbolName.toLowerCase().includes(focus)
         );
         for (const m of matches) foveas.add(m);
+        if (!matches.length) missing.add(raw);
     }
     if (foveas.size === 0) {
         const available = [...new Set(parseResult.chunks.map(c => c.symbolName).filter(Boolean))];
@@ -396,6 +426,7 @@ export async function tfcCompress(
     if (compressedSizeForShield >= originalSize * 0.85) {
         return {
             kind: "shield_tripped",
+            ...(missing.size && { missing: [...missing] }),
             ratio: 1 - (compressedSizeForShield / originalSize),
             originalSize,
             compressedSize
@@ -406,6 +437,7 @@ export async function tfcCompress(
 
     return {
         kind: "success",
+        ...(missing.size && { missing: [...missing] }),
         data: {
             compressed, originalSize, compressedSize,
             ratio: 1 - (compressedSize / originalSize),

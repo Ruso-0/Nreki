@@ -88,6 +88,7 @@ class SessionTracker {
     private compressionsBySize = new Map<string, { count: number; saved: number; original: number }>();
     private startTime = Date.now();
     private autoContextInjections = 0;
+    public planReinjections = 0;
 
     public recordCompression(ext: string, originalTokens: number, savedTokens: number, lineCount: number = 0): void {
         this.totalTokensSaved += savedTokens;
@@ -157,6 +158,7 @@ class SessionTracker {
             byFileType,
             bySize,
             autoContextInjections: this.autoContextInjections,
+            planReinjections: this.planReinjections,
         };
     }
 }
@@ -513,7 +515,9 @@ export class NrekiEngine {
         }
 
         const content = readSource(filePath);
-        return this.compressor.compress(filePath, content, { tier, focusQuery });
+        const result = await this.compressor.compress(filePath, content, { tier, focusQuery });
+        this.recordFileCompression(filePath, content, result.tokensSaved);
+        return result;
     }
 
     /** Compress a file using the advanced LLMLingua-2-inspired pipeline. */
@@ -547,10 +551,7 @@ export class NrekiEngine {
         const content = preloadedContent ?? readSource(filePath);
         const result = await this.advancedCompressor.compress(filePath, content, level);
 
-        // Track session savings (Phase 5.5.1: +lineCount for bySize tracking)
-        const ext = path.extname(filePath).toLowerCase() || ".unknown";
-        const lineCount = content.split("\n").length;
-        this.sessionTracker.recordCompression(ext, estimateTokens(content), result.tokensSaved, lineCount);
+        this.recordFileCompression(filePath, content, result.tokensSaved);
 
         return result;
     }
@@ -609,6 +610,15 @@ export class NrekiEngine {
     /** Phase 4: O(1) lookup chunk_id by exact (path, symbol_name). */
     getChunkIdByPathAndSymbol(path: string, symbolName: string): number | null {
         return this.db.getChunkIdByPathAndSymbol(path, symbolName);
+    }
+
+    recordFileCompression(filePath: string, content: string, tokensSaved: number): void {
+        const ext = path.extname(filePath).toLowerCase() || ".unknown";
+        this.sessionTracker.recordCompression(ext, estimateTokens(content), tokensSaved, content.split("\n").length);
+    }
+
+    recordPlanReinjection(): void {
+        this.sessionTracker.planReinjections++;
     }
 
     /** Increment the auto-context injection counter */
@@ -997,6 +1007,10 @@ export class NrekiEngine {
 
     hasIndexedFiles(): boolean {
         return this.db.hasIndexedFiles();
+    }
+
+    getIndexedExtensions(): readonly string[] {
+        return this.config.extensions;
     }
 
     /** Log token usage for a tool invocation. */

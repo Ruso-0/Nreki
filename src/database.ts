@@ -227,7 +227,7 @@ export class NrekiDB {
 
         // ─── Schema Version Gate ──────────────────────────────────────
         // Invalidate files whose parser output changed even if their source is unchanged.
-        const PARSER_SCHEMA_VERSION = 9;
+        const PARSER_SCHEMA_VERSION = 10;
         const storedSchema = parseInt(this.getMetadata("parser_schema_version") ?? "0", 10);
         if (storedSchema < PARSER_SCHEMA_VERSION) {
             this.db.run("BEGIN TRANSACTION");
@@ -236,9 +236,9 @@ export class NrekiDB {
                     this.wipeAllIndexedData();
                 } else {
                     // Rebuild only file types whose parser representation changed.
-                    const types = ["LOWER(path) LIKE '%.css'"];
+                    const types = ["LOWER(path) LIKE '%.html'"];
+                    if (storedSchema < 9) types.push("LOWER(path) LIKE '%.css'");
                     if (storedSchema < 8) types.push("LOWER(path) LIKE '%.js'", "LOWER(path) GLOB '*.[cm]js'");
-                    if (storedSchema < 7) types.push("LOWER(path) LIKE '%.html'");
                     this.db.run("UPDATE files SET hash = '' WHERE " + types.join(" OR "));
                 }
                 this.setMetadata("parser_schema_version", String(PARSER_SCHEMA_VERSION));
@@ -1251,7 +1251,7 @@ export class NrekiDB {
         else if (normalized.includes("/lib/") || normalized.includes("/core/")) boost = 1.2;
 
         if (nodeType === "top_level") boost *= 0.85;
-        else if (nodeType === "class" || nodeType === "html_anchor") boost *= 0.9;
+        else if (nodeType === "class" || nodeType === "element" || nodeType === "html_anchor") boost *= 0.9;
         return boost;
     }
 

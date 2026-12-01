@@ -1,6 +1,6 @@
 {
   "name": "nreki",
-  "version": "13.1.0",
+  "version": "13.2.0",
   "publishConfig": {
     "access": "public"
   },
@@ -64,10 +64,9 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@typescript-eslint/parser": "^8.74.0",
     "chokidar": "^4.0.3",
-    "eslint": "^9.39.5",
-    "eslint-plugin-jsx-a11y": "^6.10.2",
-    "eslint-plugin-react": "^7.37.5",
+    "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-x": "^5.30.7",
     "picomatch": "^4.0.7",
     "sql.js": "^1.14.1",
     "tiktoken": "^1.0.22",
@@ -100,7 +99,7 @@
     "!**/test-results.json"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": "^22.13.0 || >=24"
   },
   "repository": {
     "type": "git",

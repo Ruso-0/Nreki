@@ -209,6 +209,12 @@ describe("persisted index freshness", () => {
     it("returns pending instead of stale source during MCP background reconciliation", async () => {
         const { engine } = await offlineChanges();
         const deps = { engine } as RouterDependencies;
+        // Search waits briefly for a reopened index: make this reconciliation outlast that wait.
+        const indexDirectory = engine.indexDirectory.bind(engine);
+        vi.spyOn(engine, "indexDirectory").mockImplementation(async (...args) => {
+            await new Promise(resolve => setTimeout(resolve, 800));
+            return indexDirectory(...args);
+        });
         const pending = await handleSearch({ action: "search", query: "changingValue", include_raw: true }, deps);
         // Drain the shared indexing job before assertions/teardown, including on a failed assertion.
         await engine.fastGrep(CURRENT, 20);
@@ -217,6 +223,14 @@ describe("persisted index freshness", () => {
         const fresh = await handleSearch({ action: "search", query: "changingValue", include_raw: true }, deps);
         expect(fresh.content[0].text).toContain(CURRENT);
         expect(fresh.content[0].text).toContain("changed.ts:L4-L4");
+    });
+
+    it("a reconciliation that finishes within the short wait answers the first search with current source", async () => {
+        const { engine } = await offlineChanges();
+        const first = await handleSearch({ action: "search", query: "changingValue", include_raw: true }, { engine } as RouterDependencies);
+        expect(first.content[0].text).not.toContain("Index pending");
+        expect(first.content[0].text).not.toContain(OLD);
+        expect(first.content[0].text).toContain(CURRENT);
     });
 
     it("shares one reconciliation between concurrent lookups and skips unchanged file hashes", async () => {

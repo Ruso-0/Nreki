@@ -187,6 +187,7 @@ export function applyContextHeartbeat(
             return response;
         }
         let memoryPayload = "";
+        let includesPlan = false;
 
         // LAYER 1: Plan File
         const rawPlanPath = deps.engine.getMetadata("nreki_master_plan");
@@ -206,6 +207,7 @@ export function applyContextHeartbeat(
             try { planContent = readSource(planPath); } catch { planContent = ""; }
 
             if (planContent && planContent.length < 15000) {
+                includesPlan = true;
                 // PRESSURE LEVEL 2: Truncate plan to summary
                 if (pressure > 0.7) {
                     const head = planContent.slice(0, 500);
@@ -239,6 +241,7 @@ export function applyContextHeartbeat(
             const record = history[i];
             if (
                 record.filePath &&
+                ["nreki_code:edit", "nreki_code:batch_edit", "nreki_code:undo"].includes(record.toolName) &&
                 !record.errorHash
             ) {
                 recentEdits.add(path.basename(record.filePath));
@@ -279,6 +282,7 @@ export function applyContextHeartbeat(
                 String(currentDrift),
             );
 
+            if (includesPlan) deps.engine.recordPlanReinjection();
             return newResponse;
         }
     } catch {

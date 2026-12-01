@@ -22,6 +22,7 @@
 
 import type Parser from "web-tree-sitter";
 import { ASTParser } from "./parser.js";
+import { compressHtml } from "./utils/html-outline.js";
 import { estimateTokens } from "./utils/token-estimator.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -29,6 +30,7 @@ import { estimateTokens } from "./utils/token-estimator.js";
 export type CompressionLevel = "light" | "medium" | "aggressive";
 
 export interface AdvancedCompressionResult {
+    htmlView?: "source" | "outline";
     /** Compressed output text. */
     compressed: string;
     /** Original size in characters. */
@@ -393,6 +395,12 @@ export class AdvancedCompressor {
         content: string,
         level: CompressionLevel = "medium"
     ): Promise<AdvancedCompressionResult> {
+        if (/\.html$/i.test(filePath)) {
+            const view = await compressHtml(filePath, content, this.parser, level !== "light");
+            return { ...view, level, breakdown: {
+                preprocessingReduction: 0, tokenFilterReduction: 0, structuralReduction: content.length - view.compressedSize,
+            } };
+        }
         const originalSize = content.length;
 
         // ─── Stage 1: Preprocessing (AST-exact) ──────────────
@@ -479,6 +487,7 @@ export interface CompressionResult {
     ratio: number;
     tokensSaved: number;
     tier: CompressionTier;
+    htmlView?: "source" | "outline";
     chunksFound: number;
 }
 
@@ -512,6 +521,9 @@ export class Compressor {
             focusQuery: _focusQuery, // v11.0.0: ranking removed with embeddings amputation
         } = options;
 
+        if (/\.html$/i.test(filePath)) {
+            return { ...await compressHtml(filePath, content, this.parser, true), tier };
+        }
         const parseResult = await this.parser.parse(filePath, content);
         const lines = content.split("\n");
 

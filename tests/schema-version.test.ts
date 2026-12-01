@@ -31,7 +31,7 @@ describe("Parser schema version gate", () => {
         const db = new NrekiDB(testDbPath);
         await db.initialize();
 
-        expect(db.getMetadata("parser_schema_version")).toBe("9");
+        expect(db.getMetadata("parser_schema_version")).toBe("10");
     });
 
     it.each([false, true])("indexes case-sensitive and folded qualified lookups (legacy columns missing: %s)", async legacy => {
@@ -99,7 +99,7 @@ describe("Parser schema version gate", () => {
         expect(newId).toBe(1);
 
         // Schema version actualizada
-        expect(db2.getMetadata("parser_schema_version")).toBe("9");
+        expect(db2.getMetadata("parser_schema_version")).toBe("10");
     });
 
     it("Test 3: current schema preserves data (no wipe)", async () => {
@@ -122,7 +122,7 @@ describe("Parser schema version gate", () => {
         expect(db2.getStats().total_chunks).toBe(1);
     });
 
-    it.each(["6", "7", "8"])("selectively invalidates schema v%s and keeps vectors and signed memories", async (version) => {
+    it.each(["6", "7", "8", "9"])("selectively invalidates schema v%s and keeps vectors and signed memories", async (version) => {
         const legacy = new NrekiDB(testDbPath);
         await legacy.initialize();
         const html = path.join(path.dirname(testDbPath), "index.HTML");
@@ -138,9 +138,10 @@ describe("Parser schema version gate", () => {
 
         const current = new NrekiDB(testDbPath);
         await current.initialize();
-        expect(current.getMetadata("parser_schema_version")).toBe("9");
+        expect(current.getMetadata("parser_schema_version")).toBe("10");
         expect(files.filter(file => current.fileNeedsUpdate(file, file)).map(file => path.basename(file)))
-            .toEqual([...(version === "6" ? ["index.HTML"] : []), "style.CSS", ...(version === "8" ? [] : ["entry.JS", "common.CJS", "module.MJS"])]);
+            .toEqual(["index.HTML", ...(Number(version) < 9 ? ["style.CSS"] : []),
+                ...(Number(version) < 8 ? ["entry.JS", "common.CJS", "module.MJS"] : [])]);
         expect(current.getChunksBySymbolExact("fn")[0].id).toBe(id);
         expect(current.getEmbeddings("model").get("cached")).toEqual(Int8Array.of(3, 4));
         expect(current.getEngramsForFile(html).get("hero")?.insight).toBe("remember");
@@ -170,7 +171,7 @@ describe("Parser schema version gate", () => {
         expect(fs.readFileSync(testDbPath).equals(before)).toBe(true);
 
         await current.initialize();
-        expect(current.getMetadata("parser_schema_version")).toBe("9");
+        expect(current.getMetadata("parser_schema_version")).toBe("10");
         expect(current.fileNeedsUpdate(file, content)).toBe(true);
         current.close();
     });

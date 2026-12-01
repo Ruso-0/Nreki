@@ -89,6 +89,8 @@ export interface SessionReport {
     }>;
     /** Number of auto-context injections in this session */
     autoContextInjections: number;
+    /** Heartbeats that actually delivered plan content. */
+    planReinjections: number;
 }
 
 export interface SearchProvenance {

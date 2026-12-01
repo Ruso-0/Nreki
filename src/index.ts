@@ -26,6 +26,8 @@ import { z } from "zod";
 import os from "os";
 import path from "path";
 import fs from "fs";
+import { VERSION } from "./version.js";
+import { optBool, optNum, optStr } from "./utils/tool-args.js";
 
 import { NrekiEngine } from "./engine.js";
 import { TokenMonitor } from "./monitor.js";
@@ -78,9 +80,6 @@ export function detectMode(dir: string): "syntax" | "file" | "project" | "hologr
 // ─── CLI Flag Parsing ───────────────────────────────────────────────
 
 const args = process.argv.slice(2);
-const VERSION = JSON.parse(
-    fs.readFileSync(new URL("../package.json", import.meta.url), "utf-8")
-).version;
 
 if (args.includes("--version") || args.includes("-v")) {
     console.log(VERSION);
@@ -105,6 +104,7 @@ Usage:
   --global, -g          Install globally at user scope for all agents (default in a terminal;
                         no per-project .mcp.json approval needed)
   --project, --local    Install inside this project folder only
+  --migrate-project     With --global, remove redundant NREKI Claude entries from this project
   --agent <names>       Agents to install for, comma-separated:
                         claude | codex | antigravity | cursor | cline | copilot | generic
   --voyage              Turn on Voyage semantic search in the registrations
@@ -323,7 +323,7 @@ if (args[0] === "init") {
         process.stderr.write(`nreki init: ${parsed.error}\n`);
         process.stderr.write(
             "\nUsage: nreki init [--global|--project] [--agent <claude,codex,antigravity,cursor,cline,copilot,generic>]" +
-            " [--voyage|--no-voyage] [--prompt|--no-prompt] [--no-mcp] [--force] [--dry-run]\n",
+            " [--voyage|--no-voyage] [--prompt|--no-prompt] [--no-mcp] [--migrate-project] [--force] [--dry-run]\n",
         );
         process.exit(2);
     }
@@ -360,7 +360,7 @@ if (args[0] === "init") {
             process.stderr.write(`  ${formatAction(action)}\n`);
         }
         if (result.notes.length > 0) {
-            process.stderr.write("\nNext:\n");
+            process.stderr.write("\nNotes:\n");
             for (const note of result.notes) process.stderr.write(`  - ${note}\n`);
         }
         if (result.agent === "generic" && !parsed.opts.agent) {
@@ -578,6 +578,13 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 (err: Error) => logger.error(`File watcher failed (non-fatal): ${err.message}`),
             );
 
+            // A reopened index only needs a disk check: run it now, so the first
+            // search after a reload does not answer "Index pending" while status
+            // already shows full coverage. A cold project still indexes on first use.
+            void engine.initialize().then(() => {
+                if (!closed && engine.hasIndexedFiles()) engine.ensureIndexedBackground();
+            }).catch((err: Error) => logger.warn(`Index reconciliation at startup skipped: ${err.message}`));
+
             if (nrekiMode === "hologram" && kernel) {
                 setImmediate(async () => {
                     if (closed) return;
@@ -711,9 +718,6 @@ logger.info(
 
 // ─── Tool 1: nreki_navigate ───────────────────────────────────────────
 
-const optStr = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
-const optNum = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
-const optBool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
 
 const MISSING_WORKSPACE = "NREKI was started outside a workspace without MCP roots. Re-run this call with " +
     "project_root:\"<absolute workspace path>\" once to bind the active project.";
@@ -797,6 +801,7 @@ server.registerTool(
             query: z.string().optional(),
             symbol: z.string().optional(),
             path: z.string().optional(),
+            ignore_case: z.boolean().optional(),
             limit: z.number().optional(),
             project_root: z.string().optional(),
         }).passthrough(),
@@ -809,7 +814,7 @@ server.registerTool(
             refresh: optBool(a.refresh), auto_context: optBool(a.auto_context), depth: optStr(a.depth),
             type_name: optStr(a.type_name), walk_depth: optNum(a.walk_depth), direction: optStr(a.direction),
             max_nodes: optNum(a.max_nodes), token_budget: optNum(a.token_budget),
-            ignore_case: optBool(a.ignore_case),
+            ignore_case: args.ignore_case,
         };
         return wrapWithCircuitBreaker(
             activeDeps.circuitBreaker,
@@ -883,7 +888,7 @@ server.registerTool(
     "nreki_guard",
     {
         description:
-            "Session memory. pin/unpin (index): standing rules. set_plan (text = plan file). memorize (text): notes that survive context compaction. " +
+            "Session memory. pin/unpin (index): standing rules. set_plan (text = path to an existing plan file inside the project, e.g. .nreki/plan.md). memorize (text): notes that survive context compaction. " +
             "engram (path, symbol, text): note on a symbol. status/report: token use. reset: clear the circuit breaker. audit. Also: project_root.",
         inputSchema: z.object({
             action: z.enum(["pin", "unpin", "status", "report", "reset", "set_plan", "memorize", "audit", "engram"]),

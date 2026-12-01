@@ -467,7 +467,8 @@ describe("7c. installs", () => {
         const saved = process.env.CLAUDE_CONFIG_DIR;
         delete process.env.CLAUDE_CONFIG_DIR;
         let result: ReturnType<typeof runInit>;
-        try { result = runInit({ cwd: project, home, global: true, agent: "claude", mcp: true }); } finally {
+        // Opt-in since the field report of 2026-11-30: a plain --global only reports the project copies.
+        try { result = runInit({ cwd: project, home, global: true, migrateProject: true, agent: "claude", mcp: true }); } finally {
             if (saved !== undefined) process.env.CLAUDE_CONFIG_DIR = saved;
         }
         expect(result.actions.some(a => a.op === "removed" && a.path.replace(/\\/g, "/") === ".claude/settings.json")).toBe(true);

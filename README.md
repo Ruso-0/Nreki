@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/npm/v/nreki?style=for-the-badge&color=blue" alt="npm version">
-  <img src="https://img.shields.io/badge/Tests-1873-brightgreen?style=for-the-badge" alt="1873 Tests">
+  <img src="https://img.shields.io/badge/Tests-2049-brightgreen?style=for-the-badge" alt="2049 Tests">
   <img src="https://img.shields.io/badge/AHI-9.7%2F10-brightgreen?style=for-the-badge" alt="AHI 9.7/10">
   <img src="https://img.shields.io/badge/Languages-TS%20%7C%20JS%20%7C%20Go%20%7C%20Python%20%7C%20Kotlin%20%7C%20Java%20%7C%20C%2B%2B-blue?style=for-the-badge" alt="Multi-language">
   <img src="https://img.shields.io/badge/Cloud-Zero-orange?style=for-the-badge" alt="Zero Cloud by default">
@@ -57,12 +57,13 @@ npx nreki init --no-prompt   # never show the Voyage key box
 npx nreki init --agent codex,antigravity   # choose specific agents (claude, codex, antigravity, cursor, cline, copilot, generic)
 npx nreki init --dry-run  # preview the plan, write nothing
 npx nreki init --no-mcp   # instructions only
+npx nreki init --global --migrate-project --dry-run   # inside a project: preview removing its Claude copies now covered by the user-scope install
 npx nreki deinit --global # remove NREKI's global + local hooks, instructions and MCP registrations
 ```
 
 In a terminal, `init` first opens a card for your Voyage API key (optional) in your browser. Without a browser it falls back to a small window on Windows or a hidden prompt elsewhere. A typed key is checked with Voyage and saved in `~/.nreki/voyage.key`. "No Voyage" and `--no-voyage` keep the registration on local search, including after a restart. With a key already set, leave the field empty to use it. NREKI uses `NREKI_VOYAGE_API_KEY` first, then the saved file. An explicit opt-in can use `VOYAGE_API_KEY` when both are absent. `--no-prompt` skips the card.
 
-In a terminal `init` installs at user scope, as above. With `--project` (and when an agent runs `init`), it installs for every agent configured in the project. If there is none, it installs for the agents found on this computer (`~/.claude`, `~/.codex`, `~/.gemini/antigravity`, `~/.cursor`); if there is none either, it writes `AGENTS.md`. Then it prints what is left to do in each agent, such as approving the server in Claude Code or trusting the folder in Codex. Re-running it after an upgrade updates NREKI's own entries to the new version and keeps fields you added; an entry named `nreki` that NREKI did not write is left alone unless `--force`.
+In a terminal `init` installs at user scope, as above. With `--project` (and when an agent runs `init`), it installs for every agent configured in the project. If there is none, it installs for the agents found on this computer (`~/.claude`, `~/.codex`, `~/.gemini/antigravity`, `~/.cursor`); if there is none either, it writes `AGENTS.md`. Then it prints what is left to do in each agent, such as approving the server in Claude Code or trusting the folder in Codex. Re-running it after an upgrade updates NREKI's own entries to the new version and keeps fields you added; an entry named `nreki` that NREKI did not write is left alone unless `--force`. `npm i nreki` alone does not change the version your agents start: they run the version pinned in these files, and `nreki_guard action:"status"` warns when a pin differs from the running server or from `node_modules/nreki`. A user-scope `init` run inside a project lists that project's Claude files instead of removing them; `--migrate-project` removes them.
 
 | Agent         | Detected in the project via                         | Instructions                                   | MCP registration (project folder pinned by)                 |
 |---------------|-----------------------------------------------------|------------------------------------------------|-------------------------------------------------------------|

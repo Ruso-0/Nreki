@@ -5,7 +5,7 @@ Thank you for your interest in contributing to NREKI! This guide will help you g
 ## Development Setup
 
 ### Prerequisites
-- Node.js >= 20.0.0
+- Node.js 22.13+ or 24+ (Node 20 reached end of life in April 2026)
 - npm >= 9.0.0
 
 ### Setup

@@ -19,6 +19,8 @@ import { addPin, removePin, listPins } from "../pin-memory.js";
 import { latencyTracker } from "../utils/latency-tracker.js";
 import { trackedNrekiState } from "../utils/state-hygiene.js";
 import { logger } from "../utils/logger.js";
+import { VERSION } from "../version.js";
+import { projectNrekiVersions } from "../init/mcp-register.js";
 import { computeAudit, formatAuditReport } from "../audit.js";
 import { formatSearchProvenance } from "../engine/searcher.js";
 
@@ -125,7 +127,7 @@ export async function handleStatus(
     const calls = latencyTracker.getCallTotals();
     const sinceUtc = new Date(calls.since).toISOString().slice(11, 16);
     const header = [
-        "NREKI status",
+        `NREKI status (server v${VERSION})`,
         calls.calls > 0
             ? `  This session: ${calls.calls} NREKI call(s), ~${calls.tokens.toLocaleString("en-US")} tokens returned (since ${sinceUtc} UTC).`
             : "  This session: no NREKI calls yet.",
@@ -143,6 +145,19 @@ export async function handleStatus(
         notes.push(
             `  ⚠ git tracks NREKI's local state (${shown}). It is signed for this user only (other clones ` +
             `quarantine it) and changes every session. Untrack it, keeping the files: git rm -r --cached .nreki.db .nreki`,
+        );
+    }
+    const versions = projectNrekiVersions(root);
+    const otherPins = versions.pins.filter(p => p.version !== VERSION);
+    const localDiffers = versions.installed !== null && versions.installed !== VERSION;
+    if (otherPins.length > 0 || localDiffers) {
+        const where = [
+            ...versions.pins.map(p => `${p.path} pins ${p.version}`),
+            ...(versions.installed !== null ? [`node_modules/nreki is ${versions.installed}`] : []),
+        ].join(", ");
+        notes.push(
+            `  ⚠ NREKI versions differ: this server is ${VERSION}; ${where}. Agents start the version pinned in their ` +
+            "config, and npm i nreki does not change it. Re-pin with npx nreki init --project, then reload the agents.",
         );
     }
     if (process.env.NREKI_NATIVE_PREFLIGHT !== "1") {
@@ -176,6 +191,9 @@ export async function handleStatus(
     const indexSection = [
         "",
         "Index Status:",
+        ...(typeof engine.hasFreshIndex === "function" ? [
+            `  Source files: ${engine.hasFreshIndex() ? "reconciled with disk" : "awaiting disk reconciliation"}`,
+        ] : []),
         `  Files: ${stats.filesIndexed}`,
         `  Chunks: ${stats.totalChunks}`,
         `  Compression: ${(stats.compressionRatio * 100).toFixed(1)}%`,
@@ -251,7 +269,7 @@ export async function handleReport(
 
     const fileTypeRows = sessionReport.byFileType.length > 0
         ? sessionReport.byFileType.map(ft =>
-            `  ${ft.ext.padEnd(6)} - ${ft.count} files, ` +
+            `  ${ft.ext.padEnd(6)} - ${ft.count} compression(s), ` +
             `avg ${(ft.ratio * 100).toFixed(0)}% compression, ` +
             `${ft.tokensSaved.toLocaleString()} tokens saved`,
         ).join("\n")
@@ -265,36 +283,6 @@ export async function handleReport(
                 ? "Moderate"
                 : "Low (efficient usage)";
     }
-
-    let modelRec = "No recommendation yet (insufficient data).";
-    if (sessionReport.totalTokensSaved > 0) {
-        const sonnetSavings = sessionReport.savedUsdSonnet;
-        const opusSavings = sessionReport.savedUsdOpus;
-        if (opusSavings > 0.50) {
-            modelRec = `Consider Sonnet for exploration to save ~$${(opusSavings - sonnetSavings).toFixed(2)}/session. Use Opus for final implementation.`;
-        } else {
-            modelRec = `Current usage is efficient. NREKI has saved $${sonnetSavings.toFixed(3)} (Sonnet) / $${opusSavings.toFixed(3)} (Opus).`;
-        }
-    }
-
-    const modelName = burnRate.estimatedCostUsd > 0
-        // Opus 5.5 = $4/MTok = $0.000004/tok input.
-        // Sonnet 5.5 = $2/MTok = $0.000002/tok. Midpoint = $0.000003.
-        ? (burnRate.estimatedCostUsd / Math.max(1, burnRate.totalConsumed) >= 0.000003
-            ? "Opus" : "Sonnet")
-        : "Unknown";
-
-    const usdStr = Math.max(
-        sessionReport.savedUsdSonnet,
-        sessionReport.savedUsdOpus,
-    ).toFixed(2);
-
-    const receipt = [
-        "NREKI Session Report",
-        `Duration: ${sessionReport.durationMinutes}min | Tokens Saved: ${sessionReport.totalTokensSaved.toLocaleString()} | Output Avoided: ${usageStats.total_saved.toLocaleString()}`,
-        `Edits: ${cbStats.totalToolCalls} | Loops Blocked: ${cbStats.loopsDetected} | Redirects: ${cbStats.redirectsIssued}/${cbStats.redirectsSuccessful}`,
-        `Pins: ${pins.length} | Injections: ${sessionReport.autoContextInjections} | Est. Savings: $${usdStr} (${modelName})`,
-    ].join("\n");
 
     let healthScoreStr = "";
     if (deps.kernel && deps.kernel.isBooted() && deps.chronos) {
@@ -316,26 +304,27 @@ export async function handleReport(
         "",
         `Session Duration: ${sessionReport.durationMinutes} min`,
         `NREKI calls: ${calls.calls} (~${calls.tokens.toLocaleString("en-US")} tokens returned)`,
-        `Total Tokens Saved: ${sessionReport.totalTokensSaved.toLocaleString()}`,
-        `Total Processed: ${sessionReport.totalOriginalTokens.toLocaleString()}`,
+        `Edit calls (edit/batch_edit): ${calls.editCalls} | Loops blocked: ${cbStats.loopsDetected} | Redirects: ${cbStats.redirectsIssued}/${cbStats.redirectsSuccessful}`,
+        `Pins: ${pins.length} | Auto-context injections: ${sessionReport.autoContextInjections} | Plan reinjections: ${sessionReport.planReinjections}`,
+        `File compression — Tokens Saved: ${sessionReport.totalTokensSaved.toLocaleString()} (original file text compared with the code returned)`,
+        `Original file tokens processed: ${sessionReport.totalOriginalTokens.toLocaleString()}`,
         `Overall Compression: ${(sessionReport.overallRatio * 100).toFixed(1)}%`,
         "",
-        "USD Saved (estimated):",
-        `  Sonnet 5.5 ($2/M input): $${sessionReport.savedUsdSonnet.toFixed(3)}`,
-        `  Opus 5.5 ($4/M input): $${sessionReport.savedUsdOpus.toFixed(3)}`,
+        `Output Avoided: ${usageStats.total_saved.toLocaleString()} estimated tokens across tools, including file compression.`,
+        "Estimated input cost of the file tokens saved:",
+        `  Sonnet 5.5 ($2/M input): $${sessionReport.savedUsdSonnet.toPrecision(3)}`,
+        `  Opus 5.5 ($4/M input): $${sessionReport.savedUsdOpus.toPrecision(3)}`,
         "",
         "Per-File-Type Breakdown:",
         fileTypeRows,
         "",
         ...hostUsage,
-        "",
-        `Model Recommendation: ${modelRec}`,
     ].join("\n");
 
     return {
         content: [{
             type: "text" as const,
-            text: healthScoreStr + report + "\n\n" + receipt,
+            text: healthScoreStr + report,
         }],
     };
 }
@@ -408,6 +397,17 @@ export async function handleSetPlan(
     if (!params.text) {
         return {
             content: [{ type: "text" as const, text: "Error: provide the file path to your plan via 'text'." }],
+            isError: true,
+        };
+    }
+    // Agents pass the plan itself: the parameter is named "text".
+    if (/[\r\n]/.test(params.text) || params.text.length > 260) {
+        return {
+            content: [{
+                type: "text" as const,
+                text: "## Set Plan: FAILED\n\n'text' takes the path of a plan file inside the project, not the plan itself. " +
+                    "Write the plan to a file (e.g. .nreki/plan.md), then call set_plan with text:\".nreki/plan.md\".",
+            }],
             isError: true,
         };
     }

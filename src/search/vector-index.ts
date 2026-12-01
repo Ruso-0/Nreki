@@ -125,7 +125,7 @@ export class VectorIndex {
         // Import lines say little about what a file does; gap chunks are mostly imports.
         const code = c.node_type === "top_level" ? c.raw_code.replace(/^\s*import\b[^\n]*$/gm, "").trim() : c.raw_code;
         if (code.replace(/\s+/g, "").length < 40) return { skipped: "skippedShort" };
-        const limit = c.node_type === "class" || c.node_type === "html_anchor" ? CLASS_HEADER_CHARS : BODY_CHARS;
+        const limit = c.node_type === "class" || c.node_type === "element" || c.node_type === "html_anchor" ? CLASS_HEADER_CHARS : BODY_CHARS;
         // Redacted before the cut, so a key block split by the limit is still blanked.
         return { text: [rel, redactSecrets((c.context_comment ?? "").trim()), redactSecrets(code).slice(0, limit)].filter(Boolean).join("\n") };
     }

@@ -192,7 +192,7 @@ function runSpectralBenchmark(): void {
     process.stdout.write(
         `--- Results ---\n` +
         `Nodes: ${nodes.size}  |  Edges: ${edges.length}  |  Sparse edges: ${sparseEdges.length}\n` +
-        `Fiedler (λ₂): ${fiedler.toFixed(6)}  |  Volume: ${volume}\n` +
+        `Fiedler (λ₂): ${fiedler?.toFixed(6) ?? "n/a"}  |  Volume: ${volume}\n` +
         `Extract: ${extractMs.toFixed(1)}ms  |  ${BOLD}Fiedler (sparse): ${fiedlerColored}${BOLD}${RESET}\n` +
         `RAM delta: ${((memAfter - memBefore) / 1024).toFixed(0)}KB\n` +
         `\n${DIM}# Spectral topology of an entire library in one V8 event-loop tick.${RESET}\n`,

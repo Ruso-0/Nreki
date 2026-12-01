@@ -1,5 +1,30 @@
 # Changelog
 
+## [13.2.0] - 2026-11-30
+
+Dependencies and support:
+
+- **Node.js 22.13+ or 24+.** Node 20 reached end of life in April 2026, and ESLint 10 does not run on it. CI tests Node 22, 24 and 26 with `actions/checkout@v7` and `actions/setup-node@v7`.
+- **ESLint 10.** Installing NREKI no longer prints `npm warn deprecated eslint@9`. The React shield runs the same four checks with the same `REACT-*` codes. `jsx-key` now comes from `eslint-plugin-react-x` (`no-missing-key`). `alt-text` is a built-in rule (`src/eslint-alt-text.ts`) that follows jsx-a11y's checks for `img`, `object`, `area` and `input type="image"`. `eslint-plugin-react` and `eslint-plugin-jsx-a11y` were removed because they do not support ESLint 10, and the maintained jsx-a11y fork depends on a `minimatch` version with an open advisory. A clean install of the tarball prints no warnings, and `npm audit` reports 0 vulnerabilities.
+- Dependencies are updated within their existing ranges. TypeScript stays on 5.9: TypeScript 7 is the native compiler and has no JavaScript compiler API, which the kernel uses. `web-tree-sitter` stays pinned to the ABI of the shipped grammars.
+- Repository cleanup:
+  - Removed scripts that could not run: three that imported the ONNX embedder removed in v11, two ESLint diagnostics for the removed plugins, two one-time v10 patch scripts, a duplicate backup of the pyright diagnostic, and a tracked Python bytecode file.
+  - `scripts/diag-pyright-lsp.ts` has readable UTF-8 again.
+  - `chronos-miner.ts`, `profile-fastgrep-phases.ts` and `demo-outline.ts` type-check against the current API.
+  - `__pycache__/` is ignored.
+
+Field report of 2026-11-30 (a 13-page static site on 13.0.0 and 13.1.0):
+
+- `fast_grep ignore_case:true` is honored. The parameter was missing from the tool schema, so clients sent it as text and it was dropped. Other optional flags and numbers outside the schema are now read from text too.
+- `compress` on HTML returns an outline: one line per landmark, heading or element with an `id` or `class`, with line ranges. Template comments such as `<!-- layout:head -->` stay verbatim. The page head, and any header or footer outside a section, fold to one line. `light` returns the source unchanged. A parse error no longer costs the outline: the outline names the line where the error starts. HTML chunks are labelled `element` instead of `class`. Parser schema 10 refreshes HTML files.
+- CSS `compress focus` matches members of selector lists and class or ID tokens inside compound selectors, so `.section` also returns `:where(.section:not(…))`. Commas inside `:where()` or `:not()` stay part of a single focus. Foci with no match are listed in the response.
+- `report` counts tier and focused compressions and states what each number measures. `Edit calls` counts `edit` and `batch_edit` only. The report also counts plan reinjections and no longer gives model advice.
+- The first `search` after a reload no longer answers "Index pending" while `status` shows full coverage. A reopened index reconciles with disk at startup, and `search` waits briefly for that check. `status` says whether the reconciliation has finished.
+- `fast_grep` prints a line that repeats across files, such as a logo in every page header, once with every location. `context` shows a pointer when a body repeats code it already showed. A `fast_grep` with no matches names the file types it searched.
+- `status` shows the server version. It warns when a version pinned in `.mcp.json`, `.codex/config.toml`, `.cursor/mcp.json` or `.agents/mcp_config.json`, or the version in `node_modules/nreki`, differs from the running server.
+- `set_plan` explains that `text` takes a plan file path when it receives the plan itself.
+- `init` names the `env_vars` entries it adds to Codex and keeps the user's own entries. A project `init` reports files that the user-scope Claude install already covers. `init --global` no longer removes the project's Claude files. Removing them requires `--migrate-project`; without it, `init` lists those files, warns when git tracks them, and names an `.mcp.json` pin that overrides the user-scope install. The machine-path warning for `.codex/config.toml` and `.cursor/mcp.json` appears only for files that git tracks or that `init` just wrote. The closing block is titled "Notes" and repeats a setup step only for a registration that changed.
+
 ## [13.1.0] - 2026-11-30
 
 - The MCP server enables `voyage-code-4` and `rerank-3` when a NREKI-owned key is available. Explicit overrides take precedence, including `init --no-voyage` across restarts. A generic `VOYAGE_API_KEY` requires opt-in. Switching workspaces keeps each index and its search counters separate.

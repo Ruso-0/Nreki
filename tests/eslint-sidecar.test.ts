@@ -112,6 +112,37 @@ export function Good({ items }: Props) {
         expect(errorsCts.some(e => e.code === "REACT-rules-of-hooks")).toBe(true);
     });
 
+    it("alt-text follows jsx-a11y: valid alternatives pass, missing or empty ones fail", async () => {
+        const codes = async (jsx: string) =>
+            (await sidecar.validate(`export const C = ({ d, p }) => (${jsx});`, "alt.tsx")).filter(e => e.code === "REACT-alt-text").length;
+        for (const ok of [
+            `<img src="a.png" alt="" />`, `<img src={p} alt={d} />`, `<img src={p} alt={\`Foto de \${d}\`} />`,
+            `<img src={p} aria-label="Logo" />`, `<area href="#" alt="Zona" />`, `<input type="image" src={p} alt="Enviar" />`,
+            `<input type="text" />`, `<object data="a.svg">Mapa del sitio</object>`, `<object data="a.svg" title="Mapa" />`,
+            `<Image src={p} />`,
+        ]) expect(await codes(ok), ok).toBe(0);
+        for (const bad of [
+            `<img src={p} alt />`, `<img src={p} alt={undefined} />`, `<img src={p} role="presentation" />`,
+            `<img src={p} aria-label="" />`, `<area href="#" />`, `<input type="image" src={p} />`, `<object data="a.svg" />`,
+        ]) expect(await codes(bad), bad).toBe(1);
+    });
+
+    it("writes nothing to stdout (it would corrupt the MCP JSON-RPC stream)", async () => {
+        const fresh = new ReactEslintSidecar();
+        const writes: string[] = [];
+        const original = process.stdout.write.bind(process.stdout);
+        process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+            writes.push(String(chunk));
+            return true;
+        }) as typeof process.stdout.write;
+        try {
+            await fresh.validate(`export const L = ({ items }) => <ul>{items.map(i => <li>{i}</li>)}</ul>;`, "stdout.tsx");
+        } finally {
+            process.stdout.write = original;
+        }
+        expect(writes).toEqual([]);
+    });
+
     it("skips non-JS/TS file extensions", async () => {
         const errors = await sidecar.validate("<div />", "something.md");
         expect(errors.length).toBe(0);

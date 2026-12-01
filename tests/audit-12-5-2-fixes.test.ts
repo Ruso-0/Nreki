@@ -206,7 +206,7 @@ describe("F3. the user-scope migration leaves no dangling hook and respects CLAU
             { type: "command", command: "node .claude/hooks/nreki-enforcer.mjs" },
             { type: "command", command: "node my-local-guard.mjs" },
         ] }] } }));
-        withEnv("CLAUDE_CONFIG_DIR", undefined, () => runInit({ cwd: project, home, global: true, agent: "claude", mcp: true }));
+        withEnv("CLAUDE_CONFIG_DIR", undefined, () => runInit({ cwd: project, home, global: true, migrateProject: true, agent: "claude", mcp: true }));
         const local = fs.readFileSync(path.join(project, ".claude", "settings.local.json"), "utf8");
         expect(local).not.toContain("nreki-enforcer.mjs");
         expect(local).toContain("my-local-guard.mjs");
@@ -233,7 +233,7 @@ describe("F3. the user-scope migration leaves no dangling hook and respects CLAU
         write(project, "package.json", "{}");
         runInit({ cwd: project, home, agent: "claude", mcp: false });
         const result = withEnv("CLAUDE_CONFIG_DIR", mkTmp("nreki-f3-profile-"),
-            () => runInit({ cwd: project, home, global: true, agent: "claude", mcp: true }));
+            () => runInit({ cwd: project, home, global: true, migrateProject: true, agent: "claude", mcp: true }));
         expect(result.actions.some(a => a.note?.includes("CLAUDE_CONFIG_DIR"))).toBe(true);
         expect(fs.readFileSync(path.join(project, ".claude", "settings.json"), "utf8")).toContain("nreki-enforcer.mjs");
         expect(fs.existsSync(path.join(project, ".claude", "hooks", "nreki-enforcer.mjs"))).toBe(true);

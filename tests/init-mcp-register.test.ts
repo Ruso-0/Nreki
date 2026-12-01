@@ -332,7 +332,11 @@ describe("registerMcp — codex", () => {
             "",
         ].join("\n"));
         const r = registerMcp("codex", { cwd: project, ...base, voyage: true });
-        expect(r).toMatchObject({ op: "rewritten", note: "updated to nreki@12.3.0" });
+        // Every change is named (field report 2026-11-30: env_vars grew silently).
+        expect(r).toMatchObject({
+            op: "rewritten",
+            note: "refreshed MCP registration (nreki@12.3.0), added to env_vars: NREKI_VOYAGE_API_KEY, VOYAGE_API_KEY, NREKI_SEMANTIC, NREKI_VOYAGE_RERANK",
+        });
         const text = toml();
         expect(text).toContain(`args = ["-y", "nreki@12.3.0"]`);
         expect(text).not.toContain("nreki@12.2.0");
@@ -343,6 +347,20 @@ describe("registerMcp — codex", () => {
         expect(text).toContain("[mcp_servers.after]\ncommand = \"after\"");
         expect(text.match(/\[mcp_servers\.nreki\]/g)).toHaveLength(1);
         expect(registerMcp("codex", { cwd: project, ...base }).op).toBe("skipped");
+    });
+
+    it("keeps the user's env_vars entries and names only the ones it adds", () => {
+        write(MCP_CONFIG_PATH.codex, [
+            "[mcp_servers.nreki]",
+            "command = \"npx\"",
+            "args = [\"-y\", \"nreki@12.2.0\"]",
+            "env_vars = [\"NREKI_VOYAGE_API_KEY\", \"VOYAGE_API_KEY\", \"MY_TOKEN\"]",
+            "",
+        ].join("\n"));
+        const r = registerMcp("codex", { cwd: project, ...base });
+        expect(r.note).toBe("refreshed MCP registration (nreki@12.3.0), added to env_vars: NREKI_SEMANTIC, NREKI_VOYAGE_RERANK");
+        expect(toml()).toContain(`env_vars = ["NREKI_SEMANTIC", "NREKI_VOYAGE_RERANK", "NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY", "MY_TOKEN"]`);
+        expect(registerMcp("codex", { cwd: project, ...base, version: "12.4.0" }).note).toBe("refreshed MCP registration (nreki@12.4.0)");
     });
 
     it("leaves a table NREKI did not write alone unless --force, and refuses inline definitions", () => {

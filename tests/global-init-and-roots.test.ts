@@ -189,7 +189,14 @@ describe("global user-scope registration (zero per-project approval)", () => {
         expect(fs.existsSync(path.join(home, ".claude", "skills", "nreki-optimizer", "SKILL.md"))).toBe(true);
         expect(fs.existsSync(path.join(home, ".claude", "hooks", "nreki-enforcer.mjs"))).toBe(true);
 
-        // Stale repo .mcp.json nreki entry migrated away; supabase preserved!
+        // The project's files are only reported (field report 2026-11-30): the stale pin is named.
+        const kept = JSON.parse(fs.readFileSync(path.join(projectA, ".mcp.json"), "utf-8"));
+        expect(kept.mcpServers.nreki.args).toEqual(["-y", "nreki@12.4.1"]);
+        expect(res.notes.some(n => n.includes(".mcp.json entry (nreki@12.4.1)"))).toBe(true);
+        expect(res.notes.some(n => n.includes("--migrate-project"))).toBe(true);
+
+        // --migrate-project moves the stale repo .mcp.json nreki entry away; supabase preserved!
+        runInit({ cwd: projectA, home, global: true, migrateProject: true, agents: ["claude"], voyage: true, version: "12.5.0" });
         const repoMcp = JSON.parse(fs.readFileSync(path.join(projectA, ".mcp.json"), "utf-8"));
         expect(repoMcp.mcpServers.nreki).toBeUndefined();
         expect(repoMcp.mcpServers.supabase).toEqual({ type: "http", url: "https://mcp.supabase.com/mcp" });

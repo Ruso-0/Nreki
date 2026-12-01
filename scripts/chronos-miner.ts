@@ -690,7 +690,7 @@ export async function mineIndestructibleHistory(repoUrl: string) {
                 }
             }
 
-            const graph = buildDependencyGraph(currentEntries, currentFiles);
+            const graph = await buildDependencyGraph(currentEntries, currentFiles);
             if (currentFiles.length < 2) {
                 if (fs.existsSync(activeCommitFile)) fs.unlinkSync(activeCommitFile);
                 continue;

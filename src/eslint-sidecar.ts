@@ -5,13 +5,16 @@
  * Cero I/O: Flat Config estricta, no lee configuración del usuario ni VFS.
  * Lazy-loaded: Instanciado solo en la primera mutación JSX/TSX.
  *
- * Empirically validated against ESLint 9.39.4 + @typescript-eslint/parser 8.59.0
- * on 2026-04-21. 10 cross-audited fixes applied.
+ * ESLint 10 (ESLint 9 is deprecated). `jsx-key` comes from eslint-plugin-react-x
+ * (`no-missing-key`) and `alt-text` from ./eslint-alt-text.ts: eslint-plugin-react
+ * and eslint-plugin-jsx-a11y do not support ESLint 10. Agents keep seeing the
+ * same REACT-* codes.
  */
 
 import path from "path";
 import { logger } from "./utils/logger.js";
 import type { NrekiStructuredError } from "./kernel/types.js";
+import { nrekiA11yPlugin } from "./eslint-alt-text.js";
 
 // Anti-Sweep for the rules below lives in utils/suppression-guard.ts (it checks
 // what an edit ADDS, so legacy suppressions never block unrelated edits).
@@ -23,11 +26,12 @@ const JSX_QUICK_DETECT = /<(?:[A-Za-z][A-Za-z0-9_.-]*[\s/>]|\/?\s*>)/;
 // Detecta hooks con convención use + mayúscula + (
 const HOOK_CALL_DETECT = /\buse[A-Z]\w*\s*\(/;
 
-const TARGET_RULES = new Set([
-    "react-hooks/rules-of-hooks",
-    "react-hooks/exhaustive-deps",
-    "react/jsx-key",
-    "jsx-a11y/alt-text"
+/** Rule id → the code agents see (REACT-<code>), unchanged since v10.12. */
+const TARGET_RULES = new Map([
+    ["react-hooks/rules-of-hooks", "rules-of-hooks"],
+    ["react-hooks/exhaustive-deps", "exhaustive-deps"],
+    ["react-x/no-missing-key", "jsx-key"],
+    ["nreki-a11y/alt-text", "alt-text"],
 ]);
 
 const SUPPORTED_EXTS = new Set([
@@ -52,15 +56,10 @@ export class ReactEslintSidecar {
             // NO tiene .default. Usar namespace directo (verificado empíricamente v2).
             const tsParserModule = await import("@typescript-eslint/parser");
 
-            // CommonJS interop: estos plugins sí exponen .default
-            const reqReact = await import("eslint-plugin-react");
-            const pluginReact = (reqReact as any).default || reqReact;
+            const pluginReactX = (await import("eslint-plugin-react-x")).default;
+            // CommonJS interop: react-hooks exposes .default
             const reqHooks = await import("eslint-plugin-react-hooks");
             const pluginReactHooks = (reqHooks as any).default || reqHooks;
-            // eslint-plugin-jsx-a11y ships no type declarations; dynamic any is intentional
-            // @ts-ignore
-            const reqA11y = await import("eslint-plugin-jsx-a11y");
-            const pluginJsxA11y = (reqA11y as any).default || reqA11y;
 
             this.eslint = new ESLint({
                 // useEslintrc fue removido en ESLint 9. NO incluir.
@@ -80,19 +79,20 @@ export class ReactEslintSidecar {
                         }
                     },
                     plugins: {
-                        "react": pluginReact,
+                        "react-x": pluginReactX,
                         "react-hooks": pluginReactHooks,
-                        "jsx-a11y": pluginJsxA11y
+                        "nreki-a11y": nrekiA11yPlugin
                     },
-                    // CRÍTICO: silencia warning a stdout que rompería JSON-RPC
+                    // A fixed version: no detection from the user's node_modules,
+                    // and no warning on stdout that would break JSON-RPC.
                     settings: {
-                        react: { version: "18.3.1" }
+                        "react-x": { version: "19.2.0" }
                     },
                     rules: {
                         "react-hooks/rules-of-hooks": "error",
                         "react-hooks/exhaustive-deps": "error",
-                        "react/jsx-key": "error",
-                        "jsx-a11y/alt-text": "error"
+                        "react-x/no-missing-key": "error",
+                        "nreki-a11y/alt-text": "error"
                     }
                 }],
                 fix: false
@@ -162,11 +162,8 @@ export class ReactEslintSidecar {
                 // Fatal parse errors ya capturados por tree-sitter en capa previa
                 if (msg.fatal || !msg.ruleId) continue;
 
-                if (msg.severity === 2 && TARGET_RULES.has(msg.ruleId)) {
-                    const shortCode = msg.ruleId
-                        .replace("react-hooks/", "")
-                        .replace("react/", "")
-                        .replace("jsx-a11y/", "");
+                const shortCode = TARGET_RULES.get(msg.ruleId);
+                if (msg.severity === 2 && shortCode) {
                     errors.push({
                         file: filePath,  // path original para el agente
                         line: msg.line,

@@ -32,7 +32,9 @@ function percentFewer(before: number, after: number): number {
 function describeAdvanced(result: AdvancedCompressionResult, originalTokens: number,
     outTokens = estimateTokens(result.compressed)): { label: string; skeleton: boolean } {
     const skeleton = result.breakdown.structuralReduction > 0;
-    const what = !skeleton
+    const what = result.htmlView === "outline" ? "SKELETON: HTML elements with line ranges, comments preserved"
+        : result.htmlView === "source" ? "HTML source verbatim"
+        : !skeleton
         ? "code verbatim minus comments/docstrings/logging (whitespace normalized)"
         : result.level === "aggressive"
             ? "SKELETON: signatures only, bodies replaced by stubs"
@@ -379,6 +381,8 @@ export async function handleCompress(
                 maxCrossFile: params.max_cross_file,
             });
 
+            const missing = tfcPayload.kind !== "not_found" && tfcPayload.missing?.length
+                ? `\nFocus not found: ${tfcPayload.missing.join(", ")}.` : "";
             if (tfcPayload.kind === "success") {
                 const tfcResult = tfcPayload.data;
                 engine.markFileRead(resolvedPath);
@@ -399,11 +403,12 @@ export async function handleCompress(
                         (tfcResult.zones.darkMatterLines > 0 ? ` — ${tfcResult.zones.darkMatterLines} unrelated lines omitted` : "");
 
                 const notes = await engramBlock(content, whole ? undefined : new Set(tfcResult.zones.qualifiedFoveas));
+                engine.recordFileCompression(resolvedPath, content, tfcResult.tokensSaved);
                 logCompression("nreki_compress_tfc", tfcResult.compressed, tfcResult.tokensSaved, notes);
                 return {
                     content: [{
                         type: "text" as const,
-                        text: `${header}${notes}\n\n\`\`\`\n${tfcResult.compressed}\n\`\`\``,
+                        text: `${header}${missing}${notes}\n\n\`\`\`\n${tfcResult.compressed}\n\`\`\``,
                     }],
                 };
             } else if (tfcPayload.kind === "shield_tripped") {
@@ -414,11 +419,12 @@ export async function handleCompress(
                 deps.enforcer?.registerRawRead(resolvedPath);
                 deps.chronos?.markReadUncompressed(resolvedPath);
                 const notes = await engramBlock(content);
+                engine.recordFileCompression(resolvedPath, content, 0);
                 logCompression("nreki_compress_tfc", content, 0, notes);
                 return {
                     content: [{
                         type: "text" as const,
-                        text: `${path.basename(resolvedPath)} (whole file, ${content.split("\n").length}L: "${focus}" is most of it)${notes}\n\n\`\`\`\n${content}\n\`\`\``,
+                        text: `${path.basename(resolvedPath)} (whole file, ${content.split("\n").length}L: "${focus}" is most of it)${missing}${notes}\n\n\`\`\`\n${content}\n\`\`\``,
                     }],
                 };
             } else {
@@ -487,7 +493,7 @@ export async function handleCompress(
             content: [{
                 type: "text" as const,
                 text:
-                    `${path.basename(resolvedPath)} (tier ${tier}, ${result.chunksFound} chunks) — ${TIER_LABEL[tier]}. ` +
+                    `${path.basename(resolvedPath)} (tier ${tier}, ${result.chunksFound} chunks) — ${result.htmlView === "outline" ? "SKELETON: HTML elements with line ranges, comments preserved" : result.htmlView === "source" ? "HTML source verbatim" : TIER_LABEL[tier]}. ` +
                     `${originalTokens.toLocaleString()} → ${outTokens.toLocaleString()} tokens ` +
                     `(${percentFewer(originalTokens, outTokens)}% fewer).${notes}\n${SKELETON_HINT}\n\n` +
                     `\`\`\`\n${result.compressed}\n\`\`\``,

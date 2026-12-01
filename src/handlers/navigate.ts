@@ -35,6 +35,9 @@ import { formatSearchProvenance } from "../engine/searcher.js";
 
 /** Default cap on fast_grep output lines (~4k tokens); `limit` can raise it. */
 const FAST_GREP_MAX_LINES = 120;
+/** A line repeated this often is printed once, with every location. */
+const FAST_GREP_GROUP_MIN = 3;
+const FAST_GREP_GROUP_FILES = 40;
 /** Definitions shown with their body; the others are listed as locations. */
 const DEFINITION_BODIES = 3;
 
@@ -64,6 +67,20 @@ export async function handleSearch(
     // scripts/eval-phase8/prereg-erratum-01.md.
     const include_raw = params.include_raw === true || process.env.FOVEAL_OFF === "1";
 
+    // A reopened index often only needs a short disk check. Give it time to
+    // finish on this call, without waiting for a large cold index or serving stale rows.
+    if (!engine.hasFreshIndex() && engine.hasIndexedFiles()) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            await Promise.race([
+                // A failed reconciliation answers "Index pending" below instead of failing the call.
+                engine.ensureIndexed().catch(() => undefined),
+                new Promise<void>(resolve => { timer = setTimeout(resolve, 350); }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
     const indexReady = engine.hasFreshIndex();
     const results = indexReady ? await engine.search(query, limit) : [];
     const provenanceTag = formatSearchProvenance(engine.getLastSearchProvenance?.(results));
@@ -73,8 +90,8 @@ export async function handleSearch(
                 type: "text" as const,
                 text:
                     `Index pending for: "${query}"\n\n` +
-                    `NREKI's semantic index is warming in the background. Try again in a few seconds, ` +
-                    `or use action:"fast_grep" (exact substring, RAM-resident) for immediate results.`,
+                    `NREKI is reconciling source files with disk before serving results. ` +
+                    `Retry shortly, or use action:"fast_grep" for an exact substring after reconciliation.`,
             }],
         };
     }
@@ -1135,8 +1152,11 @@ export async function handleFastGrep(
         const regexHint = /[|\\^$[\](){}?*+]/.test(query)
             ? "\nHint: fast_grep matches literal substrings, not regular expressions (use term1|term2 to search several literal terms at once)."
             : "";
+        const extensions = engine.getIndexedExtensions?.().join(", ");
+        const coverage = `Searched indexed source only${extensions ? ` (configured extensions: ${extensions})` : ""}. ` +
+            "The project scan skips hidden directories, ignored paths and protected files such as .mcp.json.";
         return {
-            content: [{ type: "text" as const, text: `No matches found for substring: "${query}"${scopeSuffix}${tried}.${regexHint}` }],
+            content: [{ type: "text" as const, text: `No matches found for substring: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}` }],
         };
     }
     const anyCase = ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
@@ -1169,7 +1189,10 @@ export async function handleFastGrep(
     const lines = [`## Semantic Fast Grep: "${query}"${scopeSuffix}${ignoreCase ? " (any case)" : ""}\n${caseNote}`];
     let matchCount = 0;
     let shownCount = 0;
+    let coveredCount = 0;
     const overflow: Array<{ relPath: string; count: number }> = [];
+    type GrepHit = { relPath: string; line: number; text: string; context?: string };
+    const hitsByFile: Array<{ relPath: string; hits: GrepHit[] }> = [];
 
     const isMultiLine = query.includes("\n");
     let multiLineSnippet = "";
@@ -1199,7 +1222,7 @@ export async function handleFastGrep(
         });
 
         const reportedLines = new Set<number>();
-        const fileHits: Array<{ line: number; text: string }> = [];
+        const fileHits: GrepHit[] = [];
 
         for (const chunk of sortedChunks) {
             const symName = chunk.symbol_name || "<top-level>";
@@ -1226,14 +1249,14 @@ export async function handleFastGrep(
 
                     if (isMultiLine) {
                         fileHits.push({
-                            line: exactLine,
+                            relPath, line: exactLine,
                             text: `${relPath} :: ${symName} (L${exactLine}) [match spans multiple lines]: ${multiLineSnippet}`,
                         });
                     } else {
                         const lineEnd = nextNl !== -1 ? nextNl : chunk.raw_code.length;
                         const context = chunk.raw_code.substring(currentLineStart, lineEnd).trim().slice(0, 160);
                         fileHits.push({
-                            line: exactLine,
+                            relPath, line: exactLine, context,
                             text: `${relPath} :: ${symName} (L${exactLine}): ${context}`,
                         });
                     }
@@ -1245,15 +1268,45 @@ export async function handleFastGrep(
         }
 
         fileHits.sort((a, b) => a.line - b.line);
-        const room = Math.max(0, maxLines - shownCount);
-        for (const hit of fileHits.slice(0, room)) lines.push(hit.text);
-        shownCount += Math.min(room, fileHits.length);
-        if (fileHits.length > room) overflow.push({ relPath, count: fileHits.length - room });
+        hitsByFile.push({ relPath, hits: fileHits });
+    }
+
+    // Shared page furniture (a header logo copied into every page) repeats one
+    // line dozens of times: print it once with every location instead.
+    const repeated = new Map<string, GrepHit[]>();
+    for (const { hits } of hitsByFile) {
+        for (const hit of hits) {
+            if (hit.context) repeated.set(hit.context, [...(repeated.get(hit.context) ?? []), hit]);
+        }
+    }
+    const printedGroups = new Set<string>();
+    for (const { relPath, hits } of hitsByFile) {
+        let hidden = 0;
+        for (const hit of hits) {
+            const group = hit.context !== undefined ? repeated.get(hit.context) : undefined;
+            const grouped = group !== undefined && group.length >= FAST_GREP_GROUP_MIN;
+            if (grouped && printedGroups.has(hit.context!)) continue;
+            if (shownCount >= maxLines) { hidden++; continue; }
+            shownCount++;
+            if (!grouped) {
+                lines.push(hit.text);
+                coveredCount++;
+                continue;
+            }
+            printedGroups.add(hit.context!);
+            coveredCount += group.length;
+            const files = new Map<string, number[]>();
+            for (const h of group) files.set(h.relPath, [...(files.get(h.relPath) ?? []), h.line]);
+            const where = [...files].slice(0, FAST_GREP_GROUP_FILES).map(([file, at]) => `${file} L${at.join(",")}`).join("; ");
+            const moreFiles = files.size > FAST_GREP_GROUP_FILES ? `; +${files.size - FAST_GREP_GROUP_FILES} more files` : "";
+            lines.push(`[${group.length}× same line] ${hit.context} — ${where}${moreFiles}`);
+        }
+        if (hidden > 0) overflow.push({ relPath, count: hidden });
     }
 
     lines.splice(1, 0, `Found ${matchCount} match(es) within ${chunks.length} AST symbol(s).\n`);
     if (overflow.length > 0) {
-        const hidden = matchCount - shownCount;
+        const hidden = matchCount - coveredCount;
         const listed = overflow.slice(0, 40).map(o => `${o.relPath} (${o.count})`).join(", ");
         const more = overflow.length > 40 ? `, +${overflow.length - 40} more files` : "";
         lines.push(

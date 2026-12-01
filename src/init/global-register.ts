@@ -28,7 +28,7 @@ import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import type { DetectedAgent } from "./agent-detect.js";
-import { launchCommand, type McpAction, type McpHost } from "./mcp-register.js";
+import { codexForwardedEnv, codexUpdateNote, launchCommand, type McpAction, type McpHost } from "./mcp-register.js";
 import { hookVersion } from "./hook-upgrade.js";
 
 export type GlobalAgent = McpHost;
@@ -607,6 +607,7 @@ function registerGlobalCodexToml(home: string, opts: GlobalRegisterOptions): Mcp
         return { path: label, op: "skipped", note: "nreki is defined as an inline table or dotted key; edit it by hand" };
     }
 
+    let forwarded = codexForwardedEnv([]);
     const keptMain: string[] = [];
     const envLines: string[] = [];
     const subtables: string[][] = [];
@@ -622,6 +623,7 @@ function registerGlobalCodexToml(home: string, opts: GlobalRegisterOptions): Mcp
                 const body = scan.lines.slice(headerAt + 1, r.end).filter((l, idx, arr) => !(l.trim() === "" && idx === arr.length - 1));
                 if (r.name === "mcp_servers.nreki") {
                     for (const e of parseEntries(body)) {
+                        if (e.key === "env_vars") forwarded = codexForwardedEnv(e.lines);
                         if (e.key && CODEX_MANAGED.has(e.key)) continue;
                         keptMain.push(...e.lines);
                     }
@@ -646,7 +648,7 @@ function registerGlobalCodexToml(home: string, opts: GlobalRegisterOptions): Mcp
         `args = [${args.map((a) => JSON.stringify(a)).join(", ")}]`,
         "startup_timeout_sec = 120",
         "tool_timeout_sec = 120",
-        `env_vars = ["NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY", "NREKI_SEMANTIC", "NREKI_VOYAGE_RERANK"]`,
+        ...forwarded.line.split("\n"),
         ...keptMain.filter((l) => l.trim() !== ""),
     ];
     if (envLines.length > 0) section.push("", "[mcp_servers.nreki.env]", ...envLines);
@@ -682,7 +684,7 @@ function registerGlobalCodexToml(home: string, opts: GlobalRegisterOptions): Mcp
         fs.writeFileSync(abs, next, "utf-8");
     }
     const op: McpAction["op"] = previous === null ? "created" : scan.ranges.length > 0 ? "rewritten" : "merged";
-    return { path: label, op, note: op === "rewritten" ? `updated to nreki@${opts.version}` : undefined };
+    return { path: label, op, note: op === "rewritten" ? codexUpdateNote(opts.version, forwarded.added) : undefined };
 }
 
 function unregisterGlobalCodexToml(home: string, dryRun: boolean): McpAction | null {

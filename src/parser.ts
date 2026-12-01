@@ -40,6 +40,8 @@ export interface ParsedChunk {
     symbolName: string;
     /** Exact CSS selector, including enclosing conditional rules when present. */
     cssName?: string;
+    /** Selector-list members and class/ID tokens for read-only focus lookup. */
+    cssFocusNames?: string[];
     /** Alternate names sharing this exact source range. */
     aliases?: string[];
     /** Only this callable may be patched within a shared assignment or declaration. */
@@ -328,7 +330,7 @@ const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
                  (attribute_value) @symbol_name]
               )
             )
-          ) @class
+          ) @element
         `,
     },
     // Kotlin (v11.0.x activation)
@@ -785,6 +787,17 @@ export class ASTParser {
                     && !content.slice(previous.endIndex, node.startIndex).trim() ? previous : null;
                 const selector = ext === ".css" && node.type === "rule_set" ? nameCapture?.node.text.trim() : undefined;
                 let cssName = selector;
+                const cssFocusNames = new Set<string>();
+                if (selector && nameCapture && purpose !== "index") {
+                    const selectors = nameCapture.node;
+                    for (const member of selectors.namedChildren) {
+                        if (member.type !== "comment") cssFocusNames.add(member.text);
+                    }
+                    for (const name of selectors.descendantsOfType(["class_name", "id_name"])) {
+                        if (name.parent?.type === "class_selector") cssFocusNames.add("." + name.text);
+                        if (name.parent?.type === "id_selector") cssFocusNames.add("#" + name.text);
+                    }
+                }
                 if (selector) {
                     for (let scope = node.parent; scope; scope = scope.parent) {
                         if (scope.type === "stylesheet" || scope.type === "block") continue;
@@ -797,6 +810,7 @@ export class ASTParser {
                 result.push({
                     shorthand,
                     ...(cssName && { cssName }),
+                    ...(cssFocusNames.size && { cssFocusNames: [...cssFocusNames] }),
                     ...(selector && cssName !== selector && { aliases: [selector] }),
                     rawCode: doc ? content.slice(doc.startIndex, node.endIndex) : rawCode,
                     nodeType,

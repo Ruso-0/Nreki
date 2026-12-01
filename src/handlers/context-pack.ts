@@ -49,6 +49,8 @@ export const CONTEXT_DEFAULT_BUDGET = 2000;
 const CONTEXT_MAX_BUDGET = 8000;
 /** A symbol longer than this is shown as its first line + a pointer. */
 const VERBATIM_MAX_LINES = 80;
+/** Shorter bodies cost less than a "same code as" pointer. */
+const DUPLICATE_BODY_MIN_CHARS = 160;
 /** Definitions kept per name (a name defined in more places is ambiguous). */
 const DEFINITIONS_PER_NAME = 3;
 /** Occurrences listed per identifier that is not a symbol. */
@@ -1014,6 +1016,8 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     const shownByFile = new Map<string, string[]>();
     const wholeShown = new Set<string>();
     const shownCode: Array<{ file: string; text: string; code: string }> = [];
+    // Page furniture copied into many files (a site footer) is shown once.
+    const shownBodies = new Map<string, string>();
     const windowQueryTerms = new Set(
         (expandSpanishContextQuery(task).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().match(/[a-z_$][a-z0-9_$]*/g) ?? [])
             .filter(w => w.length >= 3 && !GENERIC_WORDS.has(w) && !TASK_WORDS.has(w)),
@@ -1099,6 +1103,21 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
             } else {
                 body = fallbackPointer;
             }
+            const location = `${rel}:L${c.start_line}-L${c.end_line}`;
+            const bodyKey = body.replace(/\s+/g, " ").trim();
+            const sameAs = bodyKey.length >= DUPLICATE_BODY_MIN_CHARS ? shownBodies.get(bodyKey) : undefined;
+            if (sameAs !== undefined) {
+                // Not read here: it unlocks no blind replace and adds no imported helpers.
+                const pointer = `${header}\n// same code as ${sameAs}`;
+                const pointerCost = estimateTokens(pointer) + 1;
+                if (used + pointerCost <= budget) {
+                    used += pointerCost;
+                    blocks.push(pointer);
+                } else {
+                    pointers.push(`${name} ${location}`);
+                }
+                continue;
+            }
             const cost = estimateTokens(header) + estimateTokens(body) + 2;
             if (used + cost > budget && blocks.length > 0) {
                 pointers.push(`${name} ${rel}:L${c.start_line}-L${c.end_line}`);
@@ -1106,6 +1125,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
             }
             used += cost;
             blocks.push(`${header}\n${body}`);
+            if (bodyKey.length >= DUPLICATE_BODY_MIN_CHARS) shownBodies.set(bodyKey, location);
             const names = shownByFile.get(file) ?? [];
             // A symbol cut to its first line or a partial window was not read whole: it must not unlock a blind replace.
             const symKey = c.qualified_name || c.symbol_name;

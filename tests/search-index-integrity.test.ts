@@ -313,11 +313,12 @@ describe("fast_grep output cap", () => {
             },
         } as unknown as RouterDependencies;
     }
-    const manyLines = (n: number) => Array.from({ length: n }, (_, i) => `const v${i} = ${i};`).join("\n");
+    // Distinct per file: a line repeated across files is printed once (see field-report-20261130).
+    const manyLines = (n: number, tag: string) => Array.from({ length: n }, (_, i) => `const ${tag}${i} = ${i};`).join("\n");
     const hits = [
-        { path: path.resolve("/repo/tests/a.test.ts"), raw_code: manyLines(100), start_line: 1, symbol_name: "t" },
-        { path: path.resolve("/repo/src/b.ts"), raw_code: manyLines(100), start_line: 1, symbol_name: "b" },
-        { path: path.resolve("/repo/src/c.ts"), raw_code: manyLines(100), start_line: 1, symbol_name: "c" },
+        { path: path.resolve("/repo/tests/a.test.ts"), raw_code: manyLines(100, "a"), start_line: 1, symbol_name: "t" },
+        { path: path.resolve("/repo/src/b.ts"), raw_code: manyLines(100, "b"), start_line: 1, symbol_name: "b" },
+        { path: path.resolve("/repo/src/c.ts"), raw_code: manyLines(100, "c"), start_line: 1, symbol_name: "c" },
     ];
     const hitLines = (text: string) => text.split("\n").filter(l => / :: /.test(l));
 

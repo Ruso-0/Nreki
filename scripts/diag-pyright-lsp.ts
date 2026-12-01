@@ -15,12 +15,12 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-// â”€â”€ Config â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Config ──────────────────────────────────────────────────────────
 const TEST_FILE = 'C:\\tmp\\pyright-test\\test.py';
 const TEST_URI = `file:///${TEST_FILE.replace(/\\/g, '/')}`;
 const TIMEOUT_MS = 15_000;
 
-// â”€â”€ LSP Message Framing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── LSP Message Framing ────────────────────────────────────────────
 let msgId = 0;
 function nextId(): number { return ++msgId; }
 
@@ -29,7 +29,7 @@ function encodeLspMessage(msg: object): string {
   return `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
 }
 
-// â”€â”€ LSP Response Parser â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── LSP Response Parser ────────────────────────────────────────────
 class LspParser {
   private buffer = '';
   private handlers = new Map<number, (result: any) => void>();
@@ -109,13 +109,13 @@ class LspParser {
   }
 }
 
-// â”€â”€ Main â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Main ────────────────────────────────────────────────────────────
 async function main() {
-  console.log('â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•');
+  console.log('═══════════════════════════════════════════════════════');
   console.log('  Pyright LSP codeAction Diagnostic');
   console.log('  pyright-langserver --stdio');
   console.log(`  Test file: ${TEST_FILE}`);
-  console.log('â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•\n');
+  console.log('═══════════════════════════════════════════════════════\n');
 
   // Verify test file exists
   if (!fs.existsSync(TEST_FILE)) {
@@ -130,7 +130,7 @@ async function main() {
 
   // Global timeout
   const timer = setTimeout(() => {
-    console.error('\n[TIMEOUT] 15s elapsed â€” pyright did not respond in time.');
+    console.error('\n[TIMEOUT] 15s elapsed — pyright did not respond in time.');
     proc.kill('SIGTERM');
     process.exit(2);
   }, TIMEOUT_MS);
@@ -176,7 +176,7 @@ async function main() {
     send({ jsonrpc: '2.0', method, params });
   }
 
-  // â”€â”€ Step 1: Initialize â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ── Step 1: Initialize ──────────────────────────────────────────
   console.log('[STEP 1] Sending initialize...');
   const initResult = await sendRequest('initialize', {
     processId: process.pid,
@@ -240,7 +240,7 @@ async function main() {
   sendNotification('initialized', {});
   console.log('[STEP 1] initialized notification sent.\n');
 
-  // â”€â”€ Step 2: Open test file â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ── Step 2: Open test file ──────────────────────────────────────
   console.log('[STEP 2] Opening test file via textDocument/didOpen...');
   sendNotification('textDocument/didOpen', {
     textDocument: {
@@ -251,7 +251,7 @@ async function main() {
     },
   });
 
-  // â”€â”€ Step 3: Wait for diagnostics â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ── Step 3: Wait for diagnostics ────────────────────────────────
   console.log('[STEP 3] Waiting for textDocument/publishDiagnostics...\n');
 
   const diagnostics: any[] = await new Promise((resolve) => {
@@ -275,13 +275,13 @@ async function main() {
     });
   });
 
-  // â”€â”€ Step 4: Request codeActions for each error diagnostic â”€â”€â”€â”€â”€â”€â”€
+  // ── Step 4: Request codeActions for each error diagnostic ───────
   const errorDiags = diagnostics.filter((d: any) => d.severity === 1);
   console.log(`\n[STEP 4] Requesting codeActions for ${errorDiags.length} error diagnostics...\n`);
 
   for (let i = 0; i < errorDiags.length; i++) {
     const diag = errorDiags[i];
-    console.log(`â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”`);
+    console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
     console.log(`[CODEACTION REQUEST ${i + 1}/${errorDiags.length}]`);
     console.log(`  Diagnostic: "${diag.message}" (code: ${diag.code})`);
     console.log(`  Range: L${diag.range.start.line}:${diag.range.start.character}-L${diag.range.end.line}:${diag.range.end.character}`);
@@ -300,11 +300,11 @@ async function main() {
     if (codeActionResult?.__lspError) {
       console.log(`  ERROR: ${JSON.stringify(codeActionResult.__lspError, null, 2)}`);
     } else if (!codeActionResult || codeActionResult.length === 0) {
-      console.log(`  âš  EMPTY â€” No code actions returned.`);
+      console.log(`  ⚠ EMPTY — No code actions returned.`);
     } else {
-      console.log(`  âœ“ ${codeActionResult.length} code action(s) returned:`);
+      console.log(`  ✓ ${codeActionResult.length} code action(s) returned:`);
       for (const action of codeActionResult) {
-        console.log(`\n    â”€â”€â”€ Action â”€â”€â”€`);
+        console.log(`\n    ─── Action ───`);
         console.log(`    title: "${action.title}"`);
         console.log(`    kind:  ${action.kind}`);
         if (action.command) {
@@ -327,8 +327,8 @@ async function main() {
     console.log('');
   }
 
-  // â”€â”€ Step 5: Also try executeCommand for pyright.addMissingImport â”€
-  console.log('â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”');
+  // ── Step 5: Also try executeCommand for pyright.addMissingImport ─
+  console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
   console.log('[STEP 5] Checking executeCommandProvider commands...');
   if (caps.executeCommandProvider?.commands) {
     console.log('  Available commands:');
@@ -339,9 +339,9 @@ async function main() {
     console.log('  No executeCommandProvider advertised.');
   }
 
-  // â”€â”€ Step 6: Try codeAction without "only" filter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ── Step 6: Try codeAction without "only" filter ────────────────
   if (errorDiags.length > 0) {
-    console.log('\nâ”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”');
+    console.log('\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
     console.log('[STEP 6] Re-requesting codeActions WITHOUT "only" filter for first error...');
     const diag = errorDiags[0];
     const unfilteredResult = await sendRequest('textDocument/codeAction', {
@@ -357,9 +357,9 @@ async function main() {
     if (unfilteredResult?.__lspError) {
       console.log(`  ERROR: ${JSON.stringify(unfilteredResult.__lspError, null, 2)}`);
     } else if (!unfilteredResult || unfilteredResult.length === 0) {
-      console.log(`  âš  EMPTY â€” No code actions returned (even without filter).`);
+      console.log(`  ⚠ EMPTY — No code actions returned (even without filter).`);
     } else {
-      console.log(`  âœ“ ${unfilteredResult.length} code action(s) returned:`);
+      console.log(`  ✓ ${unfilteredResult.length} code action(s) returned:`);
       for (const action of unfilteredResult) {
         console.log(`    - [${action.kind}] "${action.title}"`);
         console.log(`      ${JSON.stringify(action, null, 6)}`);
@@ -367,8 +367,8 @@ async function main() {
     }
   }
 
-  // â”€â”€ Cleanup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-  console.log('\nâ•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•');
+  // ── Cleanup ─────────────────────────────────────────────────────
+  console.log('\n═══════════════════════════════════════════════════════');
   console.log('[DONE] Shutting down pyright-langserver...');
   
   await sendRequest('shutdown', null);

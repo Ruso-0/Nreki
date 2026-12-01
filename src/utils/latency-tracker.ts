@@ -68,7 +68,7 @@ class LatencyTracker {
     }
 
     /** Tool calls (ops named `tool:action`) since the process started, and the tokens they returned. */
-    getCallTotals(): { calls: number; tokens: number; since: number } {
+    getCallTotals(): { calls: number; editCalls: number; tokens: number; since: number } {
         let calls = 0;
         let tokens = 0;
         for (const [op, t] of this.totals) {
@@ -76,7 +76,9 @@ class LatencyTracker {
             calls += t.count;
             tokens += t.tokens;
         }
-        return { calls, tokens, since: this.startedAt };
+        const editCalls = (this.totals.get("nreki_code:edit")?.count ?? 0)
+            + (this.totals.get("nreki_code:batch_edit")?.count ?? 0);
+        return { calls, editCalls, tokens, since: this.startedAt };
     }
 
     getSummary(): string {

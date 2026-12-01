@@ -17,7 +17,7 @@ import path from "path";
 import fs from "fs";
 import { NrekiEngine } from "../src/engine.js";
 import { handleFastGrep } from "../src/handlers/navigate.js";
-import type { ChunkRecord } from "../src/database.js";
+import type { FastGrepHit } from "../src/database.js";
 import type { RouterDependencies } from "../src/router.js";
 
 const ROOT = path.resolve(".");
@@ -75,7 +75,7 @@ async function main() {
     const phaseB: number[] = [];
     for (let i = 0; i < N; i++) {
         const t0 = performance.now();
-        const byFile = new Map<string, ChunkRecord[]>();
+        const byFile = new Map<string, FastGrepHit[]>();
         for (const c of chunks) {
             const arr = byFile.get(c.path) || [];
             arr.push(c);
@@ -89,7 +89,7 @@ async function main() {
     const phaseC: number[] = [];
     for (let i = 0; i < N; i++) {
         const t0 = performance.now();
-        const byFile = new Map<string, ChunkRecord[]>();
+        const byFile = new Map<string, FastGrepHit[]>();
         for (const c of chunks) {
             const arr = byFile.get(c.path) || [];
             arr.push(c);
@@ -129,7 +129,7 @@ async function main() {
     const phaseD: number[] = [];
     for (let i = 0; i < N; i++) {
         const t0 = performance.now();
-        const byFile = new Map<string, ChunkRecord[]>();
+        const byFile = new Map<string, FastGrepHit[]>();
         for (const c of chunks) {
             const arr = byFile.get(c.path) || [];
             arr.push(c);
@@ -170,7 +170,7 @@ async function main() {
     const phaseE: number[] = [];
     for (let i = 0; i < N; i++) {
         const t0 = performance.now();
-        const byFile = new Map<string, ChunkRecord[]>();
+        const byFile = new Map<string, FastGrepHit[]>();
         for (const c of chunks) {
             const arr = byFile.get(c.path) || [];
             arr.push(c);
@@ -217,7 +217,7 @@ async function main() {
     const phaseF: number[] = [];
     for (let i = 0; i < N; i++) {
         const t0 = performance.now();
-        const byFile = new Map<string, ChunkRecord[]>();
+        const byFile = new Map<string, FastGrepHit[]>();
         for (const c of chunks) {
             const arr = byFile.get(c.path) || [];
             arr.push(c);

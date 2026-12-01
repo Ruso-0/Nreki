@@ -101,3 +101,7 @@ scripts/eval-phase5/data/
 
 # Repomix transient bundles
 repomix-*.txt
+
+# Python bytecode
+__pycache__/
+*.pyc

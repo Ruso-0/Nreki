@@ -62,6 +62,30 @@ export function launchCommand(version: string, platform: NodeJS.Platform = proce
         : { command: "npx", args: ["-y", spec] };
 }
 
+/**
+ * Exact NREKI versions this project's agent configs launch, and the version in
+ * node_modules. `npm i nreki` updates only the latter (field report 2026-11-30).
+ */
+export function projectNrekiVersions(cwd: string): { pins: Array<{ path: string; version: string }>; installed: string | null } {
+    const pins: Array<{ path: string; version: string }> = [];
+    for (const rel of new Set(Object.values(MCP_CONFIG_PATH))) {
+        try {
+            const abs = path.join(cwd, rel);
+            const st = fs.lstatSync(abs);
+            if (!st.isFile() || st.size > 1_000_000) continue;
+            const seen = new Set<string>();
+            for (const m of fs.readFileSync(abs, "utf-8").matchAll(/\bnreki@(\d+\.\d+\.\d+[\w.+-]*)/g)) seen.add(m[1]);
+            for (const version of seen) pins.push({ path: rel.replace(/\\/g, "/"), version });
+        } catch { /* absent or unreadable */ }
+    }
+    let installed: string | null = null;
+    try {
+        const pkg = JSON.parse(fs.readFileSync(path.join(cwd, "node_modules", "nreki", "package.json"), "utf-8"));
+        if (typeof pkg?.version === "string") installed = pkg.version;
+    } catch { /* not installed locally */ }
+    return { pins, installed };
+}
+
 const NREKI_SPEC = /^nreki(@\S+)?$/;
 
 /** True when a JSON entry's args launch the published nreki package. */
@@ -245,6 +269,25 @@ function unregisterJson(host: JsonHost, cwd: string, dryRun: boolean): McpAction
 
 // ─── TOML host (codex) ─────────────────────────────────────────────────────
 
+const CODEX_ENV_VARS = ["NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY", "NREKI_SEMANTIC", "NREKI_VOYAGE_RERANK"];
+
+/** Forward new settings, keeping the user's existing env_vars entries and comments. */
+export function codexForwardedEnv(lines: string[]): { line: string; added: string[] } {
+    const previous = lines.join("\n");
+    const tokens = previous.match(/"(?:[^"\\]|\\.)*"|'[^']*'|#[^\n]*/g) ?? [];
+    const names = tokens.filter(token => !token.startsWith("#")).map(token => token.slice(1, -1));
+    const added = CODEX_ENV_VARS.filter(name => !names.includes(name));
+    if (!previous) return { line: `env_vars = ${JSON.stringify(CODEX_ENV_VARS).replace(/,/g, ", ")}`, added };
+    if (!added.length || !/=\s*\[/.test(previous)) return { line: previous, added: [] };
+    const additions = added.map(name => JSON.stringify(name)).join(", ");
+    return { line: previous.replace(/(=\s*\[)/, `$1${additions}, `), added };
+}
+
+export function codexUpdateNote(version: string, added: string[]): string {
+    return `refreshed MCP registration (nreki@${version})` +
+        (added.length ? `, added to env_vars: ${added.join(", ")}` : "");
+}
+
 const CODEX_MARKER = "# nreki: added by `nreki init`";
 const CODEX_MANAGED = new Set(["command", "args", "cwd", "startup_timeout_sec", "tool_timeout_sec", "env_vars"]);
 const TABLE_HEADER = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/;
@@ -336,7 +379,7 @@ function scanCodex(text: string): CodexScan {
     return { lines, eol, ranges, foreign };
 }
 
-function codexSection(opts: McpRegisterOptions, keptMain: string[], envLines: string[], subtables: string[][]): string[] {
+function codexSection(opts: McpRegisterOptions, keptMain: string[], envLines: string[], subtables: string[][], forwardedEnv: string): string[] {
     const { command, args } = launchCommand(opts.version, opts.platform);
     const out = [
         `${CODEX_MARKER}. cwd pins the project NREKI indexes; Codex reads this file only for trusted projects.`,
@@ -346,7 +389,7 @@ function codexSection(opts: McpRegisterOptions, keptMain: string[], envLines: st
         `cwd = ${tomlString(path.resolve(opts.cwd))}`,
         "startup_timeout_sec = 120",
         "tool_timeout_sec = 120",
-        `env_vars = ["NREKI_VOYAGE_API_KEY", "VOYAGE_API_KEY", "NREKI_SEMANTIC", "NREKI_VOYAGE_RERANK"]`,
+        ...forwardedEnv.split("\n"),
         ...keptMain,
     ];
     if (envLines.length > 0) out.push("", "[mcp_servers.nreki.env]", ...envLines);
@@ -366,6 +409,7 @@ function registerCodex(opts: McpRegisterOptions): McpAction {
         return { path: rel, op: "skipped", note: "nreki is defined as an inline table or dotted key; edit it by hand" };
     }
 
+    let forwarded = codexForwardedEnv([]);
     const keptMain: string[] = [];
     const envLines: string[] = [];
     const subtables: string[][] = [];
@@ -381,6 +425,7 @@ function registerCodex(opts: McpRegisterOptions): McpAction {
                 const body = scan.lines.slice(headerAt + 1, r.end).filter((l, idx, arr) => !(l.trim() === "" && idx === arr.length - 1));
                 if (r.name === "mcp_servers.nreki") {
                     for (const e of parseEntries(body).entries) {
+                        if (e.key === "env_vars") forwarded = codexForwardedEnv(e.lines);
                         if (e.key && CODEX_MANAGED.has(e.key)) continue;
                         keptMain.push(...e.lines);
                     }
@@ -397,7 +442,7 @@ function registerCodex(opts: McpRegisterOptions): McpAction {
     }
     if (opts.voyage !== undefined) envLines.unshift(`NREKI_SEMANTIC = "${opts.voyage ? "voyage" : "off"}"`);
 
-    const section = codexSection(opts, keptMain.filter((l) => l.trim() !== ""), envLines, subtables);
+    const section = codexSection(opts, keptMain.filter((l) => l.trim() !== ""), envLines, subtables, forwarded.line);
     let outLines: string[];
     if (scan.ranges.length > 0) {
         const first = scan.ranges[0].start;
@@ -427,7 +472,7 @@ function registerCodex(opts: McpRegisterOptions): McpAction {
     }
     if (!opts.dryRun) writeText(abs, next);
     const op: McpAction["op"] = previous === null ? "created" : scan.ranges.length > 0 ? "rewritten" : "merged";
-    return { path: rel, op, note: op === "rewritten" ? `updated to nreki@${opts.version}` : undefined };
+    return { path: rel, op, note: op === "rewritten" ? codexUpdateNote(opts.version, forwarded.added) : undefined };
 }
 
 function unregisterCodex(cwd: string, dryRun: boolean): McpAction | null {

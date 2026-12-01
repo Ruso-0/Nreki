@@ -34,7 +34,9 @@ import {
     sentinelBlockOf,
 } from "./global-register.js";
 import { hookVersion } from "./hook-upgrade.js";
-import { isMcpHost, launchCommand, registerMcp, removeEmptyDirs, unregisterMcp, type McpAction } from "./mcp-register.js";
+import {
+    isMcpHost, launchCommand, projectNrekiVersions, registerMcp, removeEmptyDirs, unregisterMcp, type McpAction,
+} from "./mcp-register.js";
 import { isNonProjectLaunchDir, sameDir } from "../project-root.js";
 import { unsafeWriteTarget } from "../utils/path-jail.js";
 import { availableVoyageKey } from "../utils/voyage-key.js";
@@ -86,6 +88,8 @@ export interface InitOptions {
      * project works automatically without per-repo `.mcp.json` approval prompts.
      */
     global?: boolean;
+    /** Move this project's Claude integration to user scope only when explicitly requested. */
+    migrateProject?: boolean;
 }
 
 export interface InitResult {
@@ -535,14 +539,13 @@ export function stripNrekiHookCommands(cwd: string, rel: string, dryRun: boolean
  * command, a stock hook file, its CLAUDE.md block, its skill), and only once the
  * user-scope copy of each is in place; the user's own hooks and text stay.
  */
-function migrateProjectClaudeInstall(cwd: string, home: string, dryRun: boolean, globalActions: McpAction[]): InitResult["actions"] {
+function migrateProjectClaudeInstall(cwd: string, home: string, dryRun: boolean, globalActions?: McpAction[]): InitResult["actions"] {
     const actions: InitResult["actions"] = [];
-    const moved = "now in the user-scope install (~/.claude): the project copy ran twice";
+    const moved = "covered by the user-scope Claude install";
     const globalOk = (label: string): boolean => {
-        const a = globalActions.find(x => x.path.replace(/\\/g, "/") === label);
+        const a = globalActions?.find(x => x.path.replace(/\\/g, "/") === label);
         if (!a) return false;
-        if (dryRun) return a.op !== "skipped" || /up to date|already/.test(a.note ?? "");
-        return true;
+        return a.op !== "skipped" || /up to date|already|a newer NREKI hook/.test(a.note ?? "");
     };
 
     // Claude Code started with CLAUDE_CONFIG_DIR reads another folder than the
@@ -554,9 +557,9 @@ function migrateProjectClaudeInstall(cwd: string, home: string, dryRun: boolean,
 
     // 1. NREKI's hook commands in .claude/settings.json and settings.local.json (the user's hooks stay).
     const userHookAbs = path.join(home, ".claude", "hooks", "nreki-enforcer.mjs");
-    const userHooksReady = dryRun
+    const userHooksReady = globalActions
         ? globalOk("~/.claude/settings.json") && globalOk("~/.claude/hooks/nreki-enforcer.mjs")
-        : fs.existsSync(userHookAbs) && settingsRunNrekiHook(path.join(home, ".claude", "settings.json"), CLAUDE_HOOK_TOOLS);
+        : !unsafeWriteTarget(home, userHookAbs) && fs.existsSync(userHookAbs) && settingsRunNrekiHook(path.join(home, ".claude", "settings.json"), CLAUDE_HOOK_TOOLS);
     let projectHookUnreferenced = userHooksReady;
     if (userHooksReady) {
         for (const rel of [path.join(".claude", "settings.json"), path.join(".claude", "settings.local.json")]) {
@@ -581,16 +584,39 @@ function migrateProjectClaudeInstall(cwd: string, home: string, dryRun: boolean,
     }
 
     // 3. CLAUDE.md block and skill, once the user-scope copies exist.
-    const claudeMdReady = dryRun ? globalOk("~/.claude/CLAUDE.md")
+    const claudeMdReady = globalActions ? globalOk("~/.claude/CLAUDE.md")
         : (() => { try { return fs.readFileSync(path.join(home, ".claude", "CLAUDE.md"), "utf-8").includes("# NREKI ACTIVE"); } catch { return false; } })();
-    const skillReady = dryRun ? globalOk("~/.claude/skills/nreki-optimizer/SKILL.md")
+    const skillReady = globalActions ? globalOk("~/.claude/skills/nreki-optimizer/SKILL.md")
         : fs.existsSync(path.join(home, ".claude", "skills", "nreki-optimizer", "SKILL.md"));
     const only = (rel: string): boolean => (rel === "CLAUDE.md" && claudeMdReady)
         || (rel === path.join(".claude", "skills", "nreki-optimizer", "SKILL.md") && skillReady);
     for (const action of removeInstructions(cwd, dryRun, only)) {
         actions.push(action.op === "removed" ? { ...action, note: `${action.note}; ${moved}` } : action);
     }
+    if (globalOk("~/.claude.json")) {
+        const registration = unregisterMcp("claude", cwd, dryRun);
+        if (registration) actions.push(registration);
+    }
     return actions;
+}
+
+function claudeCopyNotes(cwd: string, actions: InitResult["actions"], migrate: boolean): string[] {
+    const copies = actions.filter(a => a.op === "removed").map(a => a.path.replace(/\\/g, "/"));
+    if (copies.length === 0) return [];
+    const notes: string[] = [];
+    if (!migrate) {
+        notes.push(`Both the project and user Claude installations cover ${copies.join(", ")}. ` +
+            "The project copies are kept. Preview their removal with nreki init --global --agent claude --migrate-project --dry-run.");
+        // A project entry wins over the user-scope one: an old pin keeps this project on the old version.
+        const pinned = copies.includes(".mcp.json")
+            ? projectNrekiVersions(cwd).pins.filter(p => p.path === ".mcp.json").map(p => `nreki@${p.version}`) : [];
+        if (pinned.length) {
+            notes.push(`In this folder Claude Code starts the .mcp.json entry (${pinned.join(", ")}), not the user-scope registration.`);
+        }
+    }
+    const tracked = trackedAmong(cwd, copies);
+    if (tracked.length) notes.push(`${tracked.join(", ")}: tracked by git. Committing a removal changes the setup for teammates.`);
+    return notes;
 }
 
 /**
@@ -616,6 +642,7 @@ export function runInit(opts: InitOptions = {}): InitResult {
 
         const actions: InitResult["actions"] = [];
         const notes: string[] = [];
+        const changedGlobal: DetectedAgent[] = [];
 
         if (opts.mcp !== false) {
             for (const agent of agents) {
@@ -628,36 +655,13 @@ export function runInit(opts: InitOptions = {}): InitResult {
                         dryRun,
                     });
                     actions.push(...globalActions);
-                    // This folder's own Claude install would keep running beside the user-scope one.
+                    if (globalActions.some(a => a.op !== "skipped")) changedGlobal.push(agent);
                     if (agent === "claude" && !isNonProjectLaunchDir(cwd, home)) {
-                        actions.push(...migrateProjectClaudeInstall(cwd, home, dryRun, globalActions));
+                        const migrate = opts.migrateProject === true;
+                        const copies = migrateProjectClaudeInstall(cwd, home, dryRun || !migrate, globalActions);
+                        if (migrate) actions.push(...copies);
+                        notes.push(...claudeCopyNotes(cwd, copies, migrate));
                     }
-                }
-            }
-            // If `cwd` had an older unapproved repo `.mcp.json` entry written by
-            // NREKI, clean it up so Claude Code uses user-scoped `~/.claude.json`
-            // without showing an unapproved `.mcp.json` banner.
-            if (agents.includes("claude") && !isNonProjectLaunchDir(cwd, home)) {
-                const cleaned = unregisterMcp("claude", cwd, dryRun);
-                if (cleaned && cleaned.op === "removed") {
-                    actions.push({
-                        path: cleaned.path,
-                        op: "removed",
-                        note: "migrated to ~/.claude.json (user scope — no per-project approval needed)",
-                    });
-                }
-            }
-            // A team may share the project install through git: say so before the removal is committed.
-            if (!isNonProjectLaunchDir(cwd, home)) {
-                const removed = actions.filter(a => a.op === "removed" && !a.path.startsWith("~"))
-                    .map(a => a.path.replace(/\\/g, "/"));
-                const tracked = trackedAmong(cwd, removed);
-                if (tracked.length > 0) {
-                    notes.push(
-                        `${tracked.join(", ")} ${tracked.length === 1 ? "is" : "are"} tracked by git: committing ` +
-                        "the removal also removes NREKI from this repository for teammates without the user-scope install " +
-                        "(git checkout -- <file> restores one).",
-                    );
                 }
             }
         }
@@ -676,11 +680,9 @@ export function runInit(opts: InitOptions = {}): InitResult {
             }
         }
 
-        const configuredGlobal = agents.filter(isGlobalAgent);
-        if (configuredGlobal.length > 0 && opts.mcp !== false) {
+        if (changedGlobal.length > 0) {
             notes.push(
-                `Global MCP ready for ${configuredGlobal.join(", ")}: reload or restart open editor windows once; ` +
-                "every project now loads nreki_navigate, nreki_code, and nreki_guard automatically without per-project approval.",
+                `Reload open ${changedGlobal.join(", ")} sessions after applying the user-scope changes.`,
             );
         }
         if (opts.voyage === undefined && availableVoyageKey() !== null) {
@@ -715,12 +717,20 @@ export function runInit(opts: InitOptions = {}): InitResult {
     }
 
     const notes: string[] = [];
+    if (agents.includes("claude") && !isNonProjectLaunchDir(cwd, home)) {
+        notes.push(...claudeCopyNotes(cwd, migrateProjectClaudeInstall(cwd, home, true), false));
+    }
     if (opts.mcp !== false) {
+        const machineSpecific: string[] = [];
         for (const agent of agents) {
             if (!isMcpHost(agent)) continue;
             const result: McpAction = registerMcp(agent, { cwd, version, voyage: opts.voyage, force, dryRun });
             actions.push(result);
-            if (result.op !== "skipped" || /already registered/.test(result.note ?? "")) notes.push(NEXT_STEP[agent]);
+            if (result.op !== "skipped") notes.push(NEXT_STEP[agent]);
+            if ((agent === "codex" || agent === "cursor") &&
+                (result.op !== "skipped" || result.note?.startsWith("already registered"))) {
+                machineSpecific.push(result.path.replace(/\\/g, "/"));
+            }
         }
         const manual = agents.filter((a) => !isMcpHost(a));
         if (manual.length > 0) {
@@ -730,13 +740,14 @@ export function runInit(opts: InitOptions = {}): InitResult {
                 `started in this folder (or set NREKI_PROJECT_ROOT=${cwd}).`,
             );
         }
-        const machineSpecific = [
-            ...(agents.includes("codex") ? [".codex/config.toml"] : []),
-            ...(agents.includes("cursor") ? [".cursor/mcp.json"] : []),
-        ];
-        if (machineSpecific.length > 0) {
-            notes.push(`${machineSpecific.join(" and ")} hold${machineSpecific.length === 1 ? "s" : ""} this computer's path to the project: keep ${machineSpecific.length === 1 ? "it" : "them"} out of git.`);
+        const tracked = trackedAmong(cwd, machineSpecific);
+        if (tracked.length) {
+            notes.push(`Machine-specific project paths in files tracked by git: ${tracked.join(", ")}. ` +
+                "Review shared settings before untracking these files. Adding them to .gitignore alone does not untrack them.");
         }
+        const newLocal = machineSpecific.filter(rel => !tracked.includes(rel) &&
+            actions.some(a => a.path.replace(/\\/g, "/") === rel && a.op !== "skipped"));
+        if (newLocal.length) notes.push(`These configs contain this computer's project path: ${newLocal.join(", ")}.`);
         if (opts.voyage === undefined && availableVoyageKey() !== null) {
             notes.push("A NREKI-specific key enables Voyage by default. Use --no-voyage to keep local search, or --voyage to use a generic VOYAGE_API_KEY.");
         }
@@ -781,6 +792,7 @@ export function parseInitArgs(argv: string[]): { opts: InitOptions; error?: stri
         if (a === "--no-prompt") { opts.prompt = false; continue; }
         if (a === "--prompt") { opts.prompt = true; continue; }
         if (a === "--global" || a === "-g") { opts.global = true; continue; }
+        if (a === "--migrate-project") { opts.migrateProject = true; continue; }
         if (a === "--project" || a === "--local") { opts.global = false; continue; }
         if (a === "--agent") {
             const error = addAgents(argv[++i]);
@@ -793,6 +805,9 @@ export function parseInitArgs(argv: string[]): { opts: InitOptions; error?: stri
             continue;
         }
         return { opts, error: `unknown flag: ${a}` };
+    }
+    if (opts.migrateProject && (opts.global !== true || opts.mcp === false || (opts.agents && !opts.agents.includes("claude")))) {
+        return { opts, error: "--migrate-project requires --global with Claude MCP enabled" };
     }
     return { opts };
 }
