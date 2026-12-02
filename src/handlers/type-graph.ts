@@ -61,12 +61,14 @@ export async function handleTypeGraph(
     const { engine } = deps;
     await engine.initialize();
 
-    if (!engine.hasIndexedFiles()) {
+    if (typeof engine.ensureIndexed === "function") {
+        await engine.ensureIndexed();
+    } else if (!engine.hasIndexedFiles()) {
         await engine.indexDirectory(engine.getProjectRoot());
     }
 
     // ── 1. Validation ─────────────────────────────────────────────
-    const seedType = (params.type_name ?? "").trim();
+    const seedType = (params.type_name ?? params.symbol ?? params.query ?? "").trim();
     if (!seedType) {
         return errorResponse(
             `nreki_navigate action:"type_graph" requires param type_name (the seed type).\n` +

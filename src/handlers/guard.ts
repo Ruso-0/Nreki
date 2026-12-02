@@ -117,6 +117,20 @@ export async function handleStatus(
 ): Promise<McpToolResponse> {
     const { engine, monitor } = deps;
     await engine.initialize();
+    if (typeof engine.hasFreshIndex === "function" && !engine.hasFreshIndex() && engine.hasIndexedFiles()) {
+        engine.ensureIndexedBackground?.();
+        if (typeof engine.ensureIndexed === "function") {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+                await Promise.race([
+                    engine.ensureIndexed().catch(() => undefined),
+                    new Promise<void>(resolve => { timer = setTimeout(resolve, 250); }),
+                ]);
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+    }
 
     // What NREKI itself measured. The agent's own token counter is not visible
     // to an MCP server: the monitor reads ~/.claude/usage.jsonl, which Claude
@@ -171,10 +185,13 @@ export async function handleStatus(
                 (semantic.rerankModel ? ` + ${semantic.rerankModel}` : "");
             const last = semantic.lastQuery;
             const lastDesc = last ? formatSearchProvenance(last) : "no queries yet";
+            const reconcNote = typeof engine.hasFreshIndex === "function" && !engine.hasFreshIndex()
+                ? " (cached snapshot; disk reconciliation running)"
+                : "";
             semanticLines.push(
                 `  Semantic: ${modelDesc} · last query: ${lastDesc}`,
                 `  Coverage: ${semantic.embeddedChunks}/${semantic.eligibleChunks} eligible chunks embedded, ${semantic.uniqueVectors} unique vectors, ` +
-                `${semantic.skippedShort} short/import-only skipped, ${semantic.skippedExcluded} excluded, ${semantic.pendingChunks} pending${semantic.syncing ? " (syncing)" : ""}`,
+                `${semantic.skippedShort} short/import-only skipped, ${semantic.skippedExcluded} excluded, ${semantic.pendingChunks} pending${semantic.syncing ? " (syncing)" : ""}${reconcNote}`,
                 `  Queries: ${semantic.denseQueries} dense, ${semantic.rerankedQueries} reranked, ${semantic.fallbackQueries} fallback, ${semantic.cacheHits} embedding cache hits`,
             );
             if (semantic.lastIndexFailure && semantic.pendingChunks > 0) {
@@ -210,7 +227,9 @@ export async function handleStatus(
 
     const heavyFiles = engine.getTopHeavyFiles(5);
     let dangerZones = "";
-    if (heavyFiles.length > 0) {
+    const unreadKey = heavyFiles.map(f => `${f.path}:${f.estimated_tokens}`).join("\n");
+    const unreadChanged = deps.sessionOutput?.changed("heavy-files", unreadKey) ?? true;
+    if (unreadChanged && heavyFiles.length > 0) {
         dangerZones = [
             "",
             "DANGER ZONES (Heaviest unread files):",
@@ -361,8 +380,20 @@ export async function handleReset(
 
 export async function handleAudit(
     deps: RouterDependencies,
+    params?: GuardParams,
 ): Promise<McpToolResponse> {
     const { engine, kernel, chronos } = deps;
+    if (params && (params.url !== undefined || params.path !== undefined)) {
+        try {
+            const { auditWebPage } = await import("../web-audit.js");
+            const text = await auditWebPage(engine.getProjectRoot(), params);
+            const tokens = estimateTokens(text);
+            engine.logUsage("nreki_web_audit", tokens, tokens, 0);
+            return { content: [{ type: "text", text }] };
+        } catch (err) {
+            return { content: [{ type: "text", text: `Web audit failed: ${(err as Error).message}` }], isError: true };
+        }
+    }
     await engine.initialize();
 
     if (!engine.hasIndexedFiles()) {
@@ -394,14 +425,15 @@ export async function handleSetPlan(
 ): Promise<McpToolResponse> {
     await deps.engine.initialize();
 
-    if (!params.text) {
+    const planPath = params.path ?? params.text;
+    if (!planPath) {
         return {
-            content: [{ type: "text" as const, text: "Error: provide the file path to your plan via 'text'." }],
+            content: [{ type: "text" as const, text: "Error: provide the file path to your plan via 'path' (or 'text')." }],
             isError: true,
         };
     }
     // Agents pass the plan itself: the parameter is named "text".
-    if (/[\r\n]/.test(params.text) || params.text.length > 260) {
+    if (/[\r\n]/.test(planPath) || planPath.length > 260) {
         return {
             content: [{
                 type: "text" as const,
@@ -414,7 +446,7 @@ export async function handleSetPlan(
 
     let resolvedPath: string;
     try {
-        resolvedPath = safePath(deps.engine.getProjectRoot(), params.text);
+        resolvedPath = safePath(deps.engine.getProjectRoot(), planPath);
     } catch (err) {
         return {
             content: [{ type: "text" as const, text: `## Set Plan: FAILED\n\n${(err as Error).message}` }],
@@ -424,7 +456,7 @@ export async function handleSetPlan(
 
     const planGuard = validatePath({
         absolutePath: resolvedPath,
-        userPath: params.text,
+        userPath: planPath,
         projectRoot: deps.engine.getProjectRoot(),
         toolName: "set_plan",
     });

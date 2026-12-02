@@ -28,7 +28,7 @@ import fs from "fs";
 import path from "path";
 import type { McpToolResponse, NavigateParams, RouterDependencies } from "../router.js";
 import type { ChunkRecord } from "../database.js";
-import type { SearchResult } from "../engine-types.js";
+import type { SearchProvenance, SearchResult } from "../engine-types.js";
 import type { NrekiEngine } from "../engine.js";
 import { estimateTokens } from "../utils/token-estimator.js";
 import { isSecondaryPath } from "../utils/file-filter.js";
@@ -38,9 +38,11 @@ import { escapeRegExp, extractDependencies, isSensitiveSignature } from "../util
 import { goPackageHolds, jsDeclarationSite, jsImportBindings, pythonModuleHolds } from "../utils/import-origin.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 import { resolveVoyageConfig } from "../search/voyage.js";
-import { formatSearchProvenance } from "../engine/searcher.js";
+import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
 import { indexedCssRules, linkedStylesheetRules, resolveWebSelectorDefs, webMentions } from "./context-web.js";
+import { findWebSelectorReferences, formatWebHitLocation } from "../utils/web-graph.js";
 import { visibleEngramsForFile, type VisibleEngram } from "../utils/engram-identity.js";
+import type { DeliveredCode } from "../session-output.js";
 
 export { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
@@ -167,7 +169,7 @@ export function extractTaskIdentifiers(rawTask: string): { strong: string[]; wea
         } else if (/^[A-Z][a-z0-9]+$/.test(w)) {
             strong.add(w);
             capitalized.add(w);
-        } else if (!GENERIC_WORDS.has(w.toLowerCase())) {
+        } else if (!GENERIC_WORDS.has(w.toLowerCase()) && !TASK_WORDS.has(w.toLowerCase())) {
             weak.add(w);
         }
     }
@@ -209,6 +211,7 @@ export function splitTaskIssues(task: string): string[] {
  */
 async function searchTask(
     engine: NrekiEngine, root: string, issues: string[], scope: Scope, allowRerank: boolean, modes: Set<string>,
+    fullTask?: string,
 ): Promise<{
     hits: ChunkRecord[];
     files: Set<string>;
@@ -216,21 +219,35 @@ async function searchTask(
     primary: Set<string>;
     epicenters: Set<string>;
 }> {
+    // Up to 3 issues fit within Voyage's 3-RPM free-tier window per call;
+    // 4+ issues run unreranked per-issue and fuse via one combined rerank pass below.
+    const perIssueRerank = allowRerank && issues.length <= 3;
+    const unrerankedReason = !allowRerank
+        ? "disabled"
+        : issues.length > 3
+            ? `${issues.length} sub-issues`
+            : undefined;
     // A scope drops hits: ask for more, keep the first k inside it.
+    const retrievals: SearchProvenance[] = [];
     const find = async (query: string, k: number): Promise<SearchResult[]> => {
         // Dense embeddings already understand Spanish; keep their input unchanged.
         const searchQuery = resolveVoyageConfig() ? query : expandSpanishContextQuery(query);
         const limit = scope ? k * 3 : k;
-        const found = allowRerank && searchQuery === query
+        const found = perIssueRerank && searchQuery === query
             ? await engine.search(query, limit)
-            : await engine.search(searchQuery, limit, { phrase: query, rerank: allowRerank });
-        modes.add(formatSearchProvenance(engine.getLastSearchProvenance?.(found)));
+            : await engine.search(searchQuery, limit, {
+                phrase: query,
+                rerank: perIssueRerank,
+                ...(unrerankedReason && !perIssueRerank ? { unrerankedReason } : {}),
+            });
+        retrievals.push(engine.getLastSearchProvenance?.(found) ?? { mode: "bm25" });
         return (scope ? found.filter(r => scope(r.path)) : found).slice(0, k);
     };
     const primary = new Set<string>();
     const epicenters = new Set<string>();
     if (issues.length === 1) {
         const all = await find(issues[0], 6);
+        modes.add(formatSearchProvenance(retrievals[0]));
         const refined = await refineIssueHits(engine, root, all.slice(0, 5), scope);
         for (const p of refined.primaryRels) primary.add(p);
         for (const e of refined.epicenterRels) epicenters.add(e);
@@ -244,6 +261,27 @@ async function searchTask(
     }
     const lists: SearchResult[][] = [];
     for (const issue of issues) lists.push(await find(issue, 4)); // sequential: Voyage rate limits
+    let reportedModes = retrievals;
+    if (allowRerank && !perIssueRerank && fullTask && typeof engine.rerankCandidates === "function") {
+        const byId = new Map<number, ChunkRecord>();
+        for (const r of lists.flat()) {
+            if (r.chunkId !== undefined && !byId.has(r.chunkId)) {
+                byId.set(r.chunkId, fromSearch(r));
+            }
+        }
+        const combined = await engine.rerankCandidates(fullTask, [...byId.values()], retrievals);
+        if (combined) reportedModes = combined.modes;
+        const scores = combined?.scores;
+        if (scores) {
+            const score = (r: SearchResult) => r.chunkId === undefined ? undefined : scores.get(r.chunkId);
+            for (let i = 0; i < lists.length; i++) {
+                lists[i] = lists[i]
+                    .filter(r => (score(r) ?? 1) >= MIN_RERANK_RELEVANCE)
+                    .sort((a, b) => (score(b) ?? 0) - (score(a) ?? 0));
+            }
+        }
+    }
+    for (const mode of reportedModes) modes.add(formatSearchProvenance(mode));
     const refinedLists: Array<Awaited<ReturnType<typeof refineIssueHits>>> = [];
     for (const list of lists) {
         const ref = await refineIssueHits(engine, root, list, scope);
@@ -576,7 +614,7 @@ async function refineIssueHits(
 }
 
 const fromSearch = (r: SearchResult): ChunkRecord => ({
-    id: 0, path: r.path, shorthand: r.shorthand, raw_code: r.rawCode, node_type: r.nodeType,
+    id: r.chunkId ?? 0, path: r.path, shorthand: r.shorthand, raw_code: r.rawCode, node_type: r.nodeType,
     start_line: r.startLine, end_line: r.endLine, start_index: 0, end_index: 0,
     symbol_name: r.symbolName ?? "", qualified_name: r.qualifiedName ?? "",
 });
@@ -655,12 +693,24 @@ async function importedHelpers(
         const symbol = dep.symbol.replace(/^type\s+/, "");
         const defs = (await engine.getChunksBySymbolExact(symbol, true)).filter(c =>
             c.symbol_name === symbol && !skipFiles.has(relOf(root, c.path)) && dep.holds(relOf(root, c.path)));
-        if (defs.length !== 1) continue;
-        const def = defs[0];
+        if (defs.length === 0 || new Set(defs.map(d => d.path)).size !== 1) continue;
+        // Prefer the longest body when TypeScript merges overloads or interface + value in one file.
+        const def = [...defs].sort((a, b) => (b.end_line - b.start_line) - (a.end_line - a.start_line))[0];
         const key = chunkLocation(def);
         if (seen.has(key)) continue;
         if (isSensitivePath(def.path) || isSensitiveSignature(def.raw_code)) continue;
         if (!(await allowDef(def))) continue;
+        let engramSuffix = "";
+        try {
+            const src = readFileText(root, relOf(root, def.path), false);
+            if (src) {
+                const defNotes = (await visibleEngramsForFile(engine, def.path, src))
+                    .filter(n => n.qualified === (def.qualified_name || def.symbol_name));
+                if (defNotes.length > 0) {
+                    engramSuffix = defNotes.map(n => `\n// [Engram ${n.qualified}]: ${n.insight}`).join("");
+                }
+            }
+        } catch { /* optional engram enrichment */ }
         const defLines = def.end_line - def.start_line + 1;
         const alias = dep.localName !== symbol && !dep.localName.endsWith(`.${symbol}`) ? ` (imported as ${dep.localName})` : "";
         if (defLines > HELPER_MAX_LINES) {
@@ -669,11 +719,11 @@ async function importedHelpers(
             const sigLine = def.raw_code.replace(/\r\n/g, "\n").split("\n")[0]?.replace(/\s*\{\s*$/, "").trim();
             if (!sigLine) continue;
             seen.add(key);
-            out.push({ text: `// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias} (${defLines}L; signature)\n${sigLine}` });
+            out.push({ text: `// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias} (${defLines}L; signature)${engramSuffix}\n${sigLine}` });
             continue;
         }
         seen.add(key);
-        out.push({ definition: def, text: `// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias}\n${def.raw_code.replace(/\r\n/g, "\n")}` });
+        out.push({ definition: def, text: `// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias}${engramSuffix}\n${def.raw_code.replace(/\r\n/g, "\n")}` });
     }
     return out;
 }
@@ -831,12 +881,32 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     // 1a. Explicit CSS/HTML selectors (`.contact-layout`, `#verify-card`, `` `contact-layout` ``).
     for (const sel of selectors.slice(0, STRONG_LOOKUPS)) {
         const defs = await resolveWebSelectorDefs(engine, sel, inScope, order, getCssRules);
-        if (defs.length === 0) continue;
+        if (defs.length === 0) {
+            if (!sel.startsWith(".") && !sel.startsWith("#") && sel.length >= 3) {
+                const hint = sel.toLowerCase();
+                if (!pathHints.includes(hint)) pathHints.push(hint);
+            }
+            continue;
+        }
         // A 1-line HTML id anchor (`<main id="verify-page">`) shows where the section is,
         // while the styling/logic to fix lives in CSS/JS: keep searching when only html_anchor matched.
         const anchorOnly = defs.every(c => /\.html?$/i.test(c.path));
         if (!anchorOnly) naming.add(sel);
         for (const c of defs) take(c, sel, 2);
+    }
+
+    // 1a-bis. Cross-layer HTML/CSS/JS occurrences for explicit web selectors (e.g. `.gallery__button`),
+    // so pages or scripts sharing a class/ID are listed even when semantically distant.
+    const webCouplings: string[] = [];
+    for (const sel of selectors.slice(0, 6)) {
+        const refs = (await findWebSelectorReferences(engine, root, sel, { maxHits: 24 }))
+            .filter(r => inScope(r.absPath));
+        if (refs.length === 0) continue;
+        const layers = new Set(refs.map(r => r.layer));
+        if (layers.size >= 2 || refs.some(r => r.layer !== "css")) {
+            const shownLocs = refs.slice(0, OCCURRENCES_PER_NAME).map(formatWebHitLocation);
+            webCouplings.push(`${sel} across ${[...layers].join("+")}: ${shownLocs.join(", ")}${refs.length > OCCURRENCES_PER_NAME ? ", …" : ""}`);
+        }
     }
 
     // Try an explicit JS assignment name before looking up its individual words.
@@ -897,7 +967,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     if (picked.length > 0 && unnamed.length > 0) {
         conceptual = true;
         searched = unnamed;
-        const { hits, files, empty, primary, epicenters } = await searchTask(engine, root, unnamed, effectiveScope, issueCount === 1, searchModes);
+        const { hits, files, empty, primary, epicenters } = await searchTask(engine, root, unnamed, effectiveScope, true, searchModes, task);
         for (const f of primary) primarySearch.add(f);
         for (const e of epicenters) epicenterSearch.add(e);
         unfound = empty;
@@ -906,6 +976,14 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         seen.clear();
         for (const p of kept) take(p.chunk, p.via, p.rank);
         for (const r of hits) take(r, "search", primarySearch.has(relOf(root, r.path)) ? 0.5 : 0);
+    } else if (picked.some(p => p.rank >= 2) && picked.some(p => p.rank < 2)) {
+        // Every issue already named an explicit symbol: prune unhinted lowercase weak words,
+        // while keeping PascalCase types/classes (e.g. `interface Invoice`) named by the task.
+        const explicitFiles = new Set(picked.filter(p => p.rank >= 2 || isCapitalized.has(p.via)).map(p => p.chunk.path));
+        const kept = picked.filter(p => p.rank >= 2 || isCapitalized.has(p.via) || explicitFiles.has(p.chunk.path));
+        picked.length = 0;
+        seen.clear();
+        for (const p of kept) take(p.chunk, p.via, p.rank);
     }
 
     // 2. Identifiers that are not symbols (fields, properties): where they occur.
@@ -960,10 +1038,10 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
 
     // 4. Nothing named at all: concept search (BM25 + Voyage when enabled).
     let viaSearch = false;
-    if (picked.length === 0) {
+    if (picked.length === 0 && !conceptual) {
         viaSearch = true;
         searched = issueTexts;
-        const { hits, empty, primary, epicenters } = await searchTask(engine, root, issueTexts, effectiveScope, issueCount === 1, searchModes);
+        const { hits, empty, primary, epicenters } = await searchTask(engine, root, issueTexts, effectiveScope, true, searchModes, task);
         for (const f of primary) primarySearch.add(f);
         for (const e of epicenters) epicenterSearch.add(e);
         unfound = empty;
@@ -1012,7 +1090,11 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     const blocks: string[] = [];
     const pointers: string[] = [];
     // The response header, fences and edit hint are part of an explicit caller budget.
-    let used = params.token_budget === undefined ? 0 : estimateTokens(CONTEXT_EDIT_HINT) + 30;
+    const editHint = deps.sessionOutput && !/codex/i.test(deps.clientInfo?.name ?? "")
+        ? "After batch_edit, run the project's checker and tests."
+        : CONTEXT_EDIT_HINT;
+    const delivered: DeliveredCode[] = [];
+    let used = params.token_budget === undefined ? 0 : estimateTokens(editHint) + (deps.sessionOutput ? 54 : 30);
     const shownByFile = new Map<string, string[]>();
     const wholeShown = new Set<string>();
     const shownCode: Array<{ file: string; text: string; code: string }> = [];
@@ -1025,6 +1107,8 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     const engramComments = (notes: VisibleEngram[]) =>
         notes.map(note => `\n// [Engram ${note.qualified}]: ${note.insight}`).join("");
 
+    let rawFilesTokens = 0;
+    const countedRawFiles = new Set<string>();
     for (const [file, items] of byFile) { // file: project-relative, POSIX
         items.sort((a, b) => a.chunk.start_line - b.chunk.start_line);
         const rel = file;
@@ -1041,6 +1125,10 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         } catch { /* graph unavailable: no importer line */ }
         const source = readFileText(root, file, false);
         const fileText = source?.replace(/\r\n/g, "\n") ?? null;
+        if (fileText !== null && !countedRawFiles.has(file)) {
+            countedRawFiles.add(file);
+            rawFilesTokens += estimateTokens(fileText);
+        }
         const absWhole = path.resolve(root, file);
         const notes = source ? await visibleEngramsForFile(engine, absWhole, source) : [];
         // Epicenters up to 135L whole; upstream helpers up to 80L whole; secondary tail up to 24L whole.
@@ -1058,7 +1146,9 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
             if (lines <= wholeLimit && estimateTokens(body) <= wholeTokLimit && (used + cost <= budget || blocks.length === 0)) {
                 used += cost;
                 blocks.push(`${header}\n${body}`);
+                if (deps.sessionOutput) delivered.push({ file: absWhole, start: 1, body });
                 wholeShown.add(file);
+                engine.markFileRead?.(absWhole);
                 deps.enforcer?.registerRawRead(absWhole);
                 deps.chronos?.markReadUncompressed(absWhole);
                 shownByFile.set(file, items.map(p => p.chunk.qualified_name || p.chunk.symbol_name).filter(Boolean));
@@ -1125,6 +1215,9 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
             }
             used += cost;
             blocks.push(`${header}\n${body}`);
+            if (deps.sessionOutput && c.node_type !== "html_anchor" && body === c.raw_code) {
+                delivered.push({ file: absWhole, start: c.start_line, body });
+            }
             if (bodyKey.length >= DUPLICATE_BODY_MIN_CHARS) shownBodies.set(bodyKey, location);
             const names = shownByFile.get(file) ?? [];
             // A symbol cut to its first line or a partial window was not read whole: it must not unlock a blind replace.
@@ -1159,6 +1252,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     };
     const stripImports = (src: string): string =>
         src.replace(/^\s*import\b[\s\S]*?from\s+['"][^'"]+['"]\s*;?/gm, "")
+            .replace(/^\s*(?:const|let|var)\s+[\w${},\s:]+\s*=\s*require\s*\([^)]+\)\s*;?\s*$/gm, "")
             .split("\n").filter(l => !/^\s*(?:import|from)\s/.test(l)).join("\n");
     const perSymbol: Awaited<ReturnType<typeof importedHelpers>>[] = [];
     for (const { file, text, code } of shownCode) {
@@ -1174,6 +1268,7 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
             used += cost;
             helpers.push(h.text);
             if (h.definition) {
+                if (deps.sessionOutput) delivered.push({ file: h.definition.path, start: h.definition.start_line, body: h.definition.raw_code });
                 const file = relOf(root, h.definition.path);
                 const names = shownByFile.get(file) ?? [];
                 names.push(h.definition.qualified_name || h.definition.symbol_name);
@@ -1192,6 +1287,14 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         const line = used + fullCost <= budget || (blocks.length === 0 && literals.length === 0) ? mention.full : mention.short;
         used += estimateTokens(line) + 1;
         literals.push(line);
+    }
+
+    for (const wc of webCouplings) {
+        const cCost = estimateTokens(wc) + 1;
+        if (used + cCost <= budget) {
+            used += cCost;
+            occurrences.push(wc);
+        }
     }
 
     const provBadge = [...searchModes].map(mode => ` ${mode}`).join("");
@@ -1243,9 +1346,11 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     // In the Codex A/Bs agents sent batch_edit alone and ran the checker on the
     // next turn (~20k tokens re-sent); with apply_patch they did both in one cell.
     // Tool descriptions are not sent in code mode, so this result is where it can be said.
-    parts.push(CONTEXT_EDIT_HINT);
+    if (deps.sessionOutput && delivered.length) parts.push(`Read receipt: ${deps.sessionOutput.remember(delivered)}`);
+    if (!deps.sessionOutput || deps.sessionOutput.changed("context-edit", editHint)) parts.push(editHint);
     const text = parts.join("\n");
     const tokens = estimateTokens(text);
-    engine.logUsage("nreki_context", tokens, tokens, 0);
+    const savedTokens = Math.max(0, rawFilesTokens - tokens);
+    engine.logUsage("nreki_context", rawFilesTokens || tokens, tokens, savedTokens);
     return { content: [{ type: "text" as const, text }] };
 }

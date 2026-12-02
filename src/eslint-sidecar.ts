@@ -133,9 +133,8 @@ export class ReactEslintSidecar {
             await this.initialize();
             if (!this.eslint) return [];
 
-            // Windows fix: ESLint 9 Flat Config usa picomatch con POSIX separators.
-            // Backslashes de Windows no matchean "**/*.tsx" y el sidecar devuelve [] silencioso.
-            const posixFilePath = filePath.replace(/\\/g, "/");
+            // The fixed config only needs the extension. ESLint ignores absolute files outside its cwd.
+            const posixFilePath = 'nreki-lint' + ext;
 
             let timeoutId: NodeJS.Timeout;
             const lintTask = this.eslint.lintText(content, { filePath: posixFilePath });

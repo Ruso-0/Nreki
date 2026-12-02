@@ -49,7 +49,14 @@ export function matchPatch(symbolContent: string, symbolName: string, searchText
 
             if (normReplaceText) {
                 const replaceLines = normReplaceText.split(isCRLF ? "\r\n" : "\n");
-                finalReplaceText = replaceLines.map(line => {
+                // When searchIndent is empty (LLM trimmed leading spaces on line 1 only),
+                // check if lines 2+ already carry origIndent so we do not double-indent them.
+                const interiorNonEmpty = replaceLines.slice(1).filter(l => l.trim().length > 0);
+                const interiorAlreadyIndented = searchIndent === "" && origIndent.length > 0 &&
+                    interiorNonEmpty.length > 0 && interiorNonEmpty.every(l => l.startsWith(origIndent));
+                finalReplaceText = replaceLines.map((line, idx) => {
+                    if (line.trim() === "") return "";
+                    if (interiorAlreadyIndented && idx > 0) return line;
                     if (line.startsWith(searchIndent)) {
                         return origIndent + line.slice(searchIndent.length);
                     }

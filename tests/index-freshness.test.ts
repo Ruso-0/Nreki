@@ -138,10 +138,18 @@ describe("compact HTML indexing", () => {
         const read = vi.spyOn(enforcer, "registerFocusedSymbols");
         for (const query of ["Inspect heroContainer", "Inspect animationSignal"]) {
             const out = await handleContext({ action: "context", query }, { engine, enforcer } as RouterDependencies);
-            expect(out.content[0].text).toContain('full body: compress focus:"heroContainer"');
+            expect(out.content[0].text).toContain('162 lines: compress focus:"heroContainer"');
             expect(out.content[0].text).not.toContain("current and complete code");
             expect(read.mock.calls.flatMap(([, names]) => names)).not.toContain("heroContainer");
         }
+
+        // Landmark sections are intentionally summarized, while an ordinary div
+        // with the same shape remains a one-line editable anchor.
+        const divFile = path.join(root, "plain.html");
+        const divHtml = ['<div id="heroContainer" data-hook="animationSignal">', ...Array(160).fill("<p>row</p>"), "</div>"].join("\n");
+        const divChunks = (await engine.getParser().parse(divFile, divHtml, "index")).chunks;
+        expect(divChunks.find(chunk => chunk.symbolName === "heroContainer")?.rawCode)
+            .toBe('<div id="heroContainer" data-hook="animationSignal">');
     });
 
     it("stores an indented CRLF element once and preserves inline siblings, IDs and adjacent text", async () => {

@@ -88,6 +88,7 @@ function walkFiles(dirPath: string): string[] {
             const fullPath = path.join(dir, entry.name);
 
             if (entry.isDirectory()) {
+                if (entry.name.startsWith(".")) continue;
                 if (!IGNORE_DIRS.has(entry.name)) walk(fullPath);
                 continue;
             }

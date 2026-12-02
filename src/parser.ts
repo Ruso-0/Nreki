@@ -331,6 +331,30 @@ const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
               )
             )
           ) @element
+          (element
+            (start_tag
+              (tag_name) @landmark_tag
+            )
+          ) @landmark
+        `,
+    },
+    ".htm": {
+        wasmFile: "tree-sitter-html.wasm",
+        query: `
+          (element
+            (start_tag
+              (attribute
+                (attribute_name) @attr_name
+                [(quoted_attribute_value (attribute_value) @symbol_name)
+                 (attribute_value) @symbol_name]
+              )
+            )
+          ) @element
+          (element
+            (start_tag
+              (tag_name) @landmark_tag
+            )
+          ) @landmark
         `,
     },
     // Kotlin (v11.0.x activation)
@@ -647,12 +671,73 @@ export class ASTParser {
                 if (isJsCallableCapture && !jsCallable) continue;
                 if (jsCallable) symbolName = jsCallable.symbolName;
 
-                // HTML filter: skip match if attr is not id/class
-                if (ext === ".html") {
-                    const attrCapture = match.captures.find(c => c.name === "attr_name");
-                    if (!attrCapture) continue;
-                    const attrText = attrCapture.node.text.toLowerCase();
-                    if (attrText !== "id" && (purpose === "index" || attrText !== "class")) continue;
+                // HTML filter: chunk id/class elements plus semantic landmarks (<section>, <article>, <dialog>, etc.)
+                const isHtmlExt = ext === ".html" || ext === ".htm";
+                const htmlAliases = new Set<string>();
+                let isHtmlLeafLandmark = false;
+                if (isHtmlExt) {
+                    const HTML_LANDMARKS = new Set(["section", "article", "dialog", "form", "nav", "header", "footer", "aside"]);
+                    const startTag = mainCapture.node.firstNamedChild;
+                    const tagName = startTag?.firstNamedChild?.text.toLowerCase() ?? "";
+                    let idVal = "";
+                    let classVal = "";
+                    if (startTag) {
+                        for (const attr of startTag.namedChildren) {
+                            if (attr.type !== "attribute") continue;
+                            const k = attr.firstNamedChild?.text.toLowerCase();
+                            const v = (attr.namedChild(1)?.text ?? "").replace(/^["']|["']$/g, "").trim();
+                            if (k === "id" && v && !idVal) idVal = v;
+                            if (k === "class" && v && !classVal) classVal = v;
+                        }
+                    }
+                    const classTokens = classVal.split(/\s+/).filter(Boolean);
+                    const isLandmark = HTML_LANDMARKS.has(tagName);
+
+                    if (mainCapture.name === "landmark") {
+                        // Attributed id/class elements are already handled by @element; @landmark covers
+                        // semantic landmarks lacking id (or in index mode, landmarks with only class or no attrs).
+                        if (!isLandmark) continue;
+                        if (idVal) continue;
+                        if (purpose !== "index" && classVal) continue;
+                        if (classTokens.length > 0) {
+                            symbolName = classTokens[0];
+                            for (const ct of classTokens) {
+                                htmlAliases.add(ct);
+                                htmlAliases.add(`.${ct}`);
+                            }
+                        } else {
+                            // Derive readable section name from aria-label or first heading inside the landmark.
+                            const heading = mainCapture.node.descendantsOfType("element").find(el =>
+                                /^h[1-6]$/i.test(el.firstNamedChild?.firstNamedChild?.text ?? ""));
+                            const headingText = heading?.text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 36) ?? "";
+                            const slug = headingText.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+                                .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+                            symbolName = slug ? `${tagName}:${slug}` : `${tagName}:L${mainCapture.node.startPosition.row + 1}`;
+                        }
+                    } else {
+                        const attrCapture = match.captures.find(c => c.name === "attr_name");
+                        if (!attrCapture) continue;
+                        const attrText = attrCapture.node.text.toLowerCase();
+                        if (attrText !== "id" && (purpose === "index" || attrText !== "class")) continue;
+                        if (attrText === "id" && idVal) {
+                            htmlAliases.add(`#${idVal}`);
+                            for (const ct of classTokens) {
+                                htmlAliases.add(ct);
+                                htmlAliases.add(`.${ct}`);
+                            }
+                        } else if (attrText === "class" && classTokens.length > 0) {
+                            for (const ct of classTokens) {
+                                htmlAliases.add(ct);
+                                htmlAliases.add(`.${ct}`);
+                            }
+                        }
+                    }
+
+                    if (isLandmark && mainCapture.node.endIndex - mainCapture.node.startIndex <= 3200) {
+                        const hasNestedSection = mainCapture.node.descendantsOfType("start_tag")
+                            .some(st => st.startIndex !== startTag?.startIndex && /^(?:section|article)$/i.test(st.firstNamedChild?.text ?? ""));
+                        isHtmlLeafLandmark = !hasNestedSection;
+                    }
                 }
 
                 // JSON filter: ONLY top-level pairs (prevents nested blowup)
@@ -669,9 +754,10 @@ export class ASTParser {
                 }
 
                 let node = jsCallable?.node ?? mainCapture.node;
-                // Keep compact ID anchors in the persistent index. The edit/outline parser
-                // still returns the complete element under both its ID and class.
-                if (purpose === "index" && ext === ".html" && node.firstNamedChild &&
+                // Keep compact ID anchors for page-wide wrapper containers (<main>, <div id="app">),
+                // while indexing leaf semantic landmarks (<section>, <article>, <dialog>, <form>...) whole
+                // so semantic search embeds cohesive topic sections instead of <top-level> slices.
+                if (purpose === "index" && isHtmlExt && !isHtmlLeafLandmark && node.firstNamedChild &&
                     (node.endIndex - node.startIndex > 2500 || node.namedChildren.some(child => child.type.endsWith("element")))) {
                     node = node.firstNamedChild;
                 }
@@ -680,7 +766,7 @@ export class ASTParser {
                 if (mainCapture.name === "export_var_decl" && node.parent?.type !== "program") continue;
 
                 // Fix Punto 1: minified JSON / multi-attr HTML dedup by absolute bytes + symbolName
-                const isWebExt = ext === ".json" || ext === ".html" || ext === ".css";
+                const isWebExt = ext === ".json" || isHtmlExt || ext === ".css";
                 const nodeKey = isWebExt
                     ? `${node.startIndex}:${node.endIndex}:${symbolName}`
                     : `${node.startIndex}:${node.endIndex}`;
@@ -788,14 +874,25 @@ export class ASTParser {
                 const selector = ext === ".css" && node.type === "rule_set" ? nameCapture?.node.text.trim() : undefined;
                 let cssName = selector;
                 const cssFocusNames = new Set<string>();
-                if (selector && nameCapture && purpose !== "index") {
+                const cssAliases = new Set<string>();
+                if (selector && nameCapture) {
                     const selectors = nameCapture.node;
-                    for (const member of selectors.namedChildren) {
-                        if (member.type !== "comment") cssFocusNames.add(member.text);
+                    if (purpose !== "index") {
+                        for (const member of selectors.namedChildren) {
+                            if (member.type !== "comment") cssFocusNames.add(member.text);
+                        }
                     }
                     for (const name of selectors.descendantsOfType(["class_name", "id_name"])) {
-                        if (name.parent?.type === "class_selector") cssFocusNames.add("." + name.text);
-                        if (name.parent?.type === "id_selector") cssFocusNames.add("#" + name.text);
+                        if (name.parent?.type === "class_selector") {
+                            cssAliases.add("." + name.text);
+                            cssAliases.add(name.text);
+                            if (purpose !== "index") cssFocusNames.add("." + name.text);
+                        }
+                        if (name.parent?.type === "id_selector") {
+                            cssAliases.add("#" + name.text);
+                            cssAliases.add(name.text);
+                            if (purpose !== "index") cssFocusNames.add("#" + name.text);
+                        }
                     }
                 }
                 if (selector) {
@@ -806,20 +903,27 @@ export class ASTParser {
                         const header = content.slice(scope.startIndex, block.startIndex).trim();
                         if (header) cssName = `${header} { ${cssName} }`;
                     }
+                    if (cssName !== selector) cssAliases.add(selector);
                 }
+                const mergedAliases = [
+                    ...new Set([
+                        ...htmlAliases,
+                        ...cssAliases,
+                        ...(jsCallable?.aliases ?? []),
+                    ].filter(a => a && a !== symbolName)),
+                ];
                 result.push({
                     shorthand,
                     ...(cssName && { cssName }),
                     ...(cssFocusNames.size && { cssFocusNames: [...cssFocusNames] }),
-                    ...(selector && cssName !== selector && { aliases: [selector] }),
+                    ...(mergedAliases.length > 0 && { aliases: mergedAliases }),
                     rawCode: doc ? content.slice(doc.startIndex, node.endIndex) : rawCode,
-                    nodeType,
+                    nodeType: isHtmlLeafLandmark ? "element" : nodeType,
                     startLine: doc ? doc.startPosition.row + 1 : startLine,
                     endLine,
                     startIndex: doc?.startIndex ?? node.startIndex,
                     endIndex: node.endIndex,
                     symbolName,
-                    ...(jsCallable?.aliases?.length && { aliases: jsCallable.aliases }),
                     ...(purpose !== "index" && jsCallable?.sharedCallable && { sharedCallable: jsCallable.sharedCallable }),
                     ...(consumes !== undefined && { consumes }),
                     ...(produces !== undefined && { produces }),
@@ -1027,7 +1131,7 @@ export function normalizeWebSymbol(symbolName: string, ext: string): string {
     if (ext === ".css") {
         return symbolName.replace(/[.#,]/g, " ").replace(/\s+/g, " ").trim();
     }
-    if (ext === ".json" || ext === ".html") {
+    if (ext === ".json" || ext === ".html" || ext === ".htm") {
         return symbolName.replace(/^["']|["']$/g, "").trim();
     }
     return symbolName;

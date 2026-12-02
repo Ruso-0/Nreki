@@ -60,6 +60,10 @@ export interface FastGrepHit {
     raw_code: string;
     start_line: number;
     symbol_name: string;
+    /** UTF-16 source offsets let aggregators deduplicate overlapping AST chunks. */
+    start_index?: number;
+    end_index?: number;
+    regex_matches?: Array<{ at: number; len: number; value?: string }>;
 }
 
 export type FastGrepCacheRow = [
@@ -68,6 +72,8 @@ export type FastGrepCacheRow = [
     symbolName: string,
     startLine: number,
     rawCode: string,
+    startIndex?: number,
+    endIndex?: number,
 ];
 
 export interface HybridSearchResult {
@@ -227,7 +233,7 @@ export class NrekiDB {
 
         // ─── Schema Version Gate ──────────────────────────────────────
         // Invalidate files whose parser output changed even if their source is unchanged.
-        const PARSER_SCHEMA_VERSION = 10;
+        const PARSER_SCHEMA_VERSION = 11;
         const storedSchema = parseInt(this.getMetadata("parser_schema_version") ?? "0", 10);
         if (storedSchema < PARSER_SCHEMA_VERSION) {
             this.db.run("BEGIN TRANSACTION");
@@ -236,10 +242,9 @@ export class NrekiDB {
                     this.wipeAllIndexedData();
                 } else {
                     // Rebuild only file types whose parser representation changed.
-                    const types = ["LOWER(path) LIKE '%.html'"];
-                    if (storedSchema < 9) types.push("LOWER(path) LIKE '%.css'");
+                    const types = ["LOWER(path) LIKE '%.html'", "LOWER(path) LIKE '%.htm'", "LOWER(path) LIKE '%.css'"];
                     if (storedSchema < 8) types.push("LOWER(path) LIKE '%.js'", "LOWER(path) GLOB '*.[cm]js'");
-                    this.db.run("UPDATE files SET hash = '' WHERE " + types.join(" OR "));
+                    this.db.run("UPDATE files SET hash = '', mtime_ms = 0 WHERE " + types.join(" OR "));
                 }
                 this.setMetadata("parser_schema_version", String(PARSER_SCHEMA_VERSION));
                 this.db.run("COMMIT");
@@ -447,6 +452,8 @@ export class NrekiDB {
       CREATE TABLE IF NOT EXISTS files (
         path      TEXT PRIMARY KEY,
         hash      TEXT NOT NULL,
+        mtime_ms  REAL NOT NULL DEFAULT 0,
+        size      INTEGER NOT NULL DEFAULT -1,
         indexed_at TEXT DEFAULT (datetime('now'))
       );
 
@@ -531,6 +538,8 @@ export class NrekiDB {
 
         // Migration: add columns for existing DBs that lack them
         const migrationColumns = [
+            "ALTER TABLE files ADD COLUMN mtime_ms REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE files ADD COLUMN size INTEGER NOT NULL DEFAULT -1",
             "ALTER TABLE chunks ADD COLUMN start_index INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE chunks ADD COLUMN end_index INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE chunks ADD COLUMN symbol_name TEXT NOT NULL DEFAULT ''",
@@ -912,6 +921,27 @@ export class NrekiDB {
         return paths;
     }
 
+    /** Fast warm-reconciliation skip when mtime_ms, size, and non-empty hash match disk. */
+    fileUnchangedByStat(filePath: string, mtimeMs: number, size: number): boolean {
+        if (!(mtimeMs > 0) || size < 0) return false;
+        const stmt = this.db.prepare("SELECT hash, mtime_ms, size FROM files WHERE path = ?");
+        try {
+            stmt.bind([filePath]);
+            if (stmt.step()) {
+                const row = stmt.getAsObject() as { hash: string; mtime_ms: number; size: number };
+                return Boolean(row.hash) && row.size === size && row.mtime_ms > 0 && Math.abs(row.mtime_ms - mtimeMs) < 1;
+            }
+            return false;
+        } finally {
+            stmt.free();
+        }
+    }
+
+    touchFileStat(filePath: string, mtimeMs: number, size: number): void {
+        if (!(mtimeMs > 0) || size < 0) return;
+        this.db.run("UPDATE files SET mtime_ms = ?, size = ? WHERE path = ?", [mtimeMs, size, filePath]);
+    }
+
     fileNeedsUpdate(filePath: string, content: string): boolean {
         // SELECT intentionally NOT cached (see clearChunks comment for
         // the staleness pattern observed under cached SELECTs in the
@@ -934,15 +964,15 @@ export class NrekiDB {
         return crypto.createHash("sha256").update(content).digest("hex");
     }
 
-    upsertFile(filePath: string, hash: string): void {
+    upsertFile(filePath: string, hash: string, mtimeMs: number = 0, size: number = -1): void {
         if (!this.upsertFileStmt) {
             this.upsertFileStmt = this.db.prepare(
-                "INSERT OR REPLACE INTO files (path, hash, indexed_at) VALUES (?, ?, datetime('now'))",
+                "INSERT OR REPLACE INTO files (path, hash, mtime_ms, size, indexed_at) VALUES (?, ?, ?, ?, datetime('now'))",
             );
         }
         const stmt = this.upsertFileStmt;
         stmt.reset();
-        stmt.bind([filePath, hash]);
+        stmt.bind([filePath, hash, mtimeMs, size]);
         stmt.step();
         this._chunkGeneration++;
         this._hasIndexedFiles = true;
@@ -1470,6 +1500,7 @@ export class NrekiDB {
         const stmt = this.db.prepare(`
             SELECT path, SUM(LENGTH(raw_code)) as total_chars
             FROM chunks
+            WHERE lower(path) NOT LIKE '%.json'
             GROUP BY path
             ORDER BY total_chars DESC
             LIMIT ?
@@ -1790,7 +1821,7 @@ export class NrekiDB {
     exportAllChunksForCache(): FastGrepCacheRow[] {
         if (!this._ready) return [];
         const stmt = this.db.prepare(
-            "SELECT id, path, COALESCE(NULLIF(qualified_name, ''), symbol_name), start_line, raw_code FROM chunks ORDER BY id ASC"
+            "SELECT id, path, COALESCE(NULLIF(qualified_name, ''), symbol_name), start_line, raw_code, start_index, end_index FROM chunks ORDER BY id ASC"
         );
         const results: FastGrepCacheRow[] = [];
         try {
@@ -1802,6 +1833,8 @@ export class NrekiDB {
                     (row[2] as string | null) ?? "",
                     row[3] as number,
                     row[4] as string,
+                    row[5] as number,
+                    row[6] as number,
                 ]);
             }
         } finally {
@@ -1819,7 +1852,7 @@ export class NrekiDB {
     exportChunksByPath(filePath: string): FastGrepCacheRow[] {
         if (!this._ready) return [];
         const stmt = this.db.prepare(
-            "SELECT id, path, COALESCE(NULLIF(qualified_name, ''), symbol_name), start_line, raw_code FROM chunks WHERE path = ? ORDER BY id ASC"
+            "SELECT id, path, COALESCE(NULLIF(qualified_name, ''), symbol_name), start_line, raw_code, start_index, end_index FROM chunks WHERE path = ? ORDER BY id ASC"
         );
         const results: FastGrepCacheRow[] = [];
         try {
@@ -1832,6 +1865,8 @@ export class NrekiDB {
                     (row[2] as string | null) ?? "",
                     row[3] as number,
                     row[4] as string,
+                    row[5] as number,
+                    row[6] as number,
                 ]);
             }
         } finally {

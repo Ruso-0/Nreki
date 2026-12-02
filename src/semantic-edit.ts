@@ -22,6 +22,8 @@ import { estimateTokens } from "./utils/token-estimator.js";
 import { readSource } from "./utils/read-source.js";
 import { readSourceForEdit, captureFileTraits, withTraits, applyModeTraits, detectEol, renameOverOrDiscard, writeExclusiveTemp } from "./utils/file-traits.js";
 import { findNewSuppressions, antiSweepMessage } from "./utils/suppression-guard.js";
+import { checkGeneratedEdit } from "./utils/generated-guard.js";
+import { isTestFile } from "./utils/file-filter.js";
 import { saveBackup, getBackupPath } from "./undo.js";
 import { extractSignature, cleanSignature, extractImports, extractExports } from "./repo-map.js";
 import { logger } from "./utils/logger.js";
@@ -180,6 +182,20 @@ function detectLanguage(filePath: string): string | null {
 /** Resolve CSS against literal AST selectors. A unique patch anchor can select a media override. */
 function cssTargets(chunks: ParsedChunk[], name: string, anchor?: string): ParsedChunk[] {
     const matches = chunks.filter(c => c.cssName === name || c.aliases?.includes(name) || c.symbolName === name);
+    if (matches.length < 2 || !anchor) return matches;
+    const text = anchor.replace(/\r\n/g, "\n");
+    const withAnchor = matches.filter(c => c.rawCode.replace(/\r\n/g, "\n").includes(text));
+    return withAnchor.length === 1 ? withAnchor : matches;
+}
+
+/** Resolve HTML elements by id, full class string, or individual `#id` / `.class` token, disambiguated by patch anchor. */
+function htmlTargets(chunks: ParsedChunk[], name: string, anchor?: string): ParsedChunk[] {
+    const bare = name.replace(/^[.#]/, "");
+    const matches = chunks.filter(c =>
+        c.symbolName === name || c.symbolName === bare ||
+        c.aliases?.includes(name) || c.aliases?.includes(bare) ||
+        c.aliases?.includes(`.${bare}`) || c.aliases?.includes(`#${bare}`) ||
+        (c.symbolName?.split(/\s+/).includes(bare) ?? false));
     if (matches.length < 2 || !anchor) return matches;
     const text = anchor.replace(/\r\n/g, "\n");
     const withAnchor = matches.filter(c => c.rawCode.replace(/\r\n/g, "\n").includes(text));
@@ -557,6 +573,7 @@ export async function batchSemanticEdit(
     sandbox: AstSandbox,
     projectRoot: string,
     dryRun: boolean = false,
+    bypassGenerated: boolean = false,
 ): Promise<BatchEditResult> {
     const { safePath } = await import("./utils/path-jail.js");
 
@@ -673,13 +690,16 @@ export async function batchSemanticEdit(
             // detection silently.
             if (ext !== ".css") edit.symbol = normalizeWebSymbol(edit.symbol, ext);
 
+            const isHtml = ext === ".html" || ext === ".htm";
             // AMBIGUITY CHECK: Reject if multiple symbols share the same name.
             const allMatches = ext === ".css"
                 ? cssTargets(parseResult.chunks, edit.symbol, edit.mode === "patch" ? edit.search_text : undefined)
-                : parseResult.chunks.filter(c => {
-                const name = c.symbolName || extractName(c);
-                return name === edit.symbol || c.aliases?.includes(edit.symbol);
-            });
+                : isHtml
+                    ? htmlTargets(parseResult.chunks, edit.symbol, edit.mode === "patch" ? edit.search_text : undefined)
+                    : parseResult.chunks.filter(c => {
+                        const name = c.symbolName || extractName(c);
+                        return name === edit.symbol || c.aliases?.includes(edit.symbol);
+                    });
             if (allMatches.length > 1) {
                 return {
                     success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
@@ -907,6 +927,19 @@ export async function batchSemanticEdit(
     // 4. Validate ALL virtual files
     await sandbox.initialize();
     for (const [filePath, virtualContent] of vfs.entries()) {
+        const beforeText = originalVfs.get(filePath) ?? "";
+        if (!bypassGenerated) {
+            const genCheck = checkGeneratedEdit(projectRoot, filePath, beforeText, virtualContent);
+            if (genCheck?.shouldRedirect) {
+                return {
+                    success: false,
+                    editCount: edits.length,
+                    fileCount: editsByFile.size,
+                    files: [],
+                    error: `TRANSACTION ABORTED - ${genCheck.message}`,
+                };
+            }
+        }
         const language = detectLanguage(filePath);
         if (!language) continue;
 
@@ -923,8 +956,21 @@ export async function batchSemanticEdit(
             };
         }
 
-        // ─── ANTI-SWEEP SHIELD (BATCH, all languages, differential) ───
-        const addedSuppressions = findNewSuppressions(filePath, originalVfs.get(filePath) ?? "", virtualContent);
+        // ─── ANTI-SWEEP SHIELD (BATCH, all languages, differential over AST comments) ───
+        const relFile = path.relative(projectRoot, filePath).replace(/\\/g, "/");
+        let addedSuppressions = findNewSuppressions(filePath, beforeText, virtualContent);
+        if (addedSuppressions.length > 0 && typeof sandbox.extractCommentText === "function") {
+            const [beforeComments, afterComments] = await Promise.all([
+                beforeText ? sandbox.extractCommentText(beforeText, language) : Promise.resolve(""),
+                sandbox.extractCommentText(virtualContent, language),
+            ]);
+            if (beforeComments !== null && afterComments !== null) {
+                addedSuppressions = findNewSuppressions(filePath, beforeComments, afterComments);
+            }
+        }
+        if (isTestFile(relFile)) {
+            addedSuppressions = addedSuppressions.filter(s => !s.startsWith("@ts-expect-error"));
+        }
         if (addedSuppressions.length > 0) {
             return {
                 success: false,
@@ -935,25 +981,38 @@ export async function batchSemanticEdit(
             };
         }
 
-        // ─── NREKI L1.5: REACT/JSX SEMANTIC SHIELD (BATCH) ───
+        // ─── NREKI L1.5: REACT/JSX SEMANTIC SHIELD (BATCH, differential) ───
         if (language === "typescript" || language === "tsx" || language === "javascript") {
             try {
                 const { reactEslintSidecar } = await import("./eslint-sidecar.js");
 
-                const lintErrors = await reactEslintSidecar.validate(virtualContent, filePath);
+                const afterErrors = await reactEslintSidecar.validate(virtualContent, filePath);
+                if (afterErrors.length > 0) {
+                    const beforeErrors = beforeText ? await reactEslintSidecar.validate(beforeText, filePath) : [];
+                    const preCounts = new Map<string, number>();
+                    for (const be of beforeErrors) {
+                        const k = `${be.code}\0${be.message}`;
+                        preCounts.set(k, (preCounts.get(k) ?? 0) + 1);
+                    }
+                    const lintErrors = afterErrors.filter(ae => {
+                        const k = `${ae.code}\0${ae.message}`;
+                        const rem = preCounts.get(k) ?? 0;
+                        if (rem > 0) { preCounts.set(k, rem - 1); return false; }
+                        return true;
+                    });
+                    if (lintErrors.length > 0) {
+                        const errDetail = lintErrors.slice(0, 3).map(e =>
+                            `  L${e.line}:${e.column} [${e.code}] - ${e.message}`
+                        ).join("\n");
 
-                if (lintErrors.length > 0) {
-                    const errDetail = lintErrors.slice(0, 3).map(e =>
-                        `  L${e.line}:${e.column} [${e.code}] - ${e.message}`
-                    ).join("\n");
-
-                    return {
-                        success: false,
-                        editCount: edits.length,
-                        fileCount: editsByFile.size,
-                        files: [],
-                        error: `TRANSACTION ABORTED - React/JSX Rule Violation in ${path.relative(projectRoot, filePath)}:\n${errDetail}\n\nNo files were modified.\nFix the violation and resend the full batch. Do not use suppressions.`
-                    };
+                        return {
+                            success: false,
+                            editCount: edits.length,
+                            fileCount: editsByFile.size,
+                            files: [],
+                            error: `TRANSACTION ABORTED - React/JSX Rule Violation in ${path.relative(projectRoot, filePath)}:\n${errDetail}\n\nNo files were modified.\nFix the violation and resend the full batch. Do not use suppressions.`
+                        };
+                    }
                 }
             } catch (e) {
                 logger.warn(`React shield bypassed in batch: ${(e as Error).message}`);
@@ -1104,6 +1163,7 @@ export async function semanticEdit(
     dryRun: boolean = false,
     searchText?: string,
     replaceText?: string,
+    bypassGenerated: boolean = false,
 ): Promise<EditResult> {
     // Read file (strict: refuses binary/UTF-16/legacy encodings it would corrupt on write)
     let content: string;
@@ -1151,7 +1211,10 @@ export async function semanticEdit(
     // ".foo" / '"key"' match parser-normalized chunk.symbolName.
     const ext = path.extname(filePath).toLowerCase();
     if (ext !== ".css") symbolName = normalizeWebSymbol(symbolName, ext);
+    const isHtml = ext === ".html" || ext === ".htm";
     const css = ext === ".css" ? cssTargets(parseResult.chunks, symbolName, mode === "patch" ? searchText : undefined) : undefined;
+    const html = isHtml ? htmlTargets(parseResult.chunks, symbolName, mode === "patch" ? searchText : undefined) : undefined;
+    const webTargetList = css ?? html;
 
     // Find matching chunks by name (prefer AST symbolName, fallback to regex)
     const matches: Array<{ chunk: ParsedChunk; name: string }> = [];
@@ -1160,7 +1223,7 @@ export async function semanticEdit(
     for (const chunk of parseResult.chunks) {
         const name = chunk.symbolName || extractName(chunk);
         if (name) allNames.push(`${name} (L${chunk.startLine}-L${chunk.endLine})`);
-        if (css ? css.includes(chunk) : name === symbolName || chunk.aliases?.includes(symbolName)) {
+        if (webTargetList ? webTargetList.includes(chunk) : name === symbolName || chunk.aliases?.includes(symbolName)) {
             matches.push({ chunk, name });
         }
     }
@@ -1265,7 +1328,12 @@ export async function semanticEdit(
 
     const { chunk } = matches[0];
     const rawCode = chunk.rawCode;
-    const oldLines = mode === "replace" ? chunk.rawCode.split("\n").length : 0;
+    const payloadLineCount = (s: string): number => (s === "" ? 0 : s.split("\n").length);
+    const oldLines = mode === "replace"
+        ? chunk.rawCode.split("\n").length
+        : mode === "patch" && searchText
+            ? payloadLineCount(searchText)
+            : 0;
 
     // ─── LEY 4: GUILLOTINA DE OUTPUT (Doble Filo) ───
     const payloadLines = (newCode ?? replaceText ?? "").split("\n").length;
@@ -1322,7 +1390,21 @@ export async function semanticEdit(
         };
     }
 
-    const payloadLineCount = (s: string): number => (s === "" ? 0 : s.split("\n").length);
+    if (!bypassGenerated) {
+        const genCheck = checkGeneratedEdit(projectRoot, filePath, content, newContent);
+        if (genCheck?.shouldRedirect) {
+            return {
+                success: false,
+                filePath,
+                symbolName,
+                oldLines,
+                newLines: payloadLineCount(newCode ?? replaceText ?? ""),
+                tokensAvoided: 0,
+                syntaxValid: true,
+                error: genCheck.message,
+            };
+        }
+    }
 
     // Validate syntax of the edited file
     const language = detectLanguage(filePath);
@@ -1364,12 +1446,21 @@ export async function semanticEdit(
         };
     }
 
-    // ─── ANTI-SWEEP SHIELD (all languages, differential) ───
-    // NREKI-GAR-03: only checked React eslint-disable before, payload-only, TS/JS
-    // only. Now blocks any NEWLY ADDED @ts-ignore/@ts-nocheck/@ts-expect-error,
-    // blanket eslint-disable, # type: ignore, # pyright: ignore, # noqa —
-    // without tripping on suppressions that already existed in the file.
-    const addedSuppressions = findNewSuppressions(filePath, content, newContent);
+    // ─── ANTI-SWEEP SHIELD (all languages, differential over AST comments) ───
+    const relSingle = path.relative(projectRoot, filePath).replace(/\\/g, "/");
+    let addedSuppressions = findNewSuppressions(filePath, content, newContent);
+    if (addedSuppressions.length > 0 && typeof sandbox.extractCommentText === "function") {
+        const [beforeComments, afterComments] = await Promise.all([
+            sandbox.extractCommentText(content, language),
+            sandbox.extractCommentText(newContent, language),
+        ]);
+        if (beforeComments !== null && afterComments !== null) {
+            addedSuppressions = findNewSuppressions(filePath, beforeComments, afterComments);
+        }
+    }
+    if (isTestFile(relSingle)) {
+        addedSuppressions = addedSuppressions.filter(s => !s.startsWith("@ts-expect-error"));
+    }
     if (addedSuppressions.length > 0) {
         const payload = newCode ?? spliceRes.newRawCode ?? "";
         return {
@@ -1384,29 +1475,42 @@ export async function semanticEdit(
         };
     }
 
-    // ─── NREKI L1.5: REACT/JSX SEMANTIC SHIELD ───
+    // ─── NREKI L1.5: REACT/JSX SEMANTIC SHIELD (differential) ───
     if (language === "typescript" || language === "tsx" || language === "javascript") {
         try {
             const { reactEslintSidecar } = await import("./eslint-sidecar.js");
             const payload = newCode ?? spliceRes.newRawCode ?? "";
 
-            const lintErrors = await reactEslintSidecar.validate(newContent, filePath);
+            const afterErrors = await reactEslintSidecar.validate(newContent, filePath);
+            if (afterErrors.length > 0) {
+                const beforeErrors = await reactEslintSidecar.validate(content, filePath);
+                const preCounts = new Map<string, number>();
+                for (const be of beforeErrors) {
+                    const k = `${be.code}\0${be.message}`;
+                    preCounts.set(k, (preCounts.get(k) ?? 0) + 1);
+                }
+                const lintErrors = afterErrors.filter(ae => {
+                    const k = `${ae.code}\0${ae.message}`;
+                    const rem = preCounts.get(k) ?? 0;
+                    if (rem > 0) { preCounts.set(k, rem - 1); return false; }
+                    return true;
+                });
+                if (lintErrors.length > 0) {
+                    const errDetails = lintErrors.slice(0, 3).map(e =>
+                        `  L${e.line}:${e.column} [${e.code}] - ${e.message}`
+                    ).join("\n");
 
-            if (lintErrors.length > 0) {
-                const errDetails = lintErrors.slice(0, 3).map(e =>
-                    `  L${e.line}:${e.column} [${e.code}] - ${e.message}`
-                ).join("\n");
-
-                return {
-                    success: false,
-                    filePath,
-                    symbolName,
-                    oldLines: rawCode.split("\n").length,
-                    newLines: payload.split("\n").length,
-                    tokensAvoided: 0,
-                    syntaxValid: true,
-                    error: `React/JSX Rule Violation detected - file NOT modified:\n${errDetails}\n\nFix the violation and retry. Do not use suppressions.`
-                };
+                    return {
+                        success: false,
+                        filePath,
+                        symbolName,
+                        oldLines: rawCode.split("\n").length,
+                        newLines: payload.split("\n").length,
+                        tokensAvoided: 0,
+                        syntaxValid: true,
+                        error: `React/JSX Rule Violation detected - file NOT modified:\n${errDetails}\n\nFix the violation and retry. Do not use suppressions.`
+                    };
+                }
             }
         } catch (e) {
             logger.warn(`React shield bypassed: ${(e as Error).message}`);
@@ -1463,7 +1567,7 @@ export async function semanticEdit(
         filePath,
         symbolName,
         oldLines,
-        newLines: payloadLineCount(newCode ?? spliceRes.newRawCode),
+        newLines: mode === "patch" ? payloadLineCount(replaceText ?? "") : payloadLineCount(newCode ?? spliceRes.newRawCode),
         tokensAvoided,
         syntaxValid: true,
         oldRawCode: rawCode,

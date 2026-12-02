@@ -31,7 +31,12 @@ import { isSecondaryPath } from "../utils/file-filter.js";
 import { splitQualifiedName } from "../utils/qualified-name.js";
 import { declaredEntries, isConventionalEntry } from "../utils/entry-points.js";
 import { ensureKernelBooted } from "./code/kernel-bridge.js";
-import { formatSearchProvenance } from "../engine/searcher.js";
+import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
+import { RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
+import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSelectorQuery } from "../utils/web-graph.js";
+
+/** Shown once when references lists a word that only appears inside a JS string. */
+const WEAK_JS_REF_NOTE = "[JS?] = the name only appears as a word inside a JS string: it may be data, not a class.";
 
 /** Default cap on fast_grep output lines (~4k tokens); `limit` can raise it. */
 const FAST_GREP_MAX_LINES = 120;
@@ -75,7 +80,7 @@ export async function handleSearch(
             await Promise.race([
                 // A failed reconciliation answers "Index pending" below instead of failing the call.
                 engine.ensureIndexed().catch(() => undefined),
-                new Promise<void>(resolve => { timer = setTimeout(resolve, 350); }),
+                new Promise<void>(resolve => { timer = setTimeout(resolve, 600); }),
             ]);
         } finally {
             clearTimeout(timer);
@@ -83,30 +88,40 @@ export async function handleSearch(
     }
     const indexReady = engine.hasFreshIndex();
     const results = indexReady ? await engine.search(query, limit) : [];
-    const provenanceTag = formatSearchProvenance(engine.getLastSearchProvenance?.(results));
+    const lastProv = engine.getLastSearchProvenance?.(results);
+    const provenanceTag = formatSearchProvenance(lastProv);
     if (!indexReady) {
         return {
             content: [{
                 type: "text" as const,
                 text:
                     `Index pending for: "${query}"\n\n` +
-                    `NREKI is reconciling source files with disk before serving results. ` +
-                    `Retry shortly, or use action:"fast_grep" for an exact substring after reconciliation.`,
+                    `NREKI is verifying source files on disk since the last reload (embeddings are already cached). ` +
+                    `Retry shortly, or use action:"fast_grep" for an exact substring.`,
             }],
         };
     }
 
     if (results.length === 0) {
+        // The threshold is provisional, so the note must not claim the code is
+        // absent: an exact identifier search is what settles that.
+        const lowNote = lastProv?.lowConfidence
+            ? ` (no clear match${lastProv.bestRerankScore !== undefined
+                ? ` — best rerank relevance ${lastProv.bestRerankScore.toFixed(2)} is below ${MIN_RERANK_RELEVANCE}`
+                : ""}; this does not prove absence: fast_grep a likely identifier to confirm)`
+            : "";
+        const hints = !deps.sessionOutput || deps.sessionOutput.changed("search-fallback", "shown");
         return {
             content: [{
                 type: "text" as const,
                 text:
-                    `No semantic results found for: "${query}" ${provenanceTag}\n\n` +
-                    `Indexed ${engine.getStats().filesIndexed} files with ${engine.getStats().totalChunks} chunks.\n\n` +
+                    `No semantic results found${lowNote} for: "${query}" ${provenanceTag}\n\n` +
+                    `Indexed ${engine.getStats().filesIndexed} files with ${engine.getStats().totalChunks} chunks.` +
+                    (hints ? "\n\n" +
                     `Fallback options:\n` +
-                    `  - nreki_navigate action:"fast_grep" query:"<exact text>"  — exact substring match (RAM-resident, ~ms latency).\n` +
+                    `  - nreki_navigate action:"fast_grep" query:"<exact text>"  — exact substring/regex match (0 = absent).\n` +
                     `  - Broaden the query (drop adjectives, use base word) and retry.\n` +
-                    `  - As a last resort: host agent's grep over the project root.`,
+                    `  - As a last resort: host agent's grep over the project root.` : ""),
             }],
         };
     }
@@ -337,6 +352,25 @@ export async function handleReferences(
     const root = engine.getProjectRoot();
     const parser = engine.getParser();
     const results = await findReferences(root, parser, symbol, engine);
+    let weakJsRefs = 0;
+    if (looksLikeWebSelectorQuery(symbol) || results.length === 0) {
+        const webRefs = await findWebSelectorReferences(engine, root, symbol);
+        const existingKeys = new Set(results.map(r => `${r.filePath.replace(/\\/g, "/")}\0${r.line}`));
+        for (const wr of webRefs) {
+            const key = `${wr.file}\0${wr.line}`;
+            if (!existingKeys.has(key)) {
+                existingKeys.add(key);
+                const weak = wr.confidence === "review";
+                if (weak) weakJsRefs++;
+                results.push({
+                    filePath: wr.file,
+                    line: wr.line,
+                    column: 1,
+                    context: `[${wr.layer.toUpperCase()}${weak ? "?" : ""}] ${wr.context}`,
+                });
+            }
+        }
+    }
 
     if (results.length === 0) {
         return {
@@ -377,7 +411,8 @@ export async function handleReferences(
                 `## References: ${symbol}\n` +
                 (qualified ? `Matched by member name "${qualified.member}": call sites do not name the class.\n` : "") +
                 `Found ${results.length} reference(s) across ${byFile.size} file(s).\n\n` +
-                formatted.join("\n"),
+                formatted.join("\n") +
+                (weakJsRefs > 0 ? `\n\n${WEAK_JS_REF_NOTE}` : ""),
         }],
     };
 }
@@ -647,7 +682,9 @@ export async function handleMap(
     // v11.2.1: kick off indexing in the background instead of awaiting it
     // — the repo map renders from whatever is already in the DB and the
     // next call picks up the freshly-indexed entries.
-    if (!engine.hasIndexedFiles()) {
+    if (typeof engine.ensureIndexed === "function") {
+        await engine.ensureIndexed();
+    } else if (!engine.hasIndexedFiles()) {
         engine.ensureIndexedBackground();
     }
 
@@ -725,7 +762,10 @@ export async function handlePrepareRefactor(
     }
 
     // ─── NREKI LAYER 2: TYPE-SAFE PREDICTIVE BLAST RADIUS ───
-    if (deps.kernel?.isBooted()) {
+    if (deps.kernel && !deps.kernel.isBooted() && !looksLikeWebSelectorQuery(symbolName)) {
+        await ensureKernelBooted(deps);
+    }
+    if (deps.kernel?.isBooted() && !looksLikeWebSelectorQuery(symbolName)) {
         try {
             const parser = engine.getParser();
             const root = engine.getProjectRoot();
@@ -810,6 +850,26 @@ export async function handlePrepareRefactor(
     const projectRoot = deps.engine.getProjectRoot();
     const rel = (file: string): string => path.relative(projectRoot, file).replace(/\\/g, "/") || file;
 
+    // Cross-layer HTML ↔ CSS ↔ JS selector occurrences (classes, IDs, data-* attributes).
+    if (looksLikeWebSelectorQuery(symbolName) || highConfidence.length === 0) {
+        const webHits = await findWebSelectorReferences(engine, projectRoot, symbolName);
+        // Keys from both sections: an AST review entry and a web hit on the
+        // same line must not list that line twice.
+        const existing = new Set([...highConfidence, ...reviewManually].map(h => `${rel(h.file)}\0${h.line}`));
+        for (const wh of webHits) {
+            const key = `${wh.file}\0${wh.line}`;
+            if (!existing.has(key)) {
+                existing.add(key);
+                const entry = { file: wh.absPath, line: wh.line, context: `[${wh.layer.toUpperCase()}] ${wh.context}` };
+                if (wh.confidence === "review") {
+                    reviewManually.push({ ...entry, reason: "word inside a JS string; may be data, not a class" });
+                } else {
+                    highConfidence.push(entry);
+                }
+            }
+        }
+    }
+
     const lines: string[] = [`## Prepare Refactor: \`${symbolName}\``];
 
     if (highConfidence.length > 0) {
@@ -847,7 +907,9 @@ export async function handleOrphanOracle(
     // v11.2.1: non-blocking lazy index. orphan_oracle reads whatever is
     // already in the repo map; if the index is warming, the answer may be
     // incomplete on this call but the next call will see new entries.
-    if (!engine.hasIndexedFiles()) {
+    if (typeof engine.ensureIndexed === "function") {
+        await engine.ensureIndexed();
+    } else if (!engine.hasIndexedFiles()) {
         engine.ensureIndexedBackground();
     }
 
@@ -912,12 +974,31 @@ export async function handleOrphanOracle(
         }
     }
 
-    if (orphanFiles.length === 0) {
+    const unusedMedia = findUnreferencedMediaAssets(
+        engine.getProjectRoot(),
+        ["**/node_modules/**", "**/dist/**", "**/build/**", "**/.git/**", "**/.nreki*/**", "**/coverage/**"],
+        15,
+    );
+    const mediaSection = unusedMedia.totalCount > 0
+        ? `\n\n### Unreferenced Static Media (${unusedMedia.totalCount} file(s), ~${(unusedMedia.totalBytes / (1024 * 1024)).toFixed(2)} MB):\n` +
+            unusedMedia.assets.map(a => `- \`${a.relPath}\` (${(a.bytes / 1024).toFixed(1)} KB)`).join("\n") +
+            (unusedMedia.totalCount > unusedMedia.assets.length ? `\n- … +${unusedMedia.totalCount - unusedMedia.assets.length} more` : "")
+        : "";
+
+    if (orphanFiles.length === 0 && unusedMedia.totalCount === 0) {
         return {
             content: [{
                 type: "text" as const,
                 text: `Orphan Review\n\nTransitive reachability analysis complete. ` +
                     `Your architecture is lean. No statically isolated modules found.`,
+            }],
+        };
+    }
+    if (orphanFiles.length === 0) {
+        return {
+            content: [{
+                type: "text" as const,
+                text: `Orphan Review\n\nNo unreachable code/stylesheet modules found.${mediaSection}`,
             }],
         };
     }
@@ -937,18 +1018,9 @@ export async function handleOrphanOracle(
         content: [{
             type: "text" as const,
             text: `Orphan Candidates Oracle (Zero Static Reachability)\n\n` +
-                `Mark-and-Sweep reachability analysis from framework roots.\n` +
-                `Found **${orphanFiles.length} files** that export logic but are ` +
-                `completely unreachable via static imports ` +
-                `(including transitive barrel sweeps).\n\n` +
-                `⚠️ **CRITICAL WARNING:**\n` +
-                `Static analysis cannot detect:\n` +
-                `1. Dynamic imports (\`await import()\`).\n` +
-                `2. Dependency Injection or Reflection.\n\n` +
-                `**Review manually before deleting.** ` +
-                `Potential savings: **~${savedLines} lines**.\n\n` +
-                `*NREKI edits do not delete files: after the review, delete them with your own tools and re-run the build.*\n\n` +
-                `### Candidates:\n${formatted.join("\n")}`,
+                `Found **${orphanFiles.length} unreachable module(s)/stylesheet(s)** (~${savedLines} lines). ` +
+                `Verify dynamic imports/DI before deleting.\n\n` +
+                `### Candidates:\n${formatted.join("\n")}${mediaSection}`,
         }],
     };
 }
@@ -1020,6 +1092,113 @@ export async function handleTypeShape(
  * first line of the QUERY (not the chunk), since printing the first line of a large
  * chunk would be misleading when the match is deep inside.
  */
+/**
+ * Reject regex shapes that can make the backtracking engine explore an
+ * exponential number of paths. This is deliberately conservative. A regex
+ * supplied to fast_grep is run against every indexed source chunk, so a false
+ * positive here is preferable to allowing one pathological input to stall the
+ * MCP event loop. Escapes, character classes, named groups, bounded braces,
+ * and alternation are parsed instead of being matched by a shortcut regexp.
+ */
+export function hasCatastrophicBacktracking(pattern: string): boolean {
+    if (/\\(?:\d+|k<[^>]+>)/.test(pattern)) return true;
+
+    type GroupFrame = {
+        hasVariableQuantifier: boolean;
+        hasAlternation: boolean;
+    };
+
+    const stack: GroupFrame[] = [];
+    let inClass = false;
+    let escaped = false;
+
+    // `variable` marks a quantifier that changes how much a group consumes;
+    // `repeats` marks one that can run the group again and again. Only a
+    // repeated group multiplies the ways an inner quantifier splits the input.
+    // `?` runs its group at most once, so `\d+(\.\d+)?` stays linear.
+    const quantifierAt = (offset: number): { end: number; variable: boolean; repeats: boolean } | undefined => {
+        const c = pattern[offset];
+        if (c === "*" || c === "+") {
+            return { end: offset + (pattern[offset + 1] === "?" ? 2 : 1), variable: true, repeats: true };
+        }
+        if (c === "?") {
+            return { end: offset + 1, variable: true, repeats: false };
+        }
+        if (c !== "{") return undefined;
+        const match = /^\{\d+(?:,(\d*))?\}/.exec(pattern.slice(offset));
+        if (!match) return undefined;
+        // `{n}` and `{n,m}` have a finite upper bound. `{n,}` does not.
+        const unbounded = match[1] === "";
+        return { end: offset + match[0].length, variable: unbounded, repeats: unbounded };
+    };
+
+    for (let i = 0; i < pattern.length; i++) {
+        const c = pattern[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (c === "\\") {
+            escaped = true;
+            continue;
+        }
+        if (inClass) {
+            if (c === "]") inClass = false;
+            continue;
+        }
+        if (c === "[") {
+            inClass = true;
+            continue;
+        }
+        if (c === "(") {
+            stack.push({ hasVariableQuantifier: false, hasAlternation: false });
+            // Skip the syntax marker in a non-capturing, lookaround, or named
+            // group. Its `?` is group syntax, not a quantifier.
+            if (pattern[i + 1] === "?") {
+                let marker = i + 2;
+                if (pattern[marker] === "<" && (pattern[marker + 1] === "=" || pattern[marker + 1] === "!")) {
+                    marker += 2;
+                } else if (pattern[marker] === "<") {
+                    const close = pattern.indexOf(">", marker + 1);
+                    if (close !== -1) marker = close + 1;
+                } else if (pattern[marker] === "P" && pattern[marker + 1] === "<") {
+                    const close = pattern.indexOf(">", marker + 2);
+                    if (close !== -1) marker = close + 1;
+                } else if (pattern[marker] === ":" || pattern[marker] === "=" || pattern[marker] === "!") {
+                    marker++;
+                }
+                i = marker - 1;
+            }
+            continue;
+        }
+        if (c === "|") {
+            const frame = stack[stack.length - 1];
+            if (frame) frame.hasAlternation = true;
+            continue;
+        }
+        if (c === ")") {
+            const frame = stack.pop();
+            if (!frame) continue;
+            const quantifier = quantifierAt(i + 1);
+            if (quantifier?.repeats && (frame.hasVariableQuantifier || frame.hasAlternation)) return true;
+            if (quantifier) i = quantifier.end - 1;
+            const parent = stack[stack.length - 1];
+            if (parent) {
+                parent.hasVariableQuantifier ||= frame.hasVariableQuantifier || Boolean(quantifier?.variable);
+                parent.hasAlternation ||= frame.hasAlternation;
+            }
+            continue;
+        }
+        const quantifier = quantifierAt(i);
+        if (quantifier?.variable) {
+            const frame = stack[stack.length - 1];
+            if (frame) frame.hasVariableQuantifier = true;
+            i = quantifier.end - 1;
+        }
+    }
+    return false;
+}
+
 export async function handleFastGrep(
     params: NavigateParams,
     deps: RouterDependencies,
@@ -1028,11 +1207,36 @@ export async function handleFastGrep(
     await engine.initialize();
 
     const query = params.query ?? "";
-    if (query.length < 3) {
+    const useRegex = params.regex === true;
+    const groupBy = params.group_by === "match" || params.group_by === "value"
+        ? "match"
+        : params.group_by === "file"
+            ? "file"
+            : params.group_by === "count"
+                ? "count"
+                : undefined;
+    const minLen = useRegex ? 2 : 3;
+    if (query.length < minLen) {
         return {
-            content: [{ type: "text" as const, text: "Error: fast_grep query must be at least 3 characters." }],
+            content: [{ type: "text" as const, text: `Error: fast_grep query must be at least ${minLen} characters.` }],
             isError: true,
         };
+    }
+    if (useRegex) {
+        if (query.length > 400 || hasCatastrophicBacktracking(query)) {
+            return {
+                content: [{ type: "text" as const, text: "Error: regex rejected (too long or contains nested quantifiers risking catastrophic backtracking)." }],
+                isError: true,
+            };
+        }
+        try {
+            new RegExp(query, params.ignore_case ? "gi" : "g");
+        } catch (err) {
+            return {
+                content: [{ type: "text" as const, text: `Error: invalid regular expression in fast_grep: ${(err as Error).message}` }],
+                isError: true,
+            };
+        }
     }
 
     const root = engine.getProjectRoot();
@@ -1064,12 +1268,25 @@ export async function handleFastGrep(
         }
         scopeRel = path.relative(root, absScope).replace(/\\/g, "/");
     }
-    const runGrep = (q: string, ignoreCase: boolean) => engine.fastGrep(q, limit, { ignoreCase, scopePath });
+    const explicitLimit = typeof params.limit === "number" ? Math.min(500, Math.max(1, params.limit)) : null;
+    // Full-index scan when aggregating counts/values so inventories (e.g. 309 colors across 27 files) are 100% complete.
+    const limit = groupBy ? 100_000 : (explicitLimit ?? 200);
+    let regexFailure: string | undefined;
+    const runGrep = async (q: string, ignoreCase: boolean) => {
+        const pattern = useRegex ? new RegExp(q, ignoreCase ? "i" : "") : undefined;
+        try {
+            return await engine.fastGrep(q, limit, { ignoreCase, scopePath, regex: useRegex, pattern });
+        } catch (error) {
+            if (error instanceof RegexExecutionTimeout || error instanceof RegexMatchLimitExceeded) {
+                regexFailure = error.message;
+                return [];
+            }
+            throw error;
+        }
+    };
 
     // engine.fastGrep shares the same first-use reconciliation as search.
 
-    const explicitLimit = typeof params.limit === "number" ? Math.min(500, Math.max(1, params.limit)) : null;
-    const limit = explicitLimit ?? 200;
     // Output cap: a broad query ("const ", "return ") over 200 chunks printed
     // 10-20k tokens. Hits past the cap are summarized per file instead. An
     // explicit `limit` raises the cap for agents that really want every line.
@@ -1080,7 +1297,7 @@ export async function handleFastGrep(
     let chunks = await runGrep(query, ignoreCase);
     let caseNote = "";
     const pipeMatchers: RegExp[] = [];
-    if (chunks.length === 0 && !ignoreCase && query.toLowerCase() !== query.toUpperCase()) {
+    if (chunks.length === 0 && !regexFailure && !ignoreCase && query.toLowerCase() !== query.toUpperCase()) {
         chunks = await runGrep(query, true);
         if (chunks.length > 0) {
             ignoreCase = true;
@@ -1092,7 +1309,7 @@ export async function handleFastGrep(
     // to fast_grep. If the literal string has 0 matches, split unescaped single "|"
     // into literal terms so the agent gets all matches in one call instead of
     // falling back to host Grep.
-    if (chunks.length === 0 && !query.includes("\n") && query.includes("|") && !query.includes("||")) {
+    if (!useRegex && chunks.length === 0 && !query.includes("\n") && query.includes("|") && !query.includes("||")) {
         // Consume escape pairs together so only an unescaped pipe starts a new term.
         const terms = [""];
         for (const token of query.match(/\\.|[^\\|]+|./g) ?? []) {
@@ -1110,9 +1327,11 @@ export async function handleFastGrep(
             let anyTermFolded = params.ignore_case === true;
             for (const term of pipeTerms) {
                 let termHits = await runGrep(term, params.ignore_case === true);
+                if (regexFailure) break;
                 let termFolded = params.ignore_case === true;
                 if (termHits.length === 0 && !termFolded && term.toLowerCase() !== term.toUpperCase()) {
                     termHits = await runGrep(term, true);
+                    if (regexFailure) break;
                     if (termHits.length > 0) termFolded = true;
                 }
                 if (termHits.length > 0) {
@@ -1148,35 +1367,64 @@ export async function handleFastGrep(
 
     const scopeSuffix = scopeRel ? ` in "${scopeRel}"` : "";
     if (chunks.length === 0) {
+        if (regexFailure) {
+            return {
+                isError: true,
+                content: [{ type: "text" as const, text: `Error: ${regexFailure}. Narrow the scope or simplify the pattern.` }],
+            };
+        }
         const tried = ignoreCase || query.toLowerCase() !== query.toUpperCase() ? " (in any case)" : "";
-        const regexHint = /[|\\^$[\](){}?*+]/.test(query)
-            ? "\nHint: fast_grep matches literal substrings, not regular expressions (use term1|term2 to search several literal terms at once)."
+        const regexHint = !useRegex && /[|\\^$[\](){}?*+]/.test(query)
+            ? "\nHint: fast_grep matches literal substrings, not regular expressions (pass regex:true for regular expressions, or use term1|term2 to search several literal terms at once)."
             : "";
         const extensions = engine.getIndexedExtensions?.().join(", ");
-        const coverage = `Searched indexed source only${extensions ? ` (configured extensions: ${extensions})` : ""}. ` +
-            "The project scan skips hidden directories, ignored paths and protected files such as .mcp.json.";
+        const coverage = `Searched indexed source (${engine.getStats().filesIndexed} files${extensions ? `; extensions: ${extensions}` : ""}); 0 matches means absent from indexed files.`;
+        const missText = `No matches found for ${useRegex ? "regex" : "substring"}: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}`;
+        const missTok = estimateTokens(missText);
+        engine.logUsage?.("nreki_fast_grep", missTok, missTok, 0);
         return {
-            content: [{ type: "text" as const, text: `No matches found for substring: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}` }],
+            content: [{ type: "text" as const, text: missText }],
         };
     }
-    const anyCase = ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
+    const regexGlobal = useRegex ? new RegExp(query, ignoreCase ? "gi" : "g") : null;
+    const anyCase = !useRegex && ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
     /** Next match of the query in `raw` from `from`: its offset (-1 = none) and length. */
-    const nextMatch = (raw: string, from: number): { at: number; len: number } => {
+    const nextMatch = (
+        raw: string,
+        from: number,
+        safeMatches?: Array<{ at: number; len: number; value?: string }>,
+    ): { at: number; len: number; value?: string } => {
+        if (regexGlobal) {
+            if (safeMatches) {
+                const match = safeMatches.find(item => item.at >= from);
+                return match ?? { at: -1, len: 0 };
+            }
+            regexGlobal.lastIndex = from;
+            const m = regexGlobal.exec(raw);
+            return m ? { at: m.index, len: Math.max(1, m[0].length), value: m[0] } : { at: -1, len: 0 };
+        }
         if (pipeMatchers.length) {
             // Output reports lines once. Each term keeps its own case policy.
             for (let start = from; start < raw.length;) {
                 const nl = raw.indexOf("\n", start);
                 const end = nl === -1 ? raw.length : nl + 1;
                 const line = raw.slice(start, end);
-                if (pipeMatchers.some(pattern => pattern.test(line))) return { at: start, len: end - start };
+                const hitMatcher = pipeMatchers.find(pattern => pattern.test(line));
+                if (hitMatcher) {
+                    const m = hitMatcher.exec(line);
+                    return { at: start, len: end - start, value: m?.[0] };
+                }
                 start = end;
             }
             return { at: -1, len: 0 };
         }
-        if (!anyCase) return { at: raw.indexOf(query, from), len: query.length };
+        if (!anyCase) {
+            const idx = raw.indexOf(query, from);
+            return idx !== -1 ? { at: idx, len: query.length, value: query } : { at: -1, len: 0 };
+        }
         anyCase.lastIndex = from;
         const m = anyCase.exec(raw);
-        return m ? { at: m.index, len: Math.max(1, m[0].length) } : { at: -1, len: 0 };
+        return m ? { at: m.index, len: Math.max(1, m[0].length), value: m[0] } : { at: -1, len: 0 };
     };
 
     const byFile = new Map<string, typeof chunks>();
@@ -1186,13 +1434,15 @@ export async function handleFastGrep(
         byFile.set(c.path, arr);
     }
 
-    const lines = [`## Semantic Fast Grep: "${query}"${scopeSuffix}${ignoreCase ? " (any case)" : ""}\n${caseNote}`];
+    const lines = [`## Semantic Fast Grep: "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}${ignoreCase ? " (any case)" : ""}\n${caseNote}`];
     let matchCount = 0;
+    let totalOccurrenceCount = 0;
     let shownCount = 0;
     let coveredCount = 0;
     const overflow: Array<{ relPath: string; count: number }> = [];
     type GrepHit = { relPath: string; line: number; text: string; context?: string };
-    const hitsByFile: Array<{ relPath: string; hits: GrepHit[] }> = [];
+    const hitsByFile: Array<{ relPath: string; hits: GrepHit[]; occurrenceCount: number }> = [];
+    const valueGroups = new Map<string, { count: number; files: Set<string>; samples: string[] }>();
 
     const isMultiLine = query.includes("\n");
     let multiLineSnippet = "";
@@ -1222,11 +1472,13 @@ export async function handleFastGrep(
         });
 
         const reportedLines = new Set<number>();
+        const countedOccurrences = new Set<string>();
+        let fileOccurrences = 0;
         const fileHits: GrepHit[] = [];
 
         for (const chunk of sortedChunks) {
             const symName = chunk.symbol_name || "<top-level>";
-            let match = nextMatch(chunk.raw_code, 0);
+            let match = nextMatch(chunk.raw_code, 0, chunk.regex_matches);
             let scanPos = match.at;
             if (scanPos === -1) continue;
 
@@ -1242,6 +1494,32 @@ export async function handleFastGrep(
                 }
 
                 const exactLine = chunk.start_line + currentLineOffset;
+                const colInLine = scanPos - currentLineStart;
+                // AST chunks overlap. A nested chunk's line and column are
+                // relative to that chunk, so they can identify one source hit
+                // twice. Indexed hits carry their absolute source offset.
+                const occKey = typeof chunk.start_index === "number"
+                    ? String(chunk.start_index + scanPos)
+                    : `${exactLine}:${colInLine}`;
+                if (!countedOccurrences.has(occKey)) {
+                    countedOccurrences.add(occKey);
+                    totalOccurrenceCount++;
+                    fileOccurrences++;
+                    if (groupBy === "match" && match.value !== undefined) {
+                        const valKey = match.value;
+                        let entry = valueGroups.get(valKey);
+                        if (!entry) {
+                            entry = { count: 0, files: new Set(), samples: [] };
+                            valueGroups.set(valKey, entry);
+                        }
+                        entry.count++;
+                        entry.files.add(relPath);
+                        const loc = `${relPath}:L${exactLine}`;
+                        if (entry.samples.length < 4 && !entry.samples.includes(loc)) {
+                            entry.samples.push(loc);
+                        }
+                    }
+                }
 
                 if (!reportedLines.has(exactLine)) {
                     reportedLines.add(exactLine);
@@ -1262,13 +1540,46 @@ export async function handleFastGrep(
                     }
                 }
 
-                match = nextMatch(chunk.raw_code, scanPos + match.len);
+                match = nextMatch(chunk.raw_code, scanPos + match.len, chunk.regex_matches);
                 scanPos = match.at;
             }
         }
 
         fileHits.sort((a, b) => a.line - b.line);
-        hitsByFile.push({ relPath, hits: fileHits });
+        if (fileHits.length > 0) {
+            hitsByFile.push({ relPath, hits: fileHits, occurrenceCount: fileOccurrences });
+        }
+    }
+
+    if (groupBy === "count" || groupBy === "file") {
+        const header =
+            `## Semantic Fast Grep (${groupBy}): "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}\n` +
+            `Exact total: ${totalOccurrenceCount} occurrence(s) on ${matchCount} line(s) across ${hitsByFile.length} file(s) (complete).\n`;
+        const fileLines = [...hitsByFile]
+            .sort((a, b) => b.occurrenceCount - a.occurrenceCount || a.relPath.localeCompare(b.relPath))
+            .slice(0, groupBy === "count" ? 30 : Math.max(100, explicitLimit ?? 100))
+            .map(f => `  ${f.relPath}: ${f.occurrenceCount} occurrence(s) (${f.hits.length} line(s))`);
+        const extra = hitsByFile.length > fileLines.length ? `\n  … +${hitsByFile.length - fileLines.length} more file(s)` : "";
+        const outText = header + (groupBy === "count" && hitsByFile.length > 30 ? fileLines.join("\n") + extra : fileLines.join("\n") + extra);
+        const tok = estimateTokens(outText);
+        engine.logUsage?.("nreki_fast_grep", tok, tok, 0);
+        return { content: [{ type: "text" as const, text: outText }] };
+    }
+
+    if (groupBy === "match") {
+        const sortedValues = [...valueGroups.entries()]
+            .sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]));
+        const cap = Math.max(100, explicitLimit ?? 100);
+        const rows = sortedValues.slice(0, cap).map(([val, info]) =>
+            `  ${JSON.stringify(val)} — ${info.count}× in ${info.files.size} file(s) (${info.samples.join(", ")}${info.files.size > info.samples.length ? ", …" : ""})`);
+        const extra = sortedValues.length > rows.length ? `\n  … +${sortedValues.length - rows.length} more distinct value(s)` : "";
+        const outText =
+            `## Semantic Fast Grep (grouped by match): "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}\n` +
+            `Exact inventory: ${totalOccurrenceCount} occurrence(s), ${sortedValues.length} distinct value(s) across ${hitsByFile.length} file(s) (complete).\n` +
+            rows.join("\n") + extra;
+        const tok = estimateTokens(outText);
+        engine.logUsage?.("nreki_fast_grep", tok, tok, 0);
+        return { content: [{ type: "text" as const, text: outText }] };
     }
 
     // Shared page furniture (a header logo copied into every page) repeats one
@@ -1315,10 +1626,12 @@ export async function handleFastGrep(
         );
     }
     if (chunks.length >= limit) {
-        lines.push(`\n[Showing first ${chunks.length} matching chunks (limit=${limit}). Pass a higher limit (up to 500) or refine query if needed.]`);
+        lines.push(`\n[Showing first ${chunks.length} matching chunks (limit=${limit}). Pass a higher limit (up to 500), group_by:"count"|"match", or refine query if needed.]`);
     }
 
     const finalText = lines.join("\n");
+    const grepTok = estimateTokens(finalText);
+    engine.logUsage?.("nreki_fast_grep", grepTok, grepTok, 0);
 
     return {
         content: [{ type: "text" as const, text: finalText }],

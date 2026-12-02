@@ -67,6 +67,8 @@ const tfcParseCache = new Map<string, { hash: string; result: ParseResult }>();
 const MAX_CACHE_ENTRIES = 10;
 
 export interface TfcResult {
+    /** Source ranges included verbatim, for a later read with this response's receipt. */
+    delivered: Array<{ start: number; body: string }>;
     compressed: string;
     originalSize: number;
     compressedSize: number;
@@ -146,6 +148,7 @@ export async function tfcCompress(
             kind: "success",
             data: {
                 compressed: content,
+                delivered: [{ start: 1, body: content }],
                 originalSize,
                 compressedSize: originalSize,
                 ratio: 0,
@@ -440,6 +443,7 @@ export async function tfcCompress(
         ...(missing.size && { missing: [...missing] }),
         data: {
             compressed, originalSize, compressedSize,
+            delivered: sortedFoveas.map(f => ({ start: f.startLine, body: f.rawCode })),
             ratio: 1 - (compressedSize / originalSize),
             tokensSaved,
             zones: {

@@ -85,17 +85,28 @@ const DOCUMENT_CHARS = 1200;
 const WINDOW_MS = 60_000;
 type Candidate = Pick<HybridSearchResult, "id" | "path" | "raw_code" | "symbol_name">;
 
+export interface RankedCandidate {
+    id: number;
+    score: number;
+}
+
 export class VoyageReranker {
-    private readonly cache = new Map<string, number[]>();
-    private pending?: { key: string; result: Promise<number[] | string> };
+    private readonly cache = new Map<string, RankedCandidate[]>();
+    private pending?: { key: string; result: Promise<RankedCandidate[] | string> };
     private nextRequestAt = 0;
     private limits: RateLimits | null = null;
-    private sent: Array<{ at: number; bytes: number }> = [];
+    private sent: Array<{ at: number; tokens: number }> = [];
 
     constructor(private readonly apiKey: string, private readonly model: string, private readonly root: string) {}
 
     /** Ordered chunk IDs. A busy or unavailable reranker leaves the fused ranking intact. */
     async rank(query: string, candidates: Candidate[], generation: number, diagnostics?: { reason?: string }): Promise<number[] | null> {
+        const ranked = await this.rankScored(query, candidates, generation, diagnostics);
+        return ranked ? ranked.map(item => item.id) : null;
+    }
+
+    /** Ordered chunk IDs with calibrated Voyage relevance_score in [0, 1]. */
+    async rankScored(query: string, candidates: Candidate[], generation: number, diagnostics?: { reason?: string }): Promise<RankedCandidate[] | null> {
         const result = await this.rankCandidates(query, candidates, generation);
         if (typeof result !== "string") return result;
         if (diagnostics) diagnostics.reason = result;
@@ -103,7 +114,7 @@ export class VoyageReranker {
     }
 
     /** A failure reason travels with the promise so coalesced calls see the same outcome. */
-    private async rankCandidates(query: string, candidates: Candidate[], generation: number): Promise<number[] | string> {
+    private async rankCandidates(query: string, candidates: Candidate[], generation: number): Promise<RankedCandidate[] | string> {
         const pool = candidates.slice(0, POOL).flatMap(row => {
             const rel = path.relative(this.root, row.path).split(path.sep).join("/");
             return !rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel) || isSensitivePath(row.path)
@@ -124,26 +135,27 @@ export class VoyageReranker {
             const body = redactSecrets(row.raw_code);
             return header + "\n" + selectExcerpt(body, DOCUMENT_CHARS - header.length - 1, focus);
         });
-        // Voyage bills each (query, document) pair. UTF-8 bytes bound token count conservatively.
+        // Voyage bills each (query, document) pair in tokens (~3-4 UTF-8 bytes per code token).
         const bytes = documents.reduce((n, d) => n + Buffer.byteLength(d) + Buffer.byteLength(safeQuery), 0);
+        const tokens = Math.ceil(bytes / 3);
         const now = Date.now();
         this.sent = this.sent.filter(request => now - request.at < WINDOW_MS);
         if (this.limits && (this.sent.length >= this.limits.rpm ||
-            bytes + this.sent.reduce((sum, req) => sum + req.bytes, 0) > this.limits.tpm)) return "rate limit";
-        this.sent.push({ at: now, bytes });
+            tokens + this.sent.reduce((sum, req) => sum + req.tokens, 0) > this.limits.tpm)) return "rate limit";
+        this.sent.push({ at: now, tokens });
 
-        const result = this.request(safeQuery, documents, pool.map(c => c.row.id)).then(ids => {
-            if (typeof ids !== "string") {
+        const result = this.request(safeQuery, documents, pool.map(c => c.row.id)).then(items => {
+            if (typeof items !== "string") {
                 if (this.cache.size >= 128) this.cache.delete(this.cache.keys().next().value!);
-                this.cache.set(key, ids);
+                this.cache.set(key, items);
             }
-            return ids;
+            return items;
         }).finally(() => { this.pending = undefined; });
         this.pending = { key, result };
         return result;
     }
 
-    private async request(query: string, documents: string[], ids: number[]): Promise<number[] | string> {
+    private async request(query: string, documents: string[], ids: number[]): Promise<RankedCandidate[] | string> {
         try {
             const response = await fetch("https://api.voyageai.com/v1/rerank", {
                 method: "POST", redirect: "error", signal: AbortSignal.timeout(1800),
@@ -163,13 +175,17 @@ export class VoyageReranker {
             }
             const body = await response.json() as { data?: Array<{ index: number; relevance_score: number }> };
             if (!Array.isArray(body?.data) || body.data.length !== ids.length) return "invalid response";
-            const order = new Set<number>();
+            const seen = new Set<number>();
+            const ranked: RankedCandidate[] = [];
             for (const item of body.data) {
                 if (!item || !Number.isInteger(item.index) || item.index < 0 || item.index >= ids.length ||
                     !Number.isFinite(item.relevance_score)) return "invalid response";
-                order.add(ids[item.index]);
+                const id = ids[item.index];
+                if (seen.has(id)) return "invalid response";
+                seen.add(id);
+                ranked.push({ id, score: item.relevance_score });
             }
-            return order.size === ids.length ? [...order] : "invalid response";
+            return ranked.length === ids.length ? ranked : "invalid response";
         } catch (err) {
             this.nextRequestAt = Date.now() + WINDOW_MS;
             if (err instanceof SyntaxError) return "invalid response";

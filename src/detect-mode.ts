@@ -16,7 +16,7 @@ import path from "path";
  * cache it is ~180 ms on 48 files.
  */
 const PROJECT_MARKERS = [
-    "tsconfig.json", "jsconfig.json",
+    "tsconfig.json", "jsconfig.json", "package.json",
     "pyproject.toml", "requirements.txt", "setup.py", "Pipfile",
     "go.mod",
 ];
@@ -28,14 +28,15 @@ export function detectMode(dir: string): "syntax" | "file" | "project" | "hologr
     const hasProjectMarker = PROJECT_MARKERS.some(m =>
         fs.existsSync(path.join(dir, m))
     );
+    const hasExplicitTsConfig = fs.existsSync(path.join(dir, "tsconfig.json")) ||
+        fs.existsSync(path.join(dir, "jsconfig.json"));
 
     let count = 0;
+    let hasJavaScript = false;
     const stack = [dir];
     const ignore = new Set(["node_modules", "dist", "build", ".git", ".next", "coverage"]);
 
     while (stack.length > 0) {
-        if (count > 1000) return "hologram";
-
         const current = stack.pop()!;
         let entries: fs.Dirent[];
         try { entries = fs.readdirSync(current, { withFileTypes: true }); }
@@ -50,15 +51,17 @@ export function detectMode(dir: string): "syntax" | "file" | "project" | "hologr
                 /\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$/i.test(entry.name) &&
                 !/\.d\.[mc]?ts$/i.test(entry.name)
             ) {
+                if (/\.(?:[cm]?js|jsx)$/i.test(entry.name)) hasJavaScript = true;
                 count++;
+                if (count > 1000) return !hasExplicitTsConfig && hasJavaScript ? "file" : "hologram";
             }
         }
     }
 
     // With a marker: never "syntax". "file" mode type-checks the edited files
     // plus their direct importers, and registers the LSP sidecars.
-    if (hasProjectMarker) {
-        if (count <= 200) return "file";
+    if (hasProjectMarker || hasJavaScript) {
+        if (!hasExplicitTsConfig || count <= 200) return "file";
         return "project";
     }
 

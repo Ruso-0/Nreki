@@ -10,6 +10,8 @@ const TOMBSTONE_RATIO_THRESHOLD = 0.50;
 export class FastGrepRAMCache {
     public chunkIds = new Uint32Array(0);
     public startLines = new Uint32Array(0);
+    public startIndexes = new Uint32Array(0);
+    public endIndexes = new Uint32Array(0);
     public rawCodes: string[] = [];
     public paths: string[] = [];
     public symbols: string[] = [];
@@ -23,6 +25,8 @@ export class FastGrepRAMCache {
     clear(): void {
         this.chunkIds = new Uint32Array(0);
         this.startLines = new Uint32Array(0);
+        this.startIndexes = new Uint32Array(0);
+        this.endIndexes = new Uint32Array(0);
         this.rawCodes = [];
         this.paths = [];
         this.symbols = [];
@@ -36,6 +40,8 @@ export class FastGrepRAMCache {
 
         this.chunkIds = new Uint32Array(count);
         this.startLines = new Uint32Array(count);
+        this.startIndexes = new Uint32Array(count);
+        this.endIndexes = new Uint32Array(count);
         this.rawCodes = [];
         this.paths = [];
         this.symbols = [];
@@ -45,6 +51,8 @@ export class FastGrepRAMCache {
             const row = rows[i] as FastGrepCacheRow;
             this.chunkIds[i] = row[0];
             this.startLines[i] = row[3];
+            this.startIndexes[i] = row[5] ?? 0;
+            this.endIndexes[i] = row[6] ?? this.startIndexes[i] + row[4].length;
             this.paths.push(row[1]);
             this.symbols.push(row[2]);
             this.rawCodes.push(row[4]);
@@ -78,12 +86,18 @@ export class FastGrepRAMCache {
         newChunkIds.set(this.chunkIds);
         const newStartLines = new Uint32Array(newSize);
         newStartLines.set(this.startLines);
+        const newStartIndexes = new Uint32Array(newSize);
+        newStartIndexes.set(this.startIndexes);
+        const newEndIndexes = new Uint32Array(newSize);
+        newEndIndexes.set(this.endIndexes);
 
         for (let i = 0; i < rows.length; i++) {
             const row = rows[i];
             const slot = oldSize + i;
             newChunkIds[slot] = row[0];
             newStartLines[slot] = row[3];
+            newStartIndexes[slot] = row[5] ?? 0;
+            newEndIndexes[slot] = row[6] ?? newStartIndexes[slot] + row[4].length;
             this.paths.push(row[1]);
             this.symbols.push(row[2]);
             this.rawCodes.push(row[4]);
@@ -92,6 +106,8 @@ export class FastGrepRAMCache {
 
         this.chunkIds = newChunkIds;
         this.startLines = newStartLines;
+        this.startIndexes = newStartIndexes;
+        this.endIndexes = newEndIndexes;
     }
 
     /**
@@ -115,6 +131,8 @@ export class FastGrepRAMCache {
                 this.symbols[i] = "";
                 this.lineMaps[i] = EMPTY_U32;
                 this.startLines[i] = 0;
+                this.startIndexes[i] = 0;
+                this.endIndexes[i] = 0;
                 this.chunkIds[i] = 0;
                 matches++;
             }
@@ -142,6 +160,8 @@ export class FastGrepRAMCache {
         }
         const newChunkIds = new Uint32Array(liveSize);
         const newStartLines = new Uint32Array(liveSize);
+        const newStartIndexes = new Uint32Array(liveSize);
+        const newEndIndexes = new Uint32Array(liveSize);
         const newPaths: string[] = [];
         const newSymbols: string[] = [];
         const newRawCodes: string[] = [];
@@ -152,6 +172,8 @@ export class FastGrepRAMCache {
             if (this.paths[i] !== "") {
                 newChunkIds[writeIdx] = this.chunkIds[i];
                 newStartLines[writeIdx] = this.startLines[i];
+                newStartIndexes[writeIdx] = this.startIndexes[i];
+                newEndIndexes[writeIdx] = this.endIndexes[i];
                 newPaths.push(this.paths[i]);
                 newSymbols.push(this.symbols[i]);
                 newRawCodes.push(this.rawCodes[i]);
@@ -162,6 +184,8 @@ export class FastGrepRAMCache {
 
         this.chunkIds = newChunkIds;
         this.startLines = newStartLines;
+        this.startIndexes = newStartIndexes;
+        this.endIndexes = newEndIndexes;
         this.paths = newPaths;
         this.symbols = newSymbols;
         this.rawCodes = newRawCodes;
@@ -198,6 +222,8 @@ export class FastGrepRAMCache {
             if (this.paths[i] !== r[1]) throw new Error(`Path mismatch at index ${i}`);
             if (this.symbols[i] !== r[2]) throw new Error(`Symbol mismatch at index ${i}`);
             if (this.startLines[i] !== r[3]) throw new Error(`StartLine mismatch at index ${i}: DB=${r[3]} RAM=${this.startLines[i]}`);
+            if (this.startIndexes[i] !== (r[5] ?? 0)) throw new Error(`StartIndex mismatch at index ${i}: DB=${r[5] ?? 0} RAM=${this.startIndexes[i]}`);
+            if (this.endIndexes[i] !== (r[6] ?? this.startIndexes[i] + r[4].length)) throw new Error(`EndIndex mismatch at index ${i}: DB=${r[6] ?? this.startIndexes[i] + r[4].length} RAM=${this.endIndexes[i]}`);
             if (this.rawCodes[i] !== r[4]) throw new Error(`RawCode mismatch at index ${i}`);
 
             const expectedNl = (r[4].match(/\n/g) || []).length;

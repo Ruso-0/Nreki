@@ -16,6 +16,7 @@
 import fs from "fs";
 import path from "path";
 import { safePath } from "./path-jail.js";
+import { extractWebImports } from "./web-graph.js";
 
 /** File names that frameworks, bundlers, test runners and CLIs start from. */
 const ENTRY_NAMES: ReadonlyArray<RegExp> = [
@@ -36,7 +37,8 @@ const MAX_MANIFEST_BYTES = 1024 * 1024;
 /** True when the name or folder of `relPosix` (project-relative, `/`) makes it an entry point. */
 export function isConventionalEntry(relPosix: string): boolean {
     const base = path.posix.basename(relPosix);
-    return base.endsWith(".d.ts") || ENTRY_NAMES.some(re => re.test(base)) || ENTRY_DIRS.test(relPosix);
+    const isHtmlPage = /\.html?$/i.test(base) && !/(?:^|\/)(?:partials?|includes?|fragments?|components?)\//i.test(relPosix);
+    return isHtmlPage || base.endsWith(".d.ts") || ENTRY_NAMES.some(re => re.test(base)) || ENTRY_DIRS.test(relPosix);
 }
 
 /** The project file `spec` names, written in `fromDir` (project-relative), or null. */
@@ -87,10 +89,7 @@ export function declaredEntries(root: string, files: ReadonlyArray<string>): Set
         if (base.endsWith(".html") || base.endsWith(".htm")) {
             const html = readSmall(root, rel);
             if (html === null) continue;
-            const specs = [
-                ...html.matchAll(/<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi),
-                ...html.matchAll(/<link\b[^>]*?\bhref\s*=\s*["']([^"']+\.[cm]?[jt]sx?)["']/gi),
-            ].map(m => m[1]);
+            const specs = extractWebImports(html, path.posix.extname(base));
             for (const spec of specs) {
                 const hit = resolveLocal(spec, dir, known);
                 if (hit) entries.add(hit);

@@ -3,12 +3,14 @@ import path from "path";
 import * as ts from "typescript";
 import type { RouterDependencies } from "../router.js";
 import { safePath } from "../utils/path-jail.js";
+import { isTestFile } from "../utils/file-filter.js";
+import { checkGeneratedEdit } from "../utils/generated-guard.js";
 import { antiSweepMessage, findNewSuppressions } from "../utils/suppression-guard.js";
 import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
 import type { NativeEditRequest, NativeEditResponse } from "./native-edit-ipc.js";
 
 const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
-const TEST_DIRS = new Set(["tests", "test", "__tests__", "__mocks__", "fixtures"]);
+
 const deny = (error: string): NativeEditResponse => ({ status: "deny", error });
 
 function tsScriptKindFor(filePath: string): ts.ScriptKind | null {
@@ -77,14 +79,7 @@ function findNewExplicitAny(
     return { line: pos.line + 1, column: pos.character + 1 };
 }
 
-function isTestFile(relPath: string): boolean {
-    const parts = relPath.replace(/\\/g, "/").toLowerCase().split("/");
-    const base = parts[parts.length - 1] ?? "";
-    if (/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(base) || /\.test-d\.[cm]?ts$/.test(base) || /^test_.*\.py$|_test\.(?:py|go)$/.test(base)) {
-        return true;
-    }
-    return parts.slice(0, -1).some(seg => TEST_DIRS.has(seg));
-}
+
 
 function replaceExact(source: string, input: Record<string, unknown>): string {
     const { old_string: oldText, new_string: newText, replace_all: all } = input;
@@ -167,6 +162,10 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
         const proposed = nativeEditContent(request, original);
         if (proposed === null) return { status: "skip" };
         if (Buffer.byteLength(proposed) > MAX_SOURCE_BYTES) return deny("NREKI: native edit exceeds 4 MiB. Use batch_edit.");
+        if (original !== null) {
+            const generated = checkGeneratedEdit(deps.engine.getProjectRoot(), file, original, proposed);
+            if (generated?.shouldRedirect) return deny(generated.message);
+        }
         const syntax = await deps.sandbox.validateCode(proposed, language);
         if (!syntax.valid) {
             return deny(syntax.errors.length > 0

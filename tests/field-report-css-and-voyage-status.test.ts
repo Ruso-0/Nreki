@@ -305,9 +305,9 @@ describe("Field report fixes: fast_grep pipe alternation, CSS context coupling, 
         expect(engine.getLastSearchProvenance(recovered)).toMatchObject({ mode, fromCache: false });
         const mixed = textOf(await handleContext({ action: "context", query:
             "1. Review the two column responsive layout\n2. Handle a malformed reply for verification" }, deps));
-        expect(mixed.split("\n")[0]).toContain("[dense: voyage-code-4]");
+        expect(mixed.split("\n")[0]).toContain(`[dense: ${model}]`);
         expect(mixed.split("\n")[0]).toContain("[BM25 fallback: response did not match the request]");
-        expect(mixed.split("\n")[0]).not.toContain("+ rerank-3");
+        if (!rerank) expect(mixed.split("\n")[0]).not.toContain("+ rerank-3");
         const last = engine.getSemanticStatus().lastQuery;
         const direct = textOf(await handleContext({ action: "context", query: "emitirCertificado" }, deps));
         expect(direct.split("\n")[0]).not.toMatch(/\[dense:|\[BM25/);

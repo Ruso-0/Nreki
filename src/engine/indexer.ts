@@ -38,13 +38,17 @@ export class IndexPipeline {
                 this.db.clearChunks(filePath);
                 return null;
             }
+            if (this.db.fileUnchangedByStat(filePath, stat.mtimeMs, stat.size)) return null;
             const content = readSource(filePath);
             const ext = path.extname(filePath).toLowerCase();
             if (!this.parser.isSupported(ext)) {
-                return await this.indexPlaintextFallback(filePath, content, ext);
+                return await this.indexPlaintextFallback(filePath, content, ext, stat.mtimeMs, stat.size);
             }
-            if (!this.db.fileNeedsUpdate(filePath, content)) return null;
-            return await this.indexAstChunks(filePath, content);
+            if (!this.db.fileNeedsUpdate(filePath, content)) {
+                this.db.touchFileStat(filePath, stat.mtimeMs, stat.size);
+                return null;
+            }
+            return await this.indexAstChunks(filePath, content, stat.mtimeMs, stat.size);
         } catch (error) {
             await this.initCore();
             this.db.clearChunks(filePath);
@@ -63,8 +67,17 @@ export class IndexPipeline {
         }
     }
 
-    private async indexPlaintextFallback(filePath: string, content: string, ext: string): Promise<ParseResult | null> {
-        if (!this.db.fileNeedsUpdate(filePath, content)) return null;
+    private async indexPlaintextFallback(
+        filePath: string,
+        content: string,
+        ext: string,
+        mtimeMs: number = 0,
+        size: number = -1,
+    ): Promise<ParseResult | null> {
+        if (!this.db.fileNeedsUpdate(filePath, content)) {
+            this.db.touchFileStat(filePath, mtimeMs, size);
+            return null;
+        }
 
         const lines = content.split("\n");
         const lineCount = lines.length;
@@ -81,7 +94,7 @@ export class IndexPipeline {
         this.db.clearChunks(filePath);
 
         this.db.insertChunk(filePath, shorthand, content, "file", 1, lineCount, 0, content.length);
-        this.db.upsertFile(filePath, this.db.hashContent(content));
+        this.db.upsertFile(filePath, this.db.hashContent(content), mtimeMs, size);
 
         return {
             filePath,
@@ -162,7 +175,12 @@ export class IndexPipeline {
         return collected.join(" ").slice(0, 600);
     }
 
-    private async indexAstChunks(filePath: string, content: string): Promise<ParseResult | null> {
+    private async indexAstChunks(
+        filePath: string,
+        content: string,
+        mtimeMs: number = 0,
+        size: number = -1,
+    ): Promise<ParseResult | null> {
         const ext = path.extname(filePath).toLowerCase();
         const isHtml = ext === ".html";
         const isJavaScript = /^\.[cm]?js$/.test(ext);
@@ -304,7 +322,7 @@ export class IndexPipeline {
             this.db.insertSymbolIosBulk(ioRows);
         }
 
-        this.db.upsertFile(filePath, this.db.hashContent(content));
+        this.db.upsertFile(filePath, this.db.hashContent(content), mtimeMs, size);
 
         if (result.chunks.length === 0 && chunkData.length > 0) {
             return {

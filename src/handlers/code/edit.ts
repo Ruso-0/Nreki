@@ -8,6 +8,8 @@ import type { McpToolResponse, CodeParams, RouterDependencies } from "../../rout
 import type { NrekiInterceptResult } from "../../kernel/nreki-kernel.js";
 import { estimateTokens } from "../../utils/token-estimator.js";
 import { safePath } from "../../utils/path-jail.js";
+import { validatePath } from "../../utils/path-guard.js";
+import { checkGeneratedEdit } from "../../utils/generated-guard.js";
 import { semanticEdit, batchSemanticEdit, detectSignatureChange, type EditMode, type BatchEditOp } from "../../semantic-edit.js";
 import { acquireFileLock, releaseFileLock } from "../../middleware/file-lock.js";
 import { logger } from "../../utils/logger.js";
@@ -15,6 +17,70 @@ import { ensureKernelBooted, processKernelResult } from "./kernel-bridge.js";
 import { buildValidationBanner, describeKernelUnavailable, type DependentsScope } from "./validation-banner.js";
 import { formatBlastRadius, verifiedImporters } from "./blast-radius.js";
 import { isImmortalEngram, visibleEngramsForFile } from "../../utils/engram-identity.js";
+import {
+    checkBrokenWebAssets,
+    extractCssDefinedSelectors,
+    extractHtmlDefinedIds,
+    findWebSelectorReferences,
+    formatWebHitLocation,
+} from "../../utils/web-graph.js";
+
+async function collectWebEditWarnings(
+    engine: RouterDependencies["engine"],
+    edits: Array<{ absPath: string; before?: string; after?: string }>,
+): Promise<string[]> {
+    const warnings: string[] = [];
+    const root = engine.getProjectRoot();
+    const editedPaths = new Set(edits.map(e => e.absPath));
+    const removedSelectors = new Set<string>();
+
+    for (const { absPath, before, after } of edits) {
+        if (after === undefined) continue;
+        if (before !== undefined && before !== after) {
+            const genWarn = checkGeneratedEdit(root, absPath, before, after);
+            if (genWarn && !genWarn.shouldRedirect) {
+                warnings.push(genWarn.message);
+            }
+        }
+        const ext = path.extname(absPath).toLowerCase();
+        if (ext !== ".css" && ext !== ".html" && ext !== ".htm") continue;
+
+        if (before !== undefined && before !== after) {
+            const oldDefs = ext === ".css" ? extractCssDefinedSelectors(before) : extractHtmlDefinedIds(before);
+            const newDefs = ext === ".css" ? extractCssDefinedSelectors(after) : extractHtmlDefinedIds(after);
+            for (const tok of oldDefs) {
+                if (!newDefs.has(tok)) removedSelectors.add(tok);
+            }
+        }
+
+        // Only report NEW broken local asset references introduced or touched by this edit.
+        const beforeBroken = new Set(
+            before ? checkBrokenWebAssets(root, absPath, before).map(b => `${b.resolvedRel}\0${b.tag}`) : [],
+        );
+        const afterBroken = checkBrokenWebAssets(root, absPath, after)
+            .filter(b => !beforeBroken.has(`${b.resolvedRel}\0${b.tag}`));
+        if (afterBroken.length > 0) {
+            const relFile = path.relative(root, absPath).replace(/\\/g, "/");
+            const list = afterBroken.slice(0, 5).map(b => `${b.tag} "${b.ref}" (L${b.line})`).join(", ");
+            warnings.push(`[WEB ASSET WARNING] ${relFile}: broken local asset path (404 on disk): ${list}`);
+        }
+    }
+
+    for (const sel of [...removedSelectors].slice(0, 6)) {
+        const refs = await findWebSelectorReferences(engine, root, sel, { excludePaths: editedPaths, maxHits: 12 });
+        const crossLayer = refs.filter(r => r.layer === "html" || r.layer === "js" || r.layer === "css");
+        if (crossLayer.length > 0) {
+            const locs = crossLayer.slice(0, 6).map(formatWebHitLocation).join(", ");
+            const weak = crossLayer.slice(0, 6).some(r => r.confidence === "review");
+            warnings.push(
+                `[WEB BLAST RADIUS] Selector "${sel}" was removed/renamed, but is still referenced in ${crossLayer.length} place(s): ` +
+                `${locs}${crossLayer.length > 6 ? ", …" : ""}${weak ? " (? = word in a JS string, may be data)" : ""}`,
+            );
+        }
+    }
+
+    return warnings;
+}
 
 /** Surface ASSERT invariants or stale-engram notices when an edited symbol had an anchored engram. */
 async function collectEditedEngramNotices(
@@ -151,6 +217,10 @@ export async function handleEdit(
             isError: true,
         };
     }
+    const guard = validatePath({ absolutePath: resolvedPath, projectRoot: engine.getProjectRoot(), toolName: "edit" });
+    if (!guard.ok) {
+        return { content: [{ type: "text" as const, text: `${guard.error}\nHint: ${guard.hint}` }], isError: true };
+    }
 
     const lockResult = acquireFileLock(resolvedPath, "nreki_code:edit");
     if (!lockResult.acquired) {
@@ -194,6 +264,7 @@ export async function handleEdit(
 
         const useKernel = await ensureKernelBooted(deps);
 
+        const bypassGenerated = params._nreki_bypass === "generated_ok";
         const result = await semanticEdit(
             resolvedPath,
             symbol,
@@ -205,6 +276,7 @@ export async function handleEdit(
             useKernel,
             search_text,
             replace_text,
+            bypassGenerated,
         );
 
         if (!result.success || (useKernel && result.newContent === undefined)) {
@@ -416,14 +488,21 @@ export async function handleEdit(
         logger.info(`[EDIT] ${file}::${symbol} — saved ~${result.tokensAvoided} tokens`);
 
         const engramNotices = await collectEditedEngramNotices(engine, resolvedPath, result.baseContent, result.newContent);
+        const webWarnings = await collectWebEditWarnings(engine, [{
+            absPath: resolvedPath,
+            before: result.baseContent,
+            after: result.newContent,
+        }]);
         let feedback = `[OK] ${file} modified: ${symbol} (${result.oldLines}→${result.newLines} lines)`;
         if (kernelResult?.errorText) feedback += `\n${kernelResult.errorText}`;
         if (kernelResult?.warnings?.length) feedback += `\n${kernelResult.warnings.join("\n")}`;
         if (ttrdFeedback) feedback += `\n[TTRD] ${ttrdFeedback.replace(/\n/g, " ").trim()}`;
         if (blastRadiusWarning) feedback += blastRadiusWarning;
+        if (webWarnings.length > 0) feedback += `\n${webWarnings.join("\n")}`;
         if (bridgeGuard) feedback += bridgeGuard;
         if (engramNotices.length > 0) feedback += `\n${engramNotices.join("\n")}`;
         feedback += "\n" + buildValidationBanner({
+            sessionOutput: deps.sessionOutput,
             kernelRan: useKernel && !!deps.kernel,
             reasonNoKernel: describeKernelUnavailable(!!deps.kernel, deps.nrekiMode),
             mode: deps.nrekiMode,
@@ -500,12 +579,25 @@ export async function handleBatchEdit(
                 isError: true,
             };
         }
+        if (editMode === "patch" && (!e.search_text || e.search_text.length < 2)) {
+            return {
+                content: [{
+                    type: "text" as const,
+                    text: `Error: edit[${i}] missing "search_text" (min 2 chars required for patch mode).`,
+                }],
+                isError: true,
+            };
+        }
     }
 
     const editsByPath = new Map<string, typeof edits>();
     for (const e of edits) {
         try {
             const resolved = safePath(engine.getProjectRoot(), e.path);
+            const guard = validatePath({ absolutePath: resolved, projectRoot: engine.getProjectRoot(), toolName: "batch_edit" });
+            if (!guard.ok) {
+                return { content: [{ type: "text" as const, text: `${guard.error}\nHint: ${guard.hint}` }], isError: true };
+            }
             const fileEdits = editsByPath.get(resolved) ?? [];
             fileEdits.push(e);
             editsByPath.set(resolved, fileEdits);
@@ -575,8 +667,9 @@ export async function handleBatchEdit(
         }));
 
         const useKernel = await ensureKernelBooted(deps);
+        const bypassGenerated = params._nreki_bypass === "generated_ok";
 
-        const result = await batchSemanticEdit(batchOps, parser, sandbox, engine.getProjectRoot(), useKernel);
+        const result = await batchSemanticEdit(batchOps, parser, sandbox, engine.getProjectRoot(), useKernel, bypassGenerated);
 
         if (!result.success || (useKernel && !result.vfs)) {
             return {
@@ -809,11 +902,15 @@ export async function handleBatchEdit(
         logger.info(`[BATCH_EDIT] ${result.fileCount} files — complete`);
 
         const batchEngramNotices: string[] = [];
+        const webEditEntries: Array<{ absPath: string; before?: string; after?: string }> = [];
         for (const [file, before] of result.baseContents ?? []) {
-            const notices = await collectEditedEngramNotices(engine, file, before, result.vfs?.get(file));
+            const after = result.vfs?.get(file);
+            webEditEntries.push({ absPath: file, before, after });
+            const notices = await collectEditedEngramNotices(engine, file, before, after);
             if (notices.length && result.fileCount > 1) batchEngramNotices.push(path.relative(engine.getProjectRoot(), file));
             batchEngramNotices.push(...notices);
         }
+        const batchWebWarnings = await collectWebEditWarnings(engine, webEditEntries);
 
         // POSIX separators: a Windows "\" is escaped to "\\" by every JSON transport.
         let feedback = `[OK] ${result.fileCount} files modified: ${result.files.map(f => f.replace(/\\/g, "/")).join(", ")}`;
@@ -824,8 +921,10 @@ export async function handleBatchEdit(
         if (batchKernelResult?.warnings?.length) feedback += `\n${batchKernelResult.warnings.join("\n")}`;
         if (batchTtrdFeedback) feedback += `\n[TTRD] ${batchTtrdFeedback.replace(/\n/g, " ").trim()}`;
         if (blastRadiusWarning) feedback += blastRadiusWarning;
+        if (batchWebWarnings.length > 0) feedback += `\n${batchWebWarnings.join("\n")}`;
         if (batchEngramNotices.length > 0) feedback += `\n${batchEngramNotices.join("\n")}`;
         feedback += "\n" + buildValidationBanner({
+            sessionOutput: deps.sessionOutput,
             kernelRan: useKernel && !!deps.kernel,
             reasonNoKernel: describeKernelUnavailable(!!deps.kernel, deps.nrekiMode),
             mode: deps.nrekiMode,
@@ -841,10 +940,16 @@ export async function handleBatchEdit(
             healedOthers: healedOthers(batchKernelResult, result.vfs ? [...result.vfs.keys()] : result.files),
         });
 
+        const finalBatchText = feedback.trim();
+        const batchOutTok = estimateTokens(finalBatchText);
+        let rawAvoided = 0;
+        for (const before of result.baseContents?.values() ?? []) rawAvoided += estimateTokens(before);
+        engine.logUsage("nreki_code:batch_edit", batchOutTok, batchOutTok, Math.max(0, rawAvoided - batchOutTok));
+
         return {
             content: [{
                 type: "text" as const,
-                text: feedback.trim(),
+                text: finalBatchText,
             }],
         };
     } finally {

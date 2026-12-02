@@ -29,10 +29,11 @@ import { getOrGenerateRepoMap, type RepoMap, type DependencyGraph } from "./repo
 import { logger } from "./utils/logger.js";
 import { FastGrepRAMCache } from "./search/fastgrep-cache.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
+import { runRegexInWorker, type RegexMatch } from "./utils/regex-worker.js";
 
 // ─── Sub-pipelines (v8.5 decomposition) ──────────────────────────────
 import { IndexPipeline } from "./engine/indexer.js";
-import { SearchEngine } from "./engine/searcher.js";
+import { MIN_RERANK_RELEVANCE, SearchEngine } from "./engine/searcher.js";
 import { VectorIndex } from "./search/vector-index.js";
 import { resolveVoyageConfig } from "./search/voyage.js";
 
@@ -49,7 +50,7 @@ const DEFAULT_EXTENSIONS = [
     // Python/Go (LSP-backed)
     ".py", ".go",
     // Web (parser-active)
-    ".css", ".json", ".html",
+    ".css", ".json", ".html", ".htm",
     // v11.0.x multi-language activation
     ".kt", ".kts",
     ".java",
@@ -273,6 +274,8 @@ export class NrekiEngine {
             this.db.close();
             throw new Error("[NREKI] Index session closed.");
         }
+        // Older releases carried a context-pressure penalty into unrelated sessions.
+        if (Number(this.db.getMetadata("nreki_karma_penalty"))) this.db.setMetadata("nreki_karma_penalty", "0");
         this.db.setFastGrepCacheInvalidationHook((filePath?: string) => {
             if (filePath !== undefined) {
                 this.fgCache.tombstoneByPath(filePath);
@@ -441,9 +444,34 @@ export class NrekiEngine {
 
     // ─── Search (delegated to SearchEngine) ─────────────────────────
 
-    async search(query: string, limit: number = 10, options?: { phrase?: string; rerank?: boolean }) {
+    async search(
+        query: string,
+        limit: number = 10,
+        options?: { phrase?: string; rerank?: boolean; unrerankedReason?: string },
+    ) {
         await this.ensureIndexed();
         return this.searcher.search(query, limit, options);
+    }
+
+    /** Combined single-call reranking over a multi-issue candidate pool. */
+    async rerankCandidates(
+        query: string,
+        chunks: Array<{ id: number; path: string; raw_code: string; symbol_name: string }>,
+        retrievals: SearchProvenance[],
+    ): Promise<{ scores: Map<number, number> | null; modes: SearchProvenance[] } | null> {
+        const reranker = this.vectors?.reranker;
+        if (!reranker || !retrievals.length) return null;
+        const diagnostic: { reason?: string } = {};
+        const ranked = await reranker.rankScored(query, chunks, this.db.chunkGeneration, diagnostic);
+        const scores = ranked && new Map(ranked.map(item => [item.id, item.score]));
+        const modes = retrievals.map((retrieval): SearchProvenance => {
+            const { unrerankedReason: _deferred, ...base } = retrieval;
+            if (!ranked) return { ...base, rerankFailure: diagnostic.reason };
+            return { ...base, mode: base.mode === "dense" ? "dense+rerank" : base.mode,
+                rerankModel: this.vectors?.rerankModel, lowConfidence: ranked.every(r => r.score < MIN_RERANK_RELEVANCE) };
+        });
+        this.searcher?.recordExternalRerank(modes[modes.length - 1], Boolean(scores));
+        return { scores, modes };
     }
 
     getLastSearchProvenance(results?: SearchResult[]): SearchProvenance | undefined {
@@ -631,7 +659,7 @@ export class NrekiEngine {
      * Filters out files already compressed/read in this session.
      */
     getTopHeavyFiles(limit: number = 5): Array<{ path: string; estimated_tokens: number }> {
-        const allHeavy = this.db.getTopHeavyFiles(limit + 20);
+        const allHeavy = this.db.getTopHeavyFiles(limit + this.safelyReadFiles.size);
         return allHeavy
             .filter(f => !this.safelyReadFiles.has(path.resolve(f.path)))
             .slice(0, limit);
@@ -781,15 +809,48 @@ export class NrekiEngine {
      * Exact substring search via RAM-resident fgCache. `ignoreCase` matches any
      * case ("LIMPIEZA" finds "Limpieza"); it is slower, so callers ask for it.
      */
-    async fastGrep(queryText: string, limit: number = 50, opts: { ignoreCase?: boolean; scopePath?: string } = {}): Promise<FastGrepHit[]> {
+    async fastGrep(
+        queryText: string,
+        limit: number = 50,
+        opts: { ignoreCase?: boolean; scopePath?: string; regex?: boolean; pattern?: RegExp } = {},
+    ): Promise<FastGrepHit[]> {
         await this.ensureIndexed();
         if (this.fgCache.size === 0) return [];
 
-        const anyCase = opts.ignoreCase === true
-            ? new RegExp(queryText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
-            : null;
+        const regexMatcher = opts.pattern
+            ?? (opts.regex === true
+                ? new RegExp(queryText, opts.ignoreCase === true ? "i" : "")
+                : opts.ignoreCase === true
+                    ? new RegExp(queryText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
+                    : null);
         const cache = this.fgCache;
         const joinedGaps = queryText.includes("\n") ? this.db.coalesceJavaScriptGaps() : undefined;
+        const inScope = (i: number): boolean => {
+            if (!opts.scopePath) return true;
+            const rel = path.relative(opts.scopePath, cache.paths[i]);
+            return !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
+        };
+        // The worker gets only live chunks inside the scope, so narrowing
+        // `path` (the advice of the timeout error) really shrinks the work.
+        // Each result keeps the text it ran on: a re-index while the worker
+        // runs can move cache slots, and offsets must not land on another chunk.
+        let regexBySlot: Map<number, { text: string; matches: RegexMatch[] }> | undefined;
+        if (opts.regex === true) {
+            const slots: number[] = [];
+            const texts: string[] = [];
+            for (let i = 0; i < cache.size; i++) {
+                const raw = joinedGaps?.get(cache.chunkIds[i]) ?? cache.rawCodes[i];
+                if (raw.length === 0 || !inScope(i)) continue;
+                slots.push(i);
+                texts.push(raw);
+            }
+            const found = await runRegexInWorker(
+                opts.pattern?.source ?? queryText,
+                (opts.pattern?.flags ?? (opts.ignoreCase ? "i" : "")).replace(/[gy]/g, ""),
+                texts,
+            );
+            regexBySlot = new Map(slots.map((slot, k) => [slot, { text: texts[k], matches: found[k] }]));
+        }
         const results: FastGrepHit[] = [];
         const N = cache.size;
         const root = this.getProjectRoot();
@@ -813,17 +874,20 @@ export class NrekiEngine {
                 if (raw.length === 0) continue;
                 if (isSecondary(cache.paths[i]) !== wantSecondary) continue;
 
-                // V8 SIMD memchr fast path.
-                if (anyCase ? anyCase.test(raw) : raw.indexOf(queryText) !== -1) {
-                    if (opts.scopePath) {
-                        const rel = path.relative(opts.scopePath, cache.paths[i]);
-                        if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) continue;
-                    }
+                // V8 SIMD memchr fast path for literal case-sensitive queries; RegExp otherwise.
+                const entry = regexBySlot?.get(i);
+                const matches = entry !== undefined && entry.text === raw ? entry.matches : undefined;
+                if (regexBySlot ? Boolean(matches?.length) : regexMatcher ? regexMatcher.test(raw) : raw.indexOf(queryText) !== -1) {
+                    if (!inScope(i)) continue;
                     results.push({
                         path: cache.paths[i],
                         raw_code: raw,
                         start_line: cache.startLines[i],
                         symbol_name: cache.symbols[i],
+                        ...(cache.endIndexes[i] > cache.startIndexes[i]
+                            ? { start_index: cache.startIndexes[i], end_index: cache.endIndexes[i] }
+                            : {}),
+                        ...(matches ? { regex_matches: matches } : {}),
                     });
                 }
             }

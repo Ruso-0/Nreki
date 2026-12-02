@@ -19,12 +19,22 @@ export { resolveVoyageConfig, type VoyageConfig } from "../search/voyage.js";
 
 export function formatSearchProvenance(p?: SearchProvenance | null): string {
     if (!p || p.mode === "bm25") return "[BM25 only]";
-    if (p.mode === "dense+rerank") return `[dense: ${p.model ?? "voyage"} + ${p.rerankModel ?? "rerank"}]`;
-    if (p.mode === "dense") {
-        const reason = p.rerankFailure ? ` [rerank fallback: ${p.rerankFailure}]` : "";
-        return `[dense: ${p.model ?? "voyage"}]${reason}`;
+    if (p.mode === "dense+rerank") {
+        const low = p.lowConfidence ? " [no clear match]" : "";
+        return `[dense: ${p.model ?? "voyage"} + ${p.rerankModel ?? "rerank"}]${low}`;
     }
-    return `[BM25 fallback: ${p.fallbackReason ?? "dense unavailable"}]`;
+    if (p.mode === "dense") {
+        const reason = p.rerankFailure
+            ? ` [rerank fallback: ${p.rerankFailure}]`
+            : p.unrerankedReason
+                ? ` [unreranked: ${p.unrerankedReason}]`
+                : "";
+        const low = p.lowConfidence ? " [no clear match]" : "";
+        return `[dense: ${p.model ?? "voyage"}]${reason}${low}`;
+    }
+    const rerank = p.rerankModel ? ` [rerank: ${p.rerankModel}]`
+        : p.rerankFailure ? ` [rerank fallback: ${p.rerankFailure}]` : "";
+    return `[BM25 fallback: ${p.fallbackReason ?? "dense unavailable"}]${rerank}${p.lowConfidence ? " [no clear match]" : ""}`;
 }
 
 /**
@@ -40,6 +50,13 @@ const RRF_K = 20;
 const DENSE_WEIGHT = 1.08;
 const DENSE_CORE_RANKS = 10;
 const DENSE_TAIL_COSINE_RATIO = 0.88;
+const MIN_DENSE_COSINE = 0.20;
+/**
+ * Rerank relevance below which a hit counts as "no clear match". Provisional:
+ * tuned on mocked scores, not yet calibrated against real Voyage queries. The
+ * combined multi-issue rerank (engine.rerankCandidates, context) uses it too.
+ */
+export const MIN_RERANK_RELEVANCE = 0.16;
 
 export class SearchEngine {
     private lastProvenance: SearchProvenance | undefined;
@@ -60,6 +77,11 @@ export class SearchEngine {
         return results ? this.provenanceByResult.get(results) : this.lastProvenance;
     }
 
+    recordExternalRerank(provenance: SearchProvenance, succeeded: boolean): void {
+        if (succeeded) this.rerankedQueries++;
+        this.lastProvenance = provenance;
+    }
+
     getTelemetry(): {
         denseQueries: number;
         rerankedQueries: number;
@@ -74,15 +96,18 @@ export class SearchEngine {
         };
     }
 
-    async search(query: string, limit: number = 10, options?: { phrase?: string; rerank?: boolean }): Promise<SearchResult[]> {
+    async search(
+        query: string,
+        limit: number = 10,
+        options?: { phrase?: string; rerank?: boolean; unrerankedReason?: string },
+    ): Promise<SearchResult[]> {
         // 1. Fetch deep pool (5x limit, min 40) to overcome Semantic Dilution
         const fetchLimit = Math.max(limit * 5, 40);
         await this.initCore();
         const vectors = this.getVectors();
-        // When dense vectors are active, `query` arrives unexpanded so Voyage sees
-        // natural prose; expand Spanish hints only on the lexical BM25 side so
-        // English source files compete fairly with Spanish-commented files.
-        const lexicalQuery = vectors ? expandSpanishContextQuery(query) : query;
+        // Expand Spanish hints on the lexical BM25 side (even without Voyage) so
+        // English source files compete fairly with Spanish queries/comments.
+        const lexicalQuery = expandSpanishContextQuery(query);
         let rawResults = this.db.searchKeywordOnly(lexicalQuery, fetchLimit, options?.phrase ?? query);
 
         // Opt-in dense recall (NREKI_SEMANTIC=voyage): finds chunks that share no
@@ -100,17 +125,45 @@ export class SearchEngine {
                     this.db.matchingSymbolIds(query, [lexicalHead]).has(lexicalHead.id);
                 rawResults = this.fuseDense(rawResults, dense, lexicalQuery, fetchLimit);
                 let didRerank = false;
+                let lowConfidence = false;
+                let bestRerankScore: number | undefined;
                 const rerankDiag: { reason?: string } = {};
                 if (reranker && !clearSymbol && rawResults.length > 2) {
-                    const ids = await reranker.rank(query, rawResults, this.db.chunkGeneration, rerankDiag);
-                    if (ids) {
+                    const ranked = typeof reranker.rankScored === "function"
+                        ? await reranker.rankScored(query, rawResults, this.db.chunkGeneration, rerankDiag)
+                        : (await reranker.rank(query, rawResults, this.db.chunkGeneration, rerankDiag))
+                            ?.map((id, i, arr) => ({ id, score: 1 - i / Math.max(1, arr.length) })) ?? null;
+                    if (ranked) {
                         didRerank = true;
-                        const votes = new Map(ids.map((id, i) => [id, 0.8 / (RRF_K + i + 1)]));
-                        for (const row of rawResults) {
-                            row.rrf_score += (votes.get(row.id) ?? 0) * this.db.pathBoost(row.path, row.node_type);
+                        bestRerankScore = ranked.reduce((max, r) => (r.score > max ? r.score : max), 0);
+                        const namedIds = this.db.matchingSymbolIds(lexicalQuery, rawResults);
+                        if (bestRerankScore < MIN_RERANK_RELEVANCE && namedIds.size === 0) {
+                            lowConfidence = true;
+                            rawResults = [];
+                        } else {
+                            const votes = new Map(ranked.map((item, i) => [item.id, { rank: i, score: item.score }]));
+                            for (const row of rawResults) {
+                                const vote = votes.get(row.id);
+                                if (!vote) continue;
+                                if (bestRerankScore >= 0.28 && vote.score < MIN_RERANK_RELEVANCE && !namedIds.has(row.id)) {
+                                    row.rrf_score *= 0.15;
+                                } else {
+                                    const bonus = (0.8 / (RRF_K + vote.rank + 1)) + 0.08 * Math.max(0, vote.score);
+                                    row.rrf_score += bonus * this.db.pathBoost(row.path, row.node_type);
+                                }
+                            }
+                            rawResults.sort((a, b) => b.rrf_score - a.rrf_score);
+                            if (bestRerankScore >= 0.28) {
+                                rawResults = rawResults.filter(r => {
+                                    const vote = votes.get(r.id);
+                                    return !vote || vote.score >= MIN_RERANK_RELEVANCE || namedIds.has(r.id);
+                                });
+                            }
                         }
-                        rawResults.sort((a, b) => b.rrf_score - a.rrf_score);
                     }
+                }
+                if (!didRerank && rawResults.length === 0) {
+                    lowConfidence = true;
                 }
                 this.denseQueries++;
                 if (didRerank) {
@@ -120,10 +173,19 @@ export class SearchEngine {
                         model: vectors.model,
                         rerankModel: vectors.rerankModel ?? "rerank-3",
                         fromCache: diag.fromCache,
+                        ...(lowConfidence ? { lowConfidence: true } : {}),
+                        ...(bestRerankScore !== undefined ? { bestRerankScore } : {}),
                     };
                 } else {
-                    provenance = { mode: "dense", model: vectors.model, fromCache: diag.fromCache,
-                        ...(rerankDiag.reason ? { rerankFailure: rerankDiag.reason } : {}) };
+                    provenance = {
+                        mode: "dense",
+                        model: vectors.model,
+                        fromCache: diag.fromCache,
+                        ...(rerankDiag.reason ? { rerankFailure: rerankDiag.reason } : {}),
+                        ...(options?.rerank === false && options.unrerankedReason && vectors.reranker
+                            ? { unrerankedReason: options.unrerankedReason } : {}),
+                        ...(lowConfidence ? { lowConfidence: true } : {}),
+                    };
                 }
             } else {
                 this.fallbackQueries++;
@@ -223,12 +285,13 @@ export class SearchEngine {
         const byId = new Map<number, HybridSearchResult>(bm25.map(r => [r.id, r]));
         const namedLexicalHits = this.db.matchingSymbolIds(lexicalQuery, bm25.slice(0, DENSE_CORE_RANKS));
         let retainedCount = 0;
+        const denseUsable = bestRawCosine >= MIN_DENSE_COSINE;
         denseRanked.forEach(({ c, rawCos }, i) => {
             // A weak tail hit can corroborate a leading lexical definition whose
             // whole compound name matches. Its vote keeps its original dense rank.
-            const strongCosine = bestRawCosine > 0 && rawCos >= bestRawCosine * DENSE_TAIL_COSINE_RATIO;
+            const strongCosine = denseUsable && rawCos >= bestRawCosine * DENSE_TAIL_COSINE_RATIO;
             let rank: number;
-            if (i < DENSE_CORE_RANKS || strongCosine) {
+            if (denseUsable && rawCos >= MIN_DENSE_COSINE && (i < DENSE_CORE_RANKS || strongCosine)) {
                 rank = ++retainedCount; // keep the existing rank among retained dense hits
             } else if (rawCos > 0 && namedLexicalHits.has(c.id)) {
                 rank = i + 1;
@@ -292,6 +355,7 @@ export class SearchEngine {
             return {
                 path: r.path,
                 shorthand: r.shorthand,
+                chunkId: r.id,
                 rawCode: r.raw_code,
                 nodeType: r.node_type,
                 startLine: r.start_line,

@@ -11,12 +11,15 @@
  */
 
 import path from "path";
+import type { SessionOutput } from "../../session-output.js";
 
 export type CoverageFn = (filePath: string) => {
     backend: "typescript" | "lsp" | null;
     languageId?: string;
     /** TS file not selected by the tsconfig: checked itself, importers NOT in the program. */
     outsideProgram?: boolean;
+    /** Plain JS file checked under NREKI's implicit checkJs high-confidence mode (no tsconfig.json). */
+    implicitJs?: boolean;
 };
 
 /** What the handler did about importers of the edited files (file/hologram mode; project mode: notInProgram only). */
@@ -32,6 +35,7 @@ export interface DependentsScope {
 }
 
 export interface ValidationScope {
+    sessionOutput?: SessionOutput;
     /** Layer 2 (kernel) actually validated this edit. */
     kernelRan: boolean;
     /** Why Layer 2 did not run (only when kernelRan is false). */
@@ -73,12 +77,16 @@ function names(files: string[]): string {
 
 export function buildValidationBanner(scope: ValidationScope): string {
     if (!scope.kernelRan) {
+        if (scope.sessionOutput && !scope.sessionOutput.changed("syntax-only", scope.reasonNoKernel ?? "kernel unavailable")) {
+            return "[Validated: syntax only. Run the compiler/tests.]";
+        }
         return `[Validated: syntax only (tree-sitter AST) — NO type/semantic check ran: ${scope.reasonNoKernel ?? "kernel unavailable"}. ` +
             `Run the compiler/tests before relying on this edit.]`;
     }
 
     const degraded = new Set(scope.degradedLanguages ?? []);
     let tsCount = 0;
+    let implicitJsCount = 0;
     const lspLangs = new Set<string>();
     const syntaxOnly: string[] = [];
     const offline: string[] = [];
@@ -89,7 +97,9 @@ export function buildValidationBanner(scope: ValidationScope): string {
         // must never turn success into an error. Unknown coverage = syntax only.
         let cov: ReturnType<CoverageFn> = { backend: null };
         try { if (scope.coverage) cov = scope.coverage(f); } catch { /* conservative default */ }
-        if (cov.backend === "typescript") {
+        if (cov.backend === "typescript" && cov.implicitJs) {
+            implicitJsCount++;
+        } else if (cov.backend === "typescript") {
             tsCount++;
             if (cov.outsideProgram) outsideProgram.push(f);
         }
@@ -101,6 +111,11 @@ export function buildValidationBanner(scope: ValidationScope): string {
     const checked: string[] = [];
     let complete = false;
     let caveat = "";
+    if (implicitJsCount > 0) {
+        const d = scope.dependents;
+        const jsImp = d?.lookedUp && d.checked > 0 ? ` + ${d.checked} importer(s)` : "";
+        checked.push(`JS semantics (undefined names, arity, const/redeclare, local imports) on edited file(s)${jsImp}`);
+    }
     if (tsCount > 0) {
         if (scope.mode === "project" && outsideProgram.length > 0) {
             checked.push(
@@ -188,6 +203,9 @@ export function buildValidationBanner(scope: ValidationScope): string {
         const why = offline.length > 0 && syntaxOnly.length === 0
             ? "the LSP checker was offline"
             : "no semantic checker exists for this file type";
+        if (scope.sessionOutput && !scope.sessionOutput.changed("syntax-only", why)) {
+            return `[Validated: syntax only for ${names(scope.files)}${offline.length ? " (LSP offline)" : ""}. Run the compiler/tests.]`;
+        }
         return `[Validated: syntax only (tree-sitter AST) for ${names(scope.files)} — ${why}. ` +
             `Run the compiler/tests before relying on this edit.]`;
     }

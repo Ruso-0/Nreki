@@ -6,6 +6,8 @@
  */
 
 export interface SearchResult {
+    /** Database identity used to share rerank results across searches. */
+    chunkId?: number;
     path: string;
     shorthand: string;
     rawCode: string;
@@ -99,6 +101,9 @@ export interface SearchProvenance {
     rerankModel?: string;
     fallbackReason?: string;
     rerankFailure?: string;
+    unrerankedReason?: string;
+    lowConfidence?: boolean;
+    bestRerankScore?: number;
     fromCache?: boolean;
 }
 

@@ -11,6 +11,7 @@ import path from "path";
 import crypto from "crypto";
 import { ASTParser } from "./parser.js";
 import { shouldProcess } from "./utils/file-filter.js";
+import { extractWebImports } from "./utils/web-graph.js";
 import { readSource } from "./utils/read-source.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { signState, verifyState } from "./utils/trust.js";
@@ -220,6 +221,25 @@ export function extractExports(content: string, ext: string): string[] {
                 if (clean && /^\w+$/.test(clean)) exports.add(clean);
             }
         }
+        // CommonJS: module.exports = ... or exports.foo = ...
+        for (const cm of content.matchAll(/\b(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=/g)) {
+            if (cm[1] !== "exports") exports.add(cm[1]);
+        }
+        for (const obj of content.matchAll(/\bmodule\.exports\s*=\s*\{([^}]+)\}/g)) {
+            for (const prop of obj[1].split(",")) {
+                const key = prop.trim().split(/\s*:/)[0]?.trim();
+                if (key && /^[A-Za-z_$][\w$]*$/.test(key)) exports.add(key);
+            }
+        }
+        if (exports.size === 0 && /\bmodule\.exports\s*=/.test(content)) {
+            exports.add("default");
+        }
+    } else if (ext === ".css") {
+        const cleanCss = content.replace(/\/\*[\s\S]*?\*\//g, "").trim();
+        if (cleanCss.includes("{")) {
+            const firstSel = cleanCss.split("{")[0]?.trim().slice(0, 40);
+            exports.add(firstSel || "styles");
+        }
     } else if (ext === ".py") {
         // Python: top-level def/class (non-underscore) are public
         const pyRe = /^(?:async\s+)?(?:def|class)\s+(\w+)/gm;
@@ -278,6 +298,8 @@ export function extractImports(content: string, ext: string): string[] {
                 }
             }
         }
+    } else if (ext === ".html" || ext === ".htm" || ext === ".css") {
+        for (const spec of extractWebImports(content, ext)) imports.add(spec);
     }
 
     return [...imports].sort(stableCompare);
@@ -572,14 +594,19 @@ export function resolveImportFast(
         return null;
     }
     let target = importStr.replace(/^@\//, "src/");
-    if (target.startsWith(".")) {
+    if (target.startsWith("/")) {
+        target = target.slice(1);
+    } else if (target.startsWith(".")) {
         target = path.posix.join(
             path.posix.dirname(currentFile.replace(/\\/g, "/")),
             target,
         );
     }
-    target = target.replace(/\.(ts|tsx|js|jsx)$/, "");
-    return lookup.get(target) || null;
+    target = target.replace(/^\.\//, "");
+    const exactMatch = lookup.get(target);
+    if (exactMatch) return exactMatch;
+    const stripped = target.replace(/\.(?:[cm]?[jt]sx?)$/i, "");
+    return lookup.get(stripped) || null;
 }
 /**
  * Go: resolve an import path to the files of the package it names.

@@ -22,7 +22,7 @@ interface Directive {
 }
 
 const REACT_SHIELD_RULES =
-    "react-hooks\\/rules-of-hooks|react-hooks\\/exhaustive-deps|react\\/jsx-key|jsx-a11y\\/alt-text";
+    "react-hooks\\/rules-of-hooks|react-hooks\\/exhaustive-deps|react\\/jsx-key|react-x\\/no-missing-key|jsx-a11y\\/alt-text|nreki-a11y\\/alt-text";
 
 const TS_JS_DIRECTIVES: Directive[] = [
     { label: "@ts-ignore", pattern: /(?:\/\/|\/\*)[\s*]*@ts-ignore\b/g },

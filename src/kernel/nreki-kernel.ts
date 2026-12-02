@@ -793,12 +793,36 @@ export class NrekiKernel {
             const filesToEvaluate = new Set<string>(explicitlyEditedFiles);
             const temporarilyUnveiled = new Set<string>();
 
+            // Ensure pre-existing edited TS/JS files (e.g. outsideProgram files or implicit checkJs files)
+            // and file-mode direct importers enter rootNames BEFORE captureBaseline runs.
+            let addedExistingRoot = false;
+            const ensurePreExistingInRoots = (posixPath: string): void => {
+                if (!this.isTypeScriptFile(posixPath) || this.rootNames.has(posixPath)) return;
+                const preExists = this.vfs.has(posixPath)
+                    ? this.vfs.get(posixPath) !== null
+                    : this.tsBackend.host.fileExists(posixPath);
+                if (!preExists) return;
+                if (!rollbackState.has(posixPath)) {
+                    rollbackState.set(posixPath, {
+                        content: this.vfs.has(posixPath) ? this.vfs.get(posixPath) : undefined,
+                        time: this.vfsClock.get(posixPath),
+                        wasInRoot: false,
+                    });
+                }
+                this.rootNames.add(posixPath);
+                addedExistingRoot = true;
+            };
+            for (const posixPath of explicitlyEditedFiles) {
+                ensurePreExistingInRoots(posixPath);
+            }
+
             if (this.mode === "file") {
                 // NREKI-INT-06: file mode only type-checks the evaluated set. When the
-                // caller passes the direct importers of a changed API, check them too
-                // (they are already in rootNames; baseline below is scoped to them).
+                // caller passes the direct importers of a changed API, check them too.
                 for (const dep of tsDependents) {
-                    filesToEvaluate.add(this.toPosix(path.resolve(this.projectRoot, dep)));
+                    const posixDep = this.toPosix(path.resolve(this.projectRoot, dep));
+                    filesToEvaluate.add(posixDep);
+                    ensurePreExistingInRoots(posixDep);
                 }
             } else if (this.mode === "hologram") {
                 for (const dep of tsDependents) {
@@ -823,6 +847,9 @@ export class NrekiKernel {
                 if (this.bootErrorCount === -1) {
                     this.bootErrorCount = this.getBaselineErrorCount();
                 }
+            } else if (this.mode === "project" && addedExistingRoot) {
+                this.tsBackend.updateProgram();
+                this.tsBackend.captureBaseline(undefined, this.mode);
             }
 
             // TTRD: Extract pre-mutation type contracts (before VFS injection)
@@ -830,7 +857,10 @@ export class NrekiKernel {
 
             // File/hologram mode check the edited files and their direct importers;
             // native previews (!allowHealing) also compare surface for external importers.
-            const surfaceFiles = new Set([...explicitlyEditedFiles].filter(f => this.isTypeScriptFile(f)));
+            // Plain JS files emit no reliable .d.ts surface under implicit checkJs.
+            const surfaceFiles = new Set([...explicitlyEditedFiles].filter(
+                f => this.isTypeScriptFile(f) && !(this.tsBackend.implicitJsMode && /\.(?:jsx?|mjs|cjs)$/i.test(f)),
+            ));
             const createdSurfaceFiles = new Set(
                 [...surfaceFiles].filter(f => !(this.vfs.has(f) ? this.vfs.get(f) !== null : this.tsBackend.host.fileExists(f))),
             );
@@ -1251,7 +1281,10 @@ export class NrekiKernel {
                     ...result, safe: false, exitCode: 2,
                     errorText: "[NREKI] Native edit weakens type safety: " + result.regressions.map(r => r.symbol).join(", ") + ".",
                 };
-                const hasTypeScript = edits.some(e => this.isTypeScriptFile(this.resolvePosixPath(e.targetFile)));
+                const hasTypeScript = edits.some(e => {
+                    const p = this.resolvePosixPath(e.targetFile);
+                    return this.isTypeScriptFile(p) && !(this.tsBackend.implicitJsMode && /\.(?:jsx?|mjs|cjs)$/i.test(p));
+                });
                 const surfaceSafe = (result.exportedApiUnchanged === true || result.exportedApiAdditive === true)
                     && !result.declaresGlobals
                     && !result.programChanged;
@@ -2159,7 +2192,7 @@ export class NrekiKernel {
     public getSemanticCoverage(
         filePath: string,
         options?: { treatAsExisting?: boolean },
-    ): { backend: "typescript" | "lsp" | null; languageId?: string; outsideProgram?: boolean } {
+    ): { backend: "typescript" | "lsp" | null; languageId?: string; outsideProgram?: boolean; implicitJs?: boolean } {
         const posixPath = this.resolvePosixPath(filePath);
         // Not selected by the tsconfig (excluded, or a solution-style root config
         // with "files": [] + references): the file was checked, its importers were
@@ -2168,7 +2201,11 @@ export class NrekiKernel {
         if (/\.(d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(posixPath)) return { backend: "typescript", outsideProgram: outsideProgram() };
         if (/\.(jsx?|mjs|cjs)$/i.test(posixPath)) {
             return this.compilerOptions?.allowJs && this.compilerOptions?.checkJs
-                ? { backend: "typescript", outsideProgram: outsideProgram() }
+                ? {
+                    backend: "typescript",
+                    outsideProgram: !this.tsBackend.implicitJsMode && outsideProgram(),
+                    ...(this.tsBackend.implicitJsMode ? { implicitJs: true } : {}),
+                }
                 : { backend: null };
         }
         const sidecar = this.lspSidecars.get(path.extname(posixPath).toLowerCase());

@@ -128,7 +128,7 @@ describe("context: which code it picks", () => {
         vi.stubEnv("NREKI_SEMANTIC", "");
         try {
             const query = "Corrige el redondeo de facturas";
-            expect(await engine.search(query)).toEqual([]);
+            expect((await engine.search(query))[0]?.symbolName).toBe("invoiceRounding");
             const text = textOf(await handleContext({ action: "context", query, path: "src/billing" }, deps));
             expect(text).toContain("export function invoiceRounding(amount: number): number {");
             expect(text).not.toContain("remindersFor");
@@ -146,12 +146,12 @@ describe("context: which code it picks", () => {
         } finally { search.mockRestore(); vi.unstubAllEnvs(); }
     });
 
-    it("skips reranking each separate issue of a multi-issue context call", async () => {
+    it("enables per-issue reranking on a three-issue context call", async () => {
         const search = vi.spyOn(engine, "search").mockResolvedValue([]);
         try {
             await handleContext({ action: "context", query: PROSE_TASK, path: "src" }, deps);
-            expect(search.mock.calls.length).toBeGreaterThanOrEqual(2);
-            expect(search.mock.calls.every(([, , options]) => options?.rerank === false)).toBe(true);
+            expect(search.mock.calls).toHaveLength(3);
+            expect(search.mock.calls.every(([, , options]) => options?.rerank !== false)).toBe(true);
         } finally { search.mockRestore(); }
     });
 

@@ -145,6 +145,22 @@ describe("handleFastGrep correctness & deduplication", () => {
         expect(text).not.toContain("service.ts :: UserService (L13)");
     });
 
+    it("deduplicates a first-line nested hit by absolute source offset", async () => {
+        const hits = [
+            { path: "/test/rules.css", raw_code: ".card { color: #123456; }", start_line: 1, symbol_name: "card", start_index: 0 },
+            { path: "/test/rules.css", raw_code: "color: #123456;", start_line: 1, symbol_name: "color", start_index: 8 },
+        ];
+        const deps = {
+            engine: {
+                initialize: async () => {}, getProjectRoot: () => "/test", hasIndexedFiles: () => true,
+                getStats: () => ({ filesIndexed: 1, totalChunks: 2 }), logUsage: () => {},
+                fastGrep: async () => hits,
+            },
+        } as unknown as RouterDependencies;
+        const result = await handleFastGrep({ action: "fast_grep", query: "#123456", group_by: "count" }, deps);
+        expect(result.content[0].text).toContain("Exact total: 1 occurrence(s)");
+    });
+
     it("handles hits in the last line without trailing newline", async () => {
         const chunk = [mkChunk({
             path: "/test/noNl.ts",

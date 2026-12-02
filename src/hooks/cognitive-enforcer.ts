@@ -8,7 +8,7 @@ import fs from "fs";
 import path from "path";
 import { quarantineFile, signState, verifyState } from "../utils/trust.js";
 import { sawSymbol } from "../utils/qualified-name.js";
-import { writeStateFile } from "../utils/path-jail.js";
+import { removeStateFile, writeStateFile } from "../utils/path-jail.js";
 import { caseInsensitiveFs } from "../utils/path-case.js";
 
 /** One passport per file, whatever case its path was written in (utils/path-case.ts). */
@@ -53,10 +53,11 @@ export class CognitiveEnforcer {
     private projectRoot: string;
     private stateFile: string;
 
-    constructor(projectRoot: string) {
+    constructor(projectRoot: string, private readonly persistence: "restore" | "new-session" = "restore") {
         this.projectRoot = projectRoot;
         this.stateFile = path.join(projectRoot, ".nreki", "enforcer-state.json");
-        this.loadState();
+        if (persistence === "restore") this.loadState();
+        else removeStateFile(projectRoot, this.stateFile);
     }
 
     private loadState() {
@@ -88,6 +89,7 @@ export class CognitiveEnforcer {
     }
 
     private saveState() {
+        if (this.persistence === "new-session") return;
         try {
             const data: EnforcerState = { files: {} };
             for (const [filePath, p] of this.passports.entries()) {

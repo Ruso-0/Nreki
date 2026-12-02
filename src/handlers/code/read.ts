@@ -14,6 +14,13 @@ import { extractDependencies, cleanSignature, isSensitiveSignature } from "../..
 import { tfcCompress } from "../../compressor-foveal.js";
 import { validatePath } from "../../utils/path-guard.js";
 import { visibleEngramsForFile } from "../../utils/engram-identity.js";
+import { inspectGeneratedFileOnRead } from "../../utils/generated-guard.js";
+
+async function readNotes(deps: RouterDependencies, file: string, content: string, focused?: ReadonlySet<string>): Promise<string> {
+    const notes = await visibleEngramsForFile(deps.engine, file, content, focused);
+    const generated = inspectGeneratedFileOnRead(deps.engine.getProjectRoot(), file, content);
+    return notes.map(note => `\n[Engram ${note.qualified}]: ${note.insight}`).join("") + (generated ? "\n" + generated : "");
+}
 
 // ─── Honest compression labels ──────────────────────────────────────
 //
@@ -107,10 +114,11 @@ export async function handleRead(
         }
 
         const rawContent = readSource(resolvedPath);
+        const notes = await readNotes(deps, resolvedPath, rawContent);
 
         const autoContext = params.auto_context === true;
         let autoContextBlock = "";
-        let extraTokens = 0;
+        let extraTokens = notes ? estimateTokens(notes) : 0;
 
         if (autoContext) {
             try {
@@ -128,7 +136,7 @@ export async function handleRead(
                             `\n\n### Related Signatures (auto-detected, may be incomplete)\n` +
                             `NREKI resolved these external dependencies imported in this file:\n` +
                             safeSigs.join("\n");
-                        extraTokens = estimateTokens(autoContextBlock);
+                        extraTokens += estimateTokens(autoContextBlock);
                         engine.incrementAutoContext();
                     }
                 }
@@ -139,27 +147,25 @@ export async function handleRead(
 
         // Verbatim reads count too: the heartbeat and context pressure are driven
         // by total_output, and only the compressed paths used to log (T-01).
-        const logVerbatim = () => {
-            const shown = estimateTokens(rawContent) + extraTokens;
-            engine.logUsage("nreki_read", shown, shown, 0);
-        };
-
         const lineCount = rawContent.split("\n").length;
-        if (stat.size < 1024 || lineCount < 100) {
+        const verbatim = (label: string): McpToolResponse => {
             engine.markFileRead(resolvedPath);
-            logVerbatim();
             if (deps.chronos) deps.chronos.markReadUncompressed(resolvedPath);
             deps.enforcer?.registerRawRead(resolvedPath);
-            return {
-                content: [{
-                    type: "text" as const,
-                    text:
-                        `${path.basename(resolvedPath)} (raw, ${lineCount}L)\n\n` +
-                        (deps.chronos ? deps.chronos.getContextWarnings(resolvedPath) : "") +
-                        `\`\`\`\n${rawContent}\n\`\`\`\n\n` +
-                        autoContextBlock,
-                }],
-            };
+            const session = deps.sessionOutput;
+            const delta = session && params.since ? session.delta(params.since, resolvedPath, rawContent) : undefined;
+            const useDelta = delta !== undefined && estimateTokens(delta) < estimateTokens(rawContent);
+            const body = useDelta ? delta : rawContent;
+            const receipt = session && !useDelta ? session.remember([{ file: resolvedPath, start: 1, body }]) : "";
+            const jit = deps.chronos?.getContextWarnings(resolvedPath) ?? "";
+            const text = `${path.basename(resolvedPath)} (${useDelta ? "unseen lines" : label})${notes}\n\n${jit}\`\`\`\n${body}\n\`\`\`` +
+                autoContextBlock + (receipt ? `\nRead receipt: ${receipt}` : "");
+            const tokens = estimateTokens(text);
+            engine.logUsage("nreki_read", tokens, tokens, useDelta ? Math.max(0, estimateTokens(rawContent) - tokens) : 0);
+            return { content: [{ type: "text", text }] };
+        };
+        if (stat.size < 1024 || lineCount < 100) {
+            return verbatim(`raw, ${lineCount}L`);
         }
 
         // v12.1.0: verbatim by default. A skeleton is opt-in (compress:true or an
@@ -185,7 +191,7 @@ export async function handleRead(
                     "nreki_read",
                     estimateTokens(zbResult.compressed) + extraTokens,
                     estimateTokens(zbResult.compressed) + extraTokens,
-                    zbResult.tokensSaved,
+                    Math.max(0, zbResult.tokensSaved - extraTokens),
                 );
 
                 const shield = describeAdvanced(zbResult, fullTokens);
@@ -194,7 +200,7 @@ export async function handleRead(
                         type: "text" as const,
                         text:
                             `[AUTO-SHIELD: File >12k tokens (${fullTokens.toLocaleString()}t) — returned compressed, NOT verbatim. ` +
-                            `${shield.label}. To inspect bodies, use compress with focus:"<symbol>".]\n\n` +
+                            `${shield.label}. To inspect bodies, use compress with focus:"<symbol>".]${notes}\n\n` +
                             `\`\`\`\n${zbResult.compressed}\n\`\`\`` +
                             (autoContextBlock ? `\n\n${autoContextBlock}` : ""),
                     }],
@@ -202,25 +208,7 @@ export async function handleRead(
             }
             // ─── END ZERO-BOUNCE ─────────────────────────────────────
 
-            engine.markFileRead(resolvedPath);
-            logVerbatim();
-
-            if (deps.chronos) deps.chronos.markReadUncompressed(resolvedPath);
-            // The agent saw every body verbatim: edits of this file are not blind.
-            deps.enforcer?.registerRawRead(resolvedPath);
-
-            const jitWarning = deps.chronos ? deps.chronos.getContextWarnings(resolvedPath) : "";
-
-            return {
-                content: [{
-                    type: "text" as const,
-                    text:
-                        `${path.basename(resolvedPath)} (raw)\n\n` +
-                        jitWarning +
-                        `\`\`\`\n${rawContent}\n\`\`\`\n\n` +
-                        autoContextBlock,
-                }],
-            };
+            return verbatim("raw");
         }
 
         const result = await engine.compressFileAdvanced(resolvedPath, level, rawContent);
@@ -231,7 +219,7 @@ export async function handleRead(
             "nreki_read",
             estimateTokens(result.compressed) + extraTokens,
             estimateTokens(result.compressed) + extraTokens,
-            saved,
+            Math.max(0, saved - extraTokens),
         );
 
         const mapHint = level === "aggressive"
@@ -245,7 +233,7 @@ export async function handleRead(
             content: [{
                 type: "text" as const,
                 text:
-                    `${path.basename(resolvedPath)} (${level}) — ${described.label}.\n` +
+                    `${path.basename(resolvedPath)} (${level}) — ${described.label}.${notes}\n` +
                     (described.skeleton ? `${SKELETON_HINT}\n` : "") + `\n` +
                     mapHint +
                     jitWarning +
@@ -310,10 +298,9 @@ export async function handleCompress(
 
         const focus = typeof params.focus === "string" ? params.focus : undefined;
 
-        const engramBlock = async (content: string, focused?: ReadonlySet<string>): Promise<string> => {
-            const notes = await visibleEngramsForFile(engine, resolvedPath, content, focused);
-            return notes.map(note => `\n[Engram ${note.qualified}]: ${note.insight}`).join("");
-        };
+        const engramBlock = (content: string, focused?: ReadonlySet<string>) => readNotes(deps, resolvedPath, content, focused);
+        const readReceipt = (ranges: Array<{ start: number; body: string }>): string => deps.sessionOutput
+            ? `\nRead receipt: ${deps.sessionOutput.remember(ranges.map(range => ({ ...range, file: resolvedPath })))}` : "";
         const logCompression = (tool: string, code: string, saved: number, notes: string): number => {
             const noteTokens = notes ? estimateTokens(notes) : 0;
             const shown = estimateTokens(code) + noteTokens;
@@ -329,7 +316,7 @@ export async function handleCompress(
                 engine.markFileRead(resolvedPath);
                 deps.enforcer?.registerRawRead(resolvedPath);
                 deps.chronos?.markReadUncompressed(resolvedPath);
-                const notes = await engramBlock(rawForBypass);
+                const notes = await engramBlock(rawForBypass) + readReceipt([{ start: 1, body: rawForBypass }]);
                 logCompression("nreki_compress", rawForBypass, 0, notes);
                 return {
                     content: [{
@@ -353,10 +340,12 @@ export async function handleCompress(
                 engine.markFileRead(resolvedPath);
                 deps.enforcer?.registerRawRead(resolvedPath);
                 deps.chronos?.markReadUncompressed(resolvedPath);
+                const notes = await engramBlock(rawForControl) + readReceipt([{ start: 1, body: rawForControl }]);
+                logCompression("nreki_compress_tfc", rawForControl, 0, notes);
                 return {
                     content: [{
                         type: "text" as const,
-                        text: `${path.basename(resolvedPath)} (raw, FOVEAL_OFF control arm)\n\n\`\`\`\n${rawForControl}\n\`\`\``,
+                        text: `${path.basename(resolvedPath)} (raw, FOVEAL_OFF control arm)${notes}\n\n\`\`\`\n${rawForControl}\n\`\`\``,
                     }],
                 };
             }
@@ -402,7 +391,8 @@ export async function handleCompress(
                     : `${name} [${tfcResult.zones.foveas.join(", ")}]` +
                         (tfcResult.zones.darkMatterLines > 0 ? ` — ${tfcResult.zones.darkMatterLines} unrelated lines omitted` : "");
 
-                const notes = await engramBlock(content, whole ? undefined : new Set(tfcResult.zones.qualifiedFoveas));
+                const notes = await engramBlock(content, whole ? undefined : new Set(tfcResult.zones.qualifiedFoveas)) +
+                    readReceipt(tfcResult.delivered);
                 engine.recordFileCompression(resolvedPath, content, tfcResult.tokensSaved);
                 logCompression("nreki_compress_tfc", tfcResult.compressed, tfcResult.tokensSaved, notes);
                 return {
@@ -418,7 +408,7 @@ export async function handleCompress(
                 engine.markFileRead(resolvedPath);
                 deps.enforcer?.registerRawRead(resolvedPath);
                 deps.chronos?.markReadUncompressed(resolvedPath);
-                const notes = await engramBlock(content);
+                const notes = await engramBlock(content) + readReceipt([{ start: 1, body: content }]);
                 engine.recordFileCompression(resolvedPath, content, 0);
                 logCompression("nreki_compress_tfc", content, 0, notes);
                 return {
@@ -466,6 +456,7 @@ export async function handleCompress(
         if (compression_level) {
             const original = readSource(resolvedPath);
             const result = await engine.compressFileAdvanced(resolvedPath, compression_level, original);
+            engine.markFileRead(resolvedPath);
             const notes = await engramBlock(original);
             const shown = logCompression("nreki_compress", result.compressed, result.tokensSaved, notes);
             const described = describeAdvanced(result, estimateTokens(original), shown);
@@ -485,6 +476,7 @@ export async function handleCompress(
             : 1;
 
         const result = await engine.compressFile(resolvedPath, tier, focus);
+        engine.markFileRead(resolvedPath);
         const original = readSource(resolvedPath);
         const notes = await engramBlock(original);
         const outTokens = logCompression("nreki_compress", result.compressed, result.tokensSaved, notes);

@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/npm/v/nreki?style=for-the-badge&color=blue" alt="npm version">
-  <img src="https://img.shields.io/badge/Tests-2049-brightgreen?style=for-the-badge" alt="2049 Tests">
+  <img src="https://img.shields.io/badge/Tests-2097-brightgreen?style=for-the-badge" alt="2097 Tests">
   <img src="https://img.shields.io/badge/AHI-9.7%2F10-brightgreen?style=for-the-badge" alt="AHI 9.7/10">
   <img src="https://img.shields.io/badge/Languages-TS%20%7C%20JS%20%7C%20Go%20%7C%20Python%20%7C%20Kotlin%20%7C%20Java%20%7C%20C%2B%2B-blue?style=for-the-badge" alt="Multi-language">
   <img src="https://img.shields.io/badge/Cloud-Zero-orange?style=for-the-badge" alt="Zero Cloud by default">
@@ -207,10 +207,12 @@ NREKI_VOYAGE_RERANK_MODEL=rerank-3 # optional model override
 
 - A NREKI-specific key enables dense search and reranking at MCP startup. Use `NREKI_SEMANTIC=off` to keep searches local or `NREKI_VOYAGE_RERANK=0` to disable reranking. A generic `VOYAGE_API_KEY` alone requires `NREKI_SEMANTIC=voyage` for embeddings and `NREKI_VOYAGE_RERANK=1` for reranking.
 - **What is sent:** eligible chunks are embedded once in the background (relative path, comments and up to 6,000 characters of code). Vectors persist locally in `.nreki.db` across restarts. Searches send the query. Sensitive paths are excluded and recognized secret patterns are redacted.
-- With `NREKI_VOYAGE_RERANK=1`, ambiguous searches can also send up to 20 candidate excerpts of 1,200 characters each to Voyage. The order is cached in RAM. Multi-issue `context` skips this step. Timeouts (1.8 s), service errors and rate limits retain the local hybrid ranking. Set the flag to `0` or `off` to disable it. Run `node --import tsx scripts/benchmark-voyage-rerank.mjs --live` to measure cold queries and warm repeats on a labeled synthetic corpus using your Voyage key.
+- With `NREKI_VOYAGE_RERANK=1`, ambiguous searches can also send up to 20 candidate excerpts of 1,200 characters each to Voyage. The order is cached in RAM. `context` reranks each of up to three issues separately; four or more issues share one rerank request. When even the best candidate scores below 0.16, a provisional threshold not yet calibrated on real queries, `search` answers "no clear match" instead of listing weak hits; confirm absence with `fast_grep`. Timeouts (1.8 s), service errors and rate limits retain the local hybrid ranking, and after a 429 reranking stays within the limits that response states. Set the flag to `0` or `off` to disable it. Run `node --import tsx scripts/benchmark-voyage-rerank.mjs --live` to measure cold queries and warm repeats on a labeled synthetic corpus using your Voyage key.
 - **Cost:** about one token per 3.5 characters of code, once. A 1M-token repository is roughly $0.12 at voyage-code-4's list price, inside the free tier Voyage gives each account.
 - **How results change:** the dense ranking is fused with BM25 (reciprocal-rank fusion), so a chunk BM25 never retrieved can surface. Until indexing finishes, and whenever Voyage is unreachable (2.5 s timeout) or the key is rejected, search answers from BM25 alone and logs the reason once.
 - Check Voyage's terms for data retention/training; on self-serve accounts, opting out of training requires a payment method on file.
+
+The web audit (`nreki_guard action:"audit"`) opens a page in your local Chrome, Chromium or Edge, headless and with a temporary profile. With `path`, it serves the project's HTML on a temporary 127.0.0.1 origin and blocks requests to any other origin; secrets such as `.env` are not served. With `url`, only loopback addresses are allowed unless the MCP server runs with `NREKI_AUDIT_ALLOW_REMOTE=1` (set it in the `env` block of the server entry) and the call passes `allow_remote:true`. An agent cannot grant itself the first switch. Link-local addresses, such as cloud metadata endpoints, are always refused.
 
 ### Memory files are signed
 

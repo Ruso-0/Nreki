@@ -329,6 +329,10 @@ function declaresGlobals(sf: ts.SourceFile): boolean {
     return sf.statements.some(s => ts.isModuleDeclaration(s)
         && ((s.flags & ts.NodeFlags.GlobalAugmentation) !== 0 || ts.isStringLiteral(s.name)));
 }
+/** ES module or CommonJS file: its names come from imports or require, not from other page scripts. */
+function isModuleSource(sf: ts.SourceFile): boolean {
+    return ts.isExternalModule(sf) || /\brequire\s*\(|\bmodule\.exports\b|\bexports\.[A-Za-z_$]/.test(sf.text);
+}
 import type { NrekiStructuredError, PreEditContract, TypeRegression } from "../nreki-kernel.js";
 import { escapeRegExp } from "../../utils/imports.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
@@ -404,6 +408,7 @@ export class TsCompilerWrapper {
     private configuredFileNames = new Set<string>();
     private configFile: string | undefined;
     private configBase: string | undefined;
+    public implicitJsMode = false;
 
     // ─── Compiler Infrastructure (owned by backend, referenced by kernel) ───
     public host!: ts.CompilerHost;
@@ -457,15 +462,24 @@ export class TsCompilerWrapper {
         this.tsBuildInfoPath = this.toPosix(path.join(nrekiDir, "cache.tsbuildinfo"));
 
         if (!configPath) {
-            // Polyglot fallback: Python/Go-only projects have no tsconfig.
-            // Initialize minimal compilerOptions so the VFS + LSP sidecars
-            // can boot without TS Compiler crashing. The TS backend stays
-            // idle; language-specific validation flows through sidecars.
+            // Implicit high-confidence JS semantic mode (when JS files are edited without
+            // tsconfig.json/jsconfig.json) + polyglot VFS host for Python/Go-only projects.
+            this.implicitJsMode = true;
+            this.configFile = undefined;
+            this.configBase = projectRoot;
+            this.configuredFileNames = new Set<string>();
             this.compilerOptions = {
                 noEmit: true,
                 allowJs: true,
-                target: ts.ScriptTarget.ES2022,
+                checkJs: true,
+                strict: false,
+                noImplicitAny: false,
+                target: ts.ScriptTarget.ESNext,
                 module: ts.ModuleKind.ESNext,
+                jsx: ts.JsxEmit.Preserve,
+                moduleResolution: ts.ModuleResolutionKind.Bundler,
+                noUncheckedSideEffectImports: true,
+                lib: ["lib.esnext.d.ts", "lib.dom.d.ts", "lib.dom.iterable.d.ts"],
                 skipLibCheck: true,
                 // No automatic @types: with no root files TypeScript still loaded
                 // every @types package visible from the cwd on alternate builds
@@ -477,6 +491,7 @@ export class TsCompilerWrapper {
             this.rootNames = new Set<string>();
             return;
         }
+        this.implicitJsMode = false;
 
         let effectiveConfig = configPath;
         const configDir = path.resolve(path.dirname(configPath));
@@ -917,20 +932,7 @@ export class TsCompilerWrapper {
             baseline.size++;
         };
 
-        if (mode === "project") {
-            for (const file of program.getSourceFiles()) {
-                for (const diag of program.getSyntacticDiagnostics(file)) processDiag(diag);
-                // Use program.getSemanticDiagnostics(file) per file instead of
-                // builderProgram.getSemanticDiagnostics() to avoid consuming the
-                // builder's stateful affected-file iterator.
-                for (const diag of program.getSemanticDiagnostics(file)) processDiag(diag);
-            }
-            for (const diag of program.getGlobalDiagnostics()) processDiag(diag);
-            for (const diag of program.getOptionsDiagnostics()) processDiag(diag);
-            return;
-        }
-
-        const filesToScan = targetFiles
+        const filesToScan = mode !== "project" && targetFiles
             ? Array.from(targetFiles)
                 .map(p => program.getSourceFile(p))
                 .filter((sf): sf is ts.SourceFile => sf !== undefined)
@@ -938,12 +940,66 @@ export class TsCompilerWrapper {
 
         for (const sf of filesToScan) {
             for (const diag of program.getSyntacticDiagnostics(sf)) processDiag(diag);
-            for (const diag of program.getSemanticDiagnostics(sf)) processDiag(diag);
+            for (const diag of program.getSemanticDiagnostics(sf)) {
+                if (this.keepSemanticDiagnostic(diag, sf)) processDiag(diag);
+            }
         }
         // getDiagnostics checks both kinds when an environment file is edited: an
         // options error that was already there must not count as the edit's.
         for (const diag of program.getGlobalDiagnostics()) processDiag(diag);
         for (const diag of program.getOptionsDiagnostics()) processDiag(diag);
+    }
+
+    /**
+     * In implicit JS mode (no tsconfig/jsconfig, and no `// @ts-check` pragma in the file),
+     * report only high-confidence semantic bugs (undefined identifiers in modules, typos of
+     * visible names in classic scripts, arity mismatches,
+     * const/redeclare errors, non-callable expressions, typoed properties on concrete types,
+     * and broken relative imports), filtering out heuristic JS inference noise (`const x = {}; x.a = 1`).
+     */
+    private keepSemanticDiagnostic(diag: ts.Diagnostic, sf?: ts.SourceFile): boolean {
+        const file = sf ?? diag.file;
+        if (!this.implicitJsMode || !file || !/\.(?:jsx?|mjs|cjs)$/i.test(file.fileName)) return true;
+        const code = diag.code;
+        // types:[] keeps optional Node typings out of browser projects. TS already
+        // identifies most Node globals with a separate (missing typings) code.
+        if ((code === 2304 || code === 2552) && diag.start !== undefined &&
+            /^(?:process|Buffer|require|module|exports|__dirname|__filename|global|setImmediate|clearImmediate)$/
+                .test(file.text.slice(diag.start, diag.start + (diag.length ?? 0)))) return false;
+        if (ts.getLeadingCommentRanges(file.text, 0)?.some(range =>
+            /^\/\/[ \t]*@ts-check\b/.test(file.text.slice(range.pos, range.end)))) return true;
+        // A classic script (no import/export, no require) shares one global
+        // scope with the page's other scripts, inline <script> blocks and CDN
+        // libraries, none of which this program sees: `FPForms.validate()`
+        // works once forms.js ran `window.FPForms = …`. There an unknown name
+        // (TS2304) is no evidence of a bug. TS2552 still names a likely typo of
+        // a visible declaration, and modules keep TS2304 (a missing import).
+        if (code === 2304 && !isModuleSource(file)) return false;
+        if (code < 2000) return true; // syntax
+        if (
+            code === 2304 || code === 2552 || // Cannot find name / Did you mean?
+            code === 2448 || code === 2454 || // Used before declaration / assignment
+            code === 2554 || code === 2555 || code === 2556 || // Wrong number of arguments
+            code === 2588 || // Cannot assign to constant
+            code === 2451 || code === 2300 || // Duplicate / redeclared identifier
+            code === 2551 // Property does not exist — Did you mean?
+        ) {
+            return true;
+        }
+        const msg = ts.flattenDiagnosticMessageText(diag.messageText, " ");
+        if (code === 2349 || code === 2350 || code === 2351) {
+            return !/\btype '(?:never|\{\}|object|unknown|Function)'/.test(msg);
+        }
+        if (code === 2339) {
+            // Allow on primitives (including literal types), arrays, built-in value containers, and resolved module namespaces; skip `{}` / generic DOM Element casts.
+            return /on type '(?:string|number|boolean|bigint|symbol|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|-?\d+n|true|false|RegExp|Date|Math|JSON|typeof import\([^)]+\)|(?:Readonly)?Array<[^>]+>|[^'{}\s]+\[\])'/.test(msg);
+        }
+        if (code === 2307 || code === 2792 || code === 2882) {
+            // Catch missing local relative modules (`./foo.js`), skip untyped npm packages lacking `.d.ts`.
+            const specifier = /'(\.\.?\/[^']+)'/.exec(msg)?.[1];
+            return !!specifier && !this.host.fileExists(path.resolve(path.dirname(file.fileName), specifier));
+        }
+        return false;
     }
 
     public getBaselineErrorCount(): number {
@@ -1019,6 +1075,7 @@ export class TsCompilerWrapper {
         const checker = program.getTypeChecker();
 
         for (const posixPath of files) {
+            if (this.implicitJsMode && /\.(?:jsx?|mjs|cjs)$/i.test(posixPath)) continue;
             const sf = program.getSourceFile(posixPath);
             if (!sf) continue;
 
@@ -1298,7 +1355,11 @@ export class TsCompilerWrapper {
             if (sf) {
                 const diags: ts.Diagnostic[] = [];
                 if (editedFiles.has(posixPath)) diags.push(...program.getSyntacticDiagnostics(sf));
-                if (currentMode === "file" || currentMode === "hologram") diags.push(...program.getSemanticDiagnostics(sf));
+                if (currentMode === "file" || currentMode === "hologram") {
+                    for (const sd of program.getSemanticDiagnostics(sf)) {
+                        if (this.keepSemanticDiagnostic(sd, sf)) diags.push(sd);
+                    }
+                }
                 fatalErrors.push(...newDiagnostics(diags));
             }
         }
@@ -1312,7 +1373,7 @@ export class TsCompilerWrapper {
                 // Only errors the edit added: the first pass after boot visits
                 // every file, and 71 errors already in the project used to trip
                 // this limit on a valid edit (then "auto-healed" with no fix).
-                for (const diag of newDiagnostics(nextAffected.result as ts.Diagnostic[])) {
+                for (const diag of newDiagnostics(nextAffected.result.filter(d => this.keepSemanticDiagnostic(d)))) {
                     fatalErrors.push(diag);
                     if (diag.file && !editedFiles.has(this.toPosix(diag.file.fileName))) cascadeCount++;
                 }

@@ -45,6 +45,7 @@ import {
 } from "./router.js";
 import { wrapWithCircuitBreaker } from "./middleware/circuit-breaker.js";
 import { CognitiveEnforcer } from "./hooks/cognitive-enforcer.js";
+import { SessionOutput } from "./session-output.js";
 import { NrekiKernel } from "./kernel/nreki-kernel.js";
 import { ChronosMemory } from "./chronos-memory.js";
 import { logger } from "./utils/logger.js";
@@ -407,6 +408,7 @@ interface WorkspaceRuntime {
 const pinnedByEnv = decideProjectRoot(process.env.NREKI_PROJECT_ROOT).kind === "apply";
 let currentWorkspace: WorkspaceRuntime | null = null;
 let liveTransportConnected = false;
+let connectedClient: RouterDependencies["clientInfo"];
 let transportReady = false;
 let clientRootDirs: string[] = [];
 let switchChain: Promise<void> = Promise.resolve();
@@ -438,26 +440,23 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
 
     const hasTsConfig = fs.existsSync(path.join(root, "tsconfig.json")) ||
                         fs.existsSync(path.join(root, "jsconfig.json"));
+    const hasJsProject = fs.existsSync(path.join(root, "package.json"));
     const hasGoProject = fs.existsSync(path.join(root, "go.mod"));
     const pyMarkers = ["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"];
     const hasPyProject = pyMarkers.some(f => fs.existsSync(path.join(root, f)));
 
-    if (hasTsConfig || hasPyProject || hasGoProject) {
-        nrekiMode = detectMode(root);
-        if (nrekiMode === "syntax") {
-            logger.info("SYNTAX mode. Kernel disabled. Layer 1 AST only.");
-        } else {
-            const envs = [
-                hasTsConfig ? "TS/JS" : "",
-                hasPyProject ? "Python" : "",
-                hasGoProject ? "Go" : "",
-            ].filter(Boolean).join(", ");
-            logger.info(`${nrekiMode.toUpperCase()} mode detected (${envs}). Kernel boots on first edit.`);
-            kernel = new NrekiKernel();
-        }
+    nrekiMode = detectMode(root);
+    if (nrekiMode !== "syntax") {
+        const envs = [
+            hasTsConfig ? "TS/JS" : hasJsProject || (!hasPyProject && !hasGoProject) ? "JS (implicit checkJs)" : "",
+            hasPyProject ? "Python" : "",
+            hasGoProject ? "Go" : "",
+        ].filter(Boolean).join(", ");
+        logger.info(`${nrekiMode.toUpperCase()} mode detected (${envs}). Kernel boots on first edit.`);
+        kernel = new NrekiKernel();
     } else {
         logger.info(
-            "No project markers found (tsconfig.json / pyproject.toml / go.mod). " +
+            "No JavaScript sources or semantic project markers found. " +
             "Semantic verification disabled. Operating in Tree-sitter-only mode (Layer 1).",
         );
     }
@@ -484,8 +483,9 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
         }
     }
 
-    const enforcer = new CognitiveEnforcer(root);
-    const deps: RouterDependencies = { engine, monitor, sandbox, circuitBreaker, kernel, chronos, nrekiMode, enforcer };
+    const enforcer = new CognitiveEnforcer(root, "new-session");
+    const deps: RouterDependencies = { engine, monitor, sandbox, circuitBreaker, kernel, chronos, nrekiMode, enforcer,
+        sessionOutput: new SessionOutput(), clientInfo: connectedClient };
     engine.onExternalBatchChange(async files => { await kernel?.notifyExternalChange(files); });
 
     let nativeEdits: NativeEditServer | undefined;
@@ -792,16 +792,17 @@ server.registerTool(
     "nreki_navigate",
     {
         description:
-            "Find code. context: query = the task; returns the code it names (symbols verbatim, other mentions, importers) in one call. " +
-            "fast_grep: exact text -> file:line [symbol]. search: concept search. definition/references: by symbol. outline: symbols of path. " +
-            "type_shape: resolved TS type. prepare_refactor: occurrences to rename. map: repo overview (large). " +
-            "orphan_oracle: unreachable files. type_graph: code using type_name. Also: token_budget (context), ignore_case (fast_grep), depth, kind, project_root.",
+            "context: task -> code, mentions, importers (token_budget). fast_grep: exact text or regex -> file:line [symbol]; group_by match/file/count. " +
+            "search: concept. definition/references: by symbol. outline: symbols of path. type_shape: resolved TS type. " +
+            "prepare_refactor: rename sites. map: overview. orphan_oracle: unreachable files. type_graph: uses of type_name.",
         inputSchema: z.object({
             action: z.enum(["context", "search", "definition", "references", "outline", "map", "prepare_refactor", "orphan_oracle", "type_shape", "fast_grep", "type_graph"]),
             query: z.string().optional(),
             symbol: z.string().optional(),
             path: z.string().optional(),
             ignore_case: z.boolean().optional(),
+            regex: z.boolean().optional(),
+            group_by: z.enum(["match", "file", "count", "value"]).optional(),
             limit: z.number().optional(),
             project_root: z.string().optional(),
         }).passthrough(),
@@ -814,7 +815,7 @@ server.registerTool(
             refresh: optBool(a.refresh), auto_context: optBool(a.auto_context), depth: optStr(a.depth),
             type_name: optStr(a.type_name), walk_depth: optNum(a.walk_depth), direction: optStr(a.direction),
             max_nodes: optNum(a.max_nodes), token_budget: optNum(a.token_budget),
-            ignore_case: args.ignore_case,
+            ignore_case: args.ignore_case, regex: optBool(a.regex), group_by: optStr(a.group_by),
         };
         return wrapWithCircuitBreaker(
             activeDeps.circuitBreaker,
@@ -832,7 +833,7 @@ server.registerTool(
     "nreki_code",
     {
         description:
-            "Read and edit code. read: whole file; with focus:\"a,b\" only those symbols (also compress focus). " +
+            "read: whole file, since:receipt skips known lines. compress focus:\"a,b\" (walk_depth). " +
             "edit/batch_edit: change or delete (new_code:\"\") a symbol by name; syntax and types are checked before writing, nothing is written on error. " +
             "mode patch: replace search_text with replace_text inside the symbol (cheapest). undo: revert the last edit of path. " +
             "filter_output: shrink terminal text (output). Also: compress:true or level for skeletons, project_root.",
@@ -846,7 +847,10 @@ server.registerTool(
             search_text: z.string().optional(),
             replace_text: z.string().optional(),
             edits: z.preprocess(
-                (val) => (typeof val === "string" ? JSON.parse(val) : val),
+                (val) => {
+                    if (typeof val !== "string") return val;
+                    try { return JSON.parse(val); } catch { return val; }
+                },
                 z.array(z.object({
                     path: z.string(),
                     symbol: z.string(),
@@ -869,6 +873,7 @@ server.registerTool(
             compress: optBool(a.compress), level: optStr(a.level), tier: optNum(a.tier), max_lines: optNum(a.max_lines),
             auto_context: optBool(a.auto_context), compute_diff: optBool(a.compute_diff),
             _nreki_bypass: optStr(a._nreki_bypass), max_cross_file: optNum(a.max_cross_file),
+            walk_depth: optNum(a.walk_depth), since: optStr(a.since),
         };
         return wrapWithCircuitBreaker(
             activeDeps.circuitBreaker,
@@ -888,8 +893,8 @@ server.registerTool(
     "nreki_guard",
     {
         description:
-            "Session memory. pin/unpin (index): standing rules. set_plan (text = path to an existing plan file inside the project, e.g. .nreki/plan.md). memorize (text): notes that survive context compaction. " +
-            "engram (path, symbol, text): note on a symbol. status/report: token use. reset: clear the circuit breaker. audit. Also: project_root.",
+            "Session memory. pin/unpin (index): standing rules. set_plan (path): existing project plan. memorize (text): persistent notes. " +
+            "engram (path, symbol, text): symbol note. status/report: token use. reset: circuit breaker. audit: repo, URL (url) or HTML (path). Non-loopback URLs need allow_remote:true and server env NREKI_AUDIT_ALLOW_REMOTE=1. Also: project_root.",
         inputSchema: z.object({
             action: z.enum(["pin", "unpin", "status", "report", "reset", "set_plan", "memorize", "audit", "engram"]),
             text: z.string().optional(),
@@ -897,12 +902,13 @@ server.registerTool(
             symbol: z.string().optional(),
             index: z.number().optional(),
             project_root: z.string().optional(),
+            allow_remote: z.boolean().optional(),
         }).passthrough(),
     },
     (args) => withWorkspace(args, async (activeDeps) => {
         const a: Record<string, unknown> = args;
         const { action, text, index, path: guardPath, symbol } = args;
-        const params: GuardParams = { action, text, index, id: optStr(a.id), path: guardPath, symbol };
+        const params: GuardParams = { action, text, index, id: optStr(a.id), path: guardPath, url: optStr(a.url), allow_remote: a.allow_remote === true, symbol };
         return wrapWithCircuitBreaker(
             activeDeps.circuitBreaker,
             "nreki_guard",
@@ -987,6 +993,8 @@ async function main(): Promise<void> {
     };
 
     server.server.oninitialized = () => {
+        connectedClient = server.server.getClientVersion();
+        if (currentWorkspace) currentWorkspace.deps.clientInfo = connectedClient;
         if (!pinnedByEnv && server.server.getClientCapabilities()?.roots) void trackRootsSync();
     };
 

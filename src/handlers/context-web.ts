@@ -70,14 +70,24 @@ export async function resolveWebSelectorDefs(
 const pathKey = (p: string): string => process.platform === "win32" ? path.normalize(p).toLowerCase() : path.normalize(p);
 
 /** HTML syntax nodes distinguish real attributes from comments, scripts, and data-* attributes. */
-async function pageStyles(engine: NrekiEngine, root: string, file: string, source: string) {
+async function pageStyles(
+    engine: NrekiEngine,
+    root: string,
+    file: string,
+    source: string,
+    pickedLines?: ReadonlyArray<{ startLine: number; endLine: number }>,
+) {
     const page = new URL(path.relative(root, file).split(path.sep).map(encodeURIComponent).join("/"), "https://nreki.invalid/");
     return engine.getParser?.().parseRaw(file, source, tree => {
         const groups: string[][] = [];
         const hrefs: string[] = [];
+        let sawStylesheetLink = false;
+        let sawModuleScript = false;
         let base: URL | undefined;
         const tags = tree.rootNode.descendantsOfType(["start_tag", "self_closing_tag"]);
         const mains = tags.filter(t => t.firstNamedChild?.text.toLowerCase() === "main").map(t => t.parent!);
+        const hitOutsideMain = mains.length > 0 && Boolean(pickedLines?.length) && pickedLines!.some(r =>
+            !mains.some(m => r.startLine >= m.startPosition.row + 1 && r.endLine <= m.endPosition.row + 1));
         for (const tag of tags) {
             const name = tag.firstNamedChild?.text.toLowerCase();
             const attrs = new Map<string, string>();
@@ -91,8 +101,14 @@ async function pageStyles(engine: NrekiEngine, root: string, file: string, sourc
             if (href && name === "base" && !base) {
                 try { base = new URL(href, page); } catch { /* malformed base */ }
             }
-            if (href && name === "link" && attrs.get("rel")?.toLowerCase().split(/\s+/).includes("stylesheet")) hrefs.push(href);
-            if (mains.length && !mains.some(m => tag.startIndex >= m.startIndex && tag.endIndex <= m.endIndex)) continue;
+            if (href && name === "link" && attrs.get("rel")?.toLowerCase().split(/\s+/).includes("stylesheet")) {
+                sawStylesheetLink = true;
+                hrefs.push(href);
+            }
+            if (name === "script" && attrs.get("type")?.toLowerCase() === "module" && attrs.get("src")) {
+                sawModuleScript = true;
+            }
+            if (mains.length && !hitOutsideMain && !mains.some(m => tag.startIndex >= m.startIndex && tag.endIndex <= m.endIndex)) continue;
             const tokens = (attrs.get("class") ?? "").split(/\s+/).filter(Boolean).map(c => "." + c);
             const id = attrs.get("id");
             if (id) tokens.push("#" + id);
@@ -107,8 +123,42 @@ async function pageStyles(engine: NrekiEngine, root: string, file: string, sourc
                 linked.add(pathKey(local));
             } catch { /* malformed URL or percent encoding */ }
         }
-        return { linked, groups };
+        return { linked, groups, authoritativeLinks: sawStylesheetLink || !sawModuleScript };
     });
+}
+
+function expandTransitiveCssImports(
+    root: string,
+    initialSheets: Iterable<string>,
+    readFile: (file: string) => string | null,
+): Map<string, string> {
+    const resolvedByKey = new Map<string, string>();
+    const queue: string[] = [];
+    for (const key of initialSheets) {
+        resolvedByKey.set(key, key);
+        queue.push(key);
+    }
+    while (queue.length > 0) {
+        const current = queue.shift()!;
+        const cssText = readFile(current);
+        if (!cssText) continue;
+        const masked = cssText.replace(/\/\*[\s\S]*?\*\//g, " ");
+        const importRe = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s"']+))\s*\)|"([^"]+)"|'([^']+)')/gi;
+        let m: RegExpExecArray | null;
+        while ((m = importRe.exec(masked)) !== null) {
+            const raw = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? "").trim().replace(/[?#].*$/, "");
+            if (!raw || /^(?:[\w+.-]+:|\/\/)/.test(raw)) continue;
+            const nextAbs = raw.startsWith("/")
+                ? path.resolve(root, "." + raw)
+                : path.resolve(path.dirname(current), raw);
+            const nextKey = pathKey(nextAbs);
+            if (!resolvedByKey.has(nextKey)) {
+                resolvedByKey.set(nextKey, nextAbs);
+                queue.push(nextAbs);
+            }
+        }
+    }
+    return resolvedByKey;
 }
 
 /** Restrict HTML evidence to its own sheets, and follow overrides inside actual media rules. */
@@ -139,14 +189,19 @@ export async function linkedStylesheetRules(
     const addHtml: number[] = [];
     for (const file of new Set([...htmlFiles, ...pageChunks.keys()])) {
         const source = readFile(file);
-        const page = source && await pageStyles(engine, root, file, source);
+        const pickedInFile = picked
+            .filter(p => p.chunk.path === file)
+            .map(p => ({ startLine: p.chunk.start_line, endLine: p.chunk.end_line }));
+        const page = source && await pageStyles(engine, root, file, source, pickedInFile);
         if (!page) continue;
+        // Expand transitive `@import` stylesheets from the page's direct `<link rel="stylesheet">` targets.
+        const expandedLinked = expandTransitiveCssImports(root, page.linked, readFile);
         if (!htmlFiles.has(file)) {
-            if (!cssHits.some(f => page.linked.has(pathKey(f)))) continue;
+            if (!cssHits.some(f => expandedLinked.has(pathKey(f)))) continue;
             addHtml.push(pageChunks.get(file)!);
         }
-        readPage = true;
-        for (const css of page.linked) {
+        if (page.authoritativeLinks) readPage = true;
+        for (const css of expandedLinked.keys()) {
             const tokens = pages.get(css) ?? new Set<string>();
             for (const group of page.groups) {
                 for (const t of group) {
@@ -187,7 +242,9 @@ export async function linkedStylesheetRules(
             let relevance = 2;
             if (/(?:display\s*:\s*(?:grid|flex)|grid-template-columns)/i.test(rule.raw)) relevance += 4;
             if (/(?:layout|grid|columns|split|card|hero|panel|form|verify)/i.test(t)) relevance += 3;
-            if (t.slice(1).toLowerCase().split(/[-_]+/).some(p => taskWords.has(p))) relevance += 3;
+            const selectorParts = t.slice(1).toLowerCase().split(/[-_]+/).filter(Boolean);
+            const matchedParts = selectorParts.filter(p => taskWords.has(p)).length;
+            if (matchedParts > 0) relevance += 3 + Math.min(3, (matchedParts - 1) * 2);
             if ((taskWords.has("columns") || taskWords.has("column")) && /grid-template-columns\s*:/.test(rule.raw)) relevance += 6;
             if ([...(siblings.get(sheet + "\0" + t) ?? [])].some(s => overrides.has(s) && !overrides.get(s)!.has(rule.file))) relevance += 5;
             score = Math.max(score, relevance);

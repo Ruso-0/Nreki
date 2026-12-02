@@ -31,6 +31,16 @@ export const SECONDARY_DIRS: ReadonlySet<string> = new Set([
     "tests", "test", "__tests__", "fixtures", "eval",
 ]);
 
+const TEST_DIRS = new Set(["tests", "test", "__tests__", "__mocks__", "fixtures"]);
+
+/** A test or fixture that may contain an intentional negative type assertion. */
+export function isTestFile(relPath: string): boolean {
+    const parts = relPath.replace(/\\/g, "/").toLowerCase().split("/");
+    const base = parts.pop() ?? "";
+    return /\.(?:test|spec)\.[cm]?[jt]sx?$|\.test-d\.[cm]?ts$|^test_.*\.py$|_test\.(?:py|go)$/.test(base)
+        || parts.some(part => TEST_DIRS.has(part));
+}
+
 /** True when a project-relative path lies in a secondary dir or is a test file. */
 export function isSecondaryPath(relPath: string): boolean {
     const parts = relPath.replace(/\\/g, "/").toLowerCase().split("/");

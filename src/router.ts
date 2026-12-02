@@ -31,6 +31,7 @@ import type { CircuitBreaker } from "./circuit-breaker.js";
 import type { CognitiveEnforcer } from "./hooks/cognitive-enforcer.js";
 import type { NrekiKernel } from "./kernel/nreki-kernel.js";
 import type { ChronosMemory } from "./chronos-memory.js";
+import type { SessionOutput } from "./session-output.js";
 
 // 1. IMPORT HANDLERS (Unidirectional)
 import * as nav from "./handlers/navigate.js";
@@ -62,6 +63,9 @@ export interface RouterDependencies {
     chronos?: ChronosMemory;
     nrekiMode?: "syntax" | "file" | "project" | "hologram";
     pressure?: number;
+    karmaPenalty?: number;
+    sessionOutput?: SessionOutput;
+    clientInfo?: { name: string; version: string };
 }
 
 /** Flat params for nreki_navigate (replaces target + options bag). */
@@ -85,6 +89,10 @@ export interface NavigateParams {
     token_budget?: number;
     /** fast_grep: match any case (exact case is tried first by default). */
     ignore_case?: boolean;
+    /** fast_grep: interpret query as a regular expression. */
+    regex?: boolean;
+    /** fast_grep: aggregate hits across the full index by matched value ("match"), file ("file"), or count only ("count"). */
+    group_by?: string;
 }
 
 /** Flat params for nreki_code (replaces path + options bag). */
@@ -105,6 +113,7 @@ export interface CodeParams {
     search_text?: string;
     replace_text?: string;
     _nreki_bypass?: string;
+    since?: string;
     edits?: Array<{ path: string; symbol: string; new_code?: string; mode?: string; search_text?: string; replace_text?: string }>;
     // Phase 4 Markov Blanket Foveal cross-file injection (Furia round 12):
     walk_depth?: number;
@@ -114,6 +123,8 @@ export interface CodeParams {
 /** Flat params for nreki_guard (replaces options bag). */
 export interface GuardParams {
     action: string;
+    url?: string;
+    allow_remote?: boolean;
     text?: string;
     index?: number;
     id?: string;
@@ -339,7 +350,7 @@ export async function handleNavigate(
         const sessionStart = deps.engine.getSessionStart?.(); // in memory: the old metadata was never written
         const usage = deps.engine.getUsageStats(sessionStart);
         const basePressure = usage.total_output / 150_000;
-        const karmaPenalty = parseFloat(deps.engine.getMetadata("nreki_karma_penalty") || "0");
+        const karmaPenalty = deps.karmaPenalty ?? 0;
         deps.pressure = Math.min(1.0, basePressure + karmaPenalty);
     } catch {
         deps.pressure = 0;
@@ -417,7 +428,7 @@ export async function handleCode(
         const sessionStart = deps.engine.getSessionStart?.(); // in memory: the old metadata was never written
         const usage = deps.engine.getUsageStats(sessionStart);
         const basePressure = usage.total_output / 150_000;
-        const karmaPenalty = parseFloat(deps.engine.getMetadata("nreki_karma_penalty") || "0");
+        const karmaPenalty = deps.karmaPenalty ?? 0;
         deps.pressure = Math.min(1.0, basePressure + karmaPenalty);
     } catch {
         deps.pressure = 0;
@@ -434,8 +445,7 @@ export async function handleCode(
             } catch { /* invalid path: the handler reports it */ }
         }
         if (enforceRes.penalty && !demandedRead) {
-            const currentKarma = parseFloat(deps.engine.getMetadata("nreki_karma_penalty") || "0");
-            deps.engine.setMetadata("nreki_karma_penalty", (currentKarma + enforceRes.penalty).toString());
+            deps.karmaPenalty = (deps.karmaPenalty ?? 0) + enforceRes.penalty;
             if (deps.pressure !== undefined) {
                 deps.pressure = Math.min(1.0, deps.pressure + enforceRes.penalty);
             }
@@ -500,7 +510,7 @@ export async function handleGuard(
         const sessionStart = deps.engine.getSessionStart?.(); // in memory: the old metadata was never written
         const usage = deps.engine.getUsageStats(sessionStart);
         const basePressure = usage.total_output / 150_000;
-        const karmaPenalty = parseFloat(deps.engine.getMetadata("nreki_karma_penalty") || "0");
+        const karmaPenalty = deps.karmaPenalty ?? 0;
         deps.pressure = Math.min(1.0, basePressure + karmaPenalty);
     } catch {
         deps.pressure = 0;
@@ -515,7 +525,7 @@ export async function handleGuard(
         case "reset": response = await guard.handleReset(deps); break;
         case "set_plan": response = await guard.handleSetPlan(params, deps); break;
         case "memorize": response = await guard.handleMemorize(params, deps); break;
-        case "audit": response = await guard.handleAudit(deps); break;
+        case "audit": response = await guard.handleAudit(deps, params); break;
         case "engram": response = await guard.handleEngram(params, deps); break;
         default:
             return {
