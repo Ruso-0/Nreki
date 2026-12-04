@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { withAuditTarget } from "../src/utils/audit-target.js";
-import { findAuditBrowser } from "../src/utils/audit-browser.js";
+import { findAuditBrowser, waitForDevToolsPort } from "../src/utils/audit-browser.js";
 import { isAuditRequestAllowed } from "../src/web-audit.js";
 
 let root: string;
@@ -19,6 +19,24 @@ beforeEach(() => {
 });
 
 afterEach(() => rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 }));
+
+it("waits while Chrome still holds DevToolsActivePort open (EBUSY on Windows CI) and fails on other errors", async () => {
+    const failing = (code: string) => Object.assign(new Error(`${code}: DevToolsActivePort`), { code });
+    // Missing, then locked by the browser while it writes the file (seen on windows-latest), then empty, then written.
+    const steps: Array<string | Error> = [failing("ENOENT"), failing("EBUSY"), failing("EPERM"), "", "53421\n/devtools/browser/0b1d"];
+    const reads: string[] = [];
+    const read = async (file: string): Promise<string> => {
+        reads.push(path.basename(file));
+        const step = steps.shift()!;
+        if (step instanceof Error) throw step;
+        return step;
+    };
+    await expect(waitForDevToolsPort(root, AbortSignal.timeout(5_000), read)).resolves.toBe("53421");
+    expect(reads).toEqual(Array(5).fill("DevToolsActivePort"));
+
+    await expect(waitForDevToolsPort(root, AbortSignal.timeout(5_000), async () => { throw failing("EISDIR"); })).rejects.toThrow(/EISDIR/);
+    await expect(waitForDevToolsPort(root, AbortSignal.timeout(200), async () => { throw failing("EBUSY"); })).rejects.toThrow(/timeout|aborted/i);
+});
 
 it("validates HTML targets before opening a browser and forwards HTTP URLs", async () => {
     const inspect = async (url: string) => url;

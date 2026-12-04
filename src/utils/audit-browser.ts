@@ -42,6 +42,34 @@ export interface AuditConnection {
 
 export type AuditRequestPolicy = (url: string, resourceType?: string) => boolean;
 
+/**
+ * Not there yet: the file does not exist, or Chrome on Windows still holds it
+ * open while writing it (EBUSY, a sharing violation; EPERM, a pending replace).
+ */
+const PORT_FILE_PENDING = new Set(["ENOENT", "EBUSY", "EPERM"]);
+
+/**
+ * The port Chrome writes to `<profile>/DevToolsActivePort` once its DevTools
+ * server listens ("<port>\n/devtools/browser/<id>"). Polls every 40 ms until
+ * the file can be read; `signal` bounds the wait.
+ */
+export async function waitForDevToolsPort(
+    profile: string,
+    signal: AbortSignal,
+    read: (file: string) => Promise<string> = file => readFile(file, "utf8"),
+): Promise<string> {
+    for (;;) {
+        signal.throwIfAborted();
+        try {
+            const port = (await read(path.join(profile, "DevToolsActivePort"))).split(/\r?\n/)[0];
+            if (port) return port;
+        } catch (e) {
+            if (!PORT_FILE_PENDING.has((e as NodeJS.ErrnoException).code ?? "")) throw e;
+        }
+        await delay(40, undefined, { signal });
+    }
+}
+
 /** Connect only to the new page in our own temporary profile and loopback port. */
 export async function withAuditBrowser<T>(
     executable: string,
@@ -74,16 +102,7 @@ export async function withAuditBrowser<T>(
     }));
     const signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(25_000)]);
     try {
-        let port = "";
-        while (!port) {
-            signal.throwIfAborted();
-            try {
-                port = (await readFile(path.join(profile, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0];
-            } catch (e) {
-                if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-            }
-            if (!port) await delay(40, undefined, { signal });
-        }
+        const port = await waitForDevToolsPort(profile, signal);
         if (!/^\d{1,5}$/.test(port)) throw new Error("Invalid local DevTools port.");
         const tabs: { id: string; type: string }[] = await (await fetch("http://127.0.0.1:" + port + "/json/list", { signal })).json();
         const tab = tabs.find(target => target.type === "page");

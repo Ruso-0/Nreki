@@ -1,5 +1,11 @@
 # Changelog
 
+## [13.4.1] - 2026-12-03
+
+13.4.0 was tagged on GitHub but not published to npm. 13.4.1 contains all of 13.4.0, listed below, plus this fix:
+
+- **Web audit on Windows.** An audit could fail with `EBUSY: resource busy or locked, open '…\DevToolsActivePort'`: on Windows, Chrome keeps that file open while it writes the DevTools port, and the audit gave up instead of reading it again. It now waits for the file through `EBUSY` and `EPERM`, as it already did while the file did not exist, within the same 25-second limit. The bug dates from 13.3.0 and showed up once in 18 CI jobs (windows-latest, Node 24).
+
 ## [13.4.0] - 2026-12-03
 
 Upgrade:
