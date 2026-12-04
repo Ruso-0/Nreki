@@ -1,26 +1,29 @@
 import { describe, it, expect } from "vitest";
-import { spawn } from "child_process";
-import path from "path";
-import fs from "fs";
-import { fileURLToPath } from "url";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 
 // ESM equivalent of __dirname (package.json type=module)
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/** A promise that rejects with `message` after `ms`, unless cancelled first. */
+function deadline(ms: number, message: () => string): { promise: Promise<never>; cancel: () => void } {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const promise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message())), ms);
+    });
+    return { promise, cancel: () => clearTimeout(timer) };
+}
 
 describe("Graceful shutdown on stdin close (zombie fix v10.19.0)", () => {
-    // Skipped on Windows due to NREKI cold-start time (~25s on this
-    // platform, vs <500ms expected by this test). The shutdown
-    // mechanism itself is verified manually on Windows: clicking X
-    // on a PowerShell window running `nreki --enable-embeddings`
-    // kills the process within PARENT_CHECK_MS (sprint v10.19.0,
-    // 5/05/2026). Boot time is tracked as separate work item for
-    // v10.20.0 (target: cold-start ≤2s).
-    //
-    // Linux/Mac CI: this test passes deterministically.
-    it.skipIf(process.platform === "win32")(
-        "exits cleanly within 1s when stdin is closed",
-        async () => {
+    // The 1 s budget covers the shutdown alone. The test first waits for the
+    // server's answer to `initialize` (main() attaches its stdin handlers before
+    // it connects), so a slow cold start cannot use the budget up, as a fixed
+    // 500 ms wait let it do on a busy CI runner (macos-latest, Node 26).
+    it("exits cleanly within 1s when stdin is closed", async () => {
         const binPath = path.resolve(__dirname, "..", "dist", "index.js");
 
         // Guard: build artifact must exist. npm test does not run build.
@@ -31,27 +34,52 @@ describe("Graceful shutdown on stdin close (zombie fix v10.19.0)", () => {
             );
         }
 
-        const child = spawn("node", [binPath], {
-            stdio: ["pipe", "pipe", "pipe"],
-            cwd: path.resolve(__dirname, ".."),
+        // A throwaway project: the server never writes its state into this repo.
+        const project = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-zombie-"));
+        fs.writeFileSync(path.join(project, "package.json"), JSON.stringify({ name: "zombie-fixture", private: true }));
+        fs.writeFileSync(path.join(project, "a.ts"), "export const a = 1;\n");
+
+        const child = spawn(process.execPath, [binPath], { cwd: project, stdio: ["pipe", "pipe", "pipe"] });
+        let stderr = "";
+        child.stderr.setEncoding("utf8").on("data", (d: string) => { stderr += d; });
+        child.stdin.on("error", () => { /* EPIPE if it died early: reported by the exit below */ });
+        const exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
+        const ready = new Promise<void>((resolve, reject) => {
+            let pending = "";
+            child.stdout.setEncoding("utf8").on("data", (d: string) => {
+                pending += d;
+                const lines = pending.split("\n");
+                pending = lines.pop() ?? "";
+                for (const line of lines) {
+                    let msg: { id?: unknown; method?: unknown; error?: { message?: string } };
+                    try { msg = JSON.parse(line); } catch { continue; }
+                    if (msg.id !== 1 || msg.method !== undefined) continue; // the answer, not a request from the server
+                    if (msg.error) reject(new Error(`initialize failed: ${msg.error.message}`));
+                    else resolve();
+                }
+            });
+            child.once("error", reject);
+            child.once("exit", code => reject(new Error(`Exited (${code}) before answering initialize. stderr:\n${stderr.slice(-2000)}`)));
         });
 
-        // Wait for boot (MCP handshake-ready). 500ms conservative.
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        try {
+            child.stdin.write(JSON.stringify({
+                jsonrpc: "2.0", id: 1, method: "initialize",
+                params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "zombie-shutdown-test", version: "1.0.0" } },
+            }) + "\n");
+            const boot = deadline(30_000, () => `No answer to initialize within 30 s. stderr:\n${stderr.slice(-2000)}`);
+            try { await Promise.race([ready, boot.promise]); } finally { boot.cancel(); }
 
-        const exitPromise = new Promise<number>((resolve) => {
-            child.on("exit", (code) => resolve(code ?? -1));
-        });
-
-        // Trigger orphan condition: close stdin from parent side.
-        // This emits 'end' on child's process.stdin -> triggers gracefulShutdown.
-        child.stdin.end();
-
-        const timeoutPromise = new Promise<number>((_, reject) => {
-            setTimeout(() => reject(new Error("Did not exit within 1s")), 1000);
-        });
-
-        const exitCode = await Promise.race([exitPromise, timeoutPromise]);
-        expect(exitCode).toBe(0);
-    }, 5000);
+            // Trigger orphan condition: close stdin from parent side.
+            // This emits 'end' on child's process.stdin -> triggers gracefulShutdown.
+            child.stdin.end();
+            const stop = deadline(1000, () => "Did not exit within 1s of stdin closing");
+            let exitCode: number | null;
+            try { exitCode = await Promise.race([exited, stop.promise]); } finally { stop.cancel(); }
+            expect(exitCode).toBe(0);
+        } finally {
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+            await fs.promises.rm(project, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => undefined);
+        }
+    }, 45_000);
 });
