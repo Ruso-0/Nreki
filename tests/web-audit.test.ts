@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { withAuditTarget } from "../src/utils/audit-target.js";
-import { findAuditBrowser, waitForDevToolsPort } from "../src/utils/audit-browser.js";
+import { auditBrowserArgs, findAuditBrowser, findAuditPage, waitForDevToolsPort } from "../src/utils/audit-browser.js";
 import { isAuditRequestAllowed } from "../src/web-audit.js";
 
 let root: string;
@@ -36,6 +38,49 @@ it("waits while Chrome still holds DevToolsActivePort open (EBUSY on Windows CI)
 
     await expect(waitForDevToolsPort(root, AbortSignal.timeout(5_000), async () => { throw failing("EISDIR"); })).rejects.toThrow(/EISDIR/);
     await expect(waitForDevToolsPort(root, AbortSignal.timeout(200), async () => { throw failing("EBUSY"); })).rejects.toThrow(/timeout|aborted/i);
+});
+
+it("says the browser did not answer when its DevTools port stays silent past the startup time (seen on ubuntu-latest CI)", async () => {
+    // The port file is written, but /json/list never answers. CI showed only
+    // "TimeoutError: The operation was aborted due to timeout".
+    const held: net.Socket[] = [];
+    const silent = net.createServer(socket => { held.push(socket); });
+    await new Promise<void>(resolve => silent.listen(0, "127.0.0.1", () => resolve()));
+    try {
+        writeFileSync(path.join(root, "DevToolsActivePort"), `${(silent.address() as AddressInfo).port}\n/devtools/browser/b1`);
+        await expect(findAuditPage(root, AbortSignal.timeout(300), 300))
+            .rejects.toThrow(/did not answer on its local DevTools port within 0\.3 s.*CHROME_BIN/);
+    } finally {
+        for (const socket of held) socket.destroy();
+        await new Promise<void>(resolve => silent.close(() => resolve()));
+    }
+    // A browser that exited keeps its own reason.
+    await expect(findAuditPage(root, AbortSignal.abort(new Error("Browser exited (1).")))).rejects.toThrow(/^Browser exited/);
+});
+
+it("finds the page target on the browser's DevTools port", async () => {
+    const devtools = http.createServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(req.url === "/json/list" ? [{ id: "b1", type: "browser" }, { id: "p1", type: "page" }] : []));
+    });
+    await new Promise<void>(resolve => devtools.listen(0, "127.0.0.1", () => resolve()));
+    try {
+        const port = String((devtools.address() as AddressInfo).port);
+        writeFileSync(path.join(root, "DevToolsActivePort"), `${port}\n/devtools/browser/b1`);
+        await expect(findAuditPage(root, AbortSignal.timeout(5_000))).resolves.toEqual({ port, pageId: "p1" });
+    } finally {
+        devtools.closeAllConnections();
+        await new Promise<void>(resolve => devtools.close(() => resolve()));
+    }
+});
+
+it("starts the audit browser without the OS keyring, and through the egress proxy when one is given", () => {
+    const plain = auditBrowserArgs("audit-profile");
+    expect(plain).toEqual(expect.arrayContaining(["--user-data-dir=audit-profile", "--password-store=basic", "--use-mock-keychain"]));
+    expect(plain.some(arg => arg.startsWith("--proxy-server="))).toBe(false);
+    expect(plain.at(-1)).toBe("about:blank");
+    expect(auditBrowserArgs("audit-profile", "http://127.0.0.1:9"))
+        .toEqual(expect.arrayContaining(["--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=<-loopback>", "--password-store=basic"]));
 });
 
 it("validates HTML targets before opening a browser and forwards HTTP URLs", async () => {

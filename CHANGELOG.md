@@ -1,5 +1,12 @@
 # Changelog
 
+## [13.4.2] - 2026-12-03
+
+13.4.1 was tagged on GitHub but not published to npm. 13.4.2 contains 13.4.1 and 13.4.0, listed below, plus:
+
+- **Web audit start.** Starting the browser has its own 30 s, and the audit's 25 s now count from the moment its page is connected. Before, both shared 25 s: on one CI job (ubuntu-latest, Node 22) the browser wrote its DevTools port but did not answer before that time ran out, and the only error was "The operation was aborted due to timeout". A browser that does not answer in time now gets "The browser did not answer on its local DevTools port within 30 s", with what to do next. An audit can take up to 55 s in all.
+- The audit's temporary browser profile no longer touches the OS keyring: `--password-store=basic` skips the Linux Secret Service, whose D-Bus calls can stall a start for D-Bus's 25 s default timeout, and `--use-mock-keychain` skips the macOS Keychain and its prompt.
+
 ## [13.4.1] - 2026-12-03
 
 13.4.0 was tagged on GitHub but not published to npm. 13.4.1 contains all of 13.4.0, listed below, plus this fix:
