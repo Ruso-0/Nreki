@@ -536,6 +536,14 @@ describe("6. Multi-repo workspace guidance (/add-dir, silent roots refresh, NREK
             });
             expect(extraHit.isError, extraHit.text).toBe(false);
             expect(extraHit.text).toContain("extra.ts");
+
+            // 4. roots/list_changed with the same shared folders keeps the workspace NREKI_EXTRA_ROOTS
+            //    granted: a call without project_root still answers from extraRepo (13.4.2 moved it
+            //    back to the first shared root).
+            await client.sendRootsListChanged();
+            const stillExtra = await callNav({ action: "fast_grep", query: "AuthorizedExtraRepo" });
+            expect(stillExtra.isError, stillExtra.text).toBe(false);
+            expect(stillExtra.text).toContain("extra.ts");
         } finally {
             await client.close();
         }

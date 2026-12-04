@@ -147,9 +147,10 @@ export function buildValidationBanner(scope: ValidationScope): string {
         // told the agent nothing when a second one compiles the tests (F6).
         const config = scope.validatedConfig;
         const under = config ? `, under ${config}` : "";
-        if (scope.mode === "project" && outsideProgram.length > 0) {
+        if (outsideProgram.length > 0) {
+            const modeTag = scope.mode && scope.mode !== "project" ? ` (${scope.mode} mode)` : "";
             checked.push(
-                `TypeScript types on ${names(outsideProgram)} in isolation (not selected by ${config ?? "tsconfig.json"}: ` +
+                `TypeScript types on ${names(outsideProgram)} in isolation${modeTag} (not selected by ${config ?? "tsconfig.json"}: ` +
                 `excluded, or a root config that only lists project references)`,
             );
             caveat = " Importers NOT checked — run your build (e.g. tsc -b) before finishing.";

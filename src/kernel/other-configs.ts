@@ -110,12 +110,18 @@ interface ParsedConfig {
     error: boolean;
 }
 
+interface ResolvedImport {
+    key: string;
+    file: string;
+    external: boolean;
+}
+
 interface FileImports {
     mtimeMs: number;
     size: number;
     at: number;
-    /** Keys of the files its imports resolve to. */
-    resolved: string[];
+    /** Files its imports and re-exports resolve to. */
+    resolved: ResolvedImport[];
 }
 
 interface Discovery {
@@ -212,8 +218,8 @@ export class OtherConfigScanner {
         return entry;
     }
 
-    /** Keys of the files `file`'s imports resolve to under `config`; `cacheId` names the config and its version. */
-    private resolvedImports(cacheId: string, config: ParsedConfig, file: string, now: number): string[] | null {
+    /** Files `file`'s imports/re-exports resolve to under `config`; `cacheId` names the config and its version. */
+    private resolvedImports(cacheId: string, config: ParsedConfig, file: string, now: number): ResolvedImport[] | null {
         let stat: fs.Stats;
         try { stat = fs.statSync(file); } catch { return []; }
         const id = `${cacheId}\0${file}`;
@@ -224,12 +230,29 @@ export class OtherConfigScanner {
         let text: string;
         try { text = fs.readFileSync(file, "utf-8"); } catch { return null; }
         const info = ts.preProcessFile(text, true, true);
-        const resolved: string[] = [];
-        for (const spec of info.importedFiles) {
-            const r = ts.resolveModuleName(spec.fileName, file, config.options, ts.sys, config.cache).resolvedModule;
-            if (r) resolved.push(this.key(r.resolvedFileName));
+        const specifiers = new Set<string>(info.importedFiles.map(s => s.fileName));
+        // ts.preProcessFile misses `export * as ns from "…"` and `import defer * as ns from "…"`.
+        if (/(?:export\s+(?:type\s+)?\*\s+as|import\s+defer)\b/.test(text)) {
+            // Script kind from the extension, as tsc does: parsed as TSX, `<T>x` in a .ts file opens JSX that hides what follows.
+            const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
+            for (const st of sf.statements) {
+                if ((ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) && st.moduleSpecifier && ts.isStringLiteralLike(st.moduleSpecifier)) {
+                    specifiers.add(st.moduleSpecifier.text);
+                }
+            }
         }
-        for (const ref of info.referencedFiles) resolved.push(this.key(path.resolve(path.dirname(file), ref.fileName)));
+        const resolved: ResolvedImport[] = [];
+        for (const spec of specifiers) {
+            const r = ts.resolveModuleName(spec, file, config.options, ts.sys, config.cache).resolvedModule;
+            if (r) {
+                const abs = path.resolve(r.resolvedFileName);
+                resolved.push({ key: this.key(abs), file: abs, external: r.isExternalLibraryImport === true });
+            }
+        }
+        for (const ref of info.referencedFiles) {
+            const abs = path.resolve(path.dirname(file), ref.fileName);
+            resolved.push({ key: this.key(abs), file: abs, external: false });
+        }
         if (this.imports.size >= MAX_IMPORT_ENTRIES) this.imports.clear();
         this.imports.set(id, { mtimeMs: stat.mtimeMs, size: stat.size, at: now, resolved });
         return resolved;
@@ -267,9 +290,12 @@ export class OtherConfigScanner {
     ): { keys: Set<string>; complete: boolean } {
         const { cacheId, entry } = this.mainEntry(mainConfig, mainOptions);
         const importedBy = new Map<string, string[]>();
+        const seenMain = new Set<string>(mainFiles.keys());
+        const queue: Array<[string, string]> = [...mainFiles.entries()];
         let complete = true;
         let followed = 0;
-        for (const [fileKey, file] of mainFiles) {
+        for (let qi = 0; qi < queue.length; qi++) {
+            const [fileKey, file] = queue[qi];
             // What an edited file imports is not affected by the edit.
             if (targetKeys.has(fileKey) || /\/node_modules\//.test(fileKey)) continue;
             if (followed >= this.limits.maxProgramFiles || Date.now() - started > this.limits.timeBudgetMs) {
@@ -283,9 +309,13 @@ export class OtherConfigScanner {
                 continue;
             }
             for (const dep of resolved) {
-                const list = importedBy.get(dep);
+                const list = importedBy.get(dep.key);
                 if (list) list.push(fileKey);
-                else importedBy.set(dep, [fileKey]);
+                else importedBy.set(dep.key, [fileKey]);
+                if (!dep.external && !seenMain.has(dep.key) && !/\/node_modules\//.test(dep.key)) {
+                    seenMain.add(dep.key);
+                    queue.push([dep.key, dep.file]);
+                }
             }
         }
         const keys = new Set(targetKeys);
@@ -350,9 +380,12 @@ export class OtherConfigScanner {
         const importers = new Set<string>();
         let searched = 0;
         for (const { name, cacheId, config, outside } of others) {
-            let needed = [...targetKeys].some(k => config.fileKeys.has(k)) && checksDifferently(mainOptions, config.options);
+            let needed = [...targetKeys].some(k => config.fileKeys.has(k) && (!mainByKey.has(k) || checksDifferently(mainOptions, config.options)));
             let complete = closureComplete;
-            for (const file of outside) {
+            const seenOutside = new Set<string>(outside.map(f => this.key(f)));
+            const queue = [...outside];
+            for (let qi = 0; qi < queue.length; qi++) {
+                const file = queue[qi];
                 if (searched >= this.limits.maxFiles || overBudget()) {
                     complete = false;
                     break;
@@ -363,13 +396,22 @@ export class OtherConfigScanner {
                     complete = false;
                     continue;
                 }
-                if (resolved.some(k => affected.has(k))) {
+                let hit = false;
+                for (const dep of resolved) {
+                    if (affected.has(dep.key)) {
+                        hit = true;
+                    } else if (!dep.external && !mainByKey.has(dep.key) && !targetKeys.has(dep.key) && !/\/node_modules\//.test(dep.key) && !seenOutside.has(dep.key)) {
+                        seenOutside.add(dep.key);
+                        queue.push(dep.file);
+                    }
+                }
+                if (hit) {
                     importers.add(this.rel(file));
                     needed = true;
                 }
             }
             if (needed) out.configs.push(name);
-            else if (!complete && outside.length > 0) out.unsearched.push(name);
+            else if (!complete && queue.length > 0) out.unsearched.push(name);
         }
         out.importers = [...importers];
         return out;

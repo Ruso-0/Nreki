@@ -414,6 +414,8 @@ const pinnedByEnv = decideProjectRoot(process.env.NREKI_PROJECT_ROOT).kind === "
 let currentWorkspace: WorkspaceRuntime | null = null;
 let liveTransportConnected = false;
 let connectedClient: RouterDependencies["clientInfo"];
+/** Latest client session known to this MCP server process (starts from CLAUDE_CODE_SESSION_ID, follows /clear bindings across workspace switches). */
+let currentClientSession: string | null = initialClientSession();
 let transportReady = false;
 let clientRootDirs: string[] = [];
 let switchChain: Promise<void> = Promise.resolve();
@@ -588,7 +590,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 // The read token authenticates the hook's native-Read receipts and
                 // MCP-call bindings for this server (hooks/native-receipts.ts).
                 const readToken = crypto.randomBytes(32).toString("hex");
-                enforcer.configureNativeReads({ readToken, launchSession: initialClientSession() });
+                enforcer.configureNativeReads({ readToken, launchSession: currentClientSession });
                 writeStateFile(root, sessionMarker, JSON.stringify({
                     startedAt: new Date().toISOString(), token: nativeEdits?.token, readToken,
                 }));
@@ -946,6 +948,8 @@ async function withWorkspace(
                 deps.chronos?.resetSessionReads();
                 deps.sessionOutput = new SessionOutput();
             }
+            const active = deps.enforcer?.activeClientSession();
+            if (active) currentClientSession = active;
         } catch { /* never block a call */ }
         const showRoot = clientRootDirs.length > 1 || currentWorkspace?.source === "explicit" || currentWorkspace?.source === "roots";
         let label = "";
@@ -1171,7 +1175,7 @@ async function main(): Promise<void> {
                 if (!await applyClientRoots(res?.roots, seq)) return;
                 const current = currentWorkspace;
                 if (clientRootDirs.length === 0) return;
-                if (current && clientRootDirs.some((r) => isSameOrInside(current.root, r))) return;
+                if (current && grantedFolder(current.root)) return;
                 await switchWorkspace(clientRootDirs[0], "roots");
             });
         } catch (err) {

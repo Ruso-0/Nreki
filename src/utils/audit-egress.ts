@@ -51,13 +51,15 @@ for (const [subnet, prefix] of [
     ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ] as const) NOT_PUBLIC.addSubnet(subnet, prefix, "ipv4");
 for (const [subnet, prefix] of [
-    ["::", 128], ["::1", 128], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["100::", 64], ["2001::", 23],
-    ["2001:db8::", 32], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
+    ["::", 96], ["::1", 128], ["::ffff:0:0:0", 96], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["100::", 64],
+    ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
 ] as const) NOT_PUBLIC.addSubnet(subnet, prefix, "ipv6");
 
 const LINK_LOCAL = new BlockList();
 LINK_LOCAL.addSubnet("169.254.0.0", 16, "ipv4");
 LINK_LOCAL.addSubnet("fe80::", 10, "ipv6");
+LINK_LOCAL.addSubnet("::a9fe:0", 112, "ipv6");
+LINK_LOCAL.addSubnet("::ffff:0:a9fe:0", 112, "ipv6");
 
 function family(address: string): "ipv4" | "ipv6" | null {
     const f = net.isIP(address);
@@ -81,7 +83,7 @@ const LOOPBACK_NAMES = new Set(["localhost", "127.0.0.1", "::1"]);
 /** External fonts load over HTTPS only. */
 const FONT_PORT = 443;
 
-const stripBrackets = (host: string): string => host.replace(/^\[|\]$/g, "").toLowerCase();
+const stripBrackets = (host: string): string => host.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
 
 async function resolveAll(name: string, lookup: EgressLookup): Promise<string[] | null> {
     try {
@@ -123,14 +125,13 @@ export async function vetDestination(
             return port === policy.origin.port ? { addresses: [...pinned] }
                 : { denied: `the audit's origin is pinned to port ${policy.origin.port}` };
         }
-        const resolved = await resolveAll(name, lookup);
-        if (!resolved) return { denied: "unresolvable" };
-        // The same staging host by another name (its address as a literal): same addresses, same port.
-        if (port === policy.origin.port && resolved.length > 0 && resolved.every(a => pinned.includes(a))) {
-            return { addresses: resolved };
+        // The same staging host addressed by one of its pinned IP literals: same address, same port.
+        // Another internal hostname resolving to the same shared ingress IP is refused (vhost/SNI pivot).
+        if (net.isIP(name) !== 0 && pinned.includes(name)) {
+            return port === policy.origin.port ? { addresses: [name] }
+                : { denied: `the audit's origin is pinned to port ${policy.origin.port}` };
         }
-        const addresses = resolved.filter(isPublicAddress);
-        return addresses.length > 0 ? { addresses } : { denied: "loopback, private or link-local address" };
+        return vetPublic(name, lookup);
     }
     if (name === policy.origin.host) {
         // Resolved on every connection, and only public answers count: a name that

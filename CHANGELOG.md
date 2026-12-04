@@ -1,5 +1,21 @@
 # Changelog
 
+## [13.4.3] - 2026-12-03
+
+13.4.2 was tagged on GitHub but not published to npm. 13.4.3 contains 13.4.2, 13.4.1 and 13.4.0, listed below, plus the changes here. Coming from 13.3.0, run `npx nreki@13.4.3 init` (or `init --global`), as the 13.4.0 upgrade notes say.
+
+- **Failed native reads do not count.** The hook, still `v8`, no longer credits a Read or a shell dump that Claude Code reports as failed in another shape: an error string (`<tool_use_error>`, `Error: …`), content blocks, or `is_interrupt`, `cancelled`, `aborted`, `exit_code` or `status`. A shell command with empty output no longer counts as having shown a one-line file. If you ran `init` from a 13.4.0–13.4.2 checkout, run it again: the server only replaces hooks of an older version, not an older `v8`.
+- **Sessions after /clear.** When the server opens another workspace after /clear, that workspace starts from the session of the latest call, not from the session Claude Code was launched with, so reads made before /clear do not count there.
+- **`NREKI_EXTRA_ROOTS` survives a roots change.** When the client's roots change, a workspace inside a folder listed in `NREKI_EXTRA_ROOTS` is kept, instead of being switched to the first client root.
+- **Audit egress.**
+  - IPv4-compatible (`::a.b.c.d`) and SIIT (`::ffff:0:a.b.c.d`) IPv6 addresses are never public, and count as link-local when they embed 169.254.0.0/16. Before, `::7f00:1` (127.0.0.1) passed as a public address.
+  - A trailing dot (`example.com.`) names the same host as `example.com`.
+  - **Behavior change** for private staging audits (`NREKI_AUDIT_ALLOW_PRIVATE=1`): the page reaches its own host name, or one of the IP addresses pinned for it, on the origin port only. Another internal host name that resolves to the same address, such as another virtual host behind the same ingress, is now refused like any other private destination, so a staging page loses resources it loads from a second internal name.
+- **Other tsconfigs (`[Validated]` footer).**
+  - The search for files under another tsconfig that reach the edited file now follows `export * as ns from "…"`, `export type * as ns from "…"` and `import defer`, which TypeScript's import scanner misses, and goes through helper files that no config lists, such as a test helper imported by `*.test.ts`. Each file is parsed as its extension says, as tsc does.
+  - An edited file that the main tsconfig does not select but another config does is checked under that config, even when both set the same compiler options.
+  - In file and hologram mode the footer also says when a file was checked in isolation because the main tsconfig does not select it, as project mode already did.
+
 ## [13.4.2] - 2026-12-03
 
 13.4.1 was tagged on GitHub but not published to npm. 13.4.2 contains 13.4.1 and 13.4.0, listed below, plus:

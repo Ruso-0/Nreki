@@ -571,11 +571,21 @@ function recordNativeRead(absPath, session, span) {
 
 /** The tool reported a failure, an interruption or a non-zero exit. */
 function failedResponse(r) {
+    if (typeof r === "string") return /<tool_use_error>|^\s*Error:/i.test(r);
+    if (Array.isArray(r)) {
+        return r.length === 0 || r.some(b => b && typeof b === "object"
+            && (b.is_error === true || b.isError === true || (typeof b.text === "string" && /<tool_use_error>/i.test(b.text))));
+    }
     if (!r || typeof r !== "object") return false; // PostToolUse runs on success; nothing says otherwise
-    return r.is_error === true || r.isError === true || r.interrupted === true || r.success === false
+    if (typeof r.content === "string" && /<tool_use_error>/i.test(r.content)) return true;
+    if (Array.isArray(r.content) && failedResponse(r.content)) return true;
+    return r.is_error === true || r.isError === true || r.interrupted === true || r.is_interrupt === true
+        || r.cancelled === true || r.canceled === true || r.aborted === true || r.success === false
         || (typeof r.error === "string" && r.error !== "") || (r.error !== null && typeof r.error === "object")
         || (Number.isInteger(r.exitCode) && r.exitCode !== 0)
-        || (Number.isInteger(r.returnCode) && r.returnCode !== 0);
+        || (Number.isInteger(r.exit_code) && r.exit_code !== 0)
+        || (Number.isInteger(r.returnCode) && r.returnCode !== 0)
+        || (Number.isInteger(r.status) && r.status !== 0);
 }
 
 function fileLines(absPath) {
@@ -600,7 +610,7 @@ function receivedSpan(kind, input, response, dump, absPath) {
         fs.closeSync(fs.openSync(absPath, "r")); // still there, and readable
     } catch { return null; }
     if (kind === "read") {
-        const r = response && typeof response === "object" ? response : null;
+        const r = response && typeof response === "object" && !Array.isArray(response) ? response : null;
         // An image, a PDF, a notebook or an "unchanged since last read" stub: no lines.
         if (r && typeof r.type === "string" && r.type !== "text") return null;
         const file = r && r.file && typeof r.file === "object" ? r.file : null;
@@ -628,7 +638,7 @@ function receivedSpan(kind, input, response, dump, absPath) {
     if (chars > SHELL_OUTPUT_MAX_CHARS) return null; // cut before the agent saw it
     const stdout = response && typeof response === "object" ? response.stdout : undefined;
     if (typeof stdout === "string") {
-        const shown = stdout.split("\n");
+        const shown = stdout === "" ? [] : stdout.split("\n");
         if (shown.length > 1 && shown[shown.length - 1] === "") shown.pop();
         if (shown.length < end - dump.start + 1) return null; // fewer lines came out than the file has
     }

@@ -236,9 +236,16 @@ describe("F14: native Read receipts belong to one session", () => {
         await runHook(project, { hook_event_name: "PreToolUse", tool_use_id: newToolUseId(), ...read });
         // Claude Code reports a failed or interrupted Read as PostToolUseFailure.
         await runHook(project, { hook_event_name: "PostToolUseFailure", tool_use_id: newToolUseId(), ...read, error: "Interrupted by user", is_interrupt: true });
-        // A response that reports an error, and one that is not the file's text.
+        // A response that reports an error (object, string or content-block array), and one that is not the file's text.
         await runHook(project, { hook_event_name: "PostToolUse", tool_use_id: newToolUseId(), ...read, tool_response: { is_error: true, error: "EACCES" } });
+        await runHook(project, { hook_event_name: "PostToolUse", tool_use_id: newToolUseId(), ...read, tool_response: "<tool_use_error>File content exceeds maximum allowed tokens.</tool_use_error>" });
+        await runHook(project, { hook_event_name: "PostToolUse", tool_use_id: newToolUseId(), ...read, tool_response: [{ type: "text", text: "<tool_use_error>Permission denied</tool_use_error>" }] });
         await runHook(project, { hook_event_name: "PostToolUse", tool_use_id: newToolUseId(), ...read, tool_response: { type: "file_unchanged", file: { filePath: file } } });
+        // A 1-line shell dump whose stdout came back empty credits nothing.
+        await runHook(project, {
+            hook_event_name: "PostToolUse", session_id: SESSION_A, tool_name: "Bash", tool_use_id: newToolUseId(),
+            tool_input: { command: `sed -n '31p' src/service.ts` }, tool_response: { stdout: "" },
+        });
         // The file is gone when the hook runs.
         const gone = write(project, "src/gone.ts", SOURCE);
         fs.unlinkSync(gone);
@@ -346,6 +353,35 @@ describe("F14: native Read receipts belong to one session", () => {
         // …and the other session's server never sees the new session's Reads.
         expect(credited(b, 20)).toBe(false);
         expect(credited(b, 40)).toBe(false);
+    }, 120_000);
+
+    it("/clear, then another workspace: its server starts from the session that called last, not the launch session", async () => {
+        const { project: first } = f14Project();
+        const { project: second, file: secondFile } = f14Project();
+        const { client } = await startServer(first, {
+            clientName: "claude-code",
+            env: { CLAUDE_CODE_SESSION_ID: SESSION_A, NREKI_EXTRA_ROOTS: second },
+        });
+        // /clear: the next call comes from a new session; the PreToolUse hook binds it in the first workspace.
+        const id = newToolUseId();
+        await runHook(first, {
+            hook_event_name: "PreToolUse", session_id: SESSION_A_AFTER_CLEAR, tool_name: "mcp__nreki__nreki_guard",
+            tool_use_id: id, tool_input: { action: "status" },
+        });
+        await call(client, "nreki_guard", { action: "status" }, id);
+        // The server moves to the second workspace, where calls carry no call id.
+        await call(client, "nreki_guard", { action: "status", project_root: second });
+        const editSecond = async (n: number): Promise<string> => {
+            await call(client, "nreki_guard", { action: "reset", project_root: second });
+            const { text } = await call(client, "nreki_code", { action: "batch_edit", project_root: second, ...replaceFn(n) });
+            if (/Blind batch_edit/.test(text)) return "blocked";
+            return fs.readFileSync(secondFile, "utf8").includes(`return x - ${n};`) ? "edited" : text;
+        };
+        // There, the session after /clear read fn10 and the launch session read fn20.
+        await readDone(second, secondFile, SESSION_A_AFTER_CLEAR, linesOf(10));
+        await readDone(second, secondFile, SESSION_A, linesOf(20));
+        expect(await editSecond(10)).toBe("edited");
+        expect(await editSecond(20)).toBe("blocked");
     }, 120_000);
 
     it("deinit removes NREKI's PreToolUse and PostToolUse hooks (project and user scope) and the receipt folders", () => {
@@ -483,13 +519,19 @@ describe("F4: three exclusive egress policies for the audit origin", () => {
         let stagingAnswer = ["127.0.0.1"];
         const lookup: EgressLookup = async host => {
             if (host === "staging.test") return stagingAnswer.map(address => ({ address, family: net.isIP(address) }));
-            if (host === "redis.internal" || host === "127.0.0.1") return [{ address: "127.0.0.1", family: 4 }];
+            if (host === "redis.internal" || host === "admin.internal" || host === "127.0.0.1") return [{ address: "127.0.0.1", family: 4 }];
             if (host === "meta.internal") return [{ address: "169.254.169.254", family: 4 }];
+            if (host === "v4compat.internal") return [{ address: "::7f00:1", family: 6 }];
+            if (host === "siit-meta.internal") return [{ address: "::ffff:0:169.254.169.254", family: 6 }];
             throw new Error(`ENOTFOUND ${host}`);
         };
         await expect(auditEgressPolicy(new URL(`http://staging.test:${sitePort}/`), { allowExternalFonts: false }, lookup))
             .rejects.toThrow(/NREKI_AUDIT_ALLOW_PRIVATE=1/);
+        await expect(auditEgressPolicy(new URL("http://v4compat.internal/"), { allowExternalFonts: false }, lookup))
+            .rejects.toThrow(/private or loopback/);
         await expect(auditEgressPolicy(new URL("http://meta.internal/"), { allowExternalFonts: false, allowPrivate: true }, lookup))
+            .rejects.toThrow(/link-local/);
+        await expect(auditEgressPolicy(new URL("http://siit-meta.internal/"), { allowExternalFonts: false, allowPrivate: true }, lookup))
             .rejects.toThrow(/link-local/);
         const policy = await auditEgressPolicy(new URL(`http://staging.test:${sitePort}/`), { allowExternalFonts: false, allowPrivate: true }, lookup);
         expect(policy).toEqual({ mode: "staging", origin: { host: "staging.test", port: sitePort, addresses: ["127.0.0.1"] } });
@@ -499,9 +541,37 @@ describe("F4: three exclusive egress policies for the audit origin", () => {
         cleanups.push(() => proxy.close());
         expect(await viaProxy(proxy.url, `http://staging.test:${sitePort}/`)).toEqual({ status: 200, body: "staging" });
         expect((await viaProxy(proxy.url, `http://staging.test:${otherPort}/`)).status).toBe(403);
+        expect((await viaProxy(proxy.url, `http://admin.internal:${sitePort}/`)).status).toBe(403); // same ingress IP:port, different vhost
         expect((await viaProxy(proxy.url, `http://redis.internal:${otherPort}/`)).status).toBe(403);
         expect(await connectViaProxy(proxy.url, `127.0.0.1:${otherPort}`)).toBe(403);
-        expect(proxy.blocked()).toBe(3);
+        expect(proxy.blocked()).toBe(4);
+    });
+
+    it("a trailing dot (FQDN form) names the same host: the origin keeps its policy and no other name gains one", async () => {
+        // The stub knows each name only without its trailing dot.
+        const lookup = answers({
+            "staging.test": ["10.0.0.5"], "admin.internal": ["10.0.0.5"], "localhost": ["127.0.0.1"],
+            "shop.example": ["93.184.216.34"], "cdn.example": ["8.8.8.8"], "10.0.0.5": ["10.0.0.5"],
+        });
+        const staging = await auditEgressPolicy(new URL("http://staging.test.:8080/"), { allowExternalFonts: false, allowPrivate: true }, lookup);
+        expect(staging).toEqual({ mode: "staging", origin: { host: "staging.test", port: 8080, addresses: ["10.0.0.5"] } });
+        for (const host of ["staging.test", "staging.test.", "Staging.Test.."]) {
+            expect(await vetDestination(staging, host, 8080, lookup)).toEqual({ addresses: ["10.0.0.5"] });
+        }
+        expect(await vetDestination(staging, "staging.test.", 9090, lookup)).toHaveProperty("denied");
+        expect(await vetDestination(staging, "admin.internal.", 8080, lookup)).toEqual({ denied: "loopback, private or link-local address" });
+        expect(await vetDestination(staging, "...", 8080, lookup)).toHaveProperty("denied");
+
+        const local = await auditEgressPolicy(new URL("http://localhost.:3000/"), { allowExternalFonts: false }, lookup);
+        expect(local).toEqual({ mode: "loopback", origin: { host: "localhost", port: 3000 }, allowPublic: false });
+        expect(await vetDestination(local, "localhost.", 3000, lookup)).toEqual({ addresses: ["127.0.0.1"] });
+        expect(await vetDestination(local, "localhost.", 3001, lookup)).toHaveProperty("denied");
+        expect(await vetDestination(local, "cdn.example.", 443, lookup)).toEqual({ denied: "not the audit's origin" });
+
+        const remote = await auditEgressPolicy(new URL("https://shop.example./"), { allowExternalFonts: false }, lookup);
+        expect(remote).toEqual({ mode: "remote", origin: { host: "shop.example", port: 443 } });
+        expect(await vetDestination(remote, "shop.example.", 443, lookup)).toEqual({ addresses: ["93.184.216.34"] });
+        expect(await vetDestination(remote, "10.0.0.5.", 443, lookup)).toEqual({ denied: "loopback, private or link-local address" });
     });
 });
 
@@ -655,6 +725,44 @@ describe("F6: the footer names the config it checked and the ones it did not", (
         const capped = new OtherConfigScanner(dir, { maxProgramFiles: 0 }).impact(main, options, mainFiles, target);
         expect(capped.configs).toEqual([]);
         expect(capped.unsearched).toContain("tsconfig.test.json");
+
+        // Namespace re-export (`export * as ns from …`) + test helper imported by `*.test.ts` outside `include`.
+        const nsDir = tmp("nreki-pre1340-f6-ns-");
+        write(nsDir, "tsconfig.json", MAIN);
+        write(nsDir, "tsconfig.test.json", JSON.stringify({ extends: "./tsconfig.json", include: ["tests/**/*.test.ts"] }));
+        write(nsDir, "src/internal.ts", "export function calc(x: number): number {\n    return x * 2;\n}\n");
+        write(nsDir, "src/index.ts", "export * as internal from \"./internal.js\";\n");
+        write(nsDir, "tests/helpers.ts", "import { internal } from \"../src/index.js\";\nexport const run = () => internal.calc(1);\n");
+        write(nsDir, "tests/api.test.ts", "import { run } from \"./helpers.js\";\nexport const v: number = run();\n");
+        const nsImpact = new OtherConfigScanner(nsDir).impact(
+            path.join(nsDir, "tsconfig.json"),
+            options,
+            ["src/internal.ts", "src/index.ts"].map(f => path.join(nsDir, f)),
+            [path.join(nsDir, "src", "internal.ts")],
+        );
+        expect(nsImpact).toEqual({ configs: ["tsconfig.test.json"], importers: ["tests/helpers.ts"], unsearched: [] });
+    });
+
+    it("the scanner parses each file by its extension: `<T>x` in a .ts file or JSX text in a .tsx file hides no re-export", () => {
+        const dir = tmp("nreki-pre1340-f6-kind-");
+        write(dir, "tsconfig.json", MAIN);
+        write(dir, "tsconfig.test.json", JSON.stringify({ extends: "./tsconfig.json", include: ["tests/**/*.test.ts"] }));
+        write(dir, "src/internal.ts", "export function calc(x: number): number {\n    return x * 2;\n}\n");
+        // Read as TSX, `<number>raw;` opens a JSX element that runs to the end of the file.
+        write(dir, "src/index.ts", "const raw: unknown = 2;\nexport const two = <number>raw;\nexport * as internal from \"./internal.js\";\n");
+        // Read as TS, the backtick in this JSX text opens a template literal that runs to the end of the file.
+        write(dir, "src/view.tsx", "export const box = <div>it`s</div>;\nexport * as viewInternal from \"./internal.js\";\n");
+        write(dir, "tests/helpers.ts", "import { internal } from \"../src/index.js\";\nexport const run = () => internal.calc(1);\n");
+        write(dir, "tests/view-helpers.ts", "import { viewInternal } from \"../src/view.js\";\nexport const runView = () => viewInternal.calc(2);\n");
+        write(dir, "tests/api.test.ts", "import { run } from \"./helpers.js\";\nimport { runView } from \"./view-helpers.js\";\nexport const v: number = run() + runView();\n");
+        const impact = new OtherConfigScanner(dir).impact(
+            path.join(dir, "tsconfig.json"),
+            ts.parseJsonConfigFileContent(JSON.parse(MAIN), ts.sys, dir).options,
+            ["src/internal.ts", "src/index.ts", "src/view.tsx"].map(f => path.join(dir, f)),
+            [path.join(dir, "src", "internal.ts")],
+        );
+        expect({ ...impact, importers: [...impact.importers].sort() })
+            .toEqual({ configs: ["tsconfig.test.json"], importers: ["tests/helpers.ts", "tests/view-helpers.ts"], unsearched: [] });
     });
 
     it("a search for configs cut short by depth or folder count says where, and the footer stops vouching", () => {
@@ -692,9 +800,14 @@ describe("F6: the footer names the config it checked and the ones it did not", (
             expect(outside).toContain("exported API unchanged under tsconfig.app.json's options");
             expect(outside).not.toContain("this tsconfig");
         }
-        expect(buildValidationBanner({
-            kernelRan: true, mode: "project", files: ["scripts/x.ts"], validatedConfig: "tsconfig.app.json",
-            coverage: () => ({ backend: "typescript", outsideProgram: true }),
-        })).toContain("not selected by tsconfig.app.json");
+        for (const mode of ["project", "file", "hologram"]) {
+            const notSelected = buildValidationBanner({
+                kernelRan: true, mode, files: ["scripts/x.ts"], validatedConfig: "tsconfig.app.json",
+                coverage: () => ({ backend: "typescript", outsideProgram: true }),
+                dependents: { lookedUp: true, checked: 0, total: 0 },
+            });
+            expect(notSelected).toContain("not selected by tsconfig.app.json");
+            expect(notSelected).not.toContain(REDUNDANT);
+        }
     });
 });
