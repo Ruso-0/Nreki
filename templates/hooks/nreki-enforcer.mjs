@@ -1,5 +1,13 @@
 #!/usr/bin/env node
-// nreki-enforcer:v6 — Claude Code PreToolUse hook installed by `nreki init`.
+// nreki-enforcer:v8 — Claude Code PreToolUse/PostToolUse hook installed by `nreki init`.
+// v8: a native Read is credited only once it succeeded (PostToolUse), only to
+//     the session that made it (`session_id`), in a receipt file of its own under
+//     .nreki/receipts/ (two Reads at once keep both), signed for each live
+//     server. PreToolUse on NREKI's MCP tools records tool_use_id -> session_id,
+//     so a server learns per call which session it serves (also after /clear or
+//     a resume). v7 credited a Read in PreToolUse (a cancelled or failed Read
+//     counted), in one shared file, and to every live server when it could not
+//     tell the session: another session inherited reads it never made.
 // v5: native edits are previewed in the running kernel over authenticated local IPC.
 // v6: a whole-file dump of a large code file through Bash/PowerShell (`cat`,
 //     `head -n`, `sed -n 'a,bp'`, `Get-Content`, `type`) gets the same one-time
@@ -28,6 +36,7 @@
 //     outside the project (symlink escape) is blocked (NREKI-SEC-04).
 //   - Missing/unreachable IPC fails open for compatibility. Once connected,
 //     failed validation or an invalid response blocks the native edit.
+//   - PostToolUse and the MCP-call binding never block anything.
 import fs from "fs";
 import path from "path";
 import net from "net";
@@ -35,7 +44,7 @@ import os from "os";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 
-const HOOK_VERSION = 6;
+const HOOK_VERSION = 8;
 
 const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
@@ -55,11 +64,19 @@ const READ_DEFAULT_LINES = 2000;       // Claude Code's Read default when no lim
 const READ_LINE_CHARS = 2000;          // Read truncates longer lines
 const CHARS_PER_TOKEN = 4;
 const REPEAT_WINDOW_MS = 10 * 60 * 1000;
+const RECEIPT_TTL_MS = 2 * 60 * 60 * 1000;
+const BINDING_TTL_MS = 10 * 60 * 1000;
+/** Claude Code cuts a shell's output past this (BASH_MAX_OUTPUT_LENGTH): a longer dump was not seen whole. */
+const SHELL_OUTPUT_MAX_CHARS = positiveInt(process.env.BASH_MAX_OUTPUT_LENGTH) ?? 30000;
 const OUTLINE_MAX = 40;
 
 const WRITE_TOOLS = /^(Write|Edit|MultiEdit|Replace)(File)?$/i;
 const READ_TOOLS = /^(Read|View)(File)?$/i;
 const SHELL_TOOLS = /^(Bash|PowerShell)$/;
+/** NREKI's MCP tools as Claude Code names them (`mcp__nreki__nreki_code`, plugin-scoped names too). */
+const NREKI_MCP_TOOL = /^mcp__.*nreki/i;
+const SESSION_ID = /^[A-Za-z0-9_-]{8,128}$/;
+const TOOL_USE_ID = /^[A-Za-z0-9_-]{1,200}$/;
 const JS_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const CODE_EXTS = new Set([...JS_EXTS, ".py", ".go", ".java", ".kt", ".kts",
     ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
@@ -112,40 +129,57 @@ function isLinkedPackageRead(projectRoot, absPath, realTargetPosix) {
     }
 }
 
-/** Is any NREKI MCP server for this project alive? (sessions written by the server) */
+/** Live NREKI servers on this project with a read token (it signs receipts), newest first. */
+let liveServers = [];
 function nrekiIsRunning() {
     const dir = path.join(projectDir, ".nreki", "sessions");
     let entries;
     try { entries = fs.readdirSync(dir); } catch { return false; }
+    let alive = false;
+    liveServers = [];
     for (const name of entries) {
         const pid = Number.parseInt(name, 10);
         if (!Number.isInteger(pid) || pid <= 0) continue;
+        let running = false;
         try {
             process.kill(pid, 0);
-            return true;
+            running = true;
         } catch (err) {
-            if (err && err.code === "EPERM") return true;
+            if (err && err.code === "EPERM") running = true;
         }
+        if (!running) continue;
+        alive = true;
+        try {
+            const marker = path.join(dir, name);
+            const stat = fs.lstatSync(marker);
+            if (!stat.isFile() || stat.size > 4096) continue;
+            const parsed = JSON.parse(fs.readFileSync(marker, "utf8"));
+            const started = typeof parsed?.startedAt === "string" ? (Date.parse(parsed.startedAt) || 0) : 0;
+            if (typeof parsed?.readToken === "string" && /^[a-f0-9]{64}$/.test(parsed.readToken)) {
+                liveServers.push({ pid, started, readToken: parsed.readToken });
+            }
+        } catch { /* legacy session marker without readToken */ }
     }
-    return false;
+    liveServers.sort((a, b) => b.started - a.started || b.pid - a.pid);
+    return alive;
 }
 
 // ─── One install, one run: the project copy defers to the user-level copy ───
 
-/** Does a PreToolUse `matcher` select `tool`? (exact name, regex, "*" or empty = all) */
+/** Does a hook `matcher` select `tool`? (exact name, regex, "*" or empty = all) */
 function matcherCovers(matcher, tool) {
     if (matcher === undefined || matcher === null || matcher === "" || matcher === "*") return true;
     if (typeof matcher !== "string") return false;
     try { return new RegExp(`^(?:${matcher})$`).test(tool); } catch { return matcher === tool; }
 }
 
-/** Does one of `settingsFiles` run NREKI's hook for `tool`? */
-function registersNrekiHook(settingsFiles, tool) {
+/** Does one of `settingsFiles` run NREKI's hook for `tool` on `event` (PreToolUse or PostToolUse)? */
+function registersNrekiHook(settingsFiles, tool, event) {
     for (const file of settingsFiles) {
         let settings;
-        try { settings = JSON.parse(fs.readFileSync(file, "utf8").replace(/^﻿/, "")); } catch { continue; }
+        try { settings = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")); } catch { continue; }
         if (!settings || settings.disableAllHooks === true) continue;
-        const entries = settings.hooks && settings.hooks.PreToolUse;
+        const entries = settings.hooks && settings.hooks[event];
         if (!Array.isArray(entries)) continue;
         if (entries.some(e => e && matcherCovers(e.matcher, tool) && Array.isArray(e.hooks)
             && e.hooks.some(h => h && typeof h.command === "string" && h.command.includes("nreki-enforcer.mjs")))) return true;
@@ -177,10 +211,13 @@ const LEGACY_MIN = 4;
  * repeat and cleared it, so the Read stayed blocked forever (audit of 12.5.2).
  * Exactly one decides: a v4/v5 copy cannot step aside, so a newer copy yields
  * to it for the tools that copy is registered for; between v6+ copies the newer
- * one decides, the user's on a tie. Paths are compared resolved (Node loads
- * this file by its real path: /private/var on macOS, a junction's target).
+ * one decides, the user's on a tie. Only a copy registered for this call's
+ * event counts: a PostToolUse receipt or an MCP-call binding is never written
+ * twice, nor skipped because the other copy only runs on PreToolUse. Paths are
+ * compared resolved (Node loads this file by its real path: /private/var on
+ * macOS, a junction's target).
  */
-function anotherCopyDecides(tool) {
+function anotherCopyDecides(tool, event) {
     let self;
     try { self = norm(realish(fileURLToPath(import.meta.url))); } catch { return false; }
     const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
@@ -201,11 +238,13 @@ function anotherCopyDecides(tool) {
     } else {
         return false; // a copy somewhere else decides alone
     }
-    if (!registersNrekiHook(otherSettings, tool)) return false;
+    if (!registersNrekiHook(otherSettings, tool, event)) return false;
     const theirs = hookTag(other);
     if (theirs === 0) return false;
     if (theirs < 6) return theirs >= LEGACY_MIN;
-    return theirs > HOOK_VERSION || (theirs === HOOK_VERSION && iAmProject);
+    if (theirs > HOOK_VERSION) return true;
+    if (theirs === HOOK_VERSION) return iAmProject;
+    return false;
 }
 
 // ─── Shell file dumps: `cat big.ts` costs the same tokens as a whole-file Read ───
@@ -416,9 +455,251 @@ async function previewNativeEdit(tool, input) {
     return skipped;
 }
 
+// ─── Plain folders under .nreki: never through a link ───
+
+/**
+ * `.nreki/<parts…>` as plain folders, the missing ones created (0700); null
+ * when `.nreki` is missing or any part is a link or not a folder. A repository
+ * can ship `.nreki` or a part of it as a link to another place.
+ */
+function plainNrekiDir(...parts) {
+    let dir = path.join(projectDir, ".nreki");
+    for (let i = 0; i <= parts.length; i++) {
+        if (i > 0) dir = path.join(dir, parts[i - 1]);
+        let st;
+        try {
+            st = fs.lstatSync(dir);
+        } catch (err) {
+            if (i === 0 || !err || err.code !== "ENOENT") return null;
+            try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (e) { if (!e || e.code !== "EEXIST") return null; }
+            try { st = fs.lstatSync(dir); } catch { return null; }
+        }
+        if (!st.isDirectory() || st.isSymbolicLink()) return null;
+    }
+    return dir;
+}
+
+/** Write `data` as `dir/name` in one step (a new temporary, renamed): a reader never sees half a file. */
+function writeWhole(dir, name, data) {
+    const tmp = path.join(dir, `.${name}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+    fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
+    try {
+        fs.renameSync(tmp, path.join(dir, name));
+    } catch (err) {
+        try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+        throw err;
+    }
+}
+
+// ─── Receipts and bindings (same format as src/hooks/native-receipts.ts) ───
+
+const sha256 = (text) => crypto.createHash("sha256").update(text).digest("hex");
+const tokenId = (token) => sha256(`nreki-token-id:${token}`).slice(0, 16);
+const sessionDirName = (session) => sha256(`nreki-session:${session}`).slice(0, 32);
+const receiptFileKey = (key) => sha256(`nreki-file:${key}`).slice(0, 32);
+const bindingFileName = (toolUseId) => `${sha256(`nreki-binding:${toolUseId}`).slice(0, 32)}.json`;
+
+/** One HMAC per live server, keyed by its read token: each server checks its own (S-04). */
+function macsFor(purpose, fields) {
+    const macs = {};
+    for (const server of liveServers) {
+        macs[tokenId(server.readToken)] = crypto.createHmac("sha256", Buffer.from(server.readToken, "hex"))
+            .update(`nreki:${purpose}:v1\n`)
+            .update(JSON.stringify(fields))
+            .digest("hex");
+    }
+    return macs;
+}
+
+/** Remove `dir`'s files older than `ttl` (a link is removed itself, never followed); how many are left. */
+function sweepFolder(dir, ttl, now) {
+    let names;
+    try { names = fs.readdirSync(dir); } catch { return 0; }
+    let left = names.length;
+    for (const name of names.slice(0, 2000)) {
+        const file = path.join(dir, name);
+        try {
+            const st = fs.lstatSync(file);
+            if (st.isDirectory() || (st.isFile() && now - st.mtimeMs <= ttl)) continue;
+            fs.unlinkSync(file);
+            left--;
+        } catch { /* raced */ }
+    }
+    return left;
+}
+
+/** Expired receipts of every session, now and then (the server sweeps at start too). */
+function sweepAllReceipts(now) {
+    const root = plainNrekiDir("receipts");
+    if (!root) return;
+    let sessions;
+    try { sessions = fs.readdirSync(root, { withFileTypes: true }); } catch { return; }
+    for (const entry of sessions.slice(0, 500)) {
+        const dir = path.join(root, entry.name);
+        if (!entry.isDirectory()) continue;
+        if (sweepFolder(dir, RECEIPT_TTL_MS, now) === 0) {
+            try { fs.rmdirSync(dir); } catch { /* a receipt arrived meanwhile */ }
+        }
+    }
+}
+
+/**
+ * Record that `session` received `span` of `absPath` ({ whole: true } or
+ * { range: [start, end] }). One new file per read: parallel Reads never
+ * overwrite each other (v7 rewrote one shared state file and lost one of two).
+ */
+function recordNativeRead(absPath, session, span) {
+    try {
+        const dir = plainNrekiDir("receipts", sessionDirName(session));
+        if (!dir) return;
+        const file = norm(realish(absPath));
+        const at = Date.now();
+        const whole = span.whole === true;
+        const range = whole ? null : span.range;
+        const macs = macsFor("receipt", [session, file, whole, range, at]);
+        if (Object.keys(macs).length === 0) return;
+        const name = `${receiptFileKey(file)}.${at.toString(36)}-${crypto.randomBytes(6).toString("hex")}.json`;
+        writeWhole(dir, name, JSON.stringify({ v: 1, session, file, whole, range, at, macs }));
+        let held = 0;
+        try { held = fs.readdirSync(dir).length; } catch { /* just written */ }
+        if (held > 64) sweepFolder(dir, RECEIPT_TTL_MS, at);
+        if (Math.random() < 1 / 32) sweepAllReceipts(at);
+    } catch { /* best effort: a receipt only spares the agent a compress call */ }
+}
+
+// ─── PostToolUse: credit a native Read once it succeeded ───
+
+/** The tool reported a failure, an interruption or a non-zero exit. */
+function failedResponse(r) {
+    if (!r || typeof r !== "object") return false; // PostToolUse runs on success; nothing says otherwise
+    return r.is_error === true || r.isError === true || r.interrupted === true || r.success === false
+        || (typeof r.error === "string" && r.error !== "") || (r.error !== null && typeof r.error === "object")
+        || (Number.isInteger(r.exitCode) && r.exitCode !== 0)
+        || (Number.isInteger(r.returnCode) && r.returnCode !== 0);
+}
+
+function fileLines(absPath) {
+    const buf = fs.readFileSync(absPath);
+    if (buf.subarray(0, 8192).includes(0)) return null; // binary
+    const lines = buf.toString("utf8").split("\n");
+    if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+    return lines;
+}
+
+/**
+ * The lines the agent received: { whole: true }, { range: [start, end] }, or
+ * null when nothing can be vouched for. Read's response says which lines it
+ * returned (startLine, numLines, totalLines; truncatedByTokenCap); without it,
+ * the lines asked for. A shell dump counts only when its output was not cut.
+ */
+function receivedSpan(kind, input, response, dump, absPath) {
+    let lines;
+    try {
+        const st = fs.statSync(absPath);
+        if (!st.isFile()) return null;
+        fs.closeSync(fs.openSync(absPath, "r")); // still there, and readable
+    } catch { return null; }
+    if (kind === "read") {
+        const r = response && typeof response === "object" ? response : null;
+        // An image, a PDF, a notebook or an "unchanged since last read" stub: no lines.
+        if (r && typeof r.type === "string" && r.type !== "text") return null;
+        const file = r && r.file && typeof r.file === "object" ? r.file : null;
+        if (file) {
+            const start = positiveInt(file.startLine);
+            const count = Number.isSafeInteger(file.numLines) && file.numLines >= 0 ? file.numLines : undefined;
+            const total = positiveInt(file.totalLines);
+            if (start === undefined || count === undefined || total === undefined || count === 0) return null;
+            const end = start + count - 1;
+            return start === 1 && end >= total && file.truncatedByTokenCap !== true ? { whole: true } : { range: [start, end] };
+        }
+        try { lines = fileLines(absPath); } catch { return null; }
+        if (!lines) return null;
+        const start = positiveInt(input.offset) ?? 1;
+        const end = Math.min(lines.length, start + (positiveInt(input.limit) ?? READ_DEFAULT_LINES) - 1);
+        if (end < start) return null;
+        return start === 1 && end >= lines.length ? { whole: true } : { range: [start, end] };
+    }
+    try { lines = fileLines(absPath); } catch { return null; }
+    if (!lines) return null;
+    const end = Math.min(lines.length, dump.end);
+    if (end < dump.start) return null;
+    let chars = 0;
+    for (let i = dump.start - 1; i < end; i++) chars += lines[i].length + 1 + (dump.numbered ? 7 : 0);
+    if (chars > SHELL_OUTPUT_MAX_CHARS) return null; // cut before the agent saw it
+    const stdout = response && typeof response === "object" ? response.stdout : undefined;
+    if (typeof stdout === "string") {
+        const shown = stdout.split("\n");
+        if (shown.length > 1 && shown[shown.length - 1] === "") shown.pop();
+        if (shown.length < end - dump.start + 1) return null; // fewer lines came out than the file has
+    }
+    return dump.start === 1 && end >= lines.length ? { whole: true } : { range: [dump.start, end] };
+}
+
+/**
+ * PostToolUse (Read, Bash, PowerShell): the tool finished, so its lines are
+ * in the agent's context now. A Read that was blocked, cancelled or failed
+ * never gets here (Claude Code sends PostToolUseFailure for failures).
+ */
+function onPostToolUse(payload, tool) {
+    const session = typeof payload.session_id === "string" && SESSION_ID.test(payload.session_id) ? payload.session_id : "";
+    if (!session) allow(); // whose read it was cannot be told: no receipt
+    const input = payload.tool_input || payload.input || {};
+    const response = payload.tool_response;
+    if (failedResponse(response)) allow();
+    let kind;
+    let targetPath;
+    let dump = null;
+    if (READ_TOOLS.test(tool) || tool === "read_file") {
+        kind = "read";
+        targetPath = input.file_path || input.path || input.file || input.target_file || input.absolute_path;
+    } else if (SHELL_TOOLS.test(tool)) {
+        dump = shellDump(tool, input.command);
+        if (!dump) allow();
+        kind = "shell";
+        targetPath = dump.file;
+    } else {
+        allow();
+    }
+    if (typeof targetPath !== "string" || targetPath === "") allow();
+    if (!nrekiIsRunning() || liveServers.length === 0) allow();
+    if (anotherCopyDecides(tool, "PostToolUse")) allow();
+    const target = projectTarget(payload, kind, targetPath);
+    if (!target || target.escapes) allow();
+    const span = receivedSpan(kind, input, response, dump, target.absPath);
+    if (span) recordNativeRead(target.absPath, session, span);
+    allow();
+}
+
+// ─── PreToolUse on NREKI's MCP tools: which session makes this call ───
+
+/**
+ * Claude Code sends the call's tool_use_id to the server as
+ * `_meta["claudecode/toolUseId"]`; this binding gives the server the session
+ * behind it. The server reads it once and removes it.
+ */
+function onNrekiCall(payload, tool) {
+    const session = typeof payload.session_id === "string" && SESSION_ID.test(payload.session_id) ? payload.session_id : "";
+    const callId = typeof payload.tool_use_id === "string" && TOOL_USE_ID.test(payload.tool_use_id) ? payload.tool_use_id : "";
+    if (!session || !callId) allow();
+    if (!nrekiIsRunning() || liveServers.length === 0) allow();
+    if (anotherCopyDecides(tool, "PreToolUse")) allow();
+    try {
+        const dir = plainNrekiDir("bindings");
+        if (dir) {
+            const at = Date.now();
+            writeWhole(dir, bindingFileName(callId), JSON.stringify({
+                v: 1, toolUseId: callId, session, at, macs: macsFor("binding", [callId, session, at]),
+            }));
+            if (Math.random() < 1 / 16) sweepFolder(dir, BINDING_TTL_MS, at);
+        }
+    } catch { /* best effort: without it the server keeps the session it knew */ }
+    allow();
+}
+
 // ─── Repeat-Read escape hatch: one block per file, then the agent decides ───
 
 const STATE_FILE = path.join(projectDir, ".nreki", "hook-state.json");
+const LOCK_FILE = path.join(projectDir, ".nreki", "hook-state.lock");
 
 // Claude Code runs matching hooks in parallel, so two copies of this hook can
 // see the same call. Run side by side they used to consume each other's block
@@ -447,12 +728,48 @@ function writeState(state) {
     for (const [id, call] of Object.entries(state.calls || {})) {
         if (!(call && typeof call.at === "number" && now - call.at < CALL_MEMORY_MS)) delete state.calls[id];
     }
+    // Receipts live in .nreki/receipts since v8; v7's shared copies are dropped.
+    delete state.nativeReads;
     // Never through a link: a repository can ship `.nreki` as one (lstat: a link
     // is not a directory), or plant one at a predictable temporary name (`wx`).
     if (!fs.lstatSync(path.dirname(STATE_FILE)).isDirectory()) throw new Error(".nreki is not a plain folder");
     const tmp = `${STATE_FILE}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state), { flag: "wx" });
     fs.renameSync(tmp, STATE_FILE);
+}
+
+/**
+ * Run `fn` holding .nreki/hook-state.lock (created with `wx`: never through a
+ * link), so two hooks at once do not drop each other's block record. Waits a
+ * short while with backoff; a lock older than 5 s is from a dead hook and is
+ * removed. Without the lock `fn` still runs: the block never becomes a dead end.
+ */
+function withStateLock(fn) {
+    let fd = -1;
+    if (plainNrekiDir()) {
+        const deadline = Date.now() + 500;
+        for (let wait = 5; ; wait = Math.min(wait * 2, 80)) {
+            try {
+                fd = fs.openSync(LOCK_FILE, "wx", 0o600);
+                break;
+            } catch (err) {
+                if (!err || err.code !== "EEXIST") break;
+                try {
+                    if (Date.now() - fs.lstatSync(LOCK_FILE).mtimeMs > 5000) { fs.unlinkSync(LOCK_FILE); continue; }
+                } catch { continue; }
+                if (Date.now() >= deadline) break;
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+            }
+        }
+    }
+    try {
+        return fn();
+    } finally {
+        if (fd >= 0) {
+            try { fs.closeSync(fd); } catch { /* closed */ }
+            try { fs.unlinkSync(LOCK_FILE); } catch { /* removed as stale */ }
+        }
+    }
 }
 
 // ─── Outline: cheap regex symbol list so the retry can be one targeted Read ───
@@ -549,6 +866,132 @@ function shellBlockMessage(tool, verb, rel, est, start, end, total, outline) {
     return out.join("\n");
 }
 
+// ─── Where a tool call points ───
+
+/**
+ * The absolute path of a tool's target when it is a project file (or, for a
+ * read, a linked package's file). null: not a project file, Claude Code's own
+ * permissions apply. `escapes`: inside the project by name, outside it really.
+ */
+function projectTarget(payload, kind, targetPath) {
+    const resolvedProject = path.resolve(projectDir);
+    // A shell path is relative to the shell's folder; tool paths to the project.
+    const base = kind === "shell" && typeof payload.cwd === "string" && payload.cwd ? path.resolve(payload.cwd) : resolvedProject;
+    const absPath = path.resolve(base, targetPath);
+    const realTargetPosix = norm(realish(absPath));
+    // Keep this name: servers before 12.x rewrite a hook without "cwdPosix" as a pre-v3 one.
+    const cwdPosix = norm(resolvedProject);
+    const lexInside = isInside(norm(absPath), cwdPosix);
+    const realInside = isInside(realTargetPosix, norm(realish(resolvedProject)));
+    if (!lexInside && !realInside) return null;
+    const escapes = lexInside && !realInside && !(kind === "read" && isLinkedPackageRead(resolvedProject, absPath, realTargetPosix));
+    return { absPath, escapes };
+}
+
+// ─── PreToolUse: the Read budget and the native-edit preview ───
+
+async function onPreToolUse(payload, tool) {
+    const input = payload.tool_input || payload.input || {};
+    let targetPath = input.file_path || input.path || input.file || input.target_file || input.absolute_path;
+    let kind = WRITE_TOOLS.test(tool) ? "write"
+        : (READ_TOOLS.test(tool) || tool === "read_file") ? "read"
+        : null;
+    let dump = null; // shell: the file and line range the command prints
+    if (!kind && SHELL_TOOLS.test(tool)) {
+        dump = shellDump(tool, input.command);
+        if (!dump) allow(); // not a plain file dump: never measured
+        kind = "shell";
+        targetPath = dump.file;
+    }
+    if (!kind) allow();
+    if (typeof targetPath !== "string" || targetPath === "") allow();
+
+    // No NREKI server → nothing to redirect to: allow the native tool.
+    if (!nrekiIsRunning()) allow();
+    // The other install of this hook decides this call: do not run twice.
+    if (anotherCopyDecides(tool, "PreToolUse")) allow();
+
+    const target = projectTarget(payload, kind, targetPath);
+    if (!target) allow(); // not a project file: Claude Code's permissions apply
+    if (target.escapes) {
+        if (kind === "shell") allow(); // the shell is under Claude Code's own permissions
+        deny(`NREKI: blocked — ${targetPath} is inside the project but resolves outside it (symlink).`);
+    }
+    const absPath = target.absPath;
+
+    // Receipts are written by PostToolUse, once the Read succeeded (v8): a Read
+    // this hook blocks, or one that is cancelled or fails, never counts.
+    const ext = path.extname(absPath).toLowerCase();
+    if (!CODE_EXTS.has(ext)) allow();
+
+    if (kind === "write") {
+        const result = await previewNativeEdit(tool, input);
+        if (result?.status === "allow") allow();
+        if (result?.status === "deny") deny(result.error || "NREKI: native edit rejected by validation.");
+    }
+
+    let size = -1;
+    try { size = fs.statSync(absPath).size; } catch { /* new file */ }
+    if (size < 0) allow(); // creating a file is always allowed
+    const rel = path.relative(path.resolve(projectDir), absPath).replace(/\\/g, "/") || targetPath;
+
+    if (kind === "write") {
+        if (!ENFORCE_EDITS || size < 1024) allow();
+        const buf = fs.readFileSync(absPath);
+        let lines = 1;
+        for (let i = 0; i < buf.length && lines < EDIT_BLOCK_LINES; i++) if (buf[i] === 10) lines++;
+        if (lines < EDIT_BLOCK_LINES) allow();
+        deny(`NREKI (NREKI_ENFORCE_EDITS=1): native edits of ${EDIT_BLOCK_LINES}+ line code files go through validated edits.\n` +
+            `Use nreki_code action:"edit" path:"${rel}" symbol:"<name>" (nreki_navigate action:"outline" lists symbols), ` +
+            `or action:"batch_edit" for several edits at once.`);
+    }
+
+    // Whole file already under the budget → no range of it can exceed it.
+    if (size <= READ_MAX_TOKENS * CHARS_PER_TOKEN) allow();
+    const buf = fs.readFileSync(absPath);
+    if (buf.subarray(0, 8192).includes(0)) allow(); // binary
+    const lines = buf.toString("utf8").split("\n");
+    if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+    const start = kind === "shell" ? dump.start : (positiveInt(input.offset) ?? 1);
+    const end = kind === "shell" ? Math.min(lines.length, dump.end)
+        : Math.min(lines.length, start + (positiveInt(input.limit) ?? READ_DEFAULT_LINES) - 1);
+    let chars = 0;
+    for (let i = start - 1; i < end; i++) {
+        // Read cuts long lines and numbers each one; a shell prints them whole.
+        chars += kind === "shell" ? lines[i].length + 1 + (dump.numbered ? 7 : 0) : Math.min(lines[i].length, READ_LINE_CHARS) + 1;
+    }
+    const est = Math.ceil(chars / CHARS_PER_TOKEN);
+    if (est < READ_MAX_TOKENS) allow();
+
+    const outline = outlineOf(lines, ext);
+    const message = kind === "shell"
+        ? shellBlockMessage(tool, String(input.command).trim().split(/\s+/)[0], rel, est, start, end, lines.length, outline)
+        : readBlockMessage(rel, est, start, end, lines.length, outline);
+
+    // Second identical request within the window: the agent needs it, let it through.
+    const key = norm(realish(absPath));
+    const callId = typeof payload.tool_use_id === "string" && payload.tool_use_id.length <= 200 ? payload.tool_use_id : "";
+    const verdict = withStateLock(() => {
+        const state = readState();
+        const now = Date.now();
+        const seen = callId ? state.calls[callId] : undefined;
+        if (seen && (seen.verdict === "allow" || seen.verdict === "deny")) return seen.verdict; // another copy decided this very call
+        const last = state.blockedReads[key];
+        if (typeof last === "number" && now - last < REPEAT_WINDOW_MS) {
+            delete state.blockedReads[key];
+            if (callId) state.calls[callId] = { verdict: "allow", at: now };
+            try { writeState(state); } catch { /* best effort */ }
+            return "allow";
+        }
+        state.blockedReads[key] = now;
+        if (callId) state.calls[callId] = { verdict: "deny", at: now };
+        try { writeState(state); } catch { return "allow"; } // cannot remember the block → never a dead end
+        return "deny";
+    });
+    if (verdict === "allow") allow();
+    deny(message);
+}
+
 // ─── Main ───
 
 let stdin = "";
@@ -557,107 +1000,12 @@ process.stdin.on("data", chunk => stdin += chunk);
 process.stdin.on("end", async () => {
     try {
         const payload = JSON.parse(stdin);
+        const event = typeof payload.hook_event_name === "string" && payload.hook_event_name !== "" ? payload.hook_event_name : "PreToolUse";
         const tool = String(payload.tool_name || payload.name || "");
-        const input = payload.tool_input || payload.input || {};
-        let targetPath = input.file_path || input.path || input.file || input.target_file || input.absolute_path;
-        let kind = WRITE_TOOLS.test(tool) ? "write"
-            : (READ_TOOLS.test(tool) || tool === "read_file") ? "read"
-            : null;
-        let dump = null; // shell: the file and line range the command prints
-        if (!kind && SHELL_TOOLS.test(tool)) {
-            dump = shellDump(tool, input.command);
-            if (!dump) allow(); // not a plain file dump: never measured
-            kind = "shell";
-            targetPath = dump.file;
-        }
-        if (!kind) allow();
-        if (typeof targetPath !== "string" || targetPath === "") allow();
-
-        // No NREKI server → nothing to redirect to: allow the native tool.
-        if (!nrekiIsRunning()) allow();
-        // The other install of this hook decides this call: do not run twice.
-        if (anotherCopyDecides(tool)) allow();
-
-        const resolvedProject = path.resolve(projectDir);
-        // A shell path is relative to the shell's folder; tool paths to the project.
-        const base = kind === "shell" && typeof payload.cwd === "string" && payload.cwd ? path.resolve(payload.cwd) : resolvedProject;
-        const absPath = path.resolve(base, targetPath);
-        const cwdPosix = norm(resolvedProject);
-        const realTargetPosix = norm(realish(absPath));
-        const lexInside = isInside(norm(absPath), cwdPosix);
-        const realInside = isInside(realTargetPosix, norm(realish(resolvedProject)));
-        if (!lexInside && !realInside) allow(); // not a project file: Claude Code's permissions apply
-        if (lexInside && !realInside && !(kind === "read" && isLinkedPackageRead(resolvedProject, absPath, realTargetPosix))) {
-            if (kind === "shell") allow(); // the shell is under Claude Code's own permissions
-            deny(`NREKI: blocked — ${targetPath} is inside the project but resolves outside it (symlink).`);
-        }
-
-        const ext = path.extname(absPath).toLowerCase();
-        if (!CODE_EXTS.has(ext)) allow();
-
-        if (kind === "write") {
-            const result = await previewNativeEdit(tool, input);
-            if (result?.status === "allow") allow();
-            if (result?.status === "deny") deny(result.error || "NREKI: native edit rejected by validation.");
-        }
-
-        let size = -1;
-        try { size = fs.statSync(absPath).size; } catch { /* new file */ }
-        if (size < 0) allow(); // creating a file is always allowed
-        const rel = path.relative(path.resolve(projectDir), absPath).replace(/\\/g, "/") || targetPath;
-
-        if (kind === "write") {
-            if (!ENFORCE_EDITS || size < 1024) allow();
-            const buf = fs.readFileSync(absPath);
-            let lines = 1;
-            for (let i = 0; i < buf.length && lines < EDIT_BLOCK_LINES; i++) if (buf[i] === 10) lines++;
-            if (lines < EDIT_BLOCK_LINES) allow();
-            deny(`NREKI (NREKI_ENFORCE_EDITS=1): native edits of ${EDIT_BLOCK_LINES}+ line code files go through validated edits.\n` +
-                `Use nreki_code action:"edit" path:"${rel}" symbol:"<name>" (nreki_navigate action:"outline" lists symbols), ` +
-                `or action:"batch_edit" for several edits at once.`);
-        }
-
-        // Whole file already under the budget → no range of it can exceed it.
-        if (size <= READ_MAX_TOKENS * CHARS_PER_TOKEN) allow();
-        const buf = fs.readFileSync(absPath);
-        if (buf.subarray(0, 8192).includes(0)) allow(); // binary
-        const lines = buf.toString("utf8").split("\n");
-        if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-        const start = kind === "shell" ? dump.start : (positiveInt(input.offset) ?? 1);
-        const end = kind === "shell" ? Math.min(lines.length, dump.end)
-            : Math.min(lines.length, start + (positiveInt(input.limit) ?? READ_DEFAULT_LINES) - 1);
-        let chars = 0;
-        for (let i = start - 1; i < end; i++) {
-            // Read cuts long lines and numbers each one; a shell prints them whole.
-            chars += kind === "shell" ? lines[i].length + 1 + (dump.numbered ? 7 : 0) : Math.min(lines[i].length, READ_LINE_CHARS) + 1;
-        }
-        const est = Math.ceil(chars / CHARS_PER_TOKEN);
-        if (est < READ_MAX_TOKENS) allow();
-
-        const outline = outlineOf(lines, ext);
-        const message = kind === "shell"
-            ? shellBlockMessage(tool, String(input.command).trim().split(/\s+/)[0], rel, est, start, end, lines.length, outline)
-            : readBlockMessage(rel, est, start, end, lines.length, outline);
-
-        // Second identical request within the window: the agent needs it, let it through.
-        const key = norm(realish(absPath));
-        const state = readState();
-        const now = Date.now();
-        const callId = typeof payload.tool_use_id === "string" && payload.tool_use_id.length <= 200 ? payload.tool_use_id : "";
-        const seen = callId ? state.calls[callId] : undefined;
-        if (seen && seen.verdict === "allow") allow(); // another copy already let this very call through
-        if (seen && seen.verdict === "deny") deny(message); // another copy already blocked this very call
-        const last = state.blockedReads[key];
-        if (typeof last === "number" && now - last < REPEAT_WINDOW_MS) {
-            delete state.blockedReads[key];
-            if (callId) state.calls[callId] = { verdict: "allow", at: now };
-            try { writeState(state); } catch { /* best effort */ }
-            allow();
-        }
-        state.blockedReads[key] = now;
-        if (callId) state.calls[callId] = { verdict: "deny", at: now };
-        try { writeState(state); } catch { allow(); } // cannot remember the block → never a dead end
-        deny(message);
+        if (event === "PostToolUse") onPostToolUse(payload, tool);
+        if (event !== "PreToolUse") allow();
+        if (NREKI_MCP_TOOL.test(tool)) onNrekiCall(payload, tool);
+        await onPreToolUse(payload, tool);
     } catch {
         allow();
     }

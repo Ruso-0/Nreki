@@ -26,7 +26,9 @@ import { fileURLToPath } from "url";
 import type { DetectedAgent } from "./agent-detect.js";
 import { detectAgent, isKnownAgent, KNOWN_AGENTS } from "./agent-detect.js";
 import {
-    CLAUDE_HOOK_TOOLS,
+    CLAUDE_HOOK_EVENTS,
+    CLAUDE_HOOK_MATCHERS,
+    type ClaudeHookEvent,
     defaultGlobalAgents,
     isGlobalAgent,
     registerGlobalAgent,
@@ -39,6 +41,8 @@ import {
 } from "./mcp-register.js";
 import { isNonProjectLaunchDir, sameDir } from "../project-root.js";
 import { unsafeWriteTarget } from "../utils/path-jail.js";
+import { hasDeprecatedNrekiRules } from "../utils/stale-instructions.js";
+import { BLOCK_BEGIN, BLOCK_END, replaceNrekiBlockSafely } from "../utils/nreki-block.js";
 import { availableVoyageKey } from "../utils/voyage-key.js";
 import { trackedAmong } from "../utils/state-hygiene.js";
 
@@ -165,7 +169,10 @@ function planForAgent(agent: DetectedAgent): FileAction[] {
                     // written through a link. Older enforcers on disk are upgraded; a
                     // current one is left alone. v5 previews native edits over local IPC.
                     // v6 measures shell file dumps and defers to the user-level copy.
-                    marker: "nreki-enforcer:v6",
+                    // v7 credits a native Read to the reading session's server.
+                    // v8 credits it in PostToolUse, to that session only, and binds
+                    // each MCP call to its session (PreToolUse on NREKI's tools).
+                    marker: "nreki-enforcer:v8",
                     mode: "write",
                     executable: true,
                 },
@@ -215,42 +222,14 @@ function planForAgent(agent: DetectedAgent): FileAction[] {
 
 // NREKI-owned region inside user-owned files (CLAUDE.md, AGENTS.md,
 // copilot-instructions.md). Invisible when rendered.
-const BLOCK_BEGIN = "<!-- nreki:begin -->";
-const BLOCK_END = "<!-- nreki:end -->";
-
 function wrapBlock(content: string): string {
     return `${BLOCK_BEGIN}\n${content.replace(/\s+$/, "")}\n${BLOCK_END}\n`;
 }
 
-/**
- * Replace ONLY the NREKI block of a user-owned file. Sentinel-delimited
- * blocks are replaced exactly; legacy (pre-sentinel) installs span from the
- * marker line to the first heading that is not a numbered NREKI section
- * ("## 3. …"), or EOF. Returns null when no block can be located.
- */
-function replaceNrekiBlock(current: string, marker: string, block: string): string | null {
-    const begin = current.indexOf(BLOCK_BEGIN);
-    const endTag = begin === -1 ? -1 : current.indexOf(BLOCK_END, begin);
-    if (begin !== -1 && endTag !== -1) {
-        let end = endTag + BLOCK_END.length;
-        if (current[end] === "\r") end++;
-        if (current[end] === "\n") end++;
-        return current.slice(0, begin) + block + current.slice(end);
-    }
-
-    const at = current.indexOf(marker);
-    if (at === -1) return null;
-    const start = current.lastIndexOf("\n", at) + 1;
-    let end = current.indexOf("\n", at);
-    end = end === -1 ? current.length : end + 1;
-    while (end < current.length) {
-        let next = current.indexOf("\n", end);
-        next = next === -1 ? current.length : next + 1;
-        const line = current.slice(end, next).replace(/\r?\n$/, "");
-        if (/^#{1,6}\s/.test(line) && !/^##\s+\d+\./.test(line)) break; // foreign heading
-        end = next;
-    }
-    return current.slice(0, start) + block + current.slice(end);
+/** Told to the user when NREKI's old block is mixed with their own text: nothing is changed. */
+function ambiguousBlockNote(line: number): string {
+    return `NREKI's old block is mixed with your own text near line ${line}: nothing changed. ` +
+        "Edit or delete that block by hand, then rerun init.";
 }
 
 /** User-owned files where `init` adds a block: `deinit` removes only that block. */
@@ -283,13 +262,13 @@ export function removeInstructions(cwd: string, dryRun = false, only?: (rel: str
         const unsafe = unsafeWriteTarget(cwd, target.rel);
         if (unsafe) { actions.push({ path: target.rel, op: "skipped", note: `${unsafe}: not touched` }); continue; }
         const current = fs.readFileSync(abs, "utf-8").replace(/^﻿/, "");
-        let stripped: string | null = null;
-        for (const marker of target.markers) {
-            stripped = replaceNrekiBlock(current, marker, "");
-            if (stripped !== null) break;
+        const result = replaceNrekiBlockSafely(current, target.markers, "");
+        if (result === null) continue;
+        if ("ambiguous" in result) {
+            actions.push({ path: target.rel, op: "skipped", note: ambiguousBlockNote(result.ambiguous) });
+            continue;
         }
-        if (stripped === null) continue;
-        const rest = stripped.replace(/\s+$/, "");
+        const rest = result.text.replace(/\s+$/, "");
         if (!dryRun) {
             if (rest === "") fs.unlinkSync(abs);
             else fs.writeFileSync(abs, rest + (current.includes("\r\n") ? "\r\n" : "\n"), "utf-8");
@@ -338,15 +317,20 @@ function applyFileAction(
         }
 
         if (hasMarker && !force) {
-            // NREKI's own text (its sentinel block, or a file it owns) is brought up
-            // to date; without --force an upgrade used to keep the old instructions.
+            // NREKI's own text (its sentinel block, its legacy pre-sentinel block,
+            // or a file it owns) is brought up to date without --force. A legacy
+            // block is replaced only when every one of its lines is NREKI's own.
             if (userOwned) {
                 const existing = sentinelBlockOf(current);
-                const replaced = existing !== null && !sameText(existing, payload)
-                    ? replaceNrekiBlock(current, action.marker, payload) : null;
-                if (replaced !== null) {
-                    if (!dryRun) fs.writeFileSync(abs, replaced, "utf-8");
-                    return { path: action.targetRel, op: "rewritten", note: "NREKI block updated to this version; your content kept" };
+                if (existing === null || !sameText(existing, payload)) {
+                    const result = replaceNrekiBlockSafely(current, [action.marker], payload);
+                    if (result && "ambiguous" in result) {
+                        return { path: action.targetRel, op: "skipped", note: ambiguousBlockNote(result.ambiguous) };
+                    }
+                    if (result) {
+                        if (!dryRun) fs.writeFileSync(abs, result.text, "utf-8");
+                        return { path: action.targetRel, op: "rewritten", note: "NREKI block updated to this version; your content kept" };
+                    }
                 }
             } else if (!sameText(current, payload)) {
                 if (!dryRun) {
@@ -361,10 +345,14 @@ function applyFileAction(
         if (userOwned) {
             if (hasMarker) {
                 // --force: rewrite the NREKI block in place. Pre-v12.1.0 this
-                // overwrote the WHOLE file, destroying the user's own content.
-                const replaced = replaceNrekiBlock(current, action.marker, payload);
-                if (replaced !== null) {
-                    if (!dryRun) fs.writeFileSync(abs, replaced, "utf-8");
+                // overwrote the WHOLE file, destroying the user's own content;
+                // even --force never removes a line NREKI did not write.
+                const result = replaceNrekiBlockSafely(current, [action.marker], payload);
+                if (result && "ambiguous" in result) {
+                    return { path: action.targetRel, op: "skipped", note: ambiguousBlockNote(result.ambiguous) };
+                }
+                if (result) {
+                    if (!dryRun) fs.writeFileSync(abs, result.text, "utf-8");
                     return { path: action.targetRel, op: "rewritten", note: "NREKI block replaced; your content kept" };
                 }
             }
@@ -403,9 +391,10 @@ function chmodExec(file: string): void {
 }
 
 /**
- * For agent=claude only: merge NREKI's PreToolUse enforcer hook into
- * `.claude/settings.json`. Idempotent — keeps any hooks the user added
- * for other tools and only touches the matchers we own.
+ * For agent=claude only: merge NREKI's enforcer hook into `.claude/settings.json`
+ * for PreToolUse (Read budget, native-edit preview, MCP-call session binding)
+ * and PostToolUse (native-Read receipts, hook v8). Idempotent — keeps any hooks
+ * the user added for other tools and only touches the matchers we own.
  */
 function mergeClaudeSettings(cwd: string, dryRun: boolean): InitResult["actions"][number] {
     const settingsPath = path.join(cwd, ".claude", "settings.json");
@@ -413,13 +402,9 @@ function mergeClaudeSettings(cwd: string, dryRun: boolean): InitResult["actions"
     const unsafe = unsafeWriteTarget(cwd, targetRel);
     if (unsafe) return { path: targetRel, op: "skipped", note: `${unsafe}: not touched` };
 
+    type HookEntry = { matcher: string; hooks: Array<{ type: string; command: string }> };
     interface ClaudeSettings {
-        hooks?: {
-            PreToolUse?: Array<{
-                matcher: string;
-                hooks: Array<{ type: string; command: string }>;
-            }>;
-        };
+        hooks?: Partial<Record<ClaudeHookEvent, HookEntry[]>>;
         [key: string]: unknown;
     }
 
@@ -437,46 +422,51 @@ function mergeClaudeSettings(cwd: string, dryRun: boolean): InitResult["actions"
     }
 
     if (!settings.hooks) settings.hooks = {};
-    if (!settings.hooks.PreToolUse) settings.hooks.PreToolUse = [];
 
     // Bash/PowerShell: the hook measures only plain whole-file dumps (`cat big.ts`) and lets the rest pass.
-    const toolsToBlock = [...CLAUDE_HOOK_TOOLS];
     const command = "node .claude/hooks/nreki-enforcer.mjs";
     let added = 0;
-    for (const tool of toolsToBlock) {
-        const entry = settings.hooks.PreToolUse.find(h => h.matcher === tool);
-        if (!entry) {
-            settings.hooks.PreToolUse.push({ matcher: tool, hooks: [{ type: "command", command }] });
-            added++;
-        } else if (Array.isArray(entry.hooks) && !entry.hooks.some(isNrekiHookCommand)) {
-            // The user's own hook for this tool (a Bash guard, say) keeps running beside NREKI's.
-            entry.hooks.push({ type: "command", command });
-            added++;
+    for (const event of CLAUDE_HOOK_EVENTS) {
+        const entries = settings.hooks[event] ?? (settings.hooks[event] = []);
+        for (const matcher of CLAUDE_HOOK_MATCHERS[event]) {
+            const entry = entries.find(h => h.matcher === matcher);
+            if (!entry) {
+                entries.push({ matcher, hooks: [{ type: "command", command }] });
+                added++;
+            } else if (Array.isArray(entry.hooks) && !entry.hooks.some(isNrekiHookCommand)) {
+                // The user's own hook for this tool (a Bash guard, say) keeps running beside NREKI's.
+                entry.hooks.push({ type: "command", command });
+                added++;
+            }
         }
     }
 
     if (added === 0) {
-        return { path: targetRel, op: "skipped", note: "PreToolUse hooks already wired" };
+        return { path: targetRel, op: "skipped", note: "PreToolUse/PostToolUse hooks already wired" };
     }
 
     if (!dryRun) {
         ensureDir(path.dirname(settingsPath));
         fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), "utf-8");
     }
-    return { path: targetRel, op: "merged", note: `added ${added} PreToolUse matcher(s)` };
+    return { path: targetRel, op: "merged", note: `added ${added} PreToolUse/PostToolUse matcher(s)` };
 }
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const isNrekiHookCommand = (h: unknown): boolean =>
     isPlainObject(h) && typeof h.command === "string" && h.command.includes("nreki-enforcer.mjs");
 
-/** True when `settingsAbs` runs NREKI's hook for each of `tools`. */
-function settingsRunNrekiHook(settingsAbs: string, tools: readonly string[]): boolean {
+/** True when `settingsAbs` runs NREKI's hook for every matcher of every event NREKI registers. */
+function settingsRunNrekiHook(settingsAbs: string): boolean {
     let parsed: unknown;
     try { parsed = JSON.parse(fs.readFileSync(settingsAbs, "utf-8").replace(/^﻿/, "")); } catch { return false; }
-    const pre = isPlainObject(parsed) && isPlainObject(parsed.hooks) ? parsed.hooks.PreToolUse : undefined;
-    if (!Array.isArray(pre)) return false;
-    return tools.every(tool => pre.some(e => isPlainObject(e) && e.matcher === tool && Array.isArray(e.hooks) && e.hooks.some(isNrekiHookCommand)));
+    const hooks = isPlainObject(parsed) && isPlainObject(parsed.hooks) ? parsed.hooks : undefined;
+    if (!hooks) return false;
+    return CLAUDE_HOOK_EVENTS.every(event => {
+        const entries = hooks[event];
+        return Array.isArray(entries) && CLAUDE_HOOK_MATCHERS[event].every(matcher =>
+            entries.some(e => isPlainObject(e) && e.matcher === matcher && Array.isArray(e.hooks) && e.hooks.some(isNrekiHookCommand)));
+    });
 }
 
 /**
@@ -498,22 +488,26 @@ export function stripNrekiHookCommands(cwd: string, rel: string, dryRun: boolean
         return { action: { path: rel, op: "skipped", note: "not a JSON object: not touched" }, references: raw.includes("nreki-enforcer.mjs") };
     }
     const hooks = isPlainObject(parsed.hooks) ? parsed.hooks : null;
-    const pre = hooks && Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : null;
     let removed = 0;
-    if (hooks && pre) {
+    // Both events: a PostToolUse entry left behind would run a deleted hook
+    // file after every Read (hook v8 registers PostToolUse too).
+    for (const event of CLAUDE_HOOK_EVENTS) {
+        const entries = hooks && Array.isArray(hooks[event]) ? hooks[event] as unknown[] : null;
+        if (!hooks || !entries) continue;
         const kept: unknown[] = [];
-        for (const entry of pre) {
+        let removedHere = 0;
+        for (const entry of entries) {
             if (!isPlainObject(entry) || !Array.isArray(entry.hooks)) { kept.push(entry); continue; }
             const others = entry.hooks.filter(h => !isNrekiHookCommand(h));
-            removed += entry.hooks.length - others.length;
+            removedHere += entry.hooks.length - others.length;
             if (others.length > 0) kept.push({ ...entry, hooks: others });
         }
-        if (removed > 0) {
-            if (kept.length > 0) hooks.PreToolUse = kept;
-            else delete hooks.PreToolUse;
-            if (Object.keys(hooks).length === 0) delete parsed.hooks;
-        }
+        if (removedHere === 0) continue;
+        removed += removedHere;
+        if (kept.length > 0) hooks[event] = kept;
+        else delete hooks[event];
     }
+    if (hooks && removed > 0 && Object.keys(hooks).length === 0) delete parsed.hooks;
     const references = JSON.stringify(parsed).includes("nreki-enforcer.mjs");
     if (removed === 0) return { action: null, references };
     const empty = Object.keys(parsed).length === 0;
@@ -559,7 +553,7 @@ function migrateProjectClaudeInstall(cwd: string, home: string, dryRun: boolean,
     const userHookAbs = path.join(home, ".claude", "hooks", "nreki-enforcer.mjs");
     const userHooksReady = globalActions
         ? globalOk("~/.claude/settings.json") && globalOk("~/.claude/hooks/nreki-enforcer.mjs")
-        : !unsafeWriteTarget(home, userHookAbs) && fs.existsSync(userHookAbs) && settingsRunNrekiHook(path.join(home, ".claude", "settings.json"), CLAUDE_HOOK_TOOLS);
+        : !unsafeWriteTarget(home, userHookAbs) && fs.existsSync(userHookAbs) && settingsRunNrekiHook(path.join(home, ".claude", "settings.json"));
     let projectHookUnreferenced = userHooksReady;
     if (userHooksReady) {
         for (const rel of [path.join(".claude", "settings.json"), path.join(".claude", "settings.local.json")]) {
@@ -612,6 +606,14 @@ function claudeCopyNotes(cwd: string, actions: InitResult["actions"], migrate: b
             ? projectNrekiVersions(cwd).pins.filter(p => p.path === ".mcp.json").map(p => `nreki@${p.version}`) : [];
         if (pinned.length) {
             notes.push(`In this folder Claude Code starts the .mcp.json entry (${pinned.join(", ")}), not the user-scope registration.`);
+        }
+        if (copies.includes("CLAUDE.md")) {
+            try {
+                const projectClaudeMd = fs.readFileSync(path.join(cwd, "CLAUDE.md"), "utf-8");
+                if (hasDeprecatedNrekiRules(projectClaudeMd)) {
+                    notes.push("CLAUDE.md in this folder contains an outdated NREKI block (e.g. \"NEVER run tsc\" / \"NEVER use native Read\") that contradicts current rules. Remove or update it with --migrate-project or npx nreki init --project.");
+                }
+            } catch { /* ignore */ }
         }
     }
     const tracked = trackedAmong(cwd, copies);

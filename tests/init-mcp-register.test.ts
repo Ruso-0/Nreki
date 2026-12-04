@@ -469,7 +469,8 @@ describe("deinit — undoes init", () => {
 
     it("recognizes the pre-v12.1 AGENTS.md header", async () => {
         const { removeInstructions } = await import("../src/init/init-runner.js");
-        write("AGENTS.md", "# Instructions for AI coding agents consuming NREKI via MCP\n\n## 1. Navigate\n- use nreki\n");
+        // The real v10.15 header (1abbfb8): a legacy block is recognized by NREKI's own lines.
+        write("AGENTS.md", "# AGENTS.md\n# Instructions for AI coding agents consuming NREKI via MCP (Codex, Gemini, others)\n\n## 0. ZERO-CHATTER\n");
         expect(removeInstructions(project)).toEqual([{ path: "AGENTS.md", op: "removed", note: "file deleted (it only held NREKI's block)" }]);
         expect(fs.existsSync(path.join(project, "AGENTS.md"))).toBe(false);
     });

@@ -32,7 +32,7 @@ import { registerTestResource } from "./utils/test-resource-registry.js";
 import { runRegexInWorker, type RegexMatch } from "./utils/regex-worker.js";
 
 // ─── Sub-pipelines (v8.5 decomposition) ──────────────────────────────
-import { IndexPipeline } from "./engine/indexer.js";
+import { IndexPipeline, type IndexFileOptions } from "./engine/indexer.js";
 import { MIN_RERANK_RELEVANCE, SearchEngine } from "./engine/searcher.js";
 import { VectorIndex } from "./search/vector-index.js";
 import { resolveVoyageConfig } from "./search/voyage.js";
@@ -335,7 +335,7 @@ export class NrekiEngine {
 
     // ─── Indexing (delegated to IndexPipeline) ─────────────────────
 
-    async indexFile(filePath: string): Promise<ParseResult | null> {
+    async indexFile(filePath: string, options: IndexFileOptions = {}): Promise<ParseResult | null> {
         await this.initialize();
         // One row per file. On Windows a case-only rename (limpieza.ts →
         // Limpieza.ts) reaches the watcher under both spellings, and each
@@ -347,7 +347,7 @@ export class NrekiEngine {
                 this.fgCache.tombstoneByPath(twin);
             }
         }
-        const result = await this.indexer.indexFile(file);
+        const result = await this.indexer.indexFile(file, options);
         // Incremental fgCache update: tombstone old slots of
         // this path, append fresh chunks. Avoids O(N) full
         // repopulate per file.
@@ -819,37 +819,26 @@ export class NrekiEngine {
 
         const regexMatcher = opts.pattern
             ?? (opts.regex === true
-                ? new RegExp(queryText, opts.ignoreCase === true ? "i" : "")
+                ? new RegExp(queryText, opts.ignoreCase === true ? "im" : "m")
                 : opts.ignoreCase === true
                     ? new RegExp(queryText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
                     : null);
         const cache = this.fgCache;
-        const joinedGaps = queryText.includes("\n") ? this.db.coalesceJavaScriptGaps() : undefined;
+        const spansLines = opts.regex !== true && queryText.includes("\n");
+        const joinedGaps = spansLines ? this.db.coalesceJavaScriptGaps() : undefined;
         const inScope = (i: number): boolean => {
             if (!opts.scopePath) return true;
             const rel = path.relative(opts.scopePath, cache.paths[i]);
             return !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
         };
-        // The worker gets only live chunks inside the scope, so narrowing
-        // `path` (the advice of the timeout error) really shrinks the work.
-        // Each result keeps the text it ran on: a re-index while the worker
-        // runs can move cache slots, and offsets must not land on another chunk.
-        let regexBySlot: Map<number, { text: string; matches: RegexMatch[] }> | undefined;
+        // A regex runs on the files' physical lines (audit 2026-12-03 F10).
         if (opts.regex === true) {
-            const slots: number[] = [];
-            const texts: string[] = [];
-            for (let i = 0; i < cache.size; i++) {
-                const raw = joinedGaps?.get(cache.chunkIds[i]) ?? cache.rawCodes[i];
-                if (raw.length === 0 || !inScope(i)) continue;
-                slots.push(i);
-                texts.push(raw);
-            }
-            const found = await runRegexInWorker(
+            return this.fastGrepRegexOnFiles(
                 opts.pattern?.source ?? queryText,
                 (opts.pattern?.flags ?? (opts.ignoreCase ? "i" : "")).replace(/[gy]/g, ""),
-                texts,
+                limit,
+                inScope,
             );
-            regexBySlot = new Map(slots.map((slot, k) => [slot, { text: texts[k], matches: found[k] }]));
         }
         const results: FastGrepHit[] = [];
         const N = cache.size;
@@ -875,9 +864,7 @@ export class NrekiEngine {
                 if (isSecondary(cache.paths[i]) !== wantSecondary) continue;
 
                 // V8 SIMD memchr fast path for literal case-sensitive queries; RegExp otherwise.
-                const entry = regexBySlot?.get(i);
-                const matches = entry !== undefined && entry.text === raw ? entry.matches : undefined;
-                if (regexBySlot ? Boolean(matches?.length) : regexMatcher ? regexMatcher.test(raw) : raw.indexOf(queryText) !== -1) {
+                if (regexMatcher ? regexMatcher.test(raw) : raw.indexOf(queryText) !== -1) {
                     if (!inScope(i)) continue;
                     results.push({
                         path: cache.paths[i],
@@ -887,12 +874,94 @@ export class NrekiEngine {
                         ...(cache.endIndexes[i] > cache.startIndexes[i]
                             ? { start_index: cache.startIndexes[i], end_index: cache.endIndexes[i] }
                             : {}),
-                        ...(matches ? { regex_matches: matches } : {}),
                     });
                 }
             }
         }
 
+        return results;
+    }
+
+    /**
+     * fast_grep with a regex, on the files' physical lines (audit 2026-12-03 F10).
+     * On AST chunks, `^name` matched a method in the middle of a line and the
+     * blank lines between symbols (never indexed) were invisible to `^$`. Each
+     * hit is then filed under the most specific chunk that holds it, when that
+     * chunk still matches the file on disk; otherwise under a top-level line.
+     */
+    private async fastGrepRegexOnFiles(
+        source: string, flags: string, limit: number, inScope: (slot: number) => boolean,
+    ): Promise<FastGrepHit[]> {
+        const cache = this.fgCache;
+        const slotsByFile = new Map<string, number[]>();
+        for (let i = 0; i < cache.size; i++) {
+            if (cache.rawCodes[i].length === 0 || !inScope(i)) continue;
+            const slots = slotsByFile.get(cache.paths[i]);
+            if (slots) slots.push(i);
+            else slotsByFile.set(cache.paths[i], [i]);
+        }
+        const root = this.getProjectRoot();
+        const files = [...slotsByFile.keys()]
+            .map((file, order) => ({ file, order, secondary: isSecondaryPath(path.relative(root, file)) }))
+            .sort((a, b) => Number(a.secondary) - Number(b.secondary) || a.order - b.order)
+            .map(f => f.file);
+        // The text the index was built from: BOM stripped (readSource). A file gone from disk is skipped.
+        const texts: Array<string | null> = new Array(files.length).fill(null);
+        for (let start = 0; start < files.length; start += 64) {
+            await Promise.all(files.slice(start, start + 64).map(async (file, k) => {
+                try {
+                    const text = await fs.promises.readFile(file, "utf-8");
+                    texts[start + k] = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+                } catch { /* deleted since indexing */ }
+            }));
+        }
+        const live = files.flatMap((file, k) => texts[k] === null ? [] : [{ file, text: texts[k]! }]);
+        const found = await runRegexInWorker(source, flags, live.map(f => f.text));
+
+        const results: FastGrepHit[] = [];
+        for (let k = 0; k < live.length && results.length < limit; k++) {
+            const { file, text } = live[k];
+            if (found[k].length === 0) continue;
+            // Chunks whose recorded offsets still slice the same text out of the file.
+            const chunks = slotsByFile.get(file)!
+                .filter(i => cache.endIndexes[i] > cache.startIndexes[i] &&
+                    text.slice(cache.startIndexes[i], cache.endIndexes[i]) === cache.rawCodes[i])
+                .sort((a, b) => (cache.endIndexes[a] - cache.startIndexes[a]) - (cache.endIndexes[b] - cache.startIndexes[b]) ||
+                    Number(!cache.symbols[a]) - Number(!cache.symbols[b]));
+            const byChunk = new Map<number, RegexMatch[]>();
+            const byLine = new Map<number, RegexMatch[]>();
+            for (const m of found[k]) {
+                const holder = chunks.find(i => cache.startIndexes[i] <= m.at &&
+                    (m.at < cache.endIndexes[i] || (m.at === cache.endIndexes[i] && m.value === "")));
+                if (holder !== undefined) {
+                    const list = byChunk.get(holder) ?? [];
+                    list.push({ ...m, at: m.at - cache.startIndexes[holder] });
+                    byChunk.set(holder, list);
+                } else {
+                    const lineStart = text.lastIndexOf("\n", m.at - 1) + 1;
+                    const list = byLine.get(lineStart) ?? [];
+                    list.push({ ...m, at: m.at - lineStart });
+                    byLine.set(lineStart, list);
+                }
+            }
+            for (const [slot, matches] of byChunk) {
+                results.push({
+                    path: file, raw_code: cache.rawCodes[slot], start_line: cache.startLines[slot], symbol_name: cache.symbols[slot],
+                    start_index: cache.startIndexes[slot], end_index: cache.endIndexes[slot], regex_matches: matches,
+                });
+            }
+            for (const [lineStart, matches] of byLine) {
+                const nl = text.indexOf("\n", lineStart);
+                const lineEnd = nl === -1 ? text.length : nl;
+                let line = 1;
+                for (let p = text.indexOf("\n"); p !== -1 && p < lineStart; p = text.indexOf("\n", p + 1)) line++;
+                const raw = text.slice(lineStart, lineEnd).replace(/\r$/, "");
+                results.push({
+                    path: file, raw_code: raw, start_line: line, symbol_name: "",
+                    start_index: lineStart, end_index: lineStart + raw.length, regex_matches: matches,
+                });
+            }
+        }
         return results;
     }
 
@@ -1020,7 +1089,8 @@ export class NrekiEngine {
                     catch (err) { logger.warn(`Semantic cache refresh failed for ${filePath}: ${(err as Error).message}`); }
                 }
                 try {
-                    const res = await this.indexFile(filePath);
+                    // A change event: compare content even if the stat looks unchanged.
+                    const res = await this.indexFile(filePath, { verifyContent: true });
                     if (res || diskContent === null) madeChanges = true;
                 } catch (err) {
                     logger.error(

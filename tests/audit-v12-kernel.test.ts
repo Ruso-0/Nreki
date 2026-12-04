@@ -10,6 +10,8 @@ import Parser from "web-tree-sitter";
 import { fileURLToPath } from "url";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { classifyAndGenerateShadow } from "../src/hologram/shadow-generator.js";
+import { signState } from "../src/utils/trust.js";
+import * as crypto from "crypto";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const toPosix = (p: string) => path.normalize(p).replace(/\\/g, "/");
@@ -42,6 +44,18 @@ function makeProject(files: Record<string, string>, compilerOptions: Record<stri
         exclude: ["node_modules", "dist"],
     }));
     return root;
+}
+
+/** A WAL as the kernel writes it since 2026-12-03: bound to the project, backup digests, signed. */
+function signedWal(root: string, pid: number | undefined, files: Array<{ target: string; backup: string | null }>): string {
+    const body = {
+        status: "pending", pid, ts: new Date().toISOString(), root: toPosix(path.resolve(root)),
+        files: files.map(f => ({
+            target: f.target, backup: f.backup,
+            sha256: f.backup ? crypto.createHash("sha256").update(fs.readFileSync(f.backup)).digest("hex") : null,
+        })),
+    };
+    return JSON.stringify({ ...body, tag: signState("wal", JSON.stringify(body)) });
 }
 
 afterEach(() => {
@@ -97,10 +111,8 @@ describe("SEC-01: WAL crash recovery treats wal.json as untrusted input", () => 
         const txDir = path.join(dir, ".nreki", "transactions");
         fs.mkdirSync(txDir, { recursive: true });
         fs.writeFileSync(path.join(txDir, "abcd1234.bak"), "export const a = 1;\n");
-        fs.writeFileSync(path.join(txDir, "wal.json"), JSON.stringify({
-            status: "pending",
-            files: [{ target: path.join(dir, "index.ts"), backup: path.join(txDir, "abcd1234.bak") }],
-        }));
+        fs.writeFileSync(path.join(txDir, "wal.json"), signedWal(dir, undefined,
+            [{ target: path.join(dir, "index.ts"), backup: path.join(txDir, "abcd1234.bak") }]));
 
         new NrekiKernel().boot(dir);
 
@@ -132,10 +144,8 @@ describe("SEC-01: WAL crash recovery treats wal.json as untrusted input", () => 
         fs.writeFileSync(path.join(txDir, "aaaaaaaa.bak"), "export const a = 1;\n");
         fs.writeFileSync(path.join(txDir, "bbbbbbbb.bak"), "export const b = 1;\n");
         const deadPid = 2_000_000_000; // far beyond any real PID
-        fs.writeFileSync(path.join(txDir, `wal-${deadPid}.json`), JSON.stringify({
-            status: "pending", pid: deadPid,
-            files: [{ target: path.join(dir, "a.ts"), backup: path.join(txDir, "aaaaaaaa.bak") }],
-        }));
+        fs.writeFileSync(path.join(txDir, `wal-${deadPid}.json`), signedWal(dir, deadPid,
+            [{ target: path.join(dir, "a.ts"), backup: path.join(txDir, "aaaaaaaa.bak") }]));
         fs.writeFileSync(path.join(txDir, `wal-${process.ppid}.json`), JSON.stringify({
             status: "pending", pid: process.ppid,
             files: [{ target: path.join(dir, "b.ts"), backup: path.join(txDir, "bbbbbbbb.bak") }],

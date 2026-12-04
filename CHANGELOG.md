@@ -1,5 +1,62 @@
 # Changelog
 
+## [13.4.0] - 2026-12-03
+
+Upgrade:
+
+- **Run `init` again.** Run `npx nreki@13.4.0 init` in each project, or `npx nreki@13.4.0 init --global` for a user-scope install. The enforcer hook moves from v7 to v8 and registers new events: PostToolUse for `Read`, `Bash` and `PowerShell`, and PreToolUse for NREKI's own MCP calls. A 13.4.0 server does not accept v7 read receipts, so until `init` runs again, Claude Code's native Reads do not count and NREKI asks for a read over MCP before an edit. A server that finds an older project hook logs a warning; it does not check the user-scope hook.
+- The first start re-reads and hashes every indexed file once (new `files.stat_key` column). Later starts skip unchanged files again.
+- When `CLAUDE.md`, `AGENTS.md` or another instruction file still holds an older NREKI block, NREKI says so once per session and names the command that updates it (`npx nreki init --project`), or says to edit it by hand when other text is mixed into the block.
+
+Native Reads and sessions:
+
+- **One receipt per Read, for one session.** The hook credits a native Read only after it succeeds (PostToolUse), and only to the session that made it. Each Read writes its own receipt file under `.nreki/receipts/`, authenticated with HMAC-SHA256 by the token of each live NREKI server, so Reads that finish together no longer overwrite each other. A cancelled, failed or non-text Read, or a Read of a file that is gone by then, credits nothing. A line-range Read credits only the symbols inside the range.
+- **MCP calls know their session.** Claude Code names each MCP call with `_meta["claudecode/toolUseId"]`, and the PreToolUse hook records that call's session in a one-use binding. Until the first bound call, the server uses `CLAUDE_CODE_SESSION_ID`, and only when the client is Claude Code. Another session on the same project, with its own server, never receives this session's Reads.
+- **`/clear` and resume.** When a running server sees a new session, what the previous session read no longer counts: native Read receipts, NREKI reads credited by Chronos and `since:<receipt>` receipts are forgotten, and hints shown once per session are shown again.
+- Chronos, which asks for a read before an edit to a high-friction file, accepts the reads the agent already has: a whole native Read (for `edit` and `batch_edit`), the symbols inside a line-range Read, the body that `definition` or `search include_raw:true` showed, and the bodies an `outline` expanded, not those it only listed.
+- `batch_edit` across several stylesheets no longer asks for a `compress` read first.
+- `deinit` removes NREKI's PreToolUse and PostToolUse hooks in project and user scope, and the `.nreki/receipts`, `.nreki/bindings` and `.nreki/sessions` folders.
+
+Edit safety:
+
+- **Durable commit point.** The kernel records that a batch committed before it removes any backup. A backup it then fails to remove no longer splits the batch. A rollback that cannot restore a file says so and keeps the recovery log; an ordinary write failure still restores every file.
+- **Signed recovery log.** The write-ahead log is signed with the local key and names the project and each backup's digest. An unsigned log, such as one committed into a clone, a log for another folder and one whose backup was swapped are set aside, not applied.
+- **The `[Validated]` footer accounts for other tsconfigs.** It names the tsconfig the edit was checked under, in project, file and hologram mode. It no longer calls re-running tsc redundant when another tsconfig in the project, such as `tsconfig.test.json`, compiles the edited file under stricter options or holds files outside the main program that import it, also through re-exports and `export *`. When a limit cuts that search short, the footer names the configs it did not search.
+
+Web projects:
+
+- **Audit egress.** Every connection of the audit browser, including redirects, subresources and fonts, goes through a local proxy that checks the address it actually connects to. A local audit reaches only its own loopback origin and port, plus public HTTPS on port 443 with the new `allow_external_fonts:true`; external fonts are blocked by default. A remote origin must resolve to public addresses on every connection, so a name that later answers with a private address is refused. A private staging host also needs `NREKI_AUDIT_ALLOW_PRIVATE=1` in the server environment; its addresses and port are pinned when the audit starts. Link-local addresses, such as cloud metadata endpoints, are always refused.
+- **Selector warnings per page.** `[WEB BLAST RADIUS]` judges each page by the stylesheets and scripts it loads. A stylesheet the page does not load no longer silences the warning, a script that only another page loads is not listed, and moving a rule to another stylesheet the page links, in the same batch, is not a loss. Changing a selector or removing an override of a shared class no longer flags every HTML page that loads the stylesheet.
+- Text on a page that explains a selector, such as a paragraph about `.badge`, is not a reference to it. Attributes, inline `<style>` and inline `<script>` still count, also across lines.
+
+Search and index:
+
+- `fast_grep` regex anchors match file lines: `^` and `$` work inside CSS rules and multi-line chunks, in LF and CRLF files, and `^$` finds blank lines without a phantom line after the last newline. Each hit is still filed under its most specific symbol. A literal alternation such as `orange|apple` counts every occurrence.
+- A warm start re-reads a file rewritten with the same size and modification time: the index also compares the change time and the file's identity, and a watcher event always re-reads the file.
+
+Workspaces:
+
+- When the client confirms it shares no folder (`roots: []`), a workspace opened from its roots is closed, and calls are refused until a folder is shared again. Answers to `roots/list` apply in the order the requests were sent, so a late answer cannot reopen a folder that a newer one removed. Clients without roots keep the workspace they were launched in or that `project_root` names.
+- A path outside the shared folders gets a fix: `/add-dir "<folder>"` in Claude Code, the editor's workspace, or `NREKI_EXTRA_ROOTS`, a new server setting that lists extra folders. Before refusing such a path, NREKI asks the client for its folders again, also when the client sent no change notification.
+
+Instructions and init:
+
+- `init` recognizes the NREKI blocks of earlier versions by the exact text of each shipped template and replaces them in project and global `CLAUDE.md`, keeping the team's own sections around them. A block that was edited by hand is left as it is, with a note, also under `--force`.
+- `deinit` removes only NREKI's text, keeps CRLF line endings, and reports where a skill was edited by hand instead of cutting it. Only NREKI's own block is judged out of date, not a team rule next to it.
+- The templates say that the Read size limit applies to the requested lines and that a shorter `offset`/`limit` range goes through.
+- `tools/list` costs 738 tokens instead of 807 (o200k_base): the SDK's `$schema` and default `execution` fields are dropped; names and descriptions are unchanged.
+- The repository's root `SKILL.md` matches `templates/SKILL.md`, and a test keeps them equal.
+
+Privacy:
+
+- Credentials inside connection strings, `user:password@` in URIs and `password=` in DSNs, are blanked before text is sent to Voyage for embeddings or reranking.
+
+Known limits:
+
+- The audit proxy cannot chain to an upstream corporate proxy. WebRTC, QUIC and DNS prefetch are turned off only through Chromium flags.
+- When NREKI cannot tell which stylesheets a page loads (templates, aliases, packages, styles created at runtime, files over 2 MB, CDN stylesheets), the selector warning stays suppressed, as before.
+- On file systems without a change time (FAT), a rewrite with the same size and modification time is seen only through watcher events.
+
 ## [13.3.0] - 2026-12-01
 
 Web projects:

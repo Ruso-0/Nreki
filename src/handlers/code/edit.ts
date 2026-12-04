@@ -19,11 +19,51 @@ import { formatBlastRadius, verifiedImporters } from "./blast-radius.js";
 import { isImmortalEngram, visibleEngramsForFile } from "../../utils/engram-identity.js";
 import {
     checkBrokenWebAssets,
+    collectRemainingWorkspaceCssSelectors,
     extractCssDefinedSelectors,
     extractHtmlDefinedIds,
     findWebSelectorReferences,
     formatWebHitLocation,
+    htmlDeclaresStylesheetLinks,
+    PageStyleCoverage,
+    type WebSelectorHit,
 } from "../../utils/web-graph.js";
+
+const WEB_MARKUP_OR_STYLE_EXTS = new Set([".css", ".scss", ".less", ".html", ".htm", ".json", ".md"]);
+function isWebMarkupOrStyleFile(filePath: string): boolean {
+    return WEB_MARKUP_OR_STYLE_EXTS.has(path.extname(filePath).toLowerCase());
+}
+
+/** HTML documents that load the given CSS or JS file(s), through `<link>`, `<script>`, `@import` or JS imports. */
+async function htmlPagesLoading(
+    engine: RouterDependencies["engine"],
+    cssRelPaths: Iterable<string>,
+): Promise<Set<string>> {
+    const htmlConsumers = new Set<string>();
+    const visited = new Set<string>();
+    let frontier = [...cssRelPaths].map(p => p.replace(/\\/g, "/"));
+    for (const f of frontier) visited.add(f);
+    for (let depth = 0; depth < 4 && frontier.length > 0; depth++) {
+        const next: string[] = [];
+        for (const cur of frontier) {
+            let deps: string[] = [];
+            try { deps = await engine.findDependents(cur); } catch { continue; }
+            for (const dep of deps) {
+                const posixDep = dep.replace(/\\/g, "/");
+                const ext = path.extname(posixDep).toLowerCase();
+                if (ext === ".html" || ext === ".htm") {
+                    htmlConsumers.add(posixDep);
+                }
+                if (!visited.has(posixDep)) {
+                    visited.add(posixDep);
+                    next.push(posixDep);
+                }
+            }
+        }
+        frontier = next;
+    }
+    return htmlConsumers;
+}
 
 async function collectWebEditWarnings(
     engine: RouterDependencies["engine"],
@@ -32,7 +72,11 @@ async function collectWebEditWarnings(
     const warnings: string[] = [];
     const root = engine.getProjectRoot();
     const editedPaths = new Set(edits.map(e => e.absPath));
-    const removedSelectors = new Set<string>();
+    const removedFromCss = new Map<string, Set<string>>();
+    const removedFromHtml = new Set<string>();
+    const definedInEditedCssAfter = new Set<string>();
+    // The edited files as they are now, by project-relative POSIX path.
+    const editedContents = new Map<string, string>();
 
     for (const { absPath, before, after } of edits) {
         if (after === undefined) continue;
@@ -42,14 +86,28 @@ async function collectWebEditWarnings(
                 warnings.push(genWarn.message);
             }
         }
+        const relFile = path.relative(root, absPath).replace(/\\/g, "/");
+        editedContents.set(relFile, after);
         const ext = path.extname(absPath).toLowerCase();
         if (ext !== ".css" && ext !== ".html" && ext !== ".htm") continue;
+
+        if (ext === ".css") {
+            for (const tok of extractCssDefinedSelectors(after)) definedInEditedCssAfter.add(tok);
+        }
 
         if (before !== undefined && before !== after) {
             const oldDefs = ext === ".css" ? extractCssDefinedSelectors(before) : extractHtmlDefinedIds(before);
             const newDefs = ext === ".css" ? extractCssDefinedSelectors(after) : extractHtmlDefinedIds(after);
             for (const tok of oldDefs) {
-                if (!newDefs.has(tok)) removedSelectors.add(tok);
+                if (!newDefs.has(tok)) {
+                    if (ext === ".css") {
+                        let files = removedFromCss.get(tok);
+                        if (!files) { files = new Set(); removedFromCss.set(tok, files); }
+                        files.add(relFile);
+                    } else {
+                        removedFromHtml.add(tok);
+                    }
+                }
             }
         }
 
@@ -60,21 +118,76 @@ async function collectWebEditWarnings(
         const afterBroken = checkBrokenWebAssets(root, absPath, after)
             .filter(b => !beforeBroken.has(`${b.resolvedRel}\0${b.tag}`));
         if (afterBroken.length > 0) {
-            const relFile = path.relative(root, absPath).replace(/\\/g, "/");
             const list = afterBroken.slice(0, 5).map(b => `${b.tag} "${b.ref}" (L${b.line})`).join(", ");
             warnings.push(`[WEB ASSET WARNING] ${relFile}: broken local asset path (404 on disk): ${list}`);
         }
     }
 
-    for (const sel of [...removedSelectors].slice(0, 6)) {
-        const refs = await findWebSelectorReferences(engine, root, sel, { excludePaths: editedPaths, maxHits: 12 });
-        const crossLayer = refs.filter(r => r.layer === "html" || r.layer === "js" || r.layer === "css");
+    // A selector that another edited or unedited stylesheet (e.g. base.css) still
+    // defines is lost only on the pages that load none of those definitions
+    // (audit 2026-12-03 F12); one that no stylesheet defines is lost wherever it is used.
+    const definedElsewhere = new Set([...removedFromCss.keys()].filter(sel => definedInEditedCssAfter.has(sel)));
+    const unresolved = new Set([...removedFromCss.keys()].filter(sel => !definedElsewhere.has(sel)));
+    if (unresolved.size > 0) {
+        for (const sel of await collectRemainingWorkspaceCssSelectors(engine, editedPaths, unresolved)) definedElsewhere.add(sel);
+    }
+
+    const pagesCache = new Map<string, Set<string>>();
+    const pagesLoading = async (files: Iterable<string>): Promise<Set<string>> => {
+        const list = [...files];
+        const key = [...list].sort().join("\0");
+        let pages = pagesCache.get(key);
+        if (!pages) {
+            pages = await htmlPagesLoading(engine, list);
+            pagesCache.set(key, pages);
+        }
+        return pages;
+    };
+    const coverage = new PageStyleCoverage(root, editedContents);
+    // Selectors defined nowhere come first: the six-selector budget goes to certain losses.
+    const allRemoved = [...new Set([
+        ...[...removedFromCss.keys()].filter(sel => !definedElsewhere.has(sel)),
+        ...removedFromHtml,
+        ...definedElsewhere,
+    ])];
+
+    for (const sel of allRemoved.slice(0, 6)) {
+        const cssSources = removedFromCss.get(sel);
+        const fromCssOnly = cssSources !== undefined && !removedFromHtml.has(sel);
+        const survives = fromCssOnly && definedElsewhere.has(sel);
+        // Most uses of a selector defined elsewhere are still covered: look further before filtering.
+        const refs = await findWebSelectorReferences(engine, root, sel, { excludePaths: editedPaths, maxHits: survives ? 200 : 24 });
+        const allowedHtml = fromCssOnly ? await pagesLoading(cssSources) : null;
+        // Lost on a page that loads the edited sheet and none of the remaining definitions.
+        // When no page is known to load the edited sheet, a selector defined elsewhere warns nowhere, as before.
+        const lostAt = async (r: WebSelectorHit): Promise<boolean> => {
+            if (allowedHtml === null || allowedHtml.size === 0) return false;
+            if (r.layer === "html") return allowedHtml.has(r.file) && !coverage.keeps(r.file, sel);
+            if (r.layer !== "js") return false;
+            for (const pg of await pagesLoading([r.file])) {
+                if (allowedHtml.has(pg) && !coverage.keeps(pg, sel)) return true;
+            }
+            return false;
+        };
+        const crossLayer: WebSelectorHit[] = [];
+        for (const r of refs) {
+            if (survives) {
+                if (await lostAt(r)) crossLayer.push(r);
+                continue;
+            }
+            if (r.layer === "html" && allowedHtml !== null) {
+                // Edited CSS is not linked by any HTML page: skip standalone HTML pages that declare their own stylesheets.
+                if (allowedHtml.size > 0 ? !allowedHtml.has(r.file) : htmlDeclaresStylesheetLinks(r.absPath)) continue;
+            }
+            crossLayer.push(r);
+        }
         if (crossLayer.length > 0) {
             const locs = crossLayer.slice(0, 6).map(formatWebHitLocation).join(", ");
             const weak = crossLayer.slice(0, 6).some(r => r.confidence === "review");
             warnings.push(
                 `[WEB BLAST RADIUS] Selector "${sel}" was removed/renamed, but is still referenced in ${crossLayer.length} place(s): ` +
-                `${locs}${crossLayer.length > 6 ? ", …" : ""}${weak ? " (? = word in a JS string, may be data)" : ""}`,
+                `${locs}${crossLayer.length > 6 ? ", …" : ""}${weak ? " (? = word in a JS string, may be data)" : ""}` +
+                `${survives ? ". Other stylesheets still define it, but these pages do not load them." : ""}`,
             );
         }
     }
@@ -136,22 +249,52 @@ function inTypeScriptProgram(kernel: NonNullable<RouterDependencies["kernel"]>, 
  * handed importers outside the program: it skipped them, and they were counted
  * as checked.
  */
-async function typeScriptImporters(
-    deps: RouterDependencies, files: string[], graphImporters: Iterable<string>,
-): Promise<{ inside: string[]; outside: number }> {
-    const found = new Set<string>(graphImporters);
-    for (const d of (await deps.kernel!.findTypeScriptImporters(files)) ?? []) found.add(d);
-    for (const f of files) found.delete(f.replace(/\\/g, "/"));
-    const inside = [...found].filter(d => inTypeScriptProgram(deps.kernel!, d));
-    return { inside, outside: found.size - inside.length };
+type OutsideScope = Pick<DependentsScope, "notInProgram" | "otherConfigs" | "unsearchedConfigs">;
+
+/**
+ * Importers the TypeScript program never checks: `outsideFromGraph` plus the
+ * ones the project's other tsconfigs hold, resolved with their own options,
+ * and the configs to compile too. An alias only tsconfig.test.json defined hid
+ * a broken consumer, and the footer called tsc redundant (audit 2026-12-03 F6).
+ */
+async function outsideProgramScope(deps: RouterDependencies, codeFiles: string[], outsideFromGraph: Iterable<string>): Promise<OutsideScope> {
+    const outside = new Set<string>(outsideFromGraph);
+    if (codeFiles.length === 0) return { notInProgram: outside.size };
+    const impact = await deps.kernel!.findOtherConfigImpact(codeFiles);
+    if (!impact) return { notInProgram: outside.size, unsearchedConfigs: ["this project (the search failed)"] };
+    for (const f of impact.importers) outside.add(f);
+    for (const f of codeFiles) outside.delete(f.replace(/\\/g, "/"));
+    return { notInProgram: outside.size, otherConfigs: impact.configs, unsearchedConfigs: impact.unsearched };
 }
 
-/** Project mode, TypeScript: importers of `files` (dependency graph) the program does not check. */
-async function importersOutsideProgram(deps: RouterDependencies, files: string[]): Promise<number> {
-    const found = new Set<string>();
-    for (const f of files) for (const d of await deps.engine.findDependents(f)) found.add(d);
+async function typeScriptImporters(
+    deps: RouterDependencies, files: string[], graphImporters: Iterable<string>,
+): Promise<{ inside: string[]; scope: OutsideScope }> {
+    const codeFiles = files.filter(f => !isWebMarkupOrStyleFile(f));
+    if (codeFiles.length === 0) return { inside: [], scope: { notInProgram: 0 } };
+    const found = new Set<string>([...graphImporters].filter(d => !isWebMarkupOrStyleFile(d)));
+    for (const d of (await deps.kernel!.findTypeScriptImporters(codeFiles)) ?? []) {
+        if (!isWebMarkupOrStyleFile(d)) found.add(d);
+    }
     for (const f of files) found.delete(f.replace(/\\/g, "/"));
-    return [...found].filter(d => !inTypeScriptProgram(deps.kernel!, d)).length;
+    const inside = [...found].filter(d => inTypeScriptProgram(deps.kernel!, d));
+    const outside = [...found].filter(d => !inside.includes(d));
+    return { inside, scope: await outsideProgramScope(deps, codeFiles, outside) };
+}
+
+/** Project and hologram modes, TypeScript: importers of `files` the program does not check (graph + other tsconfigs). */
+async function importersOutsideProgram(deps: RouterDependencies, files: string[], fromGraph = true): Promise<OutsideScope> {
+    const codeFiles = files.filter(f => !isWebMarkupOrStyleFile(f));
+    const found = new Set<string>();
+    if (fromGraph) {
+        for (const f of codeFiles) {
+            for (const d of await deps.engine.findDependents(f)) {
+                if (!isWebMarkupOrStyleFile(d)) found.add(d);
+            }
+        }
+    }
+    for (const f of files) found.delete(f.replace(/\\/g, "/"));
+    return outsideProgramScope(deps, codeFiles, [...found].filter(d => !inTypeScriptProgram(deps.kernel!, d)));
 }
 
 /** Files auto-heal patched beyond the ones edited: their importers were not checked. */
@@ -238,8 +381,9 @@ export async function handleEdit(
 
     // A patch is matched against the current source: it needs no full read first
     // (the block cost a read turn for an edit that cannot touch unseen code).
+    // A native Read the hook recorded counts as well (audit 2026-12-03 F13).
     if (mode !== "patch" && deps.chronos && deps.chronos.isHighFriction(resolvedPath)) {
-        if (!deps.chronos.hasReadUncompressed(resolvedPath, symbol)) {
+        if (!deps.chronos.hasReadUncompressed(resolvedPath, symbol) && !deps.enforcer?.hasNativeRead(resolvedPath, symbol)) {
             releaseFileLock(resolvedPath);
             return {
                 content: [{
@@ -322,16 +466,16 @@ export async function handleEdit(
                 // NREKI-INT-06: file mode used to type-check ONLY the edited file, so a
                 // signature change breaking every importer was committed as [OK].
                 try {
-                    const { inside, outside } = await typeScriptImporters(deps, [relPath], await engine.findDependents(relPath));
+                    const { inside, scope } = await typeScriptImporters(deps, [relPath], await engine.findDependents(relPath));
                     dependentsToInject = inside.slice(0, DEPENDENT_CHECK_CAP);
-                    Object.assign(depScope, { lookedUp: true, total: inside.length, notInProgram: outside });
+                    Object.assign(depScope, { lookedUp: true, total: inside.length, ...scope });
                 } catch {
                     dependentsToInject = [];
                 }
-            } else if (deps.nrekiMode === "hologram") {
+            } else if (deps.nrekiMode === "hologram" && !isWebMarkupOrStyleFile(resolvedPath)) {
                 try {
-                    const allDependents = await engine.findDependents(relPath);
-                    Object.assign(depScope, { lookedUp: true, total: allDependents.length });
+                    const allDependents = (await engine.findDependents(relPath)).filter(d => !isWebMarkupOrStyleFile(d));
+                    Object.assign(depScope, { lookedUp: true, total: allDependents.length }, await importersOutsideProgram(deps, [relPath], false));
                     if (allDependents.length <= DEPENDENT_CHECK_CAP) {
                         dependentsToInject = allDependents;
                     } else {
@@ -373,7 +517,7 @@ export async function handleEdit(
                 // The program checks every file it has; the footer must not imply it
                 // checked tests under another tsconfig, or plain JS.
                 try {
-                    depScope.notInProgram = await importersOutsideProgram(deps, [relPath]);
+                    Object.assign(depScope, await importersOutsideProgram(deps, [relPath]));
                 } catch { /* graph unavailable: none known */ }
             }
             depScope.checked = dependentsToInject.length;
@@ -441,14 +585,14 @@ export async function handleEdit(
         );
 
         let blastRadiusWarning = "";
-        if (symbol !== TOP_LEVEL && result.oldRawCode && result.newRawCode !== undefined && (mode === "replace" || mode === "patch")) {
+        if (!isWebMarkupOrStyleFile(resolvedPath) && symbol !== TOP_LEVEL && result.oldRawCode && result.newRawCode !== undefined && (mode === "replace" || mode === "patch")) {
             try {
                 const sigChanged = result.newRawCode === ""
                     ? result.oldRawCode.trim().startsWith("export")
                     : detectSignatureChange(result.oldRawCode, result.newRawCode);
                 if (sigChanged) {
                     const relPath = path.relative(engine.getProjectRoot(), resolvedPath).replace(/\\/g, "/");
-                    const dependents = await engine.findDependents(relPath);
+                    const dependents = (await engine.findDependents(relPath)).filter(d => !isWebMarkupOrStyleFile(d));
                     if (dependents.length > 0) {
                         blastRadiusWarning = formatBlastRadius(
                             `Signature of "${symbol}" changed`,
@@ -516,6 +660,7 @@ export async function handleEdit(
             declaresGlobals: kernelResult?.declaresGlobals,
             programChanged: kernelResult?.programChanged,
             healedOthers: healedOthers(kernelResult, [resolvedPath]),
+            validatedConfig: deps.kernel?.getValidatedConfigName(),
         });
 
         return {
@@ -630,8 +775,11 @@ export async function handleBatchEdit(
     if (deps.chronos) {
         for (const [p, fileEdits] of editsByPath) {
             const chronos = deps.chronos;
-            if (!chronos.isHighFriction(p) || chronos.hasReadUncompressed(p)) continue;
-            const unseen = fileEdits.some(edit => edit.mode !== "patch" && !chronos.hasReadUncompressed(p, edit.symbol));
+            // A native Read the hook recorded counts as well (audit 2026-12-03 F13).
+            const seen = (symbol?: string): boolean =>
+                chronos.hasReadUncompressed(p, symbol) || deps.enforcer?.hasNativeRead(p, symbol) === true;
+            if (!chronos.isHighFriction(p) || seen()) continue;
+            const unseen = fileEdits.some(edit => edit.mode !== "patch" && !seen(edit.symbol));
             if (unseen) {
                 for (const rp of acquiredLocks) releaseFileLock(rp);
                 return {
@@ -732,7 +880,7 @@ export async function handleBatchEdit(
                     try {
                         for (const edit of batchOps) {
                             if (edit.mode && edit.mode !== "replace" && edit.mode !== "patch") continue;
-                            if (isLspFile(edit.path)) continue; // the importer cap below is TypeScript's
+                            if (isLspFile(edit.path) || isWebMarkupOrStyleFile(edit.path)) continue; // the importer cap below is TypeScript's
                             if (edit.symbol === TOP_LEVEL) { sigChanged = true; break; }
                             const key = `${safePath(engine.getProjectRoot(), edit.path)}::${edit.symbol}`;
                             const oldRaw = result.oldRawCodes?.get(key);
@@ -743,18 +891,23 @@ export async function handleBatchEdit(
                         }
                         allDepSet = new Set<string>();
                         for (const fp of batchFiles) {
-                            if (isLspFile(fp)) continue;
-                            for (const d of await engine.findDependents(fp)) allDepSet.add(d);
+                            if (isLspFile(fp) || isWebMarkupOrStyleFile(fp)) continue;
+                            for (const d of await engine.findDependents(fp)) {
+                                if (!isWebMarkupOrStyleFile(d)) allDepSet.add(d);
+                            }
                         }
                         for (const fp of batchFiles) allDepSet.delete(fp);
-                        let notInProgram = 0;
+                        const tsFiles = [...batchFiles].filter(fp => !isLspFile(fp));
+                        let outsideScope: OutsideScope;
                         if (deps.nrekiMode === "file") {
-                            const tsFiles = [...batchFiles].filter(fp => !isLspFile(fp));
-                            const { inside, outside } = await typeScriptImporters(deps, tsFiles, allDepSet);
+                            const { inside, scope } = await typeScriptImporters(deps, tsFiles, allDepSet);
                             allDepSet = new Set(inside.filter(d => !batchFiles.has(d)));
-                            notInProgram = outside;
+                            outsideScope = scope;
+                        } else {
+                            // Hologram: the importers it injects come from the graph; the other tsconfigs are still named.
+                            outsideScope = await importersOutsideProgram(deps, tsFiles, false);
                         }
-                        Object.assign(batchDepScope, { lookedUp: true, total: allDepSet.size, notInProgram });
+                        Object.assign(batchDepScope, { lookedUp: true, total: allDepSet.size, ...outsideScope });
                     } catch { /* graph unavailable — reported in the banner */ }
 
                     if (allDepSet) {
@@ -788,7 +941,7 @@ export async function handleBatchEdit(
                 } else if (deps.nrekiMode === "project") {
                     // As in handleEdit: importers the program never checks are reported.
                     try {
-                        batchDepScope.notInProgram = await importersOutsideProgram(deps, [...batchFiles].filter(fp => !isLspFile(fp)));
+                        Object.assign(batchDepScope, await importersOutsideProgram(deps, [...batchFiles].filter(fp => !isLspFile(fp))));
                     } catch { /* graph unavailable: none known */ }
                 }
                 batchDepScope.checked = batchDependents.length;
@@ -861,23 +1014,31 @@ export async function handleBatchEdit(
         if (result.oldRawCodes && result.newRawCodes) {
             try {
                 const changedSymbols = new Set<string>();
+                const changedCodeFiles = new Set<string>();
                 for (const edit of batchOps) {
-                    if (edit.symbol === TOP_LEVEL) continue;
+                    if (edit.symbol === TOP_LEVEL || isWebMarkupOrStyleFile(edit.path)) continue;
                     if (edit.mode && edit.mode !== "replace" && edit.mode !== "patch") continue;
-                    const key = `${safePath(engine.getProjectRoot(), edit.path)}::${edit.symbol}`;
+                    const absPath = safePath(engine.getProjectRoot(), edit.path);
+                    const key = `${absPath}::${edit.symbol}`;
                     const oldRaw = result.oldRawCodes.get(key);
                     const newRaw = result.newRawCodes.get(key);
                     if (oldRaw && newRaw !== undefined) {
                         const changed = newRaw === "" ? oldRaw.trim().startsWith("export") : detectSignatureChange(oldRaw, newRaw);
-                        if (changed) changedSymbols.add(edit.symbol);
+                        if (changed) {
+                            changedSymbols.add(edit.symbol);
+                            // The graph is keyed like result.files ("./src/a.ts" or an absolute path would miss).
+                            changedCodeFiles.add(path.relative(engine.getProjectRoot(), absPath).replace(/\\/g, "/"));
+                        }
                     }
                 }
                 if (changedSymbols.size > 0) {
                     const allDependents = new Set<string>();
-                    for (const filePath of result.files) {
+                    for (const filePath of changedCodeFiles) {
                         try {
                             const fileDeps = await engine.findDependents(filePath);
-                            for (const d of fileDeps) allDependents.add(d);
+                            for (const d of fileDeps) {
+                                if (!isWebMarkupOrStyleFile(d)) allDependents.add(d);
+                            }
                         } catch { /* non-fatal */ }
                     }
                     for (const f of result.files) allDependents.delete(f.replace(/\\/g, "/"));
@@ -938,6 +1099,7 @@ export async function handleBatchEdit(
             declaresGlobals: batchKernelResult?.declaresGlobals,
             programChanged: batchKernelResult?.programChanged,
             healedOthers: healedOthers(batchKernelResult, result.vfs ? [...result.vfs.keys()] : result.files),
+            validatedConfig: deps.kernel?.getValidatedConfigName(),
         });
 
         const finalBatchText = feedback.trim();

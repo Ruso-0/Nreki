@@ -84,7 +84,7 @@ it.skipIf(!browser || (process.platform === "linux" && process.getuid?.() === 0)
                 return text;
             };
             const output = await audit({ path: "example page.html" });
-            for (const fragment of ["fixture console error", "404 ", "missing-logo.svg", "Viewport 390px",
+            for (const fragment of ["fixture console error", "404 ", "missing-logo.svg", "Viewport 390px", "Viewport 1440px",
                 "Overflow: 1", "Low contrast: 1", "p#pale", "dialog#help outside"]) expect(output).toContain(fragment);
             expect(output.length).toBeLessThan(2500);
             const urlOutput = await withAuditTarget(root, { path: "example page.html" }, url => audit({ url }));

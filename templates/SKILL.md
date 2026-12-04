@@ -4,7 +4,7 @@ description: Read only the symbols a task needs and validate multi-file signatur
 ---
 
 # NREKI ACTIVE
-If nreki_* tools fail, native Read/Edit/Write still work. While a NREKI server runs, the Claude Code hook blocks only whole-file Reads of big code files (~6k+ tokens), once, answering with the symbol list: re-Read the lines you need (offset/limit) or repeat the Read.
+If nreki_* tools fail, native Read/Edit/Write still work. While a NREKI server runs, the Claude Code hook blocks a Read of a code file once when its requested lines exceed ~6k tokens (a whole big file or a long offset/limit range), answering with the symbol list: Read a shorter range (offset/limit) or repeat the Read.
 
 Every tool result stays in your context for the rest of the session, so ask for the smallest answer.
 

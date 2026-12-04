@@ -173,6 +173,12 @@ export class ChronosMemory {
         return this.uncompressedReads.has(key) || (symbol !== undefined && seen !== undefined && sawSymbol(seen, symbol));
     }
 
+    /** Forget in-memory reads from a previous client session (e.g. after /clear on a kept MCP server). */
+    public resetSessionReads(): void {
+        this.uncompressedReads.clear();
+        this.readSymbols.clear();
+    }
+
     public isHighFriction(filePath: string): boolean {
         return (this.state.files[this.normalize(filePath)]?.cfiScore ?? 0) >= this.CFI_ALERT_THRESHOLD;
     }

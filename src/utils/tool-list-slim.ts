@@ -1,0 +1,42 @@
+/**
+ * tools/list as it goes to the client, minus two fields the MCP SDK adds to
+ * every tool that tell a client nothing: `inputSchema.$schema` (the JSON
+ * Schema dialect URL) and `execution: { taskSupport: "forbidden" }`, which is
+ * the protocol's default. A client re-sends the tool list with every model
+ * request, so the pair cost ~70 tokens per turn (807 -> 735 for NREKI's three
+ * tools). Everything else, `additionalProperties` included, is kept.
+ */
+import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+
+type Fields = Record<string, unknown>;
+
+function isFields(value: unknown): value is Fields {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** An `execution` that only restates the default: no task support. */
+function isDefaultExecution(value: unknown): boolean {
+    return isFields(value)
+        && Object.keys(value).every(key => key === "taskSupport")
+        && (value.taskSupport === undefined || value.taskSupport === "forbidden");
+}
+
+function slimTool(tool: unknown): unknown {
+    if (!isFields(tool)) return tool;
+    const out: Fields = {};
+    for (const [key, value] of Object.entries(tool)) {
+        if (key === "execution" && isDefaultExecution(value)) continue;
+        out[key] = key === "inputSchema" && isFields(value)
+            ? Object.fromEntries(Object.entries(value).filter(([field]) => field !== "$schema"))
+            : value;
+    }
+    return out;
+}
+
+/** The message unchanged unless it is a tools/list result; never mutates it. */
+export function slimToolList(message: JSONRPCMessage): JSONRPCMessage {
+    if (!("result" in message) || !isFields(message.result)) return message;
+    const tools: unknown = message.result.tools;
+    if (!Array.isArray(tools)) return message;
+    return { ...message, result: { ...message.result, tools: tools.map(slimTool) } };
+}

@@ -128,6 +128,8 @@ export class NrekiDB {
     /** Bumped on every chunk insert/delete: cheap staleness check for RAM caches (vector index). */
     private _chunkGeneration = 0;
     private savedChunkGeneration = 0;
+    /** A re-read file's stat row changed (`touchFileStat`) since the last save. */
+    private statsTouched = false;
     /** In-memory identifier index: file path → unique identifiers in that file's raw code. */
     private rawIdentsByFile = new Map<string, Set<string>>();
     private rawIdentsLoaded = false;
@@ -454,6 +456,7 @@ export class NrekiDB {
         hash      TEXT NOT NULL,
         mtime_ms  REAL NOT NULL DEFAULT 0,
         size      INTEGER NOT NULL DEFAULT -1,
+        stat_key  TEXT NOT NULL DEFAULT '',
         indexed_at TEXT DEFAULT (datetime('now'))
       );
 
@@ -540,6 +543,7 @@ export class NrekiDB {
         const migrationColumns = [
             "ALTER TABLE files ADD COLUMN mtime_ms REAL NOT NULL DEFAULT 0",
             "ALTER TABLE files ADD COLUMN size INTEGER NOT NULL DEFAULT -1",
+            "ALTER TABLE files ADD COLUMN stat_key TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE chunks ADD COLUMN start_index INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE chunks ADD COLUMN end_index INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE chunks ADD COLUMN symbol_name TEXT NOT NULL DEFAULT ''",
@@ -823,7 +827,9 @@ export class NrekiDB {
 
     /** Directory reconciliation also flushes a pending incremental source edit. */
     saveIndexChanges(): void {
-        if (this.savedChunkGeneration !== this._chunkGeneration) this.save();
+        // Refreshed stat rows are saved too: otherwise every start re-reads the
+        // files whose stat moved without their content changing.
+        if (this.savedChunkGeneration !== this._chunkGeneration || this.statsTouched) this.save();
     }
 
     /** Persist database and vector index to disk. */
@@ -871,6 +877,7 @@ export class NrekiDB {
         renameOverOrDiscard(tmpDb, this.dbPath);
         this.diskStamp = this.stampOnDisk();
         this.savedChunkGeneration = this._chunkGeneration;
+        this.statsTouched = false;
         this.dirtyEngrams.clear();
         this.memoryKeysDirty.clear();
     }
@@ -921,15 +928,19 @@ export class NrekiDB {
         return paths;
     }
 
-    /** Fast warm-reconciliation skip when mtime_ms, size, and non-empty hash match disk. */
-    fileUnchangedByStat(filePath: string, mtimeMs: number, size: number): boolean {
-        if (!(mtimeMs > 0) || size < 0) return false;
-        const stmt = this.db.prepare("SELECT hash, mtime_ms, size FROM files WHERE path = ?");
+    /**
+     * Fast warm-reconciliation skip: the row has a hash and a stat key, and mtime,
+     * size and the key (change time + file identity, see engine/indexer.ts) all match
+     * disk. mtime alone can be set back by any tool; the change time cannot.
+     */
+    fileUnchangedByStat(filePath: string, mtimeMs: number, size: number, statKey: string): boolean {
+        if (!(mtimeMs > 0) || size < 0 || statKey === "") return false;
+        const stmt = this.db.prepare("SELECT hash, mtime_ms, size, stat_key FROM files WHERE path = ?");
         try {
             stmt.bind([filePath]);
             if (stmt.step()) {
-                const row = stmt.getAsObject() as { hash: string; mtime_ms: number; size: number };
-                return Boolean(row.hash) && row.size === size && row.mtime_ms > 0 && Math.abs(row.mtime_ms - mtimeMs) < 1;
+                const row = stmt.getAsObject() as { hash: string; mtime_ms: number; size: number; stat_key: string };
+                return Boolean(row.hash) && row.stat_key === statKey && row.size === size && row.mtime_ms > 0 && Math.abs(row.mtime_ms - mtimeMs) < 1;
             }
             return false;
         } finally {
@@ -937,9 +948,14 @@ export class NrekiDB {
         }
     }
 
-    touchFileStat(filePath: string, mtimeMs: number, size: number): void {
+    /** Records the stat of a file that was re-read and found unchanged. */
+    touchFileStat(filePath: string, mtimeMs: number, size: number, statKey: string = ""): void {
         if (!(mtimeMs > 0) || size < 0) return;
-        this.db.run("UPDATE files SET mtime_ms = ?, size = ? WHERE path = ?", [mtimeMs, size, filePath]);
+        this.db.run(
+            "UPDATE files SET mtime_ms = ?, size = ?, stat_key = ? WHERE path = ? AND (mtime_ms != ? OR size != ? OR stat_key != ?)",
+            [mtimeMs, size, statKey, filePath, mtimeMs, size, statKey],
+        );
+        if (this.db.getRowsModified() > 0) this.statsTouched = true;
     }
 
     fileNeedsUpdate(filePath: string, content: string): boolean {
@@ -964,15 +980,15 @@ export class NrekiDB {
         return crypto.createHash("sha256").update(content).digest("hex");
     }
 
-    upsertFile(filePath: string, hash: string, mtimeMs: number = 0, size: number = -1): void {
+    upsertFile(filePath: string, hash: string, mtimeMs: number = 0, size: number = -1, statKey: string = ""): void {
         if (!this.upsertFileStmt) {
             this.upsertFileStmt = this.db.prepare(
-                "INSERT OR REPLACE INTO files (path, hash, mtime_ms, size, indexed_at) VALUES (?, ?, ?, ?, datetime('now'))",
+                "INSERT OR REPLACE INTO files (path, hash, mtime_ms, size, stat_key, indexed_at) VALUES (?, ?, ?, ?, ?, datetime('now'))",
             );
         }
         const stmt = this.upsertFileStmt;
         stmt.reset();
-        stmt.bind([filePath, hash, mtimeMs, size]);
+        stmt.bind([filePath, hash, mtimeMs, size, statKey]);
         stmt.step();
         this._chunkGeneration++;
         this._hasIndexedFiles = true;

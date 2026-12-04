@@ -56,6 +56,56 @@ function maskCssComments(css: string): string {
     return css.replace(/\/\*[\s\S]*?\*\//g, m => m.replace(/[^\n]/g, " "));
 }
 
+/**
+ * An HTML document's lines seen three ways: tag interiors (attributes),
+ * `<style>` bodies and `<script>` bodies. Every other character (visible text
+ * and comments included) is a space, so line N of a view is line N of the file.
+ * Prose such as "the .badge notation" is not a selector reference (audit 2026-12-03 F15).
+ */
+function htmlContextLines(html: string): { tags: string[]; style: string[]; script: string[] } {
+    const masked = maskHtmlComments(html);
+    let tags = "";
+    let style = "";
+    let script = "";
+    const add = (segment: string, view: "tags" | "style" | "script" | null): void => {
+        if (!segment) return;
+        const blank = segment.replace(/[^\n]/g, " ");
+        tags += view === "tags" ? segment : blank;
+        style += view === "style" ? segment : blank;
+        script += view === "script" ? segment : blank;
+    };
+    // Quote-aware, so `x-show="a > b"` does not end a tag early.
+    const markup = /<(script|style)\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]*?)(<\/\1\s*>|$)|<\/?[A-Za-z][\w:.-]*(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+    let last = 0;
+    for (const m of masked.matchAll(markup)) {
+        const at = m.index ?? 0;
+        add(masked.slice(last, at), null);
+        if (m[1]) {
+            const body = m[2];
+            const close = m[3];
+            add(m[0].slice(0, m[0].length - body.length - close.length), "tags");
+            add(body, m[1].toLowerCase() === "style" ? "style" : "script");
+            add(close, "tags");
+        } else {
+            add(m[0], "tags");
+        }
+        last = at + m[0].length;
+    }
+    add(masked.slice(last), null);
+    return { tags: tags.split("\n"), style: style.split("\n"), script: script.split("\n") };
+}
+
+const MAX_WEB_SCAN_BYTES = 2 * 1024 * 1024;
+
+function readSmallText(absPath: string): string | null {
+    try {
+        if (fs.statSync(absPath).size > MAX_WEB_SCAN_BYTES) return null;
+        return fs.readFileSync(absPath, "utf8").replace(/^\uFEFF/, "");
+    } catch {
+        return null;
+    }
+}
+
 function lineAtOffset(text: string, offset: number): number {
     let line = 1;
     for (let i = 0; i < offset && i < text.length; i++) {
@@ -472,7 +522,24 @@ export async function findWebSelectorReferences(
         return false;
     };
 
+    const mentions = (s: string): boolean => s.includes(bare) || (datasetProp !== "" && s.includes(datasetProp));
+    // One line of a page: attribute rules (and selectors written in attribute
+    // values) inside tags, the CSS grammar inside <style>, the JS rules inside
+    // <script>. Visible text is never a reference.
+    const htmlLineRefers = (tagView: string, styleView: string, scriptView: string): boolean => {
+        if (mentions(tagView)) {
+            const inTag = kind === "class" ? htmlClassTokenRe.test(tagView) || cssClassOrIdRe.test(tagView)
+                : kind === "id" ? htmlIdTokenRe.test(tagView) || cssClassOrIdRe.test(tagView)
+                    : kind === "data" ? htmlDataAttrRe.test(tagView)
+                        : htmlClassTokenRe.test(tagView) || htmlIdTokenRe.test(tagView) || cssClassOrIdRe.test(tagView);
+            if (inTag) return true;
+        }
+        if (styleView.includes(bare) && cssClassOrIdRe.test(styleView)) return true;
+        return mentions(scriptView) && (jsLineRe.test(scriptView) || inJsString(scriptView));
+    };
+
     const seenLine = new Set<string>();
+    const pagesRead = new Set<string>();
     const hits: WebSelectorHit[] = [];
 
     for (let i = 0; i < cache.size && hits.length < maxHits; i++) {
@@ -490,6 +557,28 @@ export async function findWebSelectorReferences(
 
         const rel = path.relative(root, absPath).replace(/\\/g, "/");
         if (rel.startsWith("..")) continue;
+
+        if (isHtml) {
+            // The whole page, once, from disk: which part of a line is a tag,
+            // <style> or <script> depends on the lines before it.
+            if (pagesRead.has(absPath)) continue;
+            const page = readSmallText(absPath);
+            if (page !== null) {
+                pagesRead.add(absPath);
+                const views = htmlContextLines(page);
+                const physical = page.split("\n");
+                for (let ln = 0; ln < physical.length && hits.length < maxHits; ln++) {
+                    const lineText = physical[ln];
+                    if (!mentions(lineText) || !htmlLineRefers(views.tags[ln], views.style[ln], views.script[ln])) continue;
+                    const lineKey = `${rel}\0${ln + 1}`;
+                    if (seenLine.has(lineKey)) continue;
+                    seenLine.add(lineKey);
+                    hits.push({ file: rel, absPath, line: ln + 1, layer: "html", context: lineText.trim().slice(0, 140), confidence: "high" });
+                }
+                continue;
+            }
+            // Over 2 MB or unreadable: the indexed chunk's lines, as before.
+        }
 
         const lines = raw.split("\n");
         const startLine = cache.startLines[i];
@@ -567,6 +656,254 @@ export function extractHtmlDefinedIds(htmlSnippet: string): Set<string> {
         if (id) ids.add(`#${id}`);
     }
     return ids;
+}
+
+/**
+ * Collect every CSS selector token still defined in unedited `.css`/`.scss`/`.less`
+ * stylesheets or inline `<style>` blocks across the indexed workspace.
+ * Prevents false-positive `[WEB BLAST RADIUS]` alerts when an override rule in
+ * one stylesheet drops a shared class (e.g. `.eyebrow` or `.is-active`) that is
+ * still defined in `base.css`.
+ */
+export async function collectRemainingWorkspaceCssSelectors(
+    engine: NrekiEngine,
+    editedAbsPaths: ReadonlySet<string>,
+    candidates: ReadonlySet<string>,
+): Promise<Set<string>> {
+    const stillDefined = new Set<string>();
+    if (candidates.size === 0) return stillDefined;
+    const cache = engine.fgCache;
+    if (!cache) return stillDefined;
+    await engine.ensureIndexed();
+
+    const normPath = (p: string): string => {
+        const resolved = path.resolve(p).replace(/\\/g, "/");
+        return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    };
+    const editedNorm = new Set([...editedAbsPaths].map(normPath));
+    const bareCandidates = [...candidates].map(sel => ({
+        sel,
+        bare: sel.startsWith(".") || sel.startsWith("#") ? sel.slice(1) : sel,
+    }));
+
+    const candidateFiles = new Set<string>();
+    for (let i = 0; i < cache.size; i++) {
+        const absPath = cache.paths[i];
+        if (!absPath || editedNorm.has(normPath(absPath)) || isSensitivePath(absPath)) continue;
+        const ext = path.extname(absPath).toLowerCase();
+        const isStyle = ext === ".css" || ext === ".scss" || ext === ".less";
+        const isHtml = ext === ".html" || ext === ".htm";
+        if (!isStyle && !isHtml) continue;
+        const raw = cache.rawCodes[i];
+        if (bareCandidates.some(({ bare }) => raw.includes(bare))) {
+            candidateFiles.add(absPath);
+        }
+    }
+
+    for (const fileAbs of candidateFiles) {
+        const content = readSmallText(fileAbs);
+        if (content === null) continue;
+        for (const tok of selectorsDefinedIn(fileAbs, content)) {
+            if (candidates.has(tok)) stillDefined.add(tok);
+        }
+        if (stillDefined.size === candidates.size) break;
+    }
+
+    return stillDefined;
+}
+
+/** The `.class`, `#id` and `data-*` tokens a file's own rules define: a stylesheet's rules, or a page's `<style>` blocks. */
+export function selectorsDefinedIn(fileAbs: string, content: string): Set<string> {
+    const ext = path.extname(fileAbs).toLowerCase();
+    if (ext !== ".html" && ext !== ".htm") return extractCssDefinedSelectors(content);
+    const defined = new Set<string>();
+    for (const sm of maskHtmlComments(content).matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+        for (const tok of extractCssDefinedSelectors(sm[1])) defined.add(tok);
+    }
+    return defined;
+}
+
+const READ_STYLE_FILE = /\.(?:css|scss|less)$/i;
+const SCRIPT_FILE = /\.[cm]?[jt]sx?$/i;
+/** Files that can carry styles in a syntax `extractCssDefinedSelectors` does not read. */
+const UNREAD_STYLE_FILE = /\.(?:sass|styl|stylus|pcss|postcss|vue|svelte|astro|mdx)$/i;
+const REMOTE_URL = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
+/** Server or client templating: the page's real <head> may come from another file. */
+const PAGE_TEMPLATE = /\{\{|\{%|<%|<\?(?:php|=)|<!--\s*#\s*include\b/i;
+/** Stylesheets added at run time. */
+const RUNTIME_STYLES = /createElement\(\s*["'`](?:link|style)["'`]|\.rel\s*=\s*["'`]stylesheet|insertRule\s*\(|adoptedStyleSheets|new\s+CSSStyleSheet\b/;
+const JS_IMPORT_SPEC = /\bfrom\s*["']([^"'\n]+)["']|\brequire\s*\(\s*["']([^"'\n]+)["']\s*\)|\bimport\s*\(\s*["']([^"'\n]+)["']\s*\)|^\s*import\s*["']([^"'\n]+)["']/gm;
+const MODULE_SUFFIXES = [".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts", ".cts"];
+
+function isFile(absPath: string): boolean {
+    try {
+        return fs.statSync(absPath).isFile();
+    } catch {
+        return false;
+    }
+}
+
+/** A path that names a stylesheet, a script, or a module without an extension. */
+function namesStyleOrScript(spec: string): boolean {
+    const file = spec.replace(/[?#].*$/, "");
+    return READ_STYLE_FILE.test(file) || SCRIPT_FILE.test(file) || UNREAD_STYLE_FILE.test(file) || !/\.[A-Za-z0-9]+$/.test(file);
+}
+
+/** A script's local import, resolved as bundlers do: as written, with an extension, as a folder index, or `.js` written for `.ts`. */
+function resolveModuleFile(root: string, fromAbs: string, spec: string): string | null {
+    const base = resolveCandidateOnDisk(root, fromAbs, spec, null);
+    if (base === null) return null;
+    const candidates = [
+        base,
+        ...MODULE_SUFFIXES.map(ext => base + ext),
+        ...MODULE_SUFFIXES.map(ext => `${base}/index${ext}`),
+        base.replace(/\.([mc]?)js(x?)$/i, ".$1ts$2"),
+    ];
+    return candidates.find(rel => isFile(path.join(root, rel))) ?? null;
+}
+
+/** Every `@import` URL of a stylesheet, local or remote; null when one is written in a form this does not read. */
+function cssImportUrls(css: string): string[] | null {
+    const masked = maskCssComments(css);
+    if (/@(?:use|forward)\b/.test(masked)) return null; // Sass modules
+    const urls: string[] = [];
+    for (const m of masked.matchAll(/@import\b([^;]*)/gi)) {
+        const u = /^\s*(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s"']+))\s*\)|"([^"]+)"|'([^']+)')/i.exec(m[1]);
+        const raw = u ? (u[1] ?? u[2] ?? u[3] ?? u[4] ?? u[5] ?? "").trim() : "";
+        if (!raw) return null;
+        urls.push(raw);
+    }
+    return urls;
+}
+
+interface LoadFacts {
+    /** What the file's own rules define (a page: its `<style>` blocks). */
+    defines: ReadonlySet<string>;
+    /** The local stylesheets and scripts it loads, project-relative POSIX. */
+    loads: string[];
+    /** False when it may load styles this cannot see: a path that does not resolve, a package, a template, a sheet added at run time. */
+    known: boolean;
+}
+
+/**
+ * Whether a page still gets a selector that an edit removed from one
+ * stylesheet (audit 2026-12-03 F12). Only what the page loads counts: its own
+ * `<style>`, its `<link>`ed sheets and their `@import`s, and the CSS its
+ * scripts import, read from the files as they are now. A sheet that defines
+ * the selector but that the page never loads does not keep it.
+ *
+ * When what a page loads cannot be fully known (a path that does not resolve,
+ * as with a web root other than the project root; a package or alias import; a
+ * templated page; a component file NREKI does not read; a file over 2 MB), the
+ * page counts as keeping the selector: no warning rests on a partial view.
+ */
+export class PageStyleCoverage {
+    private readonly facts = new Map<string, LoadFacts | null>();
+    private readonly styledByPage = new Map<string, string[] | null>();
+
+    /** @param edited the edited files' content after the edit, by project-relative POSIX path */
+    constructor(
+        private readonly root: string,
+        private readonly edited: ReadonlyMap<string, string>,
+    ) {}
+
+    /** True when `page` (project-relative POSIX) still gets `selector`, or when what it loads cannot be fully known. */
+    keeps(page: string, selector: string): boolean {
+        let styled = this.styledByPage.get(page);
+        if (styled === undefined) {
+            styled = this.walk(page);
+            this.styledByPage.set(page, styled);
+        }
+        if (styled === null) return true;
+        return styled.some(file => this.factsOf(file)?.defines.has(selector) ?? true);
+    }
+
+    /** The page and every stylesheet it loads, directly or through `@import` and script imports; null when not fully known. */
+    private walk(page: string): string[] | null {
+        const styled = [page];
+        const seen = new Set([page]);
+        const queue = [page];
+        for (let file = queue.shift(); file !== undefined; file = queue.shift()) {
+            const facts = this.factsOf(file);
+            if (facts === null || !facts.known || seen.size > 2000) return null;
+            for (const next of facts.loads) {
+                if (seen.has(next)) continue;
+                seen.add(next);
+                if (READ_STYLE_FILE.test(next)) styled.push(next);
+                queue.push(next);
+            }
+        }
+        return styled;
+    }
+
+    private factsOf(file: string): LoadFacts | null {
+        if (this.facts.has(file)) return this.facts.get(file) ?? null;
+        const abs = path.join(this.root, file);
+        const text = this.edited.get(file) ?? (isSensitivePath(abs) ? null : readSmallText(abs));
+        const facts = text === null ? null : this.read(abs, text);
+        this.facts.set(file, facts);
+        return facts;
+    }
+
+    private read(abs: string, text: string): LoadFacts {
+        const ext = path.extname(abs).toLowerCase();
+        const loads: string[] = [];
+        let known = true;
+        const take = (target: string | null, spec: string): void => {
+            if (target !== null && (READ_STYLE_FILE.test(target) || SCRIPT_FILE.test(target))) loads.push(target);
+            else if (target !== null ? UNREAD_STYLE_FILE.test(target) : namesStyleOrScript(spec)) known = false;
+        };
+        const onDisk = (spec: string): string | null => {
+            const target = resolveCandidateOnDisk(this.root, abs, spec, null);
+            return target !== null && isFile(path.join(this.root, target)) ? target : null;
+        };
+
+        if (ext === ".html" || ext === ".htm") {
+            if (PAGE_TEMPLATE.test(text) || RUNTIME_STYLES.test(text)) known = false;
+            // Specs come back with <base href> applied, relative to the page's folder.
+            for (const spec of extractWebImports(text, ext)) take(onDisk(spec), spec);
+            return { defines: selectorsDefinedIn(abs, text), loads, known };
+        }
+        if (READ_STYLE_FILE.test(abs)) {
+            const urls = cssImportUrls(text);
+            if (urls === null) known = false;
+            for (const raw of urls ?? []) {
+                if (REMOTE_URL.test(raw)) continue;
+                const spec = cleanLocalUrl(raw);
+                if (spec === null) {
+                    known = false; // an interpolated path
+                    continue;
+                }
+                const relSpec = spec.startsWith("/") || spec.startsWith("./") || spec.startsWith("../") ? spec : `./${spec}`;
+                take(onDisk(relSpec), relSpec);
+            }
+            return { defines: selectorsDefinedIn(abs, text), loads, known };
+        }
+
+        // A script: its static imports. A computed import path, a package or an alias may bring in anything.
+        if (RUNTIME_STYLES.test(text) || /\b(?:import|require)\s*\((?!\s*["'])/.test(text)) known = false;
+        for (const m of text.matchAll(JS_IMPORT_SPEC)) {
+            const spec = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim();
+            if (REMOTE_URL.test(spec)) continue;
+            if (!spec.startsWith("./") && !spec.startsWith("../") && !spec.startsWith("/")) {
+                known = false;
+                continue;
+            }
+            take(resolveModuleFile(this.root, abs, spec), spec);
+        }
+        return { defines: new Set<string>(), loads, known };
+    }
+}
+
+/** True when an HTML document explicitly declares `<link rel="stylesheet">` dependencies. */
+export function htmlDeclaresStylesheetLinks(absPath: string): boolean {
+    try {
+        if (fs.statSync(absPath).size > 2 * 1024 * 1024) return false;
+        const masked = maskHtmlComments(fs.readFileSync(absPath, "utf8"));
+        return /<link\b[^>]*\brel\s*=\s*(?:"[^"]*\bstylesheet\b[^"]*"|'[^']*\bstylesheet\b[^']*'|stylesheet\b)/i.test(masked);
+    } catch {
+        return false;
+    }
 }
 
 export { camelToKebab };

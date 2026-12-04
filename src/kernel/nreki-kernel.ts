@@ -4,6 +4,7 @@ import * as path from "path";
 import * as crypto from "crypto";
 import type Parser from "web-tree-sitter";
 import { isSensitivePath, safePath, unsafeWriteTarget, writeStateFile } from "../utils/path-jail.js";
+import { signState, verifyState } from "../utils/trust.js";
 import { readSource } from "../utils/read-source.js";
 import { captureFileTraits, withTraits, applyModeTraits, contentDigest, readSourceForEdit } from "../utils/file-traits.js";
 import { toPosix as toPosixUtil } from "../utils/to-posix.js";
@@ -12,6 +13,7 @@ import { latencyTracker } from "../utils/latency-tracker.js";
 import { TsCompilerWrapper, isAdditiveDeclarationChange } from "./backends/ts-compiler-wrapper.js";
 import type { LspSidecarBase } from "./backends/lsp-sidecar-base.js";
 import { AsyncMutex } from "./mutex.js";
+import type { OtherConfigImpact } from "./other-configs.js";
 import type {
     NrekiStructuredError, NrekiEdit,
     NrekiInterceptResult, LspDependentsCoverage,
@@ -63,6 +65,17 @@ export class NrekiConflictError extends Error {
 const HEAL_FORBIDDEN_SEGMENT = /(?:^|[\\/])(?:node_modules|\.git|\.nreki)(?:[\\/]|$)/i;
 /** Legit WAL backups are always <8 hex>.bak directly inside .nreki/transactions. */
 const WAL_BACKUP_NAME = /^[0-9a-f]{8}\.bak$/;
+
+const sha256File = (file: string): string => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+
+/** Same folder, whatever case or slashes it was written with on a case-insensitive disk. */
+function samePathLoose(a: string, b: string): boolean {
+    const norm = (p: string) => {
+        const s = path.resolve(p).replace(/\\/g, "/").replace(/\/+$/, "");
+        return process.platform === "win32" || process.platform === "darwin" ? s.toLowerCase() : s;
+    };
+    return norm(a) === norm(b);
+}
 
 /** True when `pid` names a live process other than this one. */
 function isLiveForeignPid(pid: unknown): boolean {
@@ -295,7 +308,7 @@ export class NrekiKernel {
             const walPath = path.join(txDir, name);
             try {
                 const wal = JSON.parse(fs.readFileSync(walPath, "utf-8")) as {
-                    status?: unknown; pid?: unknown; files?: unknown;
+                    status?: unknown; pid?: unknown; files?: unknown; root?: unknown; tag?: unknown;
                 };
                 if (wal && wal.status === "pending" && Array.isArray(wal.files)) {
                     if (isLiveForeignPid(wal.pid)) {
@@ -303,8 +316,22 @@ export class NrekiKernel {
                         logger.warn(`WAL ${name} belongs to live process ${String(wal.pid)} (another NREKI is committing). Recovery skipped.`);
                         continue;
                     }
+                    // Only a log this user's NREKI signed for THIS project is replayed.
+                    // An unsigned one (written before 13.4, or shipped in a clone) or
+                    // one for another folder is set aside for a person, not applied.
+                    const { tag, ...body } = wal;
+                    if (!verifyState("wal", JSON.stringify(body), tag) ||
+                        typeof body.root !== "string" || !samePathLoose(body.root, this.projectRoot)) {
+                        const kept = this.quarantineWal(walPath, wal.files as Array<{ backup?: unknown }>, txDir);
+                        if (!kept) keepTxDir = true;
+                        logger.warn(`WAL ${name} is not signed for this project: NOT replayed. ` +
+                            (kept ? `Moved with its backups to ${path.relative(this.projectRoot, kept).replace(/\\/g, "/")} ` +
+                                `(each entry names a target and the .bak holding its previous content).`
+                                : "Left in .nreki/transactions."));
+                        continue;
+                    }
                     logger.warn(`WAL recovery: restoring ${wal.files.length} file(s) from crashed transaction`);
-                    for (const entry of wal.files as Array<{ target?: unknown; backup?: unknown }>) {
+                    for (const entry of wal.files as Array<{ target?: unknown; backup?: unknown; sha256?: unknown }>) {
                         // Per-entry try-catch: one failed restore must not abort the rest.
                         try {
                             this.recoverWalEntry(entry, txDir);
@@ -323,7 +350,32 @@ export class NrekiKernel {
         }
     }
 
-    private recoverWalEntry(entry: { target?: unknown; backup?: unknown }, txDir: string): void {
+    /**
+     * Move an unverified WAL and the backups it names (only well-formed .bak
+     * files directly inside the transactions dir) to .nreki/quarantine.
+     * Returns the folder, or null if anything could not be moved.
+     */
+    private quarantineWal(walPath: string, files: Array<{ backup?: unknown }>, txDir: string): string | null {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const dest = path.join(this.projectRoot, ".nreki", "quarantine", `${path.basename(walPath, ".json")}-${stamp}`);
+        if (unsafeWriteTarget(this.projectRoot, dest)) return null;
+        try { fs.mkdirSync(dest, { recursive: true }); } catch { return null; }
+        let complete = true;
+        const move = (file: string): void => {
+            try { fs.renameSync(file, path.join(dest, path.basename(file))); } catch { complete = false; }
+        };
+        for (const entry of files) {
+            if (typeof entry?.backup !== "string") continue;
+            const bak = path.resolve(entry.backup);
+            if (!samePathLoose(path.dirname(bak), txDir) || !WAL_BACKUP_NAME.test(path.basename(bak))) continue;
+            try { if (!fs.lstatSync(bak).isFile()) continue; } catch { continue; }
+            move(bak);
+        }
+        move(walPath);
+        return complete ? dest : null;
+    }
+
+    private recoverWalEntry(entry: { target?: unknown; backup?: unknown; sha256?: unknown }, txDir: string): void {
         if (!entry || typeof entry.target !== "string" || entry.target.length === 0) {
             throw new Error("malformed entry");
         }
@@ -349,6 +401,10 @@ export class NrekiKernel {
         }
         if (!fs.existsSync(backup)) return;
         if (!fs.lstatSync(backup).isFile()) throw new Error("backup is not a regular file");
+        // The signed log names the digest of what NREKI copied: a swapped .bak is not restored.
+        if (typeof entry.sha256 !== "string" || sha256File(backup) !== entry.sha256) {
+            throw new Error(`backup ${path.basename(backup)} does not match the signed log`);
+        }
         fs.renameSync(backup, target);
     }
 
@@ -649,6 +705,27 @@ export class NrekiKernel {
                 return null;
             }
         });
+    }
+
+    /**
+     * The project's other tsconfigs that compile `files` under stricter options
+     * or hold their importers outside this program, resolved with each config's
+     * own options (audit 2026-12-03 F6). null: not available.
+     */
+    public async findOtherConfigImpact(files: string[]): Promise<OtherConfigImpact | null> {
+        if (!this.booted || files.length === 0) return null;
+        return this.mutex.withLock(async () => {
+            try {
+                return this.tsBackend.otherConfigImpact(new Set(files.map(f => path.resolve(this.projectRoot, f))));
+            } catch {
+                return null;
+            }
+        });
+    }
+
+    /** The tsconfig the TypeScript program was built from (project-relative POSIX), if any. */
+    public getValidatedConfigName(): string | undefined {
+        return this.booted ? this.tsBackend.validatedConfigName() : undefined;
     }
 
     // ─── TTRD: Temporal Type Regression Detection ─────────────────────
@@ -1746,6 +1823,9 @@ export class NrekiKernel {
         return this.mutex.withLock(async () => {
         const physicalUndoLog: { target: string; backup: string | null }[] = [];
         const createdTmps: string[] = [];
+        // Targets Phase 2 actually changed: a backup missing for one of these
+        // means the rollback cannot put it back.
+        const written = new Set<string>();
 
         // Scope writes to files mutated in the current transaction only.
         // Prevents stale VFS entries from prior intercepts leaking into this commit.
@@ -1801,12 +1881,19 @@ export class NrekiKernel {
             if (physicalUndoLog.length > 0) {
                 // Atomic write via temp+rename (writeStateFile). writeFileSync overwrites
                 // in-place and is NOT atomic — OOM/crash mid-write truncates the WAL.
-                writeStateFile(this.projectRoot, walPath, JSON.stringify({
+                // Signed with the per-user key and bound to this project, with the
+                // digest of every backup: a WAL shipped inside a cloned repository
+                // is never replayed at boot (audit 2026-12-03 F2).
+                const body = {
                     status: "pending",
                     pid: process.pid, // lets a 2nd NREKI instance tell "crashed" from "mid-commit"
                     ts: new Date().toISOString(),
-                    files: physicalUndoLog.map(l => ({ target: l.target, backup: l.backup })),
-                }));
+                    root: this.projectRoot,
+                    files: physicalUndoLog.map(l => ({
+                        target: l.target, backup: l.backup, sha256: l.backup ? sha256File(l.backup) : null,
+                    })),
+                };
+                writeStateFile(this.projectRoot, walPath, JSON.stringify({ ...body, tag: signState("wal", JSON.stringify(body)) }));
                 walWritten = true;
             }
 
@@ -1815,7 +1902,10 @@ export class NrekiKernel {
                 const content = this.vfs.get(posixPath) ?? null;
                 const osPath = path.normalize(posixPath);
                 if (content === null) {
-                    if (fs.existsSync(osPath)) fs.unlinkSync(osPath);
+                    if (fs.existsSync(osPath)) {
+                        fs.unlinkSync(osPath);
+                        written.add(osPath);
+                    }
                 } else {
                     const dir = path.dirname(osPath);
                     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -1826,6 +1916,7 @@ export class NrekiKernel {
                     fs.writeFileSync(tmp, withTraits(content, traits), { encoding: "utf-8", flag: "wx" });
                     applyModeTraits(tmp, traits);
                     fs.renameSync(tmp, osPath);
+                    written.add(osPath);
                     createdTmps.pop(); // Rename succeeded — no longer orphan
                 }
                 this.bumpDiskVersion(posixPath);
@@ -1881,21 +1972,13 @@ export class NrekiKernel {
                 this.writeTsVersionGuard();
             } catch { /* Non-fatal: next boot will cold-start */ }
 
-            // A-01: Phase 3 AFTER successful rebuild - backups survive if rebuild throws
-            for (const log of physicalUndoLog) {
-                if (log.backup && fs.existsSync(log.backup)) fs.unlinkSync(log.backup);
-            }
-            // WAL: Transaction complete — delete OUR intent log only
-            if (walWritten) {
-                try { fs.unlinkSync(walPath); } catch { /* best effort */ }
-            }
-
-            // Release stale AST versions from DocumentRegistry
-            this.tsBackend.releaseMutatedDocuments(this.mutatedFiles);
-            this.mutatedFiles.clear();
-            this.diskExpectations.clear();
-
-            logger.info("Atomic commit materialized. Disk synchronized.");
+            // COMMIT POINT (A-01: only after a successful rebuild). Retire the WAL
+            // BEFORE any backup goes: deleting the backups first let one locked
+            // .bak (EBUSY) throw into the rollback, which found the earlier backups
+            // gone, left those files new, restored the rest and still reported
+            // "restored" (audit 2026-12-03 F1). If the WAL cannot be retired, the
+            // rollback below still has every backup.
+            if (walWritten) this.retireWal(walPath);
         } catch (error) {
             // PHYSICAL ROLLBACK
             logger.error(error instanceof NrekiConflictError || (physicalUndoLog.length === 0 && createdTmps.length === 0)
@@ -1908,22 +1991,26 @@ export class NrekiKernel {
                 try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* best effort */ }
             }
 
-            let rollbackClean = true;
+            // Files the rollback could not put back. A backup that is gone for a
+            // file Phase 2 already changed used to be skipped in silence, and the
+            // error below still said "restored" (audit 2026-12-03 F1).
+            const notRestored: string[] = [];
             for (const log of physicalUndoLog) {
                 try {
                     if (log.backup) {
                         if (fs.existsSync(log.backup)) fs.renameSync(log.backup, log.target);
+                        else if (written.has(log.target)) notRestored.push(log.target);
                     } else {
                         if (fs.existsSync(log.target)) fs.unlinkSync(log.target);
                     }
                 } catch {
-                    rollbackClean = false; // Cascade panic — keep the WAL for the next boot
+                    notRestored.push(log.target); // Cascade panic — keep the WAL for the next boot
                 }
                 this.bumpDiskVersion(this.toPosix(log.target));
             }
             // Fully rolled back: drop the WAL so a later boot does not "recover" a
             // finished transaction (e.g. deleting a file the user re-created since).
-            if (rollbackClean && walWritten) {
+            if (notRestored.length === 0 && walWritten) {
                 try { fs.unlinkSync(walPath); } catch { /* best effort */ }
             }
 
@@ -1958,9 +2045,60 @@ export class NrekiKernel {
             // A conflict is not an OS failure: surface it as-is so handlers can
             // tell the agent to re-read instead of reporting a kernel crash.
             if (error instanceof NrekiConflictError) throw error;
+            if (notRestored.length > 0) {
+                const names = notRestored.map(t => path.relative(this.projectRoot, t).replace(/\\/g, "/")).join(", ");
+                throw new Error(
+                    `[NREKI] Physical ACID commit failed and the rollback is INCOMPLETE: ${names} may still hold ` +
+                    `the new content (backup missing or locked). The recovery log stays in .nreki/transactions. ` +
+                    `Check these files (git diff) before retrying. Reason: ${error}`,
+                );
+            }
             throw new Error(`[NREKI] Physical ACID commit failed. Repository and VFS restored. Reason: ${error}`);
         }
+
+        // Past the commit point nothing may roll back: the backups are garbage
+        // now (best effort; a leftover .bak is swept by the next boot).
+        for (const log of physicalUndoLog) {
+            if (!log.backup) continue;
+            try {
+                fs.unlinkSync(log.backup);
+            } catch (err) {
+                if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                    logger.warn(`Committed; could not remove backup ${path.basename(log.backup)}: ${(err as Error).message}`);
+                }
+            }
+        }
+        try {
+            // Release stale AST versions from DocumentRegistry
+            this.tsBackend.releaseMutatedDocuments(this.mutatedFiles);
+        } catch (err) {
+            logger.warn(`Committed; releasing edited documents failed: ${(err as Error).message}`);
+        }
+        this.mutatedFiles.clear();
+        this.diskExpectations.clear();
+
+        logger.info("Atomic commit materialized. Disk synchronized.");
         });
+    }
+
+    /**
+     * The commit point: once the new content is on disk and the program rebuilt,
+     * the WAL must stop saying "pending", or the next boot would roll a finished
+     * commit back. Deleted when possible; otherwise rewritten as "committed"
+     * (recovery ignores it). Throws only if neither works, while every backup
+     * still exists, so the caller's rollback is complete.
+     */
+    private retireWal(walPath: string): void {
+        try {
+            fs.unlinkSync(walPath);
+            return;
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+            logger.warn(`Could not delete ${path.basename(walPath)} (${(err as Error).message}); marking it committed.`);
+        }
+        writeStateFile(this.projectRoot, walPath, JSON.stringify({
+            status: "committed", pid: process.pid, ts: new Date().toISOString(), files: [],
+        }));
     }
 
     /** Emergency rollback - purge all staged changes (P3). */

@@ -32,7 +32,7 @@ import { splitQualifiedName } from "../utils/qualified-name.js";
 import { declaredEntries, isConventionalEntry } from "../utils/entry-points.js";
 import { ensureKernelBooted } from "./code/kernel-bridge.js";
 import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
-import { RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
+import { findRegexMatchesInChunk, RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
 import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSelectorQuery } from "../utils/web-graph.js";
 
 /** Shown once when references lists a word that only appears inside a JS string. */
@@ -218,7 +218,18 @@ export async function handleSearch(
     // "Saved" = the raw size of the matched chunks minus what this answer cost.
     // The old ×5 multiplier was invented, and with include_raw nothing is saved.
     let rawEstimate = 0;
-    if (!include_raw) for (const r of results) rawEstimate += estimateTokens(r.rawCode);
+    if (!include_raw) {
+        for (const r of results) rawEstimate += estimateTokens(r.rawCode);
+    } else {
+        // Each full body above is in the agent's context: neither the blind-edit
+        // rule nor Chronos may ask for it again (audit 2026-12-03 F13).
+        for (const r of results) {
+            const sym = r.qualifiedName || r.symbolName;
+            if (!sym) continue;
+            deps.enforcer?.registerFocusedSymbols(r.path, [sym]);
+            deps.chronos?.markReadUncompressed(r.path, [sym]);
+        }
+    }
 
     const fileCount = new Set(results.map(r => r.path)).size;
     const joiner = include_raw ? "\n\n" : "\n";
@@ -281,6 +292,16 @@ export async function handleDefinition(
     if (results.length > shown.length) {
         formatted.push(`Also defined at: ${results.slice(shown.length)
             .map(r => `${r.filePath}:L${r.startLine}-L${r.endLine} (${r.kind})`).join("; ")}`);
+    }
+
+    // Full bodies returned above count as inspected, for CognitiveEnforcer and
+    // for Chronos alike (audit 2026-12-03 F13).
+    for (const r of shown) {
+        try {
+            const abs = safePath(root, r.filePath);
+            deps.enforcer?.registerFocusedSymbols(abs, [symbol]);
+            deps.chronos?.markReadUncompressed(abs, [symbol]);
+        } catch { /* ignore */ }
     }
 
     const bodyTokens = shown.reduce(
@@ -642,8 +663,9 @@ export async function handleOutline(
             lines.push("```");
         }
         // Their full bodies are now in the agent's context: editing them is not
-        // blind, so the enforcer must not demand a second read of the same code.
+        // blind, so neither the enforcer nor Chronos may demand a second read.
         deps.enforcer?.registerFocusedSymbols(resolvedPath, autoExpanded.map(s => s.name));
+        deps.chronos?.markReadUncompressed(resolvedPath, autoExpanded.map(s => s.name));
     }
 
     if (omittedHighRisk.length > 0) {
@@ -1230,7 +1252,7 @@ export async function handleFastGrep(
             };
         }
         try {
-            new RegExp(query, params.ignore_case ? "gi" : "g");
+            new RegExp(query, params.ignore_case ? "gim" : "gm");
         } catch (err) {
             return {
                 content: [{ type: "text" as const, text: `Error: invalid regular expression in fast_grep: ${(err as Error).message}` }],
@@ -1273,7 +1295,7 @@ export async function handleFastGrep(
     const limit = groupBy ? 100_000 : (explicitLimit ?? 200);
     let regexFailure: string | undefined;
     const runGrep = async (q: string, ignoreCase: boolean) => {
-        const pattern = useRegex ? new RegExp(q, ignoreCase ? "i" : "") : undefined;
+        const pattern = useRegex ? new RegExp(q, ignoreCase ? "im" : "m") : undefined;
         try {
             return await engine.fastGrep(q, limit, { ignoreCase, scopePath, regex: useRegex, pattern });
         } catch (error) {
@@ -1337,7 +1359,7 @@ export async function handleFastGrep(
                 if (termHits.length > 0) {
                     matchedTerms.push(term);
                     if (termFolded) anyTermFolded = true;
-                    pipeMatchers.push(new RegExp(escapeRegExp(term), termFolded ? "i" : ""));
+                    pipeMatchers.push(new RegExp(escapeRegExp(term), termFolded ? "gi" : "g"));
                     hitGroups.push(termHits);
                 } else {
                     missedTerms.push(term);
@@ -1386,37 +1408,42 @@ export async function handleFastGrep(
             content: [{ type: "text" as const, text: missText }],
         };
     }
-    const regexGlobal = useRegex ? new RegExp(query, ignoreCase ? "gi" : "g") : null;
+    const fallbackRegexCache = new WeakMap<object, Array<{ at: number; len: number; value?: string }>>();
     const anyCase = !useRegex && ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
     /** Next match of the query in `raw` from `from`: its offset (-1 = none) and length. */
     const nextMatch = (
         raw: string,
         from: number,
         safeMatches?: Array<{ at: number; len: number; value?: string }>,
+        cacheKey?: object,
     ): { at: number; len: number; value?: string } => {
-        if (regexGlobal) {
-            if (safeMatches) {
-                const match = safeMatches.find(item => item.at >= from);
-                return match ?? { at: -1, len: 0 };
+        if (useRegex) {
+            let computed = safeMatches;
+            if (!computed && cacheKey) {
+                computed = fallbackRegexCache.get(cacheKey);
+                if (!computed) {
+                    computed = findRegexMatchesInChunk(query, ignoreCase ? "i" : "", raw).matches;
+                    fallbackRegexCache.set(cacheKey, computed);
+                }
+            } else if (!computed) {
+                computed = findRegexMatchesInChunk(query, ignoreCase ? "i" : "", raw).matches;
             }
-            regexGlobal.lastIndex = from;
-            const m = regexGlobal.exec(raw);
-            return m ? { at: m.index, len: Math.max(1, m[0].length), value: m[0] } : { at: -1, len: 0 };
+            const match = computed.find(item => item.at >= from);
+            return match ?? { at: -1, len: 0 };
         }
         if (pipeMatchers.length) {
-            // Output reports lines once. Each term keeps its own case policy.
-            for (let start = from; start < raw.length;) {
-                const nl = raw.indexOf("\n", start);
-                const end = nl === -1 ? raw.length : nl + 1;
-                const line = raw.slice(start, end);
-                const hitMatcher = pipeMatchers.find(pattern => pattern.test(line));
-                if (hitMatcher) {
-                    const m = hitMatcher.exec(line);
-                    return { at: start, len: end - start, value: m?.[0] };
-                }
-                start = end;
+            // The leftmost occurrence of any term (the first term on a tie, as a
+            // regex alternation would), each with its own case policy. The next
+            // search starts past THIS occurrence: advancing to the end of the line
+            // counted "orange apple orange" once (audit 2026-12-03 F11). Lines are
+            // still reported once each by the caller.
+            let best: { at: number; len: number; value: string } | null = null;
+            for (const pattern of pipeMatchers) {
+                pattern.lastIndex = from;
+                const m = pattern.exec(raw);
+                if (m && (best === null || m.index < best.at)) best = { at: m.index, len: Math.max(1, m[0].length), value: m[0] };
             }
-            return { at: -1, len: 0 };
+            return best ?? { at: -1, len: 0 };
         }
         if (!anyCase) {
             const idx = raw.indexOf(query, from);
@@ -1478,7 +1505,7 @@ export async function handleFastGrep(
 
         for (const chunk of sortedChunks) {
             const symName = chunk.symbol_name || "<top-level>";
-            let match = nextMatch(chunk.raw_code, 0, chunk.regex_matches);
+            let match = nextMatch(chunk.raw_code, 0, chunk.regex_matches, chunk);
             let scanPos = match.at;
             if (scanPos === -1) continue;
 
@@ -1540,7 +1567,7 @@ export async function handleFastGrep(
                     }
                 }
 
-                match = nextMatch(chunk.raw_code, scanPos + match.len, chunk.regex_matches);
+                match = nextMatch(chunk.raw_code, scanPos + match.len, chunk.regex_matches, chunk);
                 scanPos = match.at;
             }
         }

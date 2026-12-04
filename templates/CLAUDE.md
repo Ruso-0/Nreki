@@ -1,6 +1,6 @@
 # NREKI ACTIVE
 Every tool result stays in context all session — ask for the smallest answer.
-Hook: whole-file Read/`cat` of a ~6k+ token code file is blocked once with its symbol list; Read with offset/limit or repeat.
+Hook: a Read/`cat` of a code file whose requested lines exceed ~6k tokens is blocked once with its symbol list; Read a shorter range (offset/limit) or repeat.
 Deferred NREKI tools: load all three in one ToolSearch, `select:mcp__nreki__nreki_navigate,mcp__nreki__nreki_code,mcp__nreki__nreki_guard`.
 
 - Start: `nreki_navigate action:"context" query:"<task>"` returns named symbols verbatim with line ranges, mentions and importers in one call — often all you need before editing.

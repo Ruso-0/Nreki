@@ -27,6 +27,7 @@ export interface AuditEvent {
         name?: string;
         loaderId?: string;
         requestId?: string;
+        resourceType?: string;
         request?: { url: string };
         response?: { status: number; url: string };
         errorText?: string;
@@ -39,7 +40,7 @@ export interface AuditConnection {
     signal: AbortSignal;
 }
 
-export type AuditRequestPolicy = (url: string) => boolean;
+export type AuditRequestPolicy = (url: string, resourceType?: string) => boolean;
 
 /** Connect only to the new page in our own temporary profile and loopback port. */
 export async function withAuditBrowser<T>(
@@ -47,13 +48,20 @@ export async function withAuditBrowser<T>(
     onEvent: (event: AuditEvent) => void,
     inspect: (connection: AuditConnection) => Promise<T>,
     allowRequest: AuditRequestPolicy = () => true,
+    launch: { proxyServer?: string } = {},
 ): Promise<T> {
     const profile = await mkdtemp(path.join(tmpdir(), "nreki-web-audit-"));
     let socket: WebSocket | undefined;
+    // Every connection through NREKI's egress proxy (audit-egress.ts): "<-loopback>" removes
+    // Chromium's implicit localhost bypass; QUIC and WebRTC UDP would not go through a proxy.
+    const egress = launch.proxyServer ? [
+        "--proxy-server=" + launch.proxyServer, "--proxy-bypass-list=<-loopback>", "--disable-quic",
+        "--dns-prefetch-disable", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    ] : [];
     const browser = spawn(executable, [
         "--headless", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
         "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check",
-        "--disable-extensions", "--disable-background-networking", "about:blank",
+        "--disable-extensions", "--disable-background-networking", ...egress, "about:blank",
     ], {
         cwd: profile, stdio: "ignore", windowsHide: true,
         env: buildSafeChildEnv(["HOME", "PATH", "TMPDIR", "TEMP", "TMP", "LANG", "XDG_RUNTIME_DIR"]),
@@ -103,7 +111,7 @@ export async function withAuditBrowser<T>(
             else {
                 if (packet.method === "Fetch.requestPaused" && packet.params?.requestId) {
                     const requestUrl = packet.params.request?.url;
-                    const permitted = typeof requestUrl === "string" && allowRequest(requestUrl);
+                    const permitted = typeof requestUrl === "string" && allowRequest(requestUrl, packet.params.resourceType);
                     const method = permitted ? "Fetch.continueRequest" : "Fetch.failRequest";
                     const params = permitted
                         ? { requestId: packet.params.requestId }

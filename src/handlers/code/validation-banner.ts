@@ -32,6 +32,10 @@ export interface DependentsScope {
     total: number;
     /** Importers this TypeScript program cannot check (another tsconfig, such as tests; plain JS). */
     notInProgram?: number;
+    /** Other tsconfigs that hold such importers or compile the edited files under stricter options. */
+    otherConfigs?: string[];
+    /** Other tsconfigs that could not be searched in full: what they compile is unknown. */
+    unsearchedConfigs?: string[];
 }
 
 export interface ValidationScope {
@@ -60,6 +64,28 @@ export interface ValidationScope {
     programChanged?: boolean;
     /** Files outside the edit that auto-heal patched: their importers were not checked. */
     healedOthers?: string[];
+    /** The tsconfig the TypeScript program was built from (project-relative). */
+    validatedConfig?: string;
+}
+
+/**
+ * The other tsconfigs the agent must compile itself (audit 2026-12-03 F6), and
+ * the parts of the project the search for them did not reach; "" when none.
+ * An unsearched entry that is not a .json path is such a part.
+ */
+function otherConfigsNote(d: DependentsScope | undefined): string {
+    const all = [...new Set([...(d?.otherConfigs ?? []), ...(d?.unsearchedConfigs ?? [])])];
+    const toCompile = all.filter(c => /\.json$/i.test(c));
+    const unreached = all.filter(c => !/\.json$/i.test(c));
+    let note = "";
+    if (toCompile.length > 0) {
+        const shown = toCompile.length > 3 ? `${toCompile.slice(0, 3).join(", ")} +${toCompile.length - 3}` : toCompile.join(", ");
+        note += ` Not checked under ${shown} (another tsconfig) — compile ${toCompile.length > 1 ? "each" : "it"} (tsc -p <config>) before finishing.`;
+    }
+    if (unreached.length > 0) {
+        note += ` Other tsconfigs NOT searched in ${unreached.join("; ")} — compile any there (tsc -p <config>) before finishing.`;
+    }
+    return note;
 }
 
 /** Reason string when Layer 2 is unavailable. */
@@ -117,14 +143,18 @@ export function buildValidationBanner(scope: ValidationScope): string {
         checked.push(`JS semantics (undefined names, arity, const/redeclare, local imports) on edited file(s)${jsImp}`);
     }
     if (tsCount > 0) {
+        // The config the program came from, named in every mode: "this tsconfig"
+        // told the agent nothing when a second one compiles the tests (F6).
+        const config = scope.validatedConfig;
+        const under = config ? `, under ${config}` : "";
         if (scope.mode === "project" && outsideProgram.length > 0) {
             checked.push(
-                `TypeScript types on ${names(outsideProgram)} in isolation (not selected by tsconfig.json: ` +
+                `TypeScript types on ${names(outsideProgram)} in isolation (not selected by ${config ?? "tsconfig.json"}: ` +
                 `excluded, or a root config that only lists project references)`,
             );
             caveat = " Importers NOT checked — run your build (e.g. tsc -b) before finishing.";
         } else if (scope.mode === "project") {
-            checked.push("TypeScript types, cross-file (project mode)");
+            checked.push(`TypeScript types, cross-file (project mode)${config ? ` under ${config}` : ""}`);
             const outside = scope.dependents?.notInProgram ?? 0;
             if (outside > 0) {
                 // Tests under another tsconfig, plain JS: the program never sees them.
@@ -143,43 +173,48 @@ export function buildValidationBanner(scope: ValidationScope): string {
                 // The same .d.ts under THIS tsconfig's options: an importer compiled by another
                 // one (strict where this one is not) still broke, and the footer said
                 // "no other file affected" (audit of 0d48ca4).
-                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode; exported API unchanged under this tsconfig's options)`);
+                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode; exported API unchanged under ${config ?? "this tsconfig"}'s options)`);
                 caveat = ` ${d.notInProgram} importer(s) outside the tsconfig program (another tsconfig, plain JS) NOT checked — they may compile with other options: run their build/tests before finishing.`;
             } else if (scope.exportedApiUnchanged === true && healedOthers.length === 0) {
                 // Same .d.ts, same program files: no other file of the program can type-check differently.
-                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode; exported API unchanged, no other file affected)`);
+                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode${under}; exported API unchanged, no other file affected)`);
                 complete = true;
             } else if (scope.declaresGlobals) {
                 // Files that use a global never import it: no importer count covers them.
-                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode)`);
+                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode${under})`);
                 caveat = " It changes global declarations: files using them were NOT checked — run tsc before finishing.";
             } else if (scope.programChanged) {
-                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode)`);
+                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode${under})`);
                 caveat = " It adds or removes files of the program: the other files were NOT checked against it — run tsc before finishing.";
             } else if (healedOthers.length > 0) {
-                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode)`);
+                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode${under})`);
                 caveat = ` NREKI also auto-fixed ${names(healedOthers)}: their importers were NOT checked — run tsc before finishing.`;
             } else if (d?.notInProgram) {
-                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode)`);
+                checked.push(`TypeScript types on edited file(s)${importers} (${mode} mode${under})`);
                 caveat = ` ${d.notInProgram} importer(s) outside the tsconfig program (another tsconfig, plain JS) NOT checked — run their build/tests before finishing.`;
             } else if (!d || !d.lookedUp) {
-                checked.push(`TypeScript types on edited file(s) only (${mode} mode; dependency graph unavailable)`);
+                checked.push(`TypeScript types on edited file(s) only (${mode} mode${under}; dependency graph unavailable)`);
                 caveat = " Importers NOT checked — run tsc before finishing.";
             } else if (d.total === 0) {
-                checked.push(`TypeScript types on edited file(s) (${mode} mode; no importers)`);
+                checked.push(`TypeScript types on edited file(s) (${mode} mode${under}; no importers)`);
                 complete = true;
             } else if (d.checked === 0) {
-                checked.push(`TypeScript types on edited file(s) only (${mode} mode)`);
+                checked.push(`TypeScript types on edited file(s) only (${mode} mode${under})`);
                 caveat = ` ${d.total} importer(s) NOT checked — run tsc before finishing.`;
             } else {
                 const reach = d.checked < d.total ? `${d.checked} of ${d.total}` : `${d.checked}`;
-                checked.push(`TypeScript types on edited file(s) + ${reach} direct importer(s) (${mode} mode)`);
+                checked.push(`TypeScript types on edited file(s) + ${reach} direct importer(s) (${mode} mode${under})`);
                 caveat = d.checked < d.total
                     ? ` ${d.total - d.checked} importer(s) and transitive importers NOT checked — run tsc before finishing.`
                     : scope.exportedApiUnchanged === false
                         ? " Exported API changed: transitive importers (e.g. via re-exports) NOT checked — run tsc before finishing."
                         : " Transitive importers (e.g. via re-exports) not checked — run tsc if the exported API changed.";
             }
+        }
+        const others = otherConfigsNote(scope.dependents);
+        if (others) {
+            complete = false;
+            caveat += others;
         }
     }
     // "new errors only": errors that were there before the edit are not reported.

@@ -7,9 +7,93 @@
 import fs from "fs";
 import path from "path";
 import { quarantineFile, signState, verifyState } from "../utils/trust.js";
-import { sawSymbol } from "../utils/qualified-name.js";
+import { sawSymbol, splitQualifiedName } from "../utils/qualified-name.js";
 import { removeStateFile, writeStateFile } from "../utils/path-jail.js";
 import { caseInsensitiveFs } from "../utils/path-case.js";
+import { escapeRegExp } from "../utils/imports.js";
+import { consumeToolUseBinding, isClientSessionId, isToolUseId, readNativeReceipts } from "./native-receipts.js";
+
+/** Extensions steered by NREKI's read hook (`CODE_EXTS` in nreki-enforcer.mjs). Stylesheets/HTML/JSON/Markdown are read via native Read by design. */
+const BLIND_GATED_CODE_EXTS = new Set([
+    ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+    ".py", ".go", ".java", ".kt", ".kts",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx",
+]);
+
+export type SymbolLineSpanResolver = (absPath: string, symbol: string) => { startLine: number; endLine: number } | null;
+
+/** Lightweight synchronous symbol span scan when the AST index is cold. */
+function findSymbolLineSpanSync(absPath: string, symbol: string): { startLine: number; endLine: number } | null {
+    try {
+        const stat = fs.statSync(absPath);
+        if (stat.size > 2 * 1024 * 1024) return null;
+        const content = fs.readFileSync(absPath, "utf-8");
+        const lines = content.split("\n");
+        const bare = splitQualifiedName(symbol)?.member ?? symbol.trim();
+        if (!bare) return null;
+        const esc = escapeRegExp(bare);
+        const ext = path.extname(absPath).toLowerCase();
+
+        if (ext === ".py") {
+            const pyRe = new RegExp(`^([ \\t]*)(?:async\\s+)?(?:def|class)\\s+${esc}\\b`);
+            for (let i = 0; i < lines.length; i++) {
+                const m = pyRe.exec(lines[i]);
+                if (!m) continue;
+                const indent = m[1].length;
+                let end = i + 1;
+                for (let j = i + 1; j < lines.length; j++) {
+                    const trimmed = lines[j].trim();
+                    if (!trimmed || trimmed.startsWith("#")) continue;
+                    const curIndent = /^([ \t]*)/.exec(lines[j])?.[1].length ?? 0;
+                    if (curIndent <= indent) break;
+                    end = j + 1;
+                }
+                return { startLine: i + 1, endLine: end };
+            }
+            return null;
+        }
+
+        const declRe = new RegExp(
+            `^\\s*(?:(?:export|default|declare|abstract|public|private|protected|static|readonly|async|override|get|set)\\s+)*` +
+            `(?:(?:function\\*?|class|interface|type|enum|namespace|const|let|var|func)\\s+(?:\\([^)]*\\)\\s*)?${esc}\\b|\\*?\\s*${esc}\\s*(?:<[^>]*>)?\\s*\\()`,
+        );
+        for (let i = 0; i < lines.length; i++) {
+            if (!declRe.test(lines[i])) continue;
+            let depth = 0;
+            let sawBrace = false;
+            for (let j = i; j < lines.length; j++) {
+                const line = lines[j];
+                for (let k = 0; k < line.length; k++) {
+                    const ch = line[k];
+                    if (ch === "{") { depth++; sawBrace = true; }
+                    else if (ch === "}") {
+                        depth--;
+                        if (sawBrace && depth <= 0) return { startLine: i + 1, endLine: j + 1 };
+                    }
+                }
+                if (!sawBrace && line.includes(";") && j >= i) {
+                    return { startLine: i + 1, endLine: j + 1 };
+                }
+            }
+            return { startLine: i + 1, endLine: lines.length };
+        }
+    } catch { /* unreadable */ }
+    return null;
+}
+
+/**
+ * The Claude Code session that launched this server, as Claude Code tells its
+ * MCP servers (CLAUDE_CODE_SESSION_ID; checked on 2.1.335, which passes no
+ * CLAUDE_PID to them). Only a starting point: after /clear or a resume the
+ * session changes and the server learns it per call (bindToolUse).
+ */
+export function initialClientSession(env: NodeJS.ProcessEnv = process.env): string | null {
+    const session = env.CLAUDE_CODE_SESSION_ID;
+    return isClientSessionId(session) ? session : null;
+}
+
+/** The MCP client that sends CLAUDE_CODE_SESSION_ID to its servers. */
+const isClaudeCodeClient = (name: string | undefined): boolean => name === "claude-code";
 
 /** One passport per file, whatever case its path was written in (utils/path-case.ts). */
 const passportKey = (filePath: string): string => (caseInsensitiveFs() ? filePath.toLowerCase() : filePath);
@@ -52,12 +136,116 @@ export class CognitiveEnforcer {
     private passports = new Map<string, FilePassport>();
     private projectRoot: string;
     private stateFile: string;
+    private sessionReadToken: string | null = null;
+    private symbolSpanResolver?: SymbolLineSpanResolver;
+    /** CLAUDE_CODE_SESSION_ID at start: used only while no call has bound a session and the client is Claude Code. */
+    private launchSession: string | null = null;
+    /** The session the latest MCP call came from (hook binding of `_meta["claudecode/toolUseId"]`). */
+    private boundSession: string | null = null;
+    private clientName: string | undefined;
 
     constructor(projectRoot: string, private readonly persistence: "restore" | "new-session" = "restore") {
         this.projectRoot = projectRoot;
         this.stateFile = path.join(projectRoot, ".nreki", "enforcer-state.json");
         if (persistence === "restore") this.loadState();
         else removeStateFile(projectRoot, this.stateFile);
+    }
+
+    /**
+     * The secret written to `.nreki/sessions/<pid>` (0600) that authenticates
+     * native Read receipts (S-04), and the session this server was launched for.
+     */
+    public configureNativeReads(opts: {
+        readToken?: string | null;
+        resolveSymbolSpan?: SymbolLineSpanResolver;
+        launchSession?: string | null;
+    }): void {
+        if (opts.readToken !== undefined) this.sessionReadToken = opts.readToken;
+        if (opts.resolveSymbolSpan !== undefined) this.symbolSpanResolver = opts.resolveSymbolSpan;
+        if (opts.launchSession !== undefined) this.launchSession = isClientSessionId(opts.launchSession) ? opts.launchSession : null;
+    }
+
+    /**
+     * Called before each MCP call is handled. With the call's
+     * `_meta["claudecode/toolUseId"]`, the hook's binding names the session that
+     * made it: from then on that session's receipts count, and no other's
+     * (audit 2026-12-03 F14). A new session (after /clear or a resume) has not
+     * seen what the previous one read, so what this server showed before is
+     * forgotten too.
+     */
+    public bindToolUse(toolUseId: string | undefined, clientName?: string): boolean {
+        if (clientName !== undefined) this.clientName = clientName;
+        if (!isToolUseId(toolUseId) || !this.sessionReadToken) return false;
+        const session = consumeToolUseBinding(this.projectRoot, toolUseId, this.sessionReadToken);
+        if (!session) return false;
+        const previous = this.activeClientSession();
+        this.boundSession = session;
+        if (previous !== null && previous !== session) {
+            this.passports.clear();
+            this.saveState();
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * The session whose native Reads count: the one the latest call was bound
+     * to, else the launch session when the client is Claude Code (another host
+     * started from a Claude Code shell inherits its variable, so it is not
+     * trusted then). null: no receipt counts.
+     */
+    public activeClientSession(): string | null {
+        if (this.boundSession) return this.boundSession;
+        return this.launchSession && isClaudeCodeClient(this.clientName) ? this.launchSession : null;
+    }
+
+    private isBlindGatedCodeFile(absPath: string): boolean {
+        return BLIND_GATED_CODE_EXTS.has(path.extname(absPath).toLowerCase());
+    }
+
+    private realPassportCandidates(absPath: string): string[] {
+        const candidates = [passportKey(absPath.replace(/\\/g, "/"))];
+        try {
+            const real = passportKey(fs.realpathSync(absPath).replace(/\\/g, "/"));
+            if (!candidates.includes(real)) candidates.push(real);
+        } catch { /* ignore */ }
+        return candidates;
+    }
+
+    /**
+     * True when Claude Code's native Read (or a plain shell dump) gave THIS
+     * server's client session the whole file or the symbol's line range. Only
+     * receipts the hook wrote after a Read succeeded, for that session, and
+     * authenticated with this server's token count (native-receipts.ts).
+     */
+    private checkNativeReadReceipt(absPath: string, symbol?: string, forInsert = false): boolean {
+        const session = this.activeClientSession();
+        if (!session || !this.sessionReadToken || !/^[a-f0-9]{64}$/.test(this.sessionReadToken)) return false;
+        try {
+            const rec = readNativeReceipts(this.projectRoot, session, this.realPassportCandidates(absPath), this.sessionReadToken);
+            if (!rec) return false;
+            const pass = this.getPassport(absPath.replace(/\\/g, "/"));
+            if (rec.whole) {
+                pass.rawRead = true;
+                pass.outlined = true;
+                this.saveState();
+                return true;
+            }
+            if (forInsert) {
+                pass.outlined = true;
+                this.saveState();
+                return true;
+            }
+            if (!symbol) return false;
+            const span = this.symbolSpanResolver?.(absPath, symbol) ?? findSymbolLineSpanSync(absPath, symbol);
+            if (span && rec.ranges.some(([s, e]) => s <= span.startLine && e >= span.endLine)) {
+                pass.focusedSymbols.add(symbol);
+                pass.outlined = true;
+                this.saveState();
+                return true;
+            }
+        } catch { /* unreadable receipts grant nothing */ }
+        return false;
     }
 
     private loadState() {
@@ -152,13 +340,14 @@ export class CognitiveEnforcer {
 
         if (edit.mode === "insert_before" || edit.mode === "insert_after") {
             if (!edit.path) return { blocked: false };
+            const ip = path.resolve(this.projectRoot, edit.path).replace(/\\/g, "/");
+            if (!this.isBlindGatedCodeFile(ip)) return { blocked: false };
             try {
-                const insertSize = fs.statSync(path.resolve(this.projectRoot, edit.path)).size;
+                const insertSize = fs.statSync(ip).size;
                 if (insertSize < 50000) return { blocked: false };
             } catch { return { blocked: false }; }
-            const ip = path.resolve(this.projectRoot, edit.path).replace(/\\/g, "/");
             const ipass = this.getPassport(ip);
-            if (!ipass.outlined && !ipass.rawRead) {
+            if (!ipass.outlined && !ipass.rawRead && !this.checkNativeReadReceipt(ip, edit.symbol, true)) {
                 return {
                     blocked: true,
                     errorText: `Blocked: Blind insert on large file (${edit.path}). Run outline or compress focus:"..." first.`,
@@ -170,11 +359,12 @@ export class CognitiveEnforcer {
         if (edit.symbol && edit.path) {
             try {
                 const p = path.resolve(this.projectRoot, edit.path).replace(/\\/g, "/");
+                if (!this.isBlindGatedCodeFile(p)) return { blocked: false };
                 // Same small-file bypass as a single edit. A missing file throws
                 // here and stays permissive (the edit itself reports it).
                 if (this.isSmallFile(p, fs.statSync(p).size)) return { blocked: false };
                 const pass = this.getPassport(p);
-                if (!sawSymbol(pass.focusedSymbols, edit.symbol) && !pass.rawRead) {
+                if (!sawSymbol(pass.focusedSymbols, edit.symbol) && !pass.rawRead && !this.checkNativeReadReceipt(p, edit.symbol)) {
                     return {
                         blocked: true,
                         errorText: `Blocked: Blind batch_edit on "${edit.symbol}" in ${edit.path}. Run compress focus:"${edit.symbol}" first.`,
@@ -209,7 +399,7 @@ export class CognitiveEnforcer {
         } catch { return { blocked: false }; }
 
         // LEY 0: Fast bypass
-        if (this.isSmallFile(absPath, size)) return { blocked: false };
+        if (!this.isBlindGatedCodeFile(absPath) || this.isSmallFile(absPath, size)) return { blocked: false };
 
         const passport = this.getPassport(absPath);
 
@@ -234,17 +424,27 @@ export class CognitiveEnforcer {
             }
             if (params.mode === "insert_before" || params.mode === "insert_after") {
                 if (size < 50000) return { blocked: false };
-                if (!passport.outlined && !passport.rawRead) {
+                if (!passport.outlined && !passport.rawRead && !this.checkNativeReadReceipt(absPath, params.symbol, true)) {
                     return { blocked: true, errorText: `Blocked: Blind insert on large file. Run outline or compress focus:"${params.symbol}" first.` };
                 }
                 return { blocked: false };
             }
-            if (!sawSymbol(passport.focusedSymbols, params.symbol) && !passport.rawRead) {
+            if (!sawSymbol(passport.focusedSymbols, params.symbol) && !passport.rawRead && !this.checkNativeReadReceipt(absPath, params.symbol)) {
                 return { blocked: true, errorText: `Blocked: Blind edit. Run compress focus:"${params.symbol}" first.` };
             }
         }
 
         return { blocked: false };
+    }
+
+    /**
+     * Claude Code's native Read gave the agent the whole file, or (with `symbol`)
+     * a line range holding that symbol's span, in this session. ChronosMemory
+     * asks this too before it demands a full read of a high-friction file: the
+     * hook's receipt used to reach this passport only (audit 2026-12-03 F13).
+     */
+    public hasNativeRead(absPath: string, symbol?: string): boolean {
+        return this.checkNativeReadReceipt(path.resolve(this.projectRoot, absPath).replace(/\\/g, "/"), symbol);
     }
 
     /** The agent received the whole file verbatim (handleRead): its symbols are not blind. */

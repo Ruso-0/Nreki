@@ -1,10 +1,10 @@
 ---
 name: nreki-optimizer
-description: Edit code through NREKI MCP tools (edits checked for syntax and types before writing) and read only the symbols a task needs.
+description: Read only the symbols a task needs and validate multi-file signature changes or renames in RAM before writing.
 ---
 
 # NREKI ACTIVE
-If nreki_* tools fail, native Read/Edit/Write still work. While a NREKI server runs, the Claude Code hook blocks only whole-file Reads of big code files (~6k+ tokens), once, answering with the symbol list: re-Read the lines you need (offset/limit) or repeat the Read.
+If nreki_* tools fail, native Read/Edit/Write still work. While a NREKI server runs, the Claude Code hook blocks a Read of a code file once when its requested lines exceed ~6k tokens (a whole big file or a long offset/limit range), answering with the symbol list: Read a shorter range (offset/limit) or repeat the Read.
 
 Every tool result stays in your context for the rest of the session, so ask for the smallest answer.
 
@@ -15,10 +15,10 @@ Every tool result stays in your context for the rest of the session, so ask for 
 - `outline` lists a file's symbols. If it says `[BUDGET LIMIT REACHED]`, read the omitted symbols with `compress focus` before editing them.
 
 ## Edit
-- One `nreki_code action:"batch_edit"` with every change (all-or-nothing). A rejected edit writes nothing: fix it and resend.
-- `mode:"patch"`: search_text -> replace_text inside the symbol; indentation is matched loosely. Symbols over 100 lines require it (`NREKI_SYMBOL_LIMIT`). Payloads over 80 lines are rejected: split them. Several patches to one symbol go in one batch, each matching the ORIGINAL source.
-- Changing a signature: update its callers in the same batch. Rename: `nreki_navigate action:"prepare_refactor"` first.
-- Do not weaken types to `any`/`unknown`. Edits that add `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`, `# type: ignore`, `# pyright: ignore`, `# noqa` or a blanket `eslint-disable` are rejected. NREKI may add a missing import itself; keep it.
+- Use native Edit for simple single-file changes, including HTML, CSS, JSON and Markdown.
+- Use `nreki_code action:"batch_edit"` for multi-file changes, signatures with callers and renames (`prepare_refactor` first). Include every affected caller. Outside named symbols, use `symbol:"<top-level>"` with a unique patch anchor.
+- In `batch_edit`, use `mode:"patch"` (search_text -> replace_text inside the symbol; indentation is matched loosely). Symbols over 100 lines require it (`NREKI_SYMBOL_LIMIT`). `mode:"replace"` with `new_code:""` deletes a symbol. Payloads over 80 lines are rejected: split them. Several patches to one symbol go in one batch, each matching the ORIGINAL source.
+- Do not weaken types to `any`/`unknown`. `batch_edit` rejects `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`, `# type: ignore`, `# pyright: ignore`, `# noqa` or a blanket `eslint-disable`. NREKI may add a missing import itself; keep it.
 
 ## Verify
 - The `[Validated: …]` footer says what was checked. Skip tsc only when it says re-running is redundant; if it says syntax only, NOT checked or LSP offline, run the compiler/tests before finishing.

@@ -337,6 +337,7 @@ import type { NrekiStructuredError, PreEditContract, TypeRegression } from "../n
 import { escapeRegExp } from "../../utils/imports.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { logger } from "../../utils/logger.js";
+import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
 
 // ─── Environment file classifier (copied from kernel) ─────────────
 const ENV_FILE_BASENAMES = new Set([
@@ -1265,6 +1266,25 @@ export class TsCompilerWrapper {
             }
         }
         return importers;
+    }
+
+    private otherConfigs?: OtherConfigScanner;
+
+    /**
+     * The project's other tsconfigs that compile `targets` under stricter
+     * options or hold their importers outside this program (audit 2026-12-03 F6).
+     */
+    public otherConfigImpact(targets: ReadonlySet<string>): OtherConfigImpact {
+        if (this.implicitJsMode || !this.configFile) return { configs: [], importers: [], unsearched: [] };
+        this.otherConfigs ??= new OtherConfigScanner(this.projectRoot);
+        const mainFiles = new Set<string>(this.configuredFileNames);
+        for (const sf of this.builderProgram?.getProgram().getSourceFiles() ?? []) mainFiles.add(sf.fileName);
+        return this.otherConfigs.impact(this.configFile, this.compilerOptions, mainFiles, targets);
+    }
+
+    /** The config this program was built from, relative to the project (POSIX). */
+    public validatedConfigName(): string | undefined {
+        return this.configFile ? this.toPosix(path.relative(this.projectRoot, this.configFile)) : undefined;
     }
 
     /** @internal Strangler Fig bridge: inject pre-loaded builderProgram from cache */

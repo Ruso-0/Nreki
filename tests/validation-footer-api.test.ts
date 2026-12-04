@@ -98,7 +98,7 @@ describe("file mode footer: does the edit change what other files can see?", () 
         }] }, deps);
         const text = textOf(res);
         expect(res.isError).not.toBe(true);
-        expect(text).toContain("+ 2 direct importer(s) (file mode; exported API unchanged, no other file affected)");
+        expect(text).toContain("+ 2 direct importer(s) (file mode, under tsconfig.json; exported API unchanged, no other file affected)");
         expect(text).toContain(REDUNDANT);
         expect(text).not.toContain("run tsc");
         expect(fs.readFileSync(path.join(dir, "src/quote.ts"), "utf8")).toContain("line.grams * line.quantity");

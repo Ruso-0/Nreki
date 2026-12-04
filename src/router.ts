@@ -125,6 +125,8 @@ export interface GuardParams {
     action: string;
     url?: string;
     allow_remote?: boolean;
+    allow_external_fonts?: boolean;
+    viewports?: number[];
     text?: string;
     index?: number;
     id?: string;

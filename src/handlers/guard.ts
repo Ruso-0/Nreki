@@ -18,6 +18,7 @@ import { validatePath } from "../utils/path-guard.js";
 import { addPin, removePin, listPins } from "../pin-memory.js";
 import { latencyTracker } from "../utils/latency-tracker.js";
 import { trackedNrekiState } from "../utils/state-hygiene.js";
+import { detectStaleInstructionFiles } from "../utils/stale-instructions.js";
 import { logger } from "../utils/logger.js";
 import { VERSION } from "../version.js";
 import { projectNrekiVersions } from "../init/mcp-register.js";
@@ -176,6 +177,16 @@ export async function handleStatus(
     }
     if (process.env.NREKI_NATIVE_PREFLIGHT !== "1") {
         notes.push("  Native Edit/Write: not pre-validated (opt-in: NREKI_NATIVE_PREFLIGHT=1); batch_edit validates before writing.");
+    }
+    const staleInstructions = detectStaleInstructionFiles(root);
+    if (staleInstructions.length > 0) {
+        const where = staleInstructions.map(s => `${s.relPath} (${s.phrases.join(", ")})`).join("; ");
+        const fix = staleInstructions.some(s => s.manual)
+            ? "That old block is mixed with other text: edit it by hand."
+            : "Refresh with npx nreki init --project or remove with npx nreki deinit.";
+        notes.push(
+            `  ⚠ Outdated NREKI instructions in ${where}: contradicts current rules (native Read/Edit and tsc are allowed). ${fix}`,
+        );
     }
     const semantic = engine.getSemanticStatus?.();
     const semanticLines: string[] = [];

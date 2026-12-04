@@ -54,6 +54,8 @@ describe("batch_edit hologram path normalization", () => {
                 interceptAtomicBatch,
                 commitToDisk: vi.fn(async () => {}),
                 getSemanticCoverage: () => ({ backend: "typescript" }),
+                getValidatedConfigName: () => "tsconfig.json",
+                findOtherConfigImpact: async () => ({ configs: [], importers: [], unsearched: [] }),
             },
             nrekiMode: "hologram",
         } as unknown as RouterDependencies;
@@ -74,7 +76,7 @@ describe("batch_edit hologram path normalization", () => {
         expect(interceptAtomicBatch.mock.calls[0][1]).toEqual(["src/caller.ts"]);
         // GAR-01: the footer states the real scope instead of a blanket guarantee.
         const text = response.content[0].text ?? "";
-        expect(text).toContain("1 direct importer(s) (hologram mode)");
+        expect(text).toContain("1 direct importer(s) (hologram mode, under tsconfig.json)");
         expect(text).not.toContain("Semantic check passed");
     });
 
@@ -101,6 +103,8 @@ describe("batch_edit hologram path normalization", () => {
                 interceptAtomicBatch,
                 commitToDisk: vi.fn(async () => {}),
                 getSemanticCoverage: () => ({ backend: "typescript" }),
+                getValidatedConfigName: () => "tsconfig.json",
+                findOtherConfigImpact: async () => ({ configs: [], importers: [], unsearched: [] }),
             },
             nrekiMode: "hologram",
         } as unknown as RouterDependencies;
@@ -141,6 +145,8 @@ describe("batch_edit hologram path normalization", () => {
                 } as NrekiInterceptResult)),
                 commitToDisk: vi.fn(async () => {}),
                 getSemanticCoverage: () => ({ backend: "typescript" }),
+                getValidatedConfigName: () => "tsconfig.json",
+                findOtherConfigImpact: async () => ({ configs: [], importers: [], unsearched: [] }),
             },
             nrekiMode: "file",
         } as unknown as RouterDependencies;

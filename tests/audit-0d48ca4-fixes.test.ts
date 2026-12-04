@@ -193,7 +193,7 @@ describe("2: NREKI's own files are never written through a `.nreki` link", () =>
 
     it("the installed hook (v4) writes its state through no link either", () => {
         const hook = fs.readFileSync(new URL("../templates/hooks/nreki-enforcer.mjs", import.meta.url), "utf8");
-        expect(hook).toContain("nreki-enforcer:v6");
+        expect(hook).toContain("nreki-enforcer:v8");
         expect(hook).toMatch(/lstatSync\(path\.dirname\(STATE_FILE\)\)\.isDirectory\(\)/);
         expect(hook).toContain("{ flag: \"wx\" }");
     });
@@ -300,7 +300,7 @@ describe("4: a known importer under another tsconfig is never hidden", () => {
         }, mockDeps(dir, { "src/service.ts": ["tests/consumer.ts"] }, { kernel, nrekiMode: "file" }));
         const text = textOf(res);
         expect(res.isError).not.toBe(true);
-        expect(text).toContain("exported API unchanged under this tsconfig's options");
+        expect(text).toContain("exported API unchanged under tsconfig.json's options");
         expect(text).toContain("1 importer(s) outside the tsconfig program (another tsconfig, plain JS) NOT checked");
         expect(text).not.toContain("no other file affected");
         expect(text).not.toContain(REDUNDANT);

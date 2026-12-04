@@ -33,11 +33,17 @@ export function upgradeEnforcerHook(cwd: string, upstreamHook: () => string, che
     const up = upstreamHook();
     const mine = hookVersion(current);
     const theirs = hookVersion(up) ?? 0;
-    // An early v5 build lacked linked-package Read support (pnpm stores, junctions).
+    // An early v5 build lacked linked-package Read support (pnpm stores, junctions);
+    // an early v6 build lacked native Read passport recording (`recordNativeRead`).
     const needsLinkedPkgPatch = up.includes("isLinkedPackageRead") && !current.includes("isLinkedPackageRead");
-    if (mine !== null && (mine > theirs || (mine === theirs && !needsLinkedPkgPatch))) return "current";
+    const needsNativeReadPatch = up.includes("recordNativeRead") && !current.includes("recordNativeRead");
+    if (mine !== null && (mine > theirs || (mine === theirs && !needsLinkedPkgPatch && !needsNativeReadPatch))) return "current";
     // Tagged hooks are stock; v3 wrote state through a `.nreki` link, v4 fixed
-    // that, v5 added native-edit validation, v6 shell dumps and de-duplication.
+    // that, v5 added native-edit validation, v6 shell dumps and de-duplication,
+    // v7 credits a native Read to the reading session's server, v8 only once the
+    // Read succeeded (PostToolUse), to that session alone, and binds MCP calls
+    // to their session. A v8 hook also needs its PostToolUse and MCP matchers:
+    // `nreki init` writes them (the file alone keeps the v7 registrations).
     const isStockV1 = mine === null && current.includes("/^(Write|Edit|Replace)(File)?$/i");
     if (mine === null && !isStockV1) return "not-nreki";
     if (checkOnly) return "available";

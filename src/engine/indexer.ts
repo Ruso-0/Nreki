@@ -18,6 +18,34 @@ import { readSource } from "../utils/read-source.js";
 import { logger } from "../utils/logger.js";
 import type { EngineConfig } from "../engine-types.js";
 
+/**
+ * What a reconcile must also find unchanged, besides size and mtime, before it
+ * skips reading a file: the change time, which no tool can set back the way
+ * `touch -d` or `utimes` sets mtime, and the file's identity, which a replacing
+ * rename changes.
+ */
+export function statKeyOf(stat: fs.Stats): string {
+    return `${stat.ctimeMs}:${stat.ino}`;
+}
+
+/** Coarse file-system clocks tick every 1 s (ext3, HFS+) or 2 s (FAT). */
+const SETTLE_MS = 3000;
+
+/**
+ * The key stored for a file that was just read. A file whose last change is that
+ * recent may be rewritten within the same clock tick, leaving every stat field
+ * equal (git's "racily clean" entries): it gets no key, so it is read again.
+ */
+function storedStatKey(stat: fs.Stats): string {
+    return Date.now() - Math.max(stat.mtimeMs, stat.ctimeMs) >= SETTLE_MS ? statKeyOf(stat) : "";
+}
+
+export interface IndexFileOptions {
+    /** Compare the content hash even when the stat matches the index row
+     *  (an explicit change event: the file did change, whatever its stat says). */
+    verifyContent?: boolean;
+}
+
 export class IndexPipeline {
     constructor(
         private db: NrekiDB,
@@ -26,7 +54,7 @@ export class IndexPipeline {
         private initCore: () => Promise<void>,
     ) {}
 
-    async indexFile(filePath: string): Promise<ParseResult | null> {
+    async indexFile(filePath: string, options: IndexFileOptions = {}): Promise<ParseResult | null> {
         await this.initCore();
         try {
             if (!this.isIndexable(filePath)) {
@@ -38,17 +66,18 @@ export class IndexPipeline {
                 this.db.clearChunks(filePath);
                 return null;
             }
-            if (this.db.fileUnchangedByStat(filePath, stat.mtimeMs, stat.size)) return null;
+            if (!options.verifyContent && this.db.fileUnchangedByStat(filePath, stat.mtimeMs, stat.size, statKeyOf(stat))) return null;
             const content = readSource(filePath);
+            const statKey = storedStatKey(stat);
             const ext = path.extname(filePath).toLowerCase();
             if (!this.parser.isSupported(ext)) {
-                return await this.indexPlaintextFallback(filePath, content, ext, stat.mtimeMs, stat.size);
+                return await this.indexPlaintextFallback(filePath, content, ext, stat.mtimeMs, stat.size, statKey);
             }
             if (!this.db.fileNeedsUpdate(filePath, content)) {
-                this.db.touchFileStat(filePath, stat.mtimeMs, stat.size);
+                this.db.touchFileStat(filePath, stat.mtimeMs, stat.size, statKey);
                 return null;
             }
-            return await this.indexAstChunks(filePath, content, stat.mtimeMs, stat.size);
+            return await this.indexAstChunks(filePath, content, stat.mtimeMs, stat.size, statKey);
         } catch (error) {
             await this.initCore();
             this.db.clearChunks(filePath);
@@ -73,9 +102,10 @@ export class IndexPipeline {
         ext: string,
         mtimeMs: number = 0,
         size: number = -1,
+        statKey: string = "",
     ): Promise<ParseResult | null> {
         if (!this.db.fileNeedsUpdate(filePath, content)) {
-            this.db.touchFileStat(filePath, mtimeMs, size);
+            this.db.touchFileStat(filePath, mtimeMs, size, statKey);
             return null;
         }
 
@@ -94,7 +124,7 @@ export class IndexPipeline {
         this.db.clearChunks(filePath);
 
         this.db.insertChunk(filePath, shorthand, content, "file", 1, lineCount, 0, content.length);
-        this.db.upsertFile(filePath, this.db.hashContent(content), mtimeMs, size);
+        this.db.upsertFile(filePath, this.db.hashContent(content), mtimeMs, size, statKey);
 
         return {
             filePath,
@@ -180,6 +210,7 @@ export class IndexPipeline {
         content: string,
         mtimeMs: number = 0,
         size: number = -1,
+        statKey: string = "",
     ): Promise<ParseResult | null> {
         const ext = path.extname(filePath).toLowerCase();
         const isHtml = ext === ".html";
@@ -322,7 +353,7 @@ export class IndexPipeline {
             this.db.insertSymbolIosBulk(ioRows);
         }
 
-        this.db.upsertFile(filePath, this.db.hashContent(content), mtimeMs, size);
+        this.db.upsertFile(filePath, this.db.hashContent(content), mtimeMs, size, statKey);
 
         if (result.chunks.length === 0 && chunkData.length > 0) {
             return {

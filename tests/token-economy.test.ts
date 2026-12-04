@@ -88,6 +88,14 @@ describe("fixed cost paid on every request", () => {
             expect(defs.map(d => d.name).sort()).toEqual(["nreki_code", "nreki_guard", "nreki_navigate"]);
             const total = tok(JSON.stringify(defs));
             expect(total).toBeLessThan(800); // 2,080 before; advanced options are accepted undeclared
+            // The array the client actually receives (807 while the SDK's `$schema`
+            // and default `execution` fields were sent with every tool).
+            expect(tok(JSON.stringify(tools))).toBeLessThan(760);
+            for (const t of tools) {
+                expect(t.inputSchema).not.toHaveProperty("$schema");
+                expect(t).not.toHaveProperty("execution");
+                expect(t.inputSchema.additionalProperties).toEqual({}); // undeclared options stay allowed
+            }
             // Undeclared advanced options still reach the handlers (passthrough).
             const map = await client.callTool({ name: "nreki_navigate", arguments: { action: "map", depth: "full" } });
             expect(JSON.stringify(map.content)).toContain("TOPOLOGY METADATA");
@@ -118,6 +126,11 @@ describe("fixed cost paid on every request", () => {
         expect(read("AGENTS.md")).toContain("NREKI MCP instructions"); // init's upgrade marker
         expect(read("CLAUDE.md")).toContain("# NREKI ACTIVE");
         expect(read("SKILL.md")).toContain("name: nreki-optimizer");
+    });
+
+    it("the repository's SKILL.md is the template init installs (line endings aside)", () => {
+        const lf = (f: string) => fs.readFileSync(path.join(repoRoot, f), "utf8").replace(/\r\n/g, "\n");
+        expect(lf("SKILL.md")).toBe(lf(path.join("templates", "SKILL.md")));
     });
 });
 

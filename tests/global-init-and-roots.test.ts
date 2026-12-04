@@ -404,17 +404,21 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
             { capabilities: roots ? { roots: { listChanged: true } } : {} },
         );
         let current = roots ?? [];
+        let rootsFail = false;
         if (roots) {
-            client.setRequestHandler(ListRootsRequestSchema, async () => ({
-                roots: current.map((dir) => ({ uri: pathToFileURL(dir).href, name: path.basename(dir) })),
-            }));
+            client.setRequestHandler(ListRootsRequestSchema, async () => {
+                if (rootsFail) throw new Error("roots unavailable");
+                return { roots: current.map((dir) => ({ uri: pathToFileURL(dir).href, name: path.basename(dir) })) };
+            });
         }
         await client.connect(transport);
         return {
             client,
             pid: transport.pid,
             /** The editor opens other folders: roots/list_changed. */
-            setRoots: async (dirs: string[]) => { current = dirs; await client.sendRootsListChanged(); },
+            setRoots: async (dirs: string[]) => { current = dirs; rootsFail = false; await client.sendRootsListChanged(); },
+            /** roots/list_changed, then roots/list fails: no answer, so nothing is taken back. */
+            failRoots: async () => { rootsFail = true; await client.sendRootsListChanged(); },
             close: async () => { await client.close(); await waitForExit(transport.pid); },
         };
     }
@@ -463,6 +467,40 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
 
         // The global plugin folder stayed clean (no .nreki.db or .nreki created there).
         expect(fs.readdirSync(pluginFolder)).toEqual([]);
+    }, 120_000);
+
+    // Audit 2026-12-03 F3: closing the last shared folder used to leave NREKI on it.
+    it("closes a folder the editor stops sharing; a failed roots/list takes nothing back", async () => {
+        const pluginFolder = path.join(home, ".gemini", "config", "plugins", "nreki");
+        fs.mkdirSync(pluginFolder, { recursive: true });
+        fs.writeFileSync(path.join(projectA, "alpha.ts"), ALPHA);
+        const grep = { action: "fast_grep", query: "alphaCondorBeacon" };
+
+        const server = await startBuiltServer(pluginFolder, [projectA]);
+        try {
+            expect(await navigateUntil(server.client, grep, "alpha.ts")).toContain("alpha.ts");
+
+            // roots/list fails: not an answer, the folder stays.
+            await server.failRoots();
+            const kept = await navigate(server.client, grep);
+            expect(kept.isError, kept.text).toBe(false);
+            expect(kept.text).toContain("alpha.ts");
+
+            // The editor closes its last folder: roots/list answers [].
+            await server.setRoots([]);
+            const closed = await navigateUntil(server.client, grep, "No folder is shared");
+            expect(closed).toContain("No folder is shared");
+            expect(closed).not.toContain("alpha.ts");
+            // Naming the folder does not take it back…
+            const named = await navigate(server.client, { ...grep, project_root: projectA });
+            expect(named.isError).toBe(true);
+            expect(named.text).not.toContain("alpha.ts");
+            // …sharing it again does.
+            await server.setRoots([projectA]);
+            expect(await navigateUntil(server.client, grep, "alpha.ts")).toContain("alpha.ts");
+        } finally {
+            await server.close();
+        }
     }, 120_000);
 
     it.each(["project_root", "roots/list"])("retains Voyage settings and isolates indexes when %s changes workspaces", async binding => {

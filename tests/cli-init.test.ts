@@ -13,6 +13,7 @@ import os from "os";
 import path from "path";
 import { detectAgent } from "../src/init/agent-detect.js";
 import { parseInitArgs, runInit } from "../src/init/init-runner.js";
+import { LEGACY_AGENTS_BLOCK } from "./legacy-nreki-blocks.js";
 
 let tmpDir: string;
 /** Empty home folder: detection must not depend on the agents installed on this machine. */
@@ -140,11 +141,20 @@ describe("runInit — generic", () => {
     });
 
     it("--force rewrites even when marker is present", () => {
-        fs.writeFileSync(path.join(tmpDir, "AGENTS.md"), "NREKI MCP instructions — STALE\n");
+        fs.writeFileSync(path.join(tmpDir, "AGENTS.md"), LEGACY_AGENTS_BLOCK);
         const result = runInit({ cwd: tmpDir, agent: "generic", force: true });
         expect(result.actions[0].op).toBe("rewritten");
         const final = fs.readFileSync(path.join(tmpDir, "AGENTS.md"), "utf-8");
-        expect(final).not.toContain("STALE");
+        expect(final).not.toContain("ZERO-CHATTER");
+    });
+
+    // Audit 2026-12-03 F7: even --force never deletes a line NREKI did not write.
+    it("--force leaves a marker line NREKI never wrote untouched and says why", () => {
+        fs.writeFileSync(path.join(tmpDir, "AGENTS.md"), "NREKI MCP instructions — our own notes\n");
+        const result = runInit({ cwd: tmpDir, agent: "generic", force: true });
+        expect(result.actions[0].op).toBe("skipped");
+        expect(result.actions[0].note).toMatch(/mixed with your own text/);
+        expect(fs.readFileSync(path.join(tmpDir, "AGENTS.md"), "utf-8")).toBe("NREKI MCP instructions — our own notes\n");
     });
 
     it("--dry-run does not write to disk", () => {
@@ -156,17 +166,16 @@ describe("runInit — generic", () => {
     // Regression (pre-v12.1.0): --force rewrote the WHOLE user file.
     it("--force replaces only a legacy NREKI block and keeps the user's content", () => {
         const legacy =
-            "# Team rules\n- always write tests\n\n" +
-            "# AGENTS.md — NREKI MCP instructions for AI coding agents (Codex, Gemini, others)\n\n" +
-            "## 0. ZERO-CHATTER\nSTALE line\n\n## 5. VERIFICATION\nSTALE verification\n\n" +
-            "## Deployment notes\nship on fridays\n";
+            "# Team rules\n- always write tests\n\n" + LEGACY_AGENTS_BLOCK + "\n" +
+            "## 1. Deployment notes\nship on fridays\n";
         fs.writeFileSync(path.join(tmpDir, "AGENTS.md"), legacy);
         const result = runInit({ cwd: tmpDir, agent: "generic", force: true });
         expect(result.actions[0].op).toBe("rewritten");
         const final = fs.readFileSync(path.join(tmpDir, "AGENTS.md"), "utf-8");
         expect(final).toContain("# Team rules\n- always write tests");
-        expect(final).toContain("## Deployment notes\nship on fridays");
-        expect(final).not.toContain("STALE");
+        // A numbered team section right after the block used to be taken for NREKI's (F7).
+        expect(final).toContain("## 1. Deployment notes\nship on fridays");
+        expect(final).not.toContain("ZERO-CHATTER");
         expect(final).toContain("<!-- nreki:begin -->");
         expect(final.match(/NREKI MCP instructions/g)?.length).toBe(1);
     });
@@ -228,8 +237,8 @@ describe("runInit — claude", () => {
         const hookAction = result.actions.find(a => a.path.endsWith("nreki-enforcer.mjs"));
         expect(hookAction?.op).toBe("rewritten");
         const final = fs.readFileSync(hookPath, "utf-8");
-        expect(final).toContain("nreki-enforcer:v6");
-        expect(final).toContain("cwdPosix"); // older servers' auto-patch must not mistake v6 for a legacy hook
+        expect(final).toContain("nreki-enforcer:v8");
+        expect(final).toContain("cwdPosix"); // older servers' auto-patch must not mistake v8 for a legacy hook
     });
 });
 

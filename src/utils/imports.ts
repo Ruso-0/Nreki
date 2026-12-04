@@ -34,6 +34,14 @@ const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END
 const AUTH_HEADER_LITERAL = /(["'`])(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/-]{12,}=*\1/g;
 const STRING_LITERAL = /(["'`])(?:\\.|(?!\1)[^\\])*\1/g;
 /**
+ * `user:password@` inside a connection URI ("postgresql://app:pw@db/x",
+ * "redis://:pw@cache"). The password may itself hold an unencoded "@": the
+ * greedy class stops at the last one before the host. No nested quantifier.
+ */
+const URI_CREDENTIALS = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)[^\s:/?#@"'`]*:[^\s/?#"'`]+@/gi;
+/** `Password=…;` (ADO/JDBC/ODBC DSNs) and `?password=…&` query parameters. */
+const DSN_PASSWORD = /\b(password|passwd|pwd)=[^;&\s"'`]+/gi;
+/**
  * A name that holds a secret: `apiKey`, `STRIPE_SECRET`, `client_secret`,
  * `dbPassword`, `x-api-key`, `$apiKey`, `accessToken`. `tokens = tokenize("…")`
  * (lexer or model tokens) is not one: its argument was blanked.
@@ -177,6 +185,8 @@ function redactSecretAssignments(text: string): string {
  * Blanked:
  *   - private key blocks and well-known token shapes, anywhere;
  *   - "Bearer …" / "Basic …" literals;
+ *   - credentials in connection strings: `scheme://user:password@host` and
+ *     `Password=…` (a DATABASE_URL was sent with its password, audit 2026-12-03);
  *   - every literal in the value of a secret name: on the next line, after a
  *     type annotation or a comment, as a multi-line template, a concatenation
  *     or a ternary (line by line, `apiKey:\n "…"` and a multi-line template
@@ -187,7 +197,9 @@ export function redactSecrets(text: string): string {
     const withoutShapes = text
         .replace(PRIVATE_KEY_BLOCK, "<redacted key>")
         .replace(TOKEN_SHAPES, "<redacted>")
-        .replace(AUTH_HEADER_LITERAL, "$1$2 <redacted>$1");
+        .replace(AUTH_HEADER_LITERAL, "$1$2 <redacted>$1")
+        .replace(URI_CREDENTIALS, "$1<redacted>@")
+        .replace(DSN_PASSWORD, "$1=<redacted>");
     return redactSecretAssignments(withoutShapes)
         .split("\n")
         .map(line => (isSensitiveSignature(line) ? line.replace(STRING_LITERAL, "\"<redacted>\"") : line))
