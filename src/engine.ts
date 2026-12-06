@@ -264,8 +264,10 @@ export class NrekiEngine {
             } else {
                 this.fgCache.clear();
             }
-        }, file => {
-            this.indexReconciled = false;
+        }, (file, imported, current) => {
+            // A peer revision verified against the disk keeps this index fresh.
+            if (!current) this.indexReconciled = false;
+            if (!imported) return;
             if (!this.isUnreadable(file)) this.fgCache.appendChunks(this.db.exportChunksByPath(file));
             this.resetGraph();
         });

@@ -26,6 +26,11 @@ import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 import { KeywordIndex } from "./search/keyword-index.js";
 import { embeddingHash, embeddingInput } from "./search/embedding-input.js";
 import { isPermissionError, ProjectFilter } from "./utils/project-filter.js";
+import { readSource } from "./utils/read-source.js";
+import { statKeyOf } from "./engine/indexer.js";
+
+/** One process's saved row for a file, as the inventory merge compares it. */
+interface FileRevision { hash: string; mtime: number; size: number; statKey: string; indexedAt: string }
 
 /** An ISO time ("…T…Z") in the text form SQLite's datetime('now') writes ("YYYY-MM-DD HH:MM:SS", UTC). */
 export function toSqliteUtc(iso: string): string {
@@ -143,7 +148,9 @@ export class NrekiDB {
     private _hasIndexedFiles = false;
     private usageStmt: SqlJsStatement | null = null;
     private fastGrepCacheInvalidationHook: ((filePath?: string) => void) | null = null;
-    private onPeerFile: ((file: string) => void) | undefined;
+    /** A merge imported a peer's revision of `file` (`imported`), or kept rows that no longer
+     *  match the disk (`current` false: they must be re-indexed before they count as fresh). */
+    private onPeerFile: ((file: string, imported: boolean, current: boolean) => void) | undefined;
 
     /**
      * Phase 5 Sprint 4.8 (Furia round 26+ post-INV-6):
@@ -337,6 +344,9 @@ export class NrekiDB {
     private diskPruneId: string | null = null;
     private removedSinceSave = new Set<string>();
     private writtenSinceSave = new Set<string>();
+    /** Vector hashes of chunks removed while vectors were stored, by path, until a merge
+     *  drops the ones no chunk of that path still uses (or a full sweep covers them). */
+    private deadVectorCandidates = new Map<string, Set<string>>();
     private closing = false;
     private asyncSaveChain: Promise<void> = Promise.resolve();
     /**
@@ -402,22 +412,33 @@ export class NrekiDB {
                     if (v === undefined) this.db.run("DELETE FROM metadata WHERE key = ?", [key]);
                     else this.db.run("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", [key, String(v)]);
                 }
-                const keep = this.mergeEmbeddingInventory(other);
-                const read = other.prepare("SELECT text_hash, model, dim, vec FROM embeddings");
+                const dead = this.mergeEmbeddingInventory(other);
+                // Copy only the peer's vectors this image lacks; their blobs are read one by one.
+                const key = (hash: unknown, model: unknown) => `${String(hash)}\n${String(model)}`;
+                const have = new Set((this.db.exec("SELECT text_hash, model FROM embeddings")[0]?.values ?? [])
+                    .map(([hash, model]) => key(hash, model)));
+                const missing = (other.exec("SELECT text_hash, model FROM embeddings")[0]?.values ?? [])
+                    .filter(([hash, model]) => !dead.has(String(hash)) && !have.has(key(hash, model)));
+                const read = other.prepare("SELECT dim, vec FROM embeddings WHERE text_hash = ? AND model = ?");
                 const write = this.db.prepare("INSERT OR IGNORE INTO embeddings (text_hash, model, dim, vec) VALUES (?, ?, ?, ?)");
+                const drop = this.db.prepare("DELETE FROM embeddings WHERE text_hash = ?");
                 try {
-                    while (read.step()) {
-                        const row = read.get();
-                        if (!keep.has(String(row[0]))) continue;
-                        write.reset();
-                        write.bind(row);
-                        write.step();
+                    for (const [hash, model] of missing) {
+                        read.bind([hash, model]);
+                        if (read.step()) {
+                            const [dim, vec] = read.get();
+                            write.run([hash, model, dim, vec]);
+                        }
+                        read.reset();
                     }
+                    for (const hash of dead) drop.run([hash]);
                 } finally {
                     read.free();
                     write.free();
+                    drop.free();
                 }
                 this.db.run("RELEASE nreki_merge");
+                this.deadVectorCandidates.clear();
             } catch (err) {
                 this.db.run("ROLLBACK TO nreki_merge");
                 this.db.run("RELEASE nreki_merge");
@@ -457,7 +478,7 @@ export class NrekiDB {
         );
     }
 
-    setFastGrepCacheInvalidationHook(hook: ((filePath?: string) => void) | null, onPeerFile?: (file: string) => void): void {
+    setFastGrepCacheInvalidationHook(hook: ((filePath?: string) => void) | null, onPeerFile?: (file: string, imported: boolean, current: boolean) => void): void {
         this.fastGrepCacheInvalidationHook = hook;
         this.onPeerFile = onPeerFile;
     }
@@ -1117,6 +1138,13 @@ export class NrekiDB {
         }
 
         if (ids.length > 0) {
+            // Only a stored vector can be orphaned by removing its chunk.
+            if (this.hasVectors()) {
+                const removed = this.chunkVectorHashes(this.db, filePath);
+                const pending = this.deadVectorCandidates.get(filePath);
+                if (pending) for (const hash of removed) pending.add(hash);
+                else if (removed.size) this.deadVectorCandidates.set(filePath, removed);
+            }
             this._chunkGeneration++;
             if (this.kwIndexLoaded) this.kwIndex.deleteBulk(ids);
             if (this.rawIdentsLoaded) this.rawIdentsByFile.delete(filePath);
@@ -1283,18 +1311,51 @@ export class NrekiDB {
         return out;
     }
 
-    private collectLiveHashes(db: SqlJsDatabase, hashes: Set<string>): void {
-        const select = "SELECT path, raw_code, node_type, context_comment FROM chunks";
+    /** Vector hashes of the chunks in `db`, or only of `file`'s: the embedding text starts
+     *  with the path, so only chunks of the same file can share a hash. */
+    private chunkVectorHashes(db: SqlJsDatabase, file?: string): Set<string> {
+        const hashes = new Set<string>();
+        const select = "SELECT path, raw_code, node_type, context_comment FROM chunks" + (file === undefined ? "" : " WHERE path = ?");
         const stmt = db.prepare(select);
         const root = this.projectRoot ?? path.dirname(path.resolve(this.dbPath));
         try {
+            if (file !== undefined) stmt.bind([file]);
             while (stmt.step()) {
-                const [file, code, kind, comment] = stmt.get();
-                const input = embeddingInput(root, { path: String(file), raw_code: String(code),
+                const [chunkPath, code, kind, comment] = stmt.get();
+                const input = embeddingInput(root, { path: String(chunkPath), raw_code: String(code),
                     node_type: String(kind), context_comment: String(comment) });
                 if ("text" in input) hashes.add(embeddingHash(input.text));
             }
         } finally { stmt.free(); }
+        return hashes;
+    }
+
+    private hasVectors(): boolean {
+        return this.db.exec("SELECT 1 FROM embeddings LIMIT 1").length > 0;
+    }
+
+    /**
+     * Which of the saved `revisions` of `file` its bytes on disk are now, or -1: the stat
+     * recorded with a revision proves it without a read (as fileUnchangedByStat does),
+     * otherwise the content hash decides.
+     */
+    private revisionOnDisk(file: string, revisions: ReadonlyArray<FileRevision | undefined>): number {
+        let stat: fs.Stats;
+        try { stat = fs.statSync(file); } catch { return -1; }
+        const key = statKeyOf(stat);
+        const byStat = revisions.findIndex(r => r !== undefined && r.hash !== "" && r.statKey !== "" &&
+            r.statKey === key && r.size === stat.size && Math.abs(r.mtime - stat.mtimeMs) < 1);
+        if (byStat >= 0) return byStat;
+        let hash: string;
+        try { hash = this.hashContent(readSource(file)); } catch { return -1; }
+        return revisions.findIndex(r => r !== undefined && r.hash === hash);
+    }
+
+    /** Keeps `file`'s rows, but never as current: the next read or reconciliation re-indexes it. */
+    private invalidateFile(file: string): void {
+        this.db.run("UPDATE files SET hash = '', mtime_ms = 0, stat_key = '' WHERE path = ?", [file]);
+        this.writtenSinceSave.add(file);
+        this.statsTouched = true;
     }
 
     private restrictEmbeddings(hashes: ReadonlySet<string>): void {
@@ -1323,20 +1384,22 @@ export class NrekiDB {
     /** A checkpoint saved during an interrupted reconciliation still needs its offline sweep. */
     finishInventoryRemoval(): void {
         if (this.getMetadata("index_prune_pending") !== "1") return;
-        if (this.db.exec("SELECT 1 FROM embeddings LIMIT 1").length) {
-            const live = new Set<string>();
-            this.collectLiveHashes(this.db, live);
-            this.restrictEmbeddings(live);
-        }
+        if (this.hasVectors()) this.restrictEmbeddings(this.chunkVectorHashes(this.db));
+        this.deadVectorCandidates.clear(); // the sweep covered them
         this.setMetadata("index_prune_pending", "0");
         this.statsTouched = true;
     }
 
+    /** Brings the peer's saved inventory into this image before it is published. Returns the
+     *  vector hashes no chunk of the merged image uses any more (not imported, then dropped). */
     private mergeEmbeddingInventory(other: SqlJsDatabase): Set<string> {
         const id = other.exec("SELECT value FROM metadata WHERE key = 'index_prune_id'")[0]?.values[0]?.[0];
         const peerId = typeof id === "string" ? id : null;
-        const files = (db: SqlJsDatabase) => new Map((db.exec("SELECT path,hash FROM files")[0]?.values ?? [])
-            .map(([file, hash]) => [String(file), String(hash)] as const));
+        const text = (value: unknown) => (value === null || value === undefined ? "" : String(value));
+        const files = (db: SqlJsDatabase) => new Map<string, FileRevision>(
+            (db.exec("SELECT path,hash,mtime_ms,size,stat_key,indexed_at FROM files")[0]?.values ?? [])
+                .map(([file, hash, mtime, size, statKey, at]) => [String(file),
+                    { hash: text(hash), mtime: Number(mtime), size: Number(size), statKey: text(statKey), indexedAt: text(at) }]));
         const peerPaths = files(other);
         const localPaths = files(this.db);
         const filters = this.inventoryRoots.map(root => new ProjectFilter(root, this.ignorePaths));
@@ -1367,23 +1430,58 @@ export class NrekiDB {
         if (peerPurged && this.getMetadata("index_prune_id") === this.diskPruneId && peerId) {
             this.setMetadata("index_prune_id", peerId);
         }
-        const hashes = new Set<string>();
-        // Keep the peer's newly indexed files together with their vectors. Chunk ids
-        // are connection-local, so importing the raw ids would corrupt aliases and IO.
-        for (const [file, hash] of peerPaths) {
-            if (this.removedSinceSave.has(file) || this.writtenSinceSave.has(file) || localPaths.get(file) === hash) continue;
-            if (access(file) !== "admitted") continue;
-            if (localPaths.has(file)) this.clearChunks(file);
-            this.importPeerFile(other, file);
+        const vectors = other.exec("SELECT 1 FROM embeddings LIMIT 1").length > 0 || this.hasVectors();
+        const dead = new Set<string>();
+        // A file's rows here are final once the loop below has decided it.
+        const liveHashes = new Map<string, Set<string>>();
+        const liveOf = (file: string): Set<string> => {
+            let live = liveHashes.get(file);
+            if (!live) {
+                live = this.chunkVectorHashes(this.db, file);
+                liveHashes.set(file, live);
+            }
+            return live;
+        };
+        // Chunk ids are connection-local, so importing the raw ids would corrupt aliases and IO.
+        for (const [file, peer] of peerPaths) {
+            const local = localPaths.get(file);
+            if (local?.hash === peer.hash) continue;
+            let adopt = false;
+            let current = true;
+            if (access(file) === "admitted") {
+                // Different revisions (or only the peer has one, or this process removed it):
+                // the one matching the file on disk now is current, whoever indexed it.
+                const onDisk = this.revisionOnDisk(file, [peer, local]);
+                if (onDisk === 0) adopt = true;
+                else if (onDisk !== 1 && !this.removedSinceSave.has(file)) {
+                    // Both are behind the disk: keep the newer one, flagged for re-indexing.
+                    adopt = !local || peer.indexedAt > local.indexedAt;
+                    current = false;
+                }
+            }
+            if (adopt) {
+                if (local) this.clearChunks(file);
+                this.importPeerFile(other, file, current);
+            } else if (vectors) {
+                // The peer's revision stays out of this image, and so do its vectors.
+                const live = liveOf(file);
+                for (const hash of this.chunkVectorHashes(other, file)) if (!live.has(hash)) dead.add(hash);
+            }
+            if (!current) {
+                this.invalidateFile(file);
+                if (!adopt) this.onPeerFile?.(file, false, false);
+            }
         }
-        if (!other.exec("SELECT 1 FROM embeddings LIMIT 1").length &&
-            !this.db.exec("SELECT 1 FROM embeddings LIMIT 1").length) return hashes;
-        this.collectLiveHashes(this.db, hashes);
-        this.restrictEmbeddings(hashes);
-        return hashes;
+        if (vectors) {
+            for (const [file, removed] of this.deadVectorCandidates) {
+                const live = liveOf(file);
+                for (const hash of removed) if (!live.has(hash)) dead.add(hash);
+            }
+        }
+        return dead;
     }
 
-    private importPeerFile(other: SqlJsDatabase, file: string): void {
+    private importPeerFile(other: SqlJsDatabase, file: string, current: boolean): void {
         const row = other.exec("SELECT path,hash,mtime_ms,size,stat_key,indexed_at FROM files WHERE path = ?", [file])[0].values[0];
         this.db.run("INSERT INTO files (path,hash,mtime_ms,size,stat_key,indexed_at) VALUES (?,?,?,?,?,?)", row);
         const chunks = other.prepare("SELECT id,path,shorthand,raw_code,node_type,start_line,end_line,start_index,end_index,symbol_name,context_comment,qualified_name FROM chunks WHERE path = ? ORDER BY id");
@@ -1405,7 +1503,7 @@ export class NrekiDB {
         this._hasIndexedFiles = true;
         this.kwIndexLoaded = false;
         this.rawIdentsLoaded = false;
-        this.onPeerFile?.(file);
+        this.onPeerFile?.(file, true, current);
     }
 
     getEmbeddingHashes(model: string): Set<string> {
