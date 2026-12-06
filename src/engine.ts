@@ -14,7 +14,7 @@
 import fs from "fs";
 import path from "path";
 import chokidar, { type FSWatcher } from "chokidar";
-import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, ProjectFilter } from "./utils/project-filter.js";
+import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, ProjectFilter } from "./utils/project-filter.js";
 
 import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
 import { estimateTokens } from "./utils/token-estimator.js";
@@ -152,6 +152,9 @@ export class NrekiEngine {
     private usageFlushTimer: NodeJS.Timeout | null = null;
     private static readonly USAGE_BATCH_SIZE = 50;
     private static readonly USAGE_FLUSH_INTERVAL_MS = 2000;
+    /** How often a fresh index probes the paths it could not read, to admit them again. */
+    static UNREADABLE_RECHECK_MS = 5_000;
+    private unreadableCheckedAt = 0;
     private isIndexing = false;
     private initialized = false;
     private initializationPromise: Promise<void> | null = null;
@@ -263,7 +266,7 @@ export class NrekiEngine {
             }
         }, file => {
             this.indexReconciled = false;
-            this.fgCache.appendChunks(this.db.exportChunksByPath(file));
+            if (!this.isUnreadable(file)) this.fgCache.appendChunks(this.db.exportChunksByPath(file));
             this.resetGraph();
         });
         await this.parser.initialize();
@@ -298,6 +301,7 @@ export class NrekiEngine {
             () => this.getProjectRoot(),
             () => this.initialize(),
             () => this.vectors,
+            file => this.isUnreadable(file),
         );
         // Dense indexing starts only after indexDirectory has reconciled source files.
 
@@ -306,7 +310,7 @@ export class NrekiEngine {
         // Loading tens of thousands of unverified rows here blocks the first call
         // and makes each migration deletion walk that stale cache. The complete
         // cache is published once all files reconcile; partial queries read verified files.
-        if (this.db.getFileCount() <= 256) this.fgCache.populateFromDatabase(this.db);
+        if (this.db.getFileCount() <= 256) this.fgCache.populateFromDatabase(this.db, this.readableFilter());
 
         // Tier-write-behind: periodic flush of usage telemetry.
         this.usageFlushTimer = setInterval(
@@ -328,7 +332,9 @@ export class NrekiEngine {
         // Limpieza.ts) reaches the watcher under both spellings, and each
         // became a row: the old one froze with stale text for the session.
         const file = path.isAbsolute(filePath) ? onDiskCaseUnder(this.getProjectRoot(), filePath) : filePath;
-        if (!this.config.watchPaths.some(root => new ProjectFilter(root, this.config.ignorePaths).allowsPath(file, false))) {
+        const filters = this.config.watchPaths.map(root => new ProjectFilter(root, this.config.ignorePaths));
+        if (!filters.some(filter => filter.allowsPath(file, false))) {
+            if (filters.some(filter => filter.isUnreadable(file))) return this.lostAccess(file);
             this.db.clearChunks(file);
             this.fgCache.tombstoneByPath(file);
             return null;
@@ -339,7 +345,14 @@ export class NrekiEngine {
                 this.fgCache.tombstoneByPath(twin);
             }
         }
-        const result = await this.indexer.indexFile(file, options);
+        let result: ParseResult | null;
+        try {
+            result = await this.indexer.indexFile(file, options);
+        } catch (error) {
+            if (isPermissionError(error)) return this.lostAccess(file);
+            throw error;
+        }
+        this.indexer.unreadable.delete(path.resolve(file));
         // Incremental fgCache update: tombstone old slots of
         // this path, append fresh chunks. Avoids O(N) full
         // repopulate per file.
@@ -357,7 +370,7 @@ export class NrekiEngine {
         this.fgCache.clear();
         const result = await this.indexer.indexDirectory(dirPath);
         if (this.closed || session !== this.indexSession) throw new Error("[NREKI] Index session closed.");
-        this.fgCache.populateFromDatabase(this.db);
+        this.fgCache.populateFromDatabase(this.db, this.readableFilter());
         this.resetGraph();
         if (result.errors > 0) this.indexReconciled = false;
         else if (this.config.watchPaths.every(root => path.resolve(root) === path.resolve(dirPath))) {
@@ -382,7 +395,46 @@ export class NrekiEngine {
 
     /** A persisted database is not proof that its source files are current. */
     hasFreshIndex(): boolean {
+        if (this.indexReconciled && this.accessReturned()) this.indexReconciled = false;
         return this.indexReconciled;
+    }
+
+    /** A path the index could not read is readable again, or gone: the next lookup reconciles it. */
+    private accessReturned(): boolean {
+        const unreadable = this.indexer?.unreadable;
+        if (!unreadable?.size || Date.now() - this.unreadableCheckedAt < NrekiEngine.UNREADABLE_RECHECK_MS) return false;
+        this.unreadableCheckedAt = Date.now();
+        for (const entry of [...unreadable].slice(0, 64)) {
+            try {
+                if (fs.statSync(entry).isDirectory()) fs.readdirSync(entry);
+                else fs.closeSync(fs.openSync(entry, "r"));
+                return true;
+            } catch (error) {
+                if (!isPermissionError(error)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** The file exists but cannot be read: its rows stay in SQLite and stop being served. */
+    private lostAccess(file: string): null {
+        this.indexer.unreadable.add(path.resolve(file));
+        this.fgCache.tombstoneByPath(file);
+        return null;
+    }
+
+    /** `file` lies inside a path the index could not read; such rows are never served. */
+    isUnreadable(file: string): boolean {
+        const unreadable = this.indexer?.unreadable;
+        if (!unreadable?.size) return false;
+        const target = path.resolve(file);
+        for (const entry of unreadable) if (isInsidePath(entry, target)) return true;
+        return false;
+    }
+
+    /** Keeps unreadable paths out of the fast_grep cache; undefined while every path is readable. */
+    private readableFilter(): ((file: string) => boolean) | undefined {
+        return this.indexer?.unreadable.size ? file => !this.isUnreadable(file) : undefined;
     }
 
     getIndexProgress() {
@@ -844,7 +896,7 @@ export class NrekiEngine {
      */
     async searchFilesBySymbol(symbolName: string): Promise<string[]> {
         await this.ensureIndexed();
-        return this.db.searchRawCode(symbolName);
+        return this.db.searchRawCode(symbolName).filter(file => !this.isUnreadable(file));
     }
 
     /**
@@ -853,7 +905,8 @@ export class NrekiEngine {
      */
     async getChunksBySymbolExact(symbolName: string, exact: boolean = true): Promise<ChunkRecord[]> {
         await this.ensureIndexed();
-        return navigationStage("symbolLookupMs", async () => this.db.getChunksBySymbolExact(symbolName, exact));
+        return navigationStage("symbolLookupMs", async () => this.db.getChunksBySymbolExact(symbolName, exact)
+            .filter(row => !this.isUnreadable(row.path)));
     }
 
     /**

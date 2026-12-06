@@ -72,6 +72,8 @@ export class SearchEngine {
         private getProjectRootFn: () => string,
         private initCore: () => Promise<void>,
         private getVectors: () => VectorIndex | null = () => null,
+        /** Rows of paths the index could not read are never ranked or returned. */
+        private isUnreadable: (file: string) => boolean = () => false,
     ) {}
 
     getLastProvenance(results?: SearchResult[]): SearchProvenance | undefined {
@@ -109,7 +111,8 @@ export class SearchEngine {
         // Expand Spanish hints on the lexical BM25 side (even without Voyage) so
         // English source files compete fairly with Spanish queries/comments.
         const lexicalQuery = expandSpanishContextQuery(query);
-        let rawResults = this.db.searchKeywordOnly(lexicalQuery, fetchLimit, options?.phrase ?? query);
+        let rawResults = this.db.searchKeywordOnly(lexicalQuery, fetchLimit, options?.phrase ?? query)
+            .filter(row => !this.isUnreadable(row.path));
 
         // Opt-in dense recall (NREKI_SEMANTIC=voyage): finds chunks that share no
         // words with the query. Any failure (no vectors yet, offline) keeps BM25.
@@ -124,7 +127,8 @@ export class SearchEngine {
                 // Even matching symbol names can have two equally plausible definitions.
                 const clearSymbol = reranker && consensus && lexicalHead.rrf_score > 1.1 * (rawResults[1]?.rrf_score ?? 0) &&
                     this.db.matchingSymbolIds(query, [lexicalHead]).has(lexicalHead.id);
-                rawResults = this.fuseDense(rawResults, dense, lexicalQuery, fetchLimit);
+                rawResults = this.fuseDense(rawResults, dense, lexicalQuery, fetchLimit)
+                    .filter(row => !this.isUnreadable(row.path));
                 let didRerank = false;
                 let lowConfidence = false;
                 let bestRerankScore: number | undefined;
@@ -216,7 +220,7 @@ export class SearchEngine {
         // alias that tokenization never retrieved. Keep prose on its usual path.
         const name = (options?.phrase ?? query).trim();
         const exact = /^[\p{ID_Start}_$][\p{ID_Continue}$]*(?:\.[\p{ID_Start}_$][\p{ID_Continue}$]*|\["(?:[^"\\]|\\.)*"\])*$/u.test(name)
-            ? this.db.getChunksBySymbolExact(name) : [];
+            ? this.db.getChunksBySymbolExact(name).filter(row => !this.isUnreadable(row.path)) : [];
         const exactRows = new Set<HybridSearchResult>();
         if (exact.length) {
             const candidates = new Map(rawResults.map(row => [row.id, row]));

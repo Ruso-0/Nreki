@@ -5,6 +5,7 @@ import ignore, { type Ignore } from "ignore";
 import picomatch from "picomatch";
 import { SECONDARY_DIRS } from "./file-filter.js";
 import { isSensitivePath } from "./path-jail.js";
+import { readSource } from "./read-source.js";
 
 export const DEFAULT_EXTENSIONS = [
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
@@ -21,32 +22,61 @@ const DATA_DIRS = new Set(["evidence", "runs", "artifacts", "__snapshots__", "sn
 const PRODUCTION_DIRS = new Set(["crates", "src", "lib", "core"]);
 const slash = (p: string) => p.split(path.sep).join("/");
 
+/** EACCES/EPERM: the entry exists, but this process may not list, probe or read it. */
+export function isPermissionError(error: unknown): boolean {
+    return error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM");
+}
+
+/** `child` is `parent` itself or lies below it. */
+export function isInsidePath(parent: string, child: string): boolean {
+    const rel = path.relative(parent, child);
+    return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+}
+
+type IgnoreRule = { dir: string; matcher: Ignore };
+
 /** One traversal's view of nested ignore files. Parent directory exclusions are final,
  * while a deeper ignore file can reverse an inherited pattern on a file. */
 export class ProjectFilter {
     readonly root: string;
     /** Number of skipped entries. A pruned directory counts once; its contents are never enumerated. */
     filesSkippedGitignore = 0;
+    /** Paths this process may not list, probe or read (EACCES/EPERM). Nothing below them is
+     * admitted, and callers must not take their absence from a walk as a deletion. */
+    readonly unreadable = new Set<string>();
     private readonly custom;
-    private readonly ruleCache = new Map<string, { dir: string; matcher: Ignore }[]>();
+    private readonly ruleCache = new Map<string, IgnoreRule[] | null>();
     private directoryCache = new Map<string, boolean>();
     constructor(root: string, ignorePaths: string[] = DEFAULT_IGNORE) {
         this.root = path.resolve(root);
         this.custom = picomatch(ignorePaths);
     }
 
-    private rules(dir: string): { dir: string; matcher: Ignore }[] {
+    /** The rules in force for entries of `dir`, or null when an ignore file on the way cannot be read. */
+    private rules(dir: string): IgnoreRule[] | null {
         const cached = this.ruleCache.get(dir);
-        if (cached) return cached;
+        if (cached !== undefined) return cached;
         let rules = path.relative(this.root, dir) === "" ? [] : this.rules(path.dirname(dir));
         const name = path.join(dir, ".gitignore");
-        if (fs.lstatSync(name, { throwIfNoEntry: false })?.isFile()) {
-            const text = fs.readFileSync(name, "utf8").replace(/^\uFEFF/, "");
-            const matcher = ignore.default({ ignorecase: process.platform === "win32" }).add(text);
-            rules = [...rules, { dir, matcher }];
+        try {
+            if (rules && fs.lstatSync(name, { throwIfNoEntry: false })?.isFile()) {
+                const text = readSource(name);
+                const matcher = ignore.default({ ignorecase: process.platform === "win32" }).add(text);
+                rules = [...rules, { dir, matcher }];
+            }
+        } catch (error) {
+            if (!isPermissionError(error)) throw error;
+            this.unreadable.add(dir);
+            rules = null;
         }
         this.ruleCache.set(dir, rules);
         return rules;
+    }
+
+    /** `file` lies inside a path this filter could not read. */
+    isUnreadable(file: string): boolean {
+        for (const entry of this.unreadable) if (isInsidePath(entry, path.resolve(file))) return true;
+        return false;
     }
 
     /** The walk has already admitted the parent; the caller supplies the Dirent. */
@@ -62,13 +92,23 @@ export class ProjectFilter {
         if (!directory && (isSensitivePath(file) || (base.toLowerCase().endsWith(".json") &&
             relative.split("/").slice(0, -1).some(p => DATA_DIRS.has(p.toLowerCase()))))) return false;
         if (this.custom(base) || this.custom(relative) || (directory && this.custom(relative + "/"))) return false;
+        const rules = this.rules(path.dirname(file));
+        if (!rules) return false;
         let ignored = false;
-        for (const rule of this.rules(path.dirname(file))) {
+        for (const rule of rules) {
             const match = rule.matcher.test(slash(path.relative(rule.dir, file)) + (directory ? "/" : ""));
             if (match.ignored || match.unignored) ignored = match.ignored;
         }
         if (ignored) this.filesSkippedGitignore++;
-        return !ignored && !(directory && fs.lstatSync(path.join(file, ".git"), { throwIfNoEntry: false }));
+        if (ignored || !directory) return !ignored;
+        try {
+            return !fs.lstatSync(path.join(file, ".git"), { throwIfNoEntry: false });
+        } catch (error) {
+            // POSIX: without search permission even <dir>/.git cannot be probed.
+            if (!isPermissionError(error)) throw error;
+            this.unreadable.add(file);
+            return false;
+        }
     }
 
     /** For watcher events and individual reads without a previously admitted parent. */
@@ -83,7 +123,14 @@ export class ProjectFilter {
             const cached = initialScan ? this.directoryCache.get(current) : undefined;
             if (cached === false) return false;
             if (cached === true) continue;
-            const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+            let stat: fs.Stats | undefined;
+            try {
+                stat = fs.lstatSync(current, { throwIfNoEntry: false });
+            } catch (error) {
+                if (!isPermissionError(error)) throw error;
+                this.unreadable.add(current);
+                return false;
+            }
             if (stat?.isSymbolicLink()) return false;
             const directory = i < parts.length - 1 || (isDirectory ?? stat?.isDirectory() ?? false);
             const admitted = this.allowsChild(current, directory);
@@ -113,8 +160,9 @@ export async function* walkProjectFiles(root: string, filter: ProjectFilter, opt
         let entries: fs.Dirent[];
         try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); }
         catch (error) {
-            if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
-            throw error;
+            if (isPermissionError(error)) filter.unreadable.add(dir);
+            else if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+            return;
         }
         entries.sort((a, b) => rank(a) - rank(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
         for (const entry of entries) {

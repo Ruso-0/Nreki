@@ -7,7 +7,7 @@
 
 import fs from "fs";
 import path from "path";
-import { ProjectFilter, walkProjectFiles } from "../utils/project-filter.js";
+import { isInsidePath, isPermissionError, ProjectFilter, walkProjectFiles } from "../utils/project-filter.js";
 import type { NrekiDB } from "../database.js";
 import type { ASTParser, ParseResult } from "../parser.js";
 import { shouldProcess } from "../utils/file-filter.js";
@@ -48,11 +48,14 @@ export interface IndexFileOptions {
 
 export const newIndexProgress = () => ({
     walkMs: 0, reconcileMs: 0, parseCount: 0, filesIndexed: 0, filesVerified: 0,
-    totalFiles: null as number | null, filesSkippedGitignore: 0,
+    totalFiles: null as number | null, filesSkippedGitignore: 0, unreadable: 0,
 });
 
 export class IndexPipeline {
     readonly verified = new Set<string>();
+    /** Folders and files the last reconciliation could not read (EACCES/EPERM), resolved.
+     * Their rows stay in SQLite, since lost access is not a deletion, but are not served. */
+    readonly unreadable = new Set<string>();
     progress = newIndexProgress();
     constructor(
         private db: NrekiDB,
@@ -88,7 +91,8 @@ export class IndexPipeline {
             return await this.indexAstChunks(filePath, content, stat.mtimeMs, stat.size, statKey);
         } catch (error) {
             await this.initCore();
-            this.db.clearChunks(filePath);
+            // A file that exists but cannot be read keeps its rows; the caller stops serving them.
+            if (!isPermissionError(error)) this.db.clearChunks(filePath);
             throw error;
         }
     }
@@ -99,7 +103,8 @@ export class IndexPipeline {
             if (fs.lstatSync(filePath).isSymbolicLink()) return false;
             safePath(this.config.watchPaths[0] ?? process.cwd(), filePath);
             return true;
-        } catch {
+        } catch (error) {
+            if (isPermissionError(error)) throw error;
             return false;
         }
     }
@@ -397,14 +402,15 @@ export class IndexPipeline {
         // Walk the on-disk spelling, so every row is keyed one way (utils/path-case.ts).
         const walkRoot = path.isAbsolute(dirPath) ? onDiskCase(dirPath) : dirPath;
         const root = path.resolve(walkRoot);
-        const files = await this.walkDirectory(walkRoot);
+        // Paths this pass cannot read. They replace the previous pass's entries under
+        // `root` only at the end, so lookups meanwhile keep excluding what was unreadable.
+        const unreadable = new Set<string>();
+        const files = await this.walkDirectory(walkRoot, unreadable);
         this.progress.totalFiles = files.length;
         this.progress.walkMs = Math.round(performance.now() - started);
         const watchRoots = this.config.watchPaths.map(w => path.resolve(w));
-        const isInsideDir = (parent: string, candidate: string): boolean => {
-            const rel = path.relative(parent, path.resolve(candidate));
-            return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
-        };
+        const isInsideDir = (parent: string, candidate: string): boolean => isInsidePath(parent, path.resolve(candidate));
+        const lostAccess = (file: string) => [...unreadable].some(entry => isInsideDir(entry, file));
         // Exact spelling: a row for d:\p\a.ts next to the walked D:\p\a.ts is the
         // same file indexed twice (a 12.3.0 DB held 186 rows for 93 files, and
         // the stale twin kept serving renamed files and old text). It is cleared
@@ -414,7 +420,8 @@ export class IndexPipeline {
         for (const previous of this.db.getIndexedPaths()) {
             const insideTarget = isInsideDir(root, previous);
             const insideWatched = insideTarget || watchRoots.some(w => isInsideDir(w, previous));
-            if (!insideWatched || (insideTarget && !current.has(path.resolve(previous)))) {
+            // Not walked because it cannot be read: a permission change, not a deletion.
+            if (!insideWatched || (insideTarget && !current.has(path.resolve(previous)) && !lostAccess(previous))) {
                 this.db.removeInventoryFile(previous);
             }
             if (performance.now() - lastYield >= 20) {
@@ -435,8 +442,12 @@ export class IndexPipeline {
                 else skipped++;
             } catch (err) {
                 await this.initCore();
-                logger.error(`Error indexing ${file}: ${(err as Error).message}`);
-                errors++;
+                if (isPermissionError(err)) {
+                    unreadable.add(path.resolve(file));
+                } else {
+                    logger.error(`Error indexing ${file}: ${(err as Error).message}`);
+                    errors++;
+                }
             }
             // FIX 3: Yield event loop every 100 files to avoid blocking
             if (++processedCount % 100 === 0 || performance.now() - lastYield >= 20) {
@@ -447,6 +458,13 @@ export class IndexPipeline {
         }
 
         await this.initCore();
+        for (const entry of [...this.unreadable]) if (isInsideDir(root, entry)) this.unreadable.delete(entry);
+        for (const entry of unreadable) this.unreadable.add(entry);
+        this.progress.unreadable = unreadable.size;
+        if (unreadable.size > 0) {
+            const shown = [...unreadable].slice(0, 5).map(entry => path.relative(root, entry) || ".").join(", ");
+            logger.warn(`${unreadable.size} path(s) could not be read (permission denied); their indexed rows are kept but not served: ${shown}${unreadable.size > 5 ? ", …" : ""}`);
+        }
         this.publishVerified(batch);
         this.db.finishInventoryRemoval();
         await this.db.saveIndexChangesAsync();
@@ -456,7 +474,7 @@ export class IndexPipeline {
         return { indexed, skipped, errors };
     }
 
-    private async walkDirectory(dirPath: string): Promise<string[]> {
+    private async walkDirectory(dirPath: string, unreadable: Set<string>): Promise<string[]> {
         const absolute = path.resolve(dirPath);
         const watchRoot = this.config.watchPaths.map(root => path.resolve(root)).find(root => {
             const rel = path.relative(root, absolute);
@@ -471,6 +489,7 @@ export class IndexPipeline {
             files.push(path.isAbsolute(dirPath) ? file : path.join(dirPath, path.relative(absolute, file)));
         }
         this.progress.filesSkippedGitignore = filter.filesSkippedGitignore;
+        for (const entry of filter.unreadable) unreadable.add(path.resolve(entry));
         return files;
     }
 }

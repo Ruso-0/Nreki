@@ -25,7 +25,7 @@ import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 // ─── Motores de Búsqueda (Segregación de Dominio) ───
 import { KeywordIndex } from "./search/keyword-index.js";
 import { embeddingHash, embeddingInput } from "./search/embedding-input.js";
-import { ProjectFilter } from "./utils/project-filter.js";
+import { isPermissionError, ProjectFilter } from "./utils/project-filter.js";
 
 /** An ISO time ("…T…Z") in the text form SQLite's datetime('now') writes ("YYYY-MM-DD HH:MM:SS", UTC). */
 export function toSqliteUtc(iso: string): string {
@@ -1340,15 +1340,27 @@ export class NrekiDB {
         const peerPaths = files(other);
         const localPaths = files(this.db);
         const filters = this.inventoryRoots.map(root => new ProjectFilter(root, this.ignorePaths));
-        const onDisk = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === true;
-        const admitted = (file: string) => !filters.length ||
-            (onDisk(file) && filters.some(filter => filter.allowsPath(file, false)));
+        // "unknown": this process may not read the path, so neither its removal nor a
+        // peer's version of it can be verified; its rows are left as they are.
+        const access = (file: string): "admitted" | "excluded" | "unknown" => {
+            if (!filters.length) return "admitted";
+            let stat: fs.Stats | undefined;
+            try {
+                stat = fs.lstatSync(file, { throwIfNoEntry: false });
+            } catch (error) {
+                if (isPermissionError(error)) return "unknown";
+                throw error;
+            }
+            if (!stat?.isFile()) return "excluded";
+            if (filters.some(filter => filter.allowsPath(file, false))) return "admitted";
+            return filters.some(filter => filter.isUnreadable(file)) ? "unknown" : "excluded";
+        };
         const peerPurged = Boolean(peerId && peerId !== this.diskPruneId);
         // Never resurrect a file (or its vectors) that is absent from the peer's saved
         // inventory and either no longer exists on disk / fails ProjectFilter, or pre-dated a purge.
         for (const file of localPaths.keys()) {
             if (peerPaths.has(file)) continue;
-            if (!admitted(file) || (peerPurged && !this.writtenSinceSave.has(file))) {
+            if (access(file) === "excluded" || (peerPurged && !this.writtenSinceSave.has(file))) {
                 this.clearChunks(file);
             }
         }
@@ -1360,7 +1372,7 @@ export class NrekiDB {
         // are connection-local, so importing the raw ids would corrupt aliases and IO.
         for (const [file, hash] of peerPaths) {
             if (this.removedSinceSave.has(file) || this.writtenSinceSave.has(file) || localPaths.get(file) === hash) continue;
-            if (!admitted(file)) continue;
+            if (access(file) !== "admitted") continue;
             if (localPaths.has(file)) this.clearChunks(file);
             this.importPeerFile(other, file);
         }
