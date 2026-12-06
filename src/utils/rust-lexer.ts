@@ -54,7 +54,34 @@ export function rustRawStringClose(source: string, at: number): number {
     return close < 0 ? source.length - 1 : close + end.length - 1;
 }
 
-/** Mask only ASCII keywords. CRLF, Unicode, byte length and source coordinates stay identical. */
+/** Words after which an expression starts, so that a following `&` takes a reference. */
+const EXPRESSION_KEYWORDS = new Set(["return", "in", "match", "if", "while", "break", "yield"]);
+
+/**
+ * The `&` tokens before a `raw` variable (`&raw[..3]`, `f(&raw)`, `&&raw`) where an expression
+ * starts: the grammar takes `&raw` there for a raw borrow (`&raw const x`) and fails on the next
+ * token. Masked, the operand reads `raw[..3]`, `f( raw)`, with `raw` itself intact. After an
+ * operand (`a & raw`, `a && raw`) the first `&`/`&&` is a binary operator and stays; after `.`
+ * or `::` nothing is masked, so that such an error stays visible.
+ */
+function referencesBeforeRaw(tokens: RustToken[], at: number): RustToken[] {
+    let first = at - 1;
+    while (tokens[first - 1]?.text === "&") first--;
+    const before = tokens[first - 1]?.text;
+    if (before === "." || before === "::") return [];
+    const word = before !== undefined && /^(?:r#)?[_\p{ID_Start}]/u.test(before);
+    const label = word && tokens[first - 2]?.text === "'";
+    const operand = before !== undefined && (
+        (word && !label && !EXPRESSION_KEYWORDS.has(before)) ||
+        /^[\d)\]?]$/.test(before) || /^(?:b|c|br|cr|r)?"/.test(before) || /^b?'./.test(before));
+    const operator = !operand ? 0 : first + 1 < at && tokens[first + 1].start === tokens[first].start + 1 ? 2 : 1;
+    return tokens.slice(first + operator, at);
+}
+
+/**
+ * Mask only ASCII keywords and punctuation, never an identifier. CRLF, Unicode, byte length
+ * and source coordinates stay identical.
+ */
 export function normalizeRust2024(source: string): string {
     if (!/\b(?:raw|unsafe|use|async)\b/.test(source)) return source;
     const tokens = rustTokens(source);
@@ -79,6 +106,8 @@ export function normalizeRust2024(source: string): string {
             if (qualifier?.text === "const" || qualifier?.text === "mut") {
                 masked.push(tokens[i]);
                 if (qualifier.text === "const") masked.push(qualifier);
+            } else {
+                masked.push(...referencesBeforeRaw(tokens, i));
             }
         } else if (text === "use" && tokens[i + 1]?.text === "<" && tokens[i + 2]?.text === ">") {
             if (tokens[i - 1]?.text === "+") {

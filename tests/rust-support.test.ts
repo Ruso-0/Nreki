@@ -74,6 +74,66 @@ describe("Rust AST support", () => {
         expect((await sandbox.validateCode(code.replace("&raw const x", "&raw const"), "rust")).valid).toBe(false);
         expect((await sandbox.validateCode("safe fn unexpected() {}", "rust")).valid).toBe(false);
     });
+    it("accepts stable Rust that the 0.20 grammar rejected", async () => {
+        const modern: Record<string, string> = {
+            "C string": "fn f() -> &'static std::ffi::CStr {\n    c\"hello\"\n}\n",
+            "raw C string": "fn f() -> &'static std::ffi::CStr {\n    cr#\"a\"b\"#\n}\n",
+            "GAT with where": "trait L {\n    type Item<'a> where Self: 'a;\n}\n",
+            "labeled block": "fn f() -> i32 {\n    'b: {\n        break 'b 1;\n    }\n}\n",
+            "exclusive range pattern": "fn g(x: u8) -> u8 {\n    match x {\n        0..10 => 1,\n        _ => 2,\n    }\n}\n",
+        };
+        for (const [name, code] of Object.entries(modern)) {
+            const result = await sandbox.validateCode(code, "rust");
+            expect(result.valid, `${name}: ${JSON.stringify(result.errors)}`).toBe(true);
+        }
+    });
+    it("reads `raw` after `&` as a variable where it is one, and still rejects broken code around it", async () => {
+        const valid = [
+            "fn f(raw: &[u8]) -> (&[u8], &[u8]) {\n    (&raw[..3], &raw[3..])\n}\n",
+            "fn f(raw: S) -> u8 {\n    let p = &raw.field;\n    *p\n}\n",
+            "fn f(raw: u8) {\n    g(&raw, \"x\");\n    let r = &&raw;\n    match &raw {\n        _ => {}\n    }\n}\n",
+            "fn f(raw: &u8) -> &&u8 {\n    return &raw;\n}\n",
+            "fn f(a: bool, raw: &[u8]) -> bool {\n    a && &raw[..1] == b\"x\"\n}\n",
+            "fn f(a: &u8, raw: u8, b: bool, c: bool) -> u8 {\n    let _ = b && c;\n    let _ = a & &raw;\n    *a & raw\n}\n",
+            "fn f(raw: &[u8]) -> &[u8] {\n    'a: {\n        break 'a &raw[..1];\n    }\n}\n",
+            "fn f(x: &u8) {\n    let &raw = x;\n}\nstruct raw;\nfn g(x: &raw) {}\n",
+        ];
+        for (const code of valid) {
+            const result = await sandbox.validateCode(code, "rust");
+            expect(result.valid, `${code}${JSON.stringify(result.errors)}`).toBe(true);
+        }
+        const invalid = [
+            "fn &raw() {}\n",
+            "fn f(x: S) {\n    x.&raw;\n}\n",
+            "fn f() {\n    a::&raw;\n}\n",
+            "fn f(raw: u8) {\n    let p = &raw x;\n}\n",
+        ];
+        for (const code of invalid) expect((await sandbox.validateCode(code, "rust")).valid, code).toBe(false);
+        // Only `&` is masked: identifiers, lengths and coordinates stay.
+        expect(normalizeRust2024("let p = (&raw[..3], a & raw);")).toBe("let p = ( raw[..3], a & raw);");
+    });
+    it("finds every site of a variable named raw in prepare_refactor, borrowed ones included", async () => {
+        const rawDir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-rust-raw-var-"));
+        const rawEngine = new NrekiEngine({ watchPaths: [rawDir], dbPath: path.join(rawDir, ".nreki.db") });
+        try {
+            fs.writeFileSync(path.join(rawDir, "lib.rs"), [
+                "pub fn split(raw: &[u8]) -> (&[u8], &[u8]) {",
+                "    let head = &raw[..3];",
+                "    (head, &raw[3..])",
+                "}",
+            ].join("\n") + "\n");
+            await rawEngine.ensureIndexed();
+            const res = await handlePrepareRefactor(
+                { action: "prepare_refactor", symbol: "raw" },
+                { engine: rawEngine } as RouterDependencies,
+            );
+            const text = res.content[0].text;
+            for (const line of ["lib.rs:L1", "lib.rs:L2", "lib.rs:L3"]) expect(text).toContain(line);
+        } finally {
+            rawEngine.shutdown();
+            fs.rmSync(rawDir, { recursive: true, force: true });
+        }
+    });
     it("discounts only existing Rust diagnostics on unchanged code in an edit", async () => {
         const before = "fn first() {}\nfn old() { let flag = ; }\nfn last() {}";
         const after = before.replace("first() {}", "first() {\n    let x = 0;\n}").replace("last() {}", "last() { let y = 1; }");

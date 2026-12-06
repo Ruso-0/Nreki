@@ -18,7 +18,6 @@ const NEEDED = [
     "tree-sitter-javascript.wasm",
     "tree-sitter-python.wasm",
     "tree-sitter-go.wasm",
-    "tree-sitter-rust.wasm",
     "tree-sitter-css.wasm",   // v10.11.1
     "tree-sitter-html.wasm",  // v10.11.1
     "tree-sitter-json.wasm",  // v10.11.1
@@ -36,8 +35,18 @@ const NEEDED = [
     "tree-sitter-c.wasm",
 ];
 
+// Tracked in git, never copied from tree-sitter-wasms (whose tree-sitter-rust 0.20.4 rejects stable
+// Rust such as c"..", labeled blocks and exclusive range patterns): tree-sitter-rust 0.23.3 from its
+// npm tarball (MIT), sha256 f65f354215611fd94ad34134b3427eb3d58cbb745df7b6509ba722184db73d57.
+const VENDORED = ["tree-sitter-rust.wasm"];
+
 if (!existsSync(WASM_DIR)) {
     mkdirSync(WASM_DIR, { recursive: true });
+}
+for (const name of VENDORED) {
+    if (!existsSync(join(WASM_DIR, name))) {
+        console.warn(`  ⚠ ${name} is missing: it is tracked in git. Restore it with: git checkout -- wasm/${name}`);
+    }
 }
 
 if (existsSync(WASMS_PKG)) {
