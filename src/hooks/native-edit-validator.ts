@@ -1,85 +1,19 @@
 import fs from "fs";
 import path from "path";
-import * as ts from "typescript";
 import type { RouterDependencies } from "../router.js";
 import { safePath } from "../utils/path-jail.js";
 import { isTestFile } from "../utils/file-filter.js";
 import { checkGeneratedEdit } from "../utils/generated-guard.js";
 import { antiSweepMessage, findNewSuppressions } from "../utils/suppression-guard.js";
+import { explicitAnyMessage, findNewAny } from "../utils/any-guard.js";
+import { newReactViolations } from "../eslint-sidecar.js";
+import { standaloneContractError } from "../kernel/backends/ts-compiler-wrapper.js";
 import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
 import type { NativeEditRequest, NativeEditResponse } from "./native-edit-ipc.js";
 
 const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
 
 const deny = (error: string): NativeEditResponse => ({ status: "deny", error });
-
-function tsScriptKindFor(filePath: string): ts.ScriptKind | null {
-    const lower = filePath.toLowerCase();
-    if (lower.endsWith(".tsx")) return ts.ScriptKind.TSX;
-    if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) return ts.ScriptKind.TS;
-    return null;
-}
-
-function collectAnyKeywordNodes(sf: ts.SourceFile): ts.Node[] {
-    const found: ts.Node[] = [];
-    const visit = (node: ts.Node): void => {
-        if (node.kind === ts.SyntaxKind.AnyKeyword) {
-            found.push(node);
-            return;
-        }
-        ts.forEachChild(node, visit);
-    };
-    ts.forEachChild(sf, visit);
-    return found;
-}
-
-/**
- * Differential TypeScript AST check for newly introduced `any` type keywords.
- * Inspects `ts.SyntaxKind.AnyKeyword` only, so `Promise.any(...)`, `z.any()`,
- * `{ any: 1 }`, string literals, comments, and untouched legacy `any` never trigger.
- */
-function findNewExplicitAny(
-    filePath: string,
-    original: string | null,
-    proposed: string,
-): { line: number; column: number } | null {
-    const kind = tsScriptKindFor(filePath);
-    if (kind === null) return null;
-    const postSf = ts.createSourceFile(filePath, proposed, ts.ScriptTarget.Latest, true, kind);
-    const afterNodes = collectAnyKeywordNodes(postSf);
-    if (afterNodes.length === 0) return null;
-    const beforeLineCounts = new Map<string, number>();
-    let beforeTotal = 0;
-    if (original !== null && original.length > 0) {
-        const preSf = ts.createSourceFile(filePath, original, ts.ScriptTarget.Latest, true, kind);
-        const beforeNodes = collectAnyKeywordNodes(preSf);
-        beforeTotal = beforeNodes.length;
-        if (afterNodes.length <= beforeTotal) return null;
-        const preLines = original.split(/\r?\n/);
-        for (const node of beforeNodes) {
-            const { line } = preSf.getLineAndCharacterOfPosition(node.getStart(preSf));
-            const lineText = (preLines[line] ?? "").trim();
-            beforeLineCounts.set(lineText, (beforeLineCounts.get(lineText) ?? 0) + 1);
-        }
-    }
-    const postLines = proposed.split(/\r?\n/);
-    let culprit = afterNodes[afterNodes.length - 1]!;
-    for (const node of afterNodes) {
-        const { line } = postSf.getLineAndCharacterOfPosition(node.getStart(postSf));
-        const lineText = (postLines[line] ?? "").trim();
-        const remaining = beforeLineCounts.get(lineText) ?? 0;
-        if (remaining > 0) {
-            beforeLineCounts.set(lineText, remaining - 1);
-        } else {
-            culprit = node;
-            break;
-        }
-    }
-    const pos = postSf.getLineAndCharacterOfPosition(culprit.getStart(postSf));
-    return { line: pos.line + 1, column: pos.character + 1 };
-}
-
-
 
 function replaceExact(source: string, input: Record<string, unknown>): string {
     const { old_string: oldText, new_string: newText, replace_all: all } = input;
@@ -189,13 +123,11 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
         if (addedSuppressions.length > 0) {
             return deny(antiSweepMessage(relative, addedSuppressions));
         }
-        const addedAny = findNewExplicitAny(file, original, proposed);
-        if (addedAny) {
-            return deny(
-                `NREKI: explicit 'any' type is forbidden (${relative}:${addedAny.line}:${addedAny.column}). ` +
-                `Model the concrete type, generic constraint, or narrowed 'unknown' instead.`,
-            );
-        }
+        const addedAny = await findNewAny(file, original, proposed, deps.sandbox, { relPath: relative });
+        if (addedAny) return deny(explicitAnyMessage(relative, addedAny));
+        const lintErrors = await newReactViolations(file, original, proposed);
+        if (lintErrors) return deny(`React/JSX Rule Violation in ${relative}:\n${lintErrors}`);
+        let checkedByKernel = false;
         if (deps.kernel && deps.nrekiMode !== "syntax") {
             if (!await ensureKernelBooted(deps)) return deny("NREKI: semantic kernel unavailable. Use batch_edit to retry.");
             const coverage = deps.kernel.getSemanticCoverage(file, { treatAsExisting: original === null });
@@ -217,6 +149,12 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
                     const compilerDependents = coverage.backend === "typescript"
                         ? await deps.kernel.findTypeScriptImporters([file]) ?? [] : [];
                     const allDependents = [...new Set([...graphDependents, ...compilerDependents])];
+                    if (coverage.backend === "lsp" && coverage.languageId === "python" && original === null && allDependents.length > 0) {
+                        const hasCompanionPy = file.toLowerCase().endsWith(".pyi") && fs.existsSync(file.slice(0, -1));
+                        if (!hasCompanionPy) {
+                            return deny("NREKI: Pyright cannot resolve existing importers against a new Python file before it exists on disk. Write it and run pyright/tests to verify callers.");
+                        }
+                    }
                     let checkedDependents = allDependents;
                     let hasOutsideDependents = false;
                     if (coverage.backend === "typescript") {
@@ -233,6 +171,7 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
                         baseContent: original?.replace(/^\uFEFF/, "") ?? null,
                     }], checkedDependents);
                     if (!result.safe) return deny(result.errorText ?? "NREKI: native edit rejected by the kernel.");
+                    checkedByKernel = true;
                     const ttrdWarning = result.warnings?.find(w => w.includes("TTRD WARNING"));
                     if (ttrdWarning) return deny(`NREKI: ${ttrdWarning}`);
                     if (hasOutsideDependents) {
@@ -244,6 +183,10 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
                     }
                 }
             }
+        }
+        if (!checkedByKernel) {
+            const error = await standaloneContractError(deps.engine.getProjectRoot(), new Map([[file, original]]), new Map([[file, proposed]]));
+            if (error) return deny(error);
         }
         // Detect IDE saves/other agents during validation. Native tools still own the final write.
         safePath(deps.engine.getProjectRoot(), target);

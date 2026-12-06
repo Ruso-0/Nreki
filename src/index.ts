@@ -47,6 +47,7 @@ import {
 import { wrapWithCircuitBreaker } from "./middleware/circuit-breaker.js";
 import { CognitiveEnforcer, initialClientSession } from "./hooks/cognitive-enforcer.js";
 import { sweepNativeReceipts } from "./hooks/native-receipts.js";
+import { hookDirFor, publishHookMarker } from "./hooks/hook-dir.js";
 import { SessionOutput } from "./session-output.js";
 import { NrekiKernel } from "./kernel/nreki-kernel.js";
 import { ChronosMemory } from "./chronos-memory.js";
@@ -63,6 +64,7 @@ import { ensureHologramReady } from "./handlers/code/kernel-bridge.js";
 import { sawSymbol } from "./utils/qualified-name.js";
 import { formatStaleInstructionsBanner } from "./utils/stale-instructions.js";
 import { slimToolList } from "./utils/tool-list-slim.js";
+import { IDLE_TTL_MS, WorkspacePool, maxWorkspaces } from "./workspace-pool.js";
 import {
     decideProjectRoot,
     hasProjectMarker,
@@ -403,10 +405,12 @@ interface WorkspaceRuntime {
     source: WorkspaceSource;
     deps: RouterDependencies;
     liveBooted: boolean;
-    /** Session marker, native-edit endpoint and installed-hook check. */
+    /** Session marker, native-edit endpoint and installed-hook check; after suspendLive, marker and endpoint only. */
     bootLive: () => Promise<void>;
     /** File watcher and WASM preload: only once the transport is connected (v11.2.1). */
     startBackground: () => void;
+    /** Parked by a switch: no marker, no native-edit endpoint; index, kernel and session state stay (M5). */
+    suspendLive: () => void;
     shutdown: () => void;
 }
 
@@ -416,6 +420,12 @@ let liveTransportConnected = false;
 let connectedClient: RouterDependencies["clientInfo"];
 /** Latest client session known to this MCP server process (starts from CLAUDE_CODE_SESSION_ID, follows /clear bindings across workspace switches). */
 let currentClientSession: string | null = initialClientSession();
+/**
+ * Authenticates the hook's native-Read receipts and MCP-call bindings
+ * (hooks/native-receipts.ts). One per process: what the hook signed before a
+ * workspace switch still verifies after it (audit 2026-12-04 A3).
+ */
+const processReadToken = crypto.randomBytes(32).toString("hex");
 let transportReady = false;
 let clientRootDirs: string[] = [];
 let switchChain: Promise<void> = Promise.resolve();
@@ -436,6 +446,25 @@ let rootsGovernBinding = false;
  */
 let rootsQuerySeq = 0;
 let rootsAppliedSeq = 0;
+/** Open workspaces at most, the current one included (NREKI_MAX_WORKSPACES). */
+const MAX_WORKSPACES = maxWorkspaces();
+/**
+ * Workspaces a switch left, kept warm (audit 2026-12-04 M5): the next switch to
+ * their folder takes them back. One closes when MAX_WORKSPACES would be
+ * exceeded (least recently used first), after IDLE_TTL_MS unused, when the
+ * client stops sharing its folder, and at exit.
+ */
+const warmWorkspaces = new WorkspacePool<WorkspaceRuntime>({
+    max: MAX_WORKSPACES,
+    idleMs: IDLE_TTL_MS,
+    onIdle: runtime => {
+        queueWorkspace(async () => {
+            if (!warmWorkspaces.remove(runtime)) return;
+            runtime.shutdown();
+            logger.info(`Workspace ${runtime.root} closed: unused for ${IDLE_TTL_MS / 60_000} minutes.`);
+        }).catch(() => { /* logged by queueWorkspace */ });
+    },
+});
 
 async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource): Promise<WorkspaceRuntime> {
     // VS Code starts servers in d:\p and terminals in D:\p: one spelling for the
@@ -498,6 +527,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 const { PythonLspSidecar } = await import("./kernel/backends/python-sidecar.js");
                 const pySidecar = new PythonLspSidecar(root);
                 kernel.registerSidecar(".py", pySidecar);
+                kernel.registerSidecar(".pyi", pySidecar);
                 logger.info(`Python project detected. ${pySidecar.command[0]} sidecar registered.`);
             } catch (err) {
                 logger.error(`Failed to load Python sidecar: ${(err as Error).message}`);
@@ -541,6 +571,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
     let removeSessionMarker: (() => void) | null = null;
     let closed = false;
     let backgroundStarted = false;
+    let hygieneDone = false;
 
     const runtime: WorkspaceRuntime = {
         root,
@@ -577,7 +608,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                         try {
                             nativeEdits = await startNativeEditServer(root, async request => {
                                 const { pending } = await queueWorkspace(async () => ({
-                                    pending: closed ? Promise.resolve({ status: "deny" as const, error: "Workspace closed." })
+                                    pending: closed || !runtime.liveBooted ? Promise.resolve({ status: "deny" as const, error: "Workspace closed." })
                                         : trackWorkspaceCall(validateNativeEdit(request, deps)),
                                 }));
                                 return pending;
@@ -589,17 +620,33 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 }
                 // The read token authenticates the hook's native-Read receipts and
                 // MCP-call bindings for this server (hooks/native-receipts.ts).
-                const readToken = crypto.randomBytes(32).toString("hex");
-                enforcer.configureNativeReads({ readToken, launchSession: currentClientSession });
+                enforcer.configureNativeReads({ readToken: processReadToken, launchSession: currentClientSession });
+                // 0600 from its creation: it holds the read token and the native-edit token.
                 writeStateFile(root, sessionMarker, JSON.stringify({
-                    startedAt: new Date().toISOString(), token: nativeEdits?.token, readToken,
-                }));
-                fs.chmodSync(sessionMarker, 0o600);
+                    startedAt: new Date().toISOString(), token: nativeEdits?.token, readToken: processReadToken,
+                }), 0o600);
                 removeSessionMarker = () => { try { fs.unlinkSync(sessionMarker); } catch { /* already gone */ } };
             } catch {
                 try { nativeEdits?.close(); } catch { /* already closed */ }
             }
+            // Claude Code's hook looks for servers in its own folder: when this
+            // workspace is another one, publish there too (hooks/hook-dir.ts, A3).
+            const hookDir = hookDirFor(root);
+            if (hookDir) {
+                try {
+                    const removeHookMarker = publishHookMarker(hookDir, processReadToken);
+                    enforcer.configureNativeReads({ readToken: processReadToken, hookRoot: hookDir });
+                    const removeOwnMarker = removeSessionMarker;
+                    removeSessionMarker = () => { removeOwnMarker?.(); removeHookMarker(); };
+                } catch { /* never block boot: the hook then sees no server there, as before */ }
+                // The hook writes its receipts and bindings there: expired ones go too.
+                try { sweepNativeReceipts(hookDir); } catch { /* never block boot */ }
+            }
             try { sweepNativeReceipts(root); } catch { /* never block boot */ }
+
+            // A workspace back from the pool only publishes itself again (M5).
+            if (hygieneDone) return;
+            hygieneDone = true;
 
             // ─── STATE HYGIENE: abandoned temporaries; keep .nreki.db and .nreki/ out of git ───
             try {
@@ -651,6 +698,16 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 });
             }
         },
+        // Only the current workspace is live: a parked one keeps its index, kernel
+        // and session state, without marker or native-edit endpoint (M5).
+        suspendLive: () => {
+            if (!runtime.liveBooted) return;
+            runtime.liveBooted = false;
+            try { removeSessionMarker?.(); } catch { /* already gone */ }
+            removeSessionMarker = null;
+            try { nativeEdits?.close(); } catch { /* already closed */ }
+            nativeEdits = undefined;
+        },
         shutdown: () => {
             if (closed) return;
             closed = true;
@@ -666,6 +723,9 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
             try { removeSessionMarker?.(); } catch { /* already gone */ }
             try { nativeEdits?.close(); } catch { /* already closed */ }
             try { engine.shutdown(); } catch { /* swallow */ }
+            // Its parser pool and tree-sitter queries too: a workspace the pool
+            // evicts must not hold them until the process exits (M5).
+            try { sandbox.shutdown(); } catch { /* swallow */ }
             // A switched-away workspace must not keep its gopls/pyright running
             // until the process exits (their exit hooks only fire then).
             if (kernel) void kernel.shutdownSidecars().catch(() => { /* best effort */ });
@@ -687,6 +747,29 @@ function trackWorkspaceCall<T>(pending: Promise<T>): Promise<T> {
     return pending;
 }
 
+/**
+ * A parked workspace becomes the current one again (M5). Its folder becomes the
+ * working directory, and a /clear that happened while it was parked drops its
+ * read credits and receipts, as bindToolUse does for the current one.
+ */
+function resumeWorkspace(runtime: WorkspaceRuntime, source: WorkspaceSource): WorkspaceRuntime {
+    try {
+        if (path.resolve(process.cwd()) !== runtime.root) process.chdir(runtime.root);
+    } catch (err) {
+        runtime.shutdown();
+        throw err;
+    }
+    runtime.source = source;
+    runtime.deps.clientInfo = connectedClient;
+    // As for a workspace built now: status/report start a new session here.
+    latencyTracker.reset();
+    if (runtime.deps.enforcer?.adoptClientSession(currentClientSession)) {
+        runtime.deps.chronos?.resetSessionReads();
+        runtime.deps.sessionOutput = new SessionOutput();
+    }
+    return runtime;
+}
+
 async function switchWorkspace(targetDir: string, source: WorkspaceSource): Promise<void> {
     const resolved = path.resolve(targetDir);
     if (currentWorkspace && sameDir(currentWorkspace.root, resolved)) {
@@ -697,14 +780,25 @@ async function switchWorkspace(targetDir: string, source: WorkspaceSource): Prom
         return;
     }
     // Handlers share process.cwd() and the current engine. Calls in one root
-    // can overlap, but the next root must wait for them before closing the DB.
+    // can overlap, but the next root must wait for them before it takes over.
     await Promise.allSettled(activeCalls);
-    currentWorkspace?.shutdown();
+    const previous = currentWorkspace;
     currentWorkspace = null;
-    currentWorkspace = await buildWorkspaceRuntime(resolved, source);
+    // Taken out before the previous one is parked, so parking cannot close it (M5).
+    const warm = warmWorkspaces.take(resolved);
+    if (previous) {
+        previous.suspendLive();
+        for (const closing of warmWorkspaces.park(previous)) {
+            closing.shutdown();
+            if (closing !== previous) {
+                logger.info(`Workspace ${closing.root} closed: the warm-workspace limit (${MAX_WORKSPACES}) was reached.`);
+            }
+        }
+    }
+    currentWorkspace = warm ? resumeWorkspace(warm, source) : await buildWorkspaceRuntime(resolved, source);
     if (liveTransportConnected) await currentWorkspace.bootLive();
     if (transportReady) currentWorkspace.startBackground();
-    logger.info(`Workspace bound to ${resolved}`);
+    logger.info(`Workspace bound to ${resolved}${warm ? " (warm)" : ""}`);
 }
 
 /**
@@ -763,6 +857,13 @@ async function applyClientRoots(roots: ReadonlyArray<{ uri: string; name?: strin
     rootsAppliedSeq = seq;
     clientRootDirs = pickRootsFromMcpRoots(roots).filter((dir) => !isNonProjectLaunchDir(dir));
     if (clientRootDirs.length > 0) rootsGovernBinding = true;
+    // A parked workspace in a folder the client stopped sharing closes now (M5).
+    if (rootsGovernBinding) {
+        for (const parked of warmWorkspaces.removeWhere(r => !grantedFolder(r.root))) {
+            parked.shutdown();
+            logger.info(`Workspace ${parked.root} is no longer shared by the client: closed.`);
+        }
+    }
     const revoked = currentWorkspace;
     if (!revoked || currentWorkspaceGranted()) return true;
     await Promise.allSettled(activeCalls);
@@ -929,6 +1030,13 @@ function toolUseIdOf(extra: { _meta?: Record<string, unknown> } | undefined): st
     return typeof id === "string" ? id : undefined;
 }
 
+/** A relative `path` (or edits[].path) resolves in the active workspace, whichever it is now (A3). */
+function namesRelativePath(args: Record<string, unknown>): boolean {
+    const edits: unknown[] = Array.isArray(args.edits) ? args.edits : [];
+    const paths = [args.path, ...edits.map(e => (e && typeof e === "object" ? (e as Record<string, unknown>).path : undefined))];
+    return paths.some(p => typeof p === "string" && p.trim() !== "" && !path.isAbsolute(p.trim()));
+}
+
 async function withWorkspace(
     args: Record<string, unknown>,
     run: (deps: RouterDependencies) => Promise<McpToolResponse>,
@@ -954,7 +1062,7 @@ async function withWorkspace(
         const showRoot = clientRootDirs.length > 1 || currentWorkspace?.source === "explicit" || currentWorkspace?.source === "roots";
         let label = "";
         const root = deps.engine.getProjectRoot();
-        if (showRoot && ["context", "search", "fast_grep"].includes(String(args.action))) {
+        if (showRoot && (["context", "search", "fast_grep"].includes(String(args.action)) || namesRelativePath(args))) {
             const name = path.basename(root);
             const ambiguous = clientRootDirs.filter(dir => path.basename(dir) === name).length > 1;
             label = `[Workspace: ${JSON.stringify(ambiguous ? root : name)}]\n`;
@@ -1061,7 +1169,7 @@ server.registerTool(
             compress: optBool(a.compress), level: optStr(a.level), tier: optNum(a.tier), max_lines: optNum(a.max_lines),
             auto_context: optBool(a.auto_context), compute_diff: optBool(a.compute_diff),
             _nreki_bypass: optStr(a._nreki_bypass), max_cross_file: optNum(a.max_cross_file),
-            walk_depth: optNum(a.walk_depth), since: optStr(a.since),
+            walk_depth: optNum(a.walk_depth), since: optStr(a.since), force: optBool(a.force),
         };
         return wrapWithCircuitBreaker(
             activeDeps.circuitBreaker,
@@ -1125,17 +1233,24 @@ async function main(): Promise<void> {
     transport.send = message => sendMessage(slimToolList(message));
     let _shuttingDown = false;
 
+    // Every open workspace, the parked ones too: markers, watchers, gopls/pyright (M5).
+    const shutdownWorkspaces = (): void => {
+        try { currentWorkspace?.shutdown(); } catch { /* swallow */ }
+        for (const parked of warmWorkspaces.drain()) {
+            try { parked.shutdown(); } catch { /* swallow */ }
+        }
+    };
     const gracefulShutdown = () => {
         if (_shuttingDown) return;
         _shuttingDown = true;
-        try { currentWorkspace?.shutdown(); } catch { /* swallow */ }
+        shutdownWorkspaces();
         process.exit(0);
     };
 
     process.on("SIGINT",  gracefulShutdown);
     process.on("SIGTERM", gracefulShutdown);
     process.on("SIGHUP",  gracefulShutdown);
-    process.on("exit", () => { try { currentWorkspace?.shutdown(); } catch { /* swallow */ } });
+    process.on("exit", shutdownWorkspaces);
 
     process.stdin.on("close", gracefulShutdown);
     process.stdin.on("end",   gracefulShutdown);

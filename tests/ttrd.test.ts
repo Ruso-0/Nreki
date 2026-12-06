@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import { detectFileSignatureRegressions, detectSignatureRegression, extractRawSignatures } from "../src/kernel/ttrd.js";
 import { ChronosMemory } from "../src/chronos-memory.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────
@@ -45,6 +46,30 @@ function cleanupTempProject(dir: string): void {
 let dir: string;
 afterEach(() => { if (dir) cleanupTempProject(dir); });
 
+describe("Go signature comments and literals", () => {
+    const before = "func Connect(host string, port int) error { return nil }";
+    it.each([
+        "// accepts any valid IPv4 or hostname",
+        "// server's header, ignored )",
+        "/* interface{} ( \"\nfunc Phantom(value any) {}) */",
+    ])("compares multiline signatures through comment %s", comment => {
+        const after = ["func Connect(", `    host string, ${comment}`, "    port int,", ") error { return nil }"].join("\n");
+        const signatures = extractRawSignatures(after, ".go");
+        expect([...signatures.keys()]).toEqual(["Connect"]);
+        expect(signatures.get("Connect")).toMatch(/port int,\s*\) error$/);
+        expect(detectFileSignatureRegressions(before, after, ".go")).toEqual([]);
+        expect(detectFileSignatureRegressions(after, after.replace("port int", "port any"), ".go")[0]?.symbol).toBe("Connect");
+        expect(detectFileSignatureRegressions(after, after.replace(") error", ")"), ".go")[0]?.reason).toMatch(/Lost return/);
+    });
+
+    it("ignores type-like text in Go literals while preserving struct tags in the signature", () => {
+        const withTag = 'func Connect(host struct { Name string `json:"any/*)"` }, port int) error';
+        expect(extractRawSignatures(withTag + " { return nil }", ".go").get("Connect")).toBe(withTag);
+        expect(detectSignatureRegression(before, withTag, ".go").isRegression).toBe(false);
+        expect(detectSignatureRegression(withTag, withTag.replace("port int", "port interface /* details */ {}"), ".go").isRegression).toBe(true);
+    });
+});
+
 describe("TTRD: extractCanonicalTypes", () => {
     it("scores the public element type of a standard collection without inheriting its library methods", async () => {
         dir = createTempProject({ "collections.ts": "export const seed = 1;\n" });
@@ -55,7 +80,9 @@ describe("TTRD: extractCanonicalTypes", () => {
             proposedContent: [
                 "export const seed = 1;",
                 "export function contains(values: ReadonlySet<string>, value: string) { return values.has(value); }",
-                "export function unsafe(values: ReadonlySet<unknown>) { return values.size; }",
+                "export function unsafe(values: ReadonlySet<any>) { return values.size; }",
+                // New code that takes `unknown` is the safe choice, not a regression (audit 2026-12-04 M1).
+                "export function opaque(values: ReadonlySet<unknown>) { return values.size; }",
             ].join("\n"),
         }]);
         expect(result.safe).toBe(true);

@@ -15,6 +15,7 @@ import { fileURLToPath } from "url";
 import { safeParse } from "./utils/safe-parse.js";
 import { ParserPool } from "./parser-pool.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
+import type { AnyReference } from "./utils/any-guard.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -66,6 +67,7 @@ const EXT_TO_LANGUAGE: Record<string, string> = {
     ".mts": "typescript",  // v10.12.0
     ".cts": "typescript",  // v10.12.0
     ".py": "python",
+    ".pyi": "python",  // stubs: edits are checked like .py ones (a new Any is refused)
     ".go": "go",
     ".css": "css",
     ".json": "json",
@@ -84,6 +86,8 @@ const EXT_TO_LANGUAGE: Record<string, string> = {
 };
 
 const COMMENT_NODE_TYPES = new Set(["comment", "line_comment", "block_comment", "multiline_comment"]);
+/** Python statements whose `Any` is not a use of it (see findPythonAnyReferences). */
+const PYTHON_IMPORT_NODE_TYPES = new Set(["import_statement", "import_from_statement", "future_import_statement"]);
 
 // ─── AstSandbox ──────────────────────────────────────────────────────
 
@@ -306,6 +310,49 @@ export class AstSandbox {
             });
         } finally {
             this.pool.release(language, parser);
+        }
+    }
+
+    /**
+     * Python: every name `Any` (typing.Any, t.Any, a bare Any) outside import
+     * statements, in source order, for the differential no-new-Any check
+     * (any-guard.ts, audit 2026-12-04 M1). Strings, comments and the builtin
+     * `any()` are not names `Any`. null when the grammar is unavailable.
+     */
+    async findPythonAnyReferences(code: string): Promise<AnyReference[] | null> {
+        await this.initialize();
+        const lang = await this.loadLanguage("python");
+        if (!lang) return null;
+        const parser = await this.pool.acquire(lang, "python");
+        try {
+            return safeParse(parser, code, (tree) => {
+                const lines = code.split(/\r?\n/);
+                const found: AnyReference[] = [];
+                const visit = (node: Parser.SyntaxNode, depth: number, scope: string): void => {
+                    if (depth > 500 || PYTHON_IMPORT_NODE_TYPES.has(node.type)) return;
+                    if (node.type === "function_definition" || node.type === "class_definition") {
+                        scope += "/" + node.childForFieldName("name")?.text;
+                    } else if (node.type === "assignment") {
+                        const target = node.childForFieldName("left");
+                        if (target?.type === "identifier") scope += "/" + target.text;
+                    }
+                    if (node.type === "identifier") {
+                        if (code.slice(node.startIndex, node.endIndex) === "Any") {
+                            const { row, column } = node.startPosition;
+                            found.push({ line: row + 1, column: column + 1, lineText: (lines[row] ?? "").trim(), scope });
+                        }
+                        return;
+                    }
+                    for (let i = 0; i < node.childCount; i++) {
+                        const child = node.child(i);
+                        if (child) visit(child, depth + 1, scope);
+                    }
+                };
+                visit(tree.rootNode, 0, "");
+                return found;
+            });
+        } finally {
+            this.pool.release("python", parser);
         }
     }
 

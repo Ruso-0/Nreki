@@ -8,7 +8,7 @@ import path from "path";
 import type { McpToolResponse, RouterDependencies } from "../../router.js";
 import type { NrekiInterceptResult, TypeRegression } from "../../kernel/nreki-kernel.js";
 import type { NrekiKernel } from "../../kernel/nreki-kernel.js";
-import { saveBackup, snapshotBackups } from "../../undo.js";
+import { recordPostEdit, saveBackup, snapshotBackups } from "../../undo.js";
 import { logger } from "../../utils/logger.js";
 import { formatErrorList } from "../../kernel/error-format.js";
 
@@ -79,6 +79,34 @@ export async function ensureKernelBooted(deps: RouterDependencies): Promise<bool
     return deps.kernel.isBooted();
 }
 
+
+
+/** The refusal for an edit that compiles but weakens a contract (audit 2026-12-04 M1). */
+function weakenedContractResponse(
+    rejectionHeader: string,
+    weakened: readonly TypeRegression[],
+    signatureWarnings: readonly string[],
+    projectRoot: string,
+): McpToolResponse {
+    const contracts = weakened.map(r => {
+        const file = path.relative(projectRoot, path.resolve(projectRoot, r.filePath)).replace(/\\/g, "/");
+        return `  - \`${r.symbol}\` in \`${file}\`: \`${r.oldType}\` -> \`${r.newType}\``;
+    });
+    return {
+        content: [{
+            type: "text" as const,
+            text:
+                rejectionHeader +
+                `The edit compiles, but it weakens type safety.\n` +
+                `DISK UNTOUCHED — caught in RAM, no files modified.\n\n` +
+                (contracts.length > 0 ? `Weakened contracts:\n${contracts.join("\n")}\n` : "") +
+                (signatureWarnings.length > 0 ? `${signatureWarnings.join("\n")}\n` : "") +
+                `\nPreserve the reported contract and its type annotations.`,
+        }],
+        isError: true,
+    };
+}
+
 // ─── H-07: Shared kernel verification + TTRD + Chronos logic ────────
 //
 // Extracted from handleEdit and handleBatchEdit to eliminate ~150 lines
@@ -90,9 +118,10 @@ export async function ensureKernelBooted(deps: RouterDependencies): Promise<bool
  * Given a kernel intercept result, performs:
  *   1. node_modules error filtering
  *   2. Chronos error recording
- *   3. Backup + commit/rollback
- *   4. TTRD regression tracking + debt payment
- *   5. Chronos friction sync
+ *   3. TTRD: a weakened contract is refused before the commit, with no bypass
+ *   4. Backup + commit/rollback
+ *   5. TTRD debt tracking + debt payment
+ *   6. Chronos friction sync
  *
  * @param kernelResult - result from interceptAtomicBatch
  * @param committedFiles - paths that were committed (for backup + Chronos)
@@ -157,6 +186,20 @@ export async function processKernelResult(
         };
     }
 
+    // ─── Weakened contracts: refused in RAM, like a type error (audit 2026-12-04 M1) ───
+    // They used to be a warning printed after the commit, while the native-edit
+    // hook refused them. No bypass (2026-12-05): an agent copies the one it is shown.
+    const weakened = kernelResult.regressions ?? [];
+    const signatureWarnings = (kernelResult.warnings ?? []).filter(w => w.includes("TTRD WARNING"));
+    if (weakened.length > 0 || signatureWarnings.length > 0) {
+        await kernel.rollbackAll();
+        return {
+            committed: false,
+            ttrdFeedback,
+            response: weakenedContractResponse(rejectionHeader, weakened, signatureWarnings, deps.engine.getProjectRoot()),
+        };
+    }
+
     // ─── Safe: backup → commit → TTRD ───
     const root = deps.engine.getProjectRoot();
     const healed = (kernelResult.healedFiles ?? []).map(hf => path.resolve(root, hf));
@@ -184,33 +227,11 @@ export async function processKernelResult(
         previousBackups.restore();
         throw err;
     }
+    recordPostEdit(root, backupTargets);
     // Only heals that actually reached disk count in the file history.
     if (deps.chronos) for (const hf of kernelResult.healedFiles ?? []) deps.chronos.recordHeal(hf);
 
     if (deps.chronos && kernelResult.postContracts) {
-        // Regression tracking
-        if (kernelResult.regressions && kernelResult.regressions.length > 0) {
-            const byFile = new Map<string, TypeRegression[]>();
-            for (const r of kernelResult.regressions) {
-                const arr = byFile.get(r.filePath) || [];
-                arr.push(r);
-                byFile.set(r.filePath, arr);
-            }
-
-            const penaltyList: string[] = [];
-            for (const [fPath, regs] of byFile.entries()) {
-                deps.chronos.recordRegressions(path.resolve(deps.engine.getProjectRoot(), fPath), regs);
-                for (const r of regs) {
-                    penaltyList.push(`  - \`${r.symbol}\` in \`${path.basename(fPath)}\`: \`${r.oldType}\` -> \`${r.newType}\``);
-                }
-            }
-
-            ttrdFeedback += `\n\n**TYPE REGRESSION DETECTED**\n` +
-                `The edit compiled successfully, but weakened type safety:\n` +
-                `${penaltyList.join("\n")}\n` +
-                `This technical debt has been logged. Restore strict typing instead of using any/unknown.`;
-        }
-
         // Debt payment tracking — v10.7.0: quantify CFI discount for the
         // LLM so the reinforcement loop carries a measurable reward, not a
         // vague "debt paid" message.
@@ -229,12 +250,7 @@ export async function processKernelResult(
                 allPaid.push(`\`${path.basename(fp)}\`: ${paid.join(", ")}`);
             }
 
-            const hasRegressionHere = kernelResult.regressions?.some(
-                r => r.filePath === posixPath
-            );
-            if (!hasRegressionHere) {
-                deps.chronos.recordSuccess(fp);
-            }
+            deps.chronos.recordSuccess(fp);
         }
 
         if (allPaid.length > 0) {

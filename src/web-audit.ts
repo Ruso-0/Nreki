@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { type AuditEvent, findAuditBrowser, withAuditBrowser } from "./utils/audit-browser.js";
 import { auditLayout } from "./utils/audit-layout.js";
 import { withAuditTarget } from "./utils/audit-target.js";
-import { auditEgressPolicy, privateAuditsEnabled, startEgressProxy } from "./utils/audit-egress.js";
+import { auditEgressPolicy, privateAuditsEnabled, startEgressProxy, stripBrackets } from "./utils/audit-egress.js";
 
 const DEFAULT_AUDIT_VIEWPORTS: ReadonlyArray<{ width: number; height: number }> = [
     { width: 390, height: 844 },
@@ -164,13 +164,22 @@ export async function auditWebPage(root: string, target: WebAuditOptions): Promi
         // (audit 2026-12-03 F4): a local origin on loopback only (external fonts: public
         // HTTPS), a public origin that must stay public on every connection, or a private
         // staging host the operator allowed, pinned to its first addresses and port.
+        // With external fonts, public HTTPS opens to the font CDNs and to the host of
+        // each font request the request policy lets through (before the browser
+        // connects): not to any public host, also for connections the policy does
+        // not see, such as a worker's (audit 2026-12-04 B2).
+        const fontHosts = new Set(PUBLIC_FONT_STYLESHEET_HOSTS);
         const egress = await startEgressProxy(await auditEgressPolicy(targetUrl, {
             allowExternalFonts,
             allowPrivate: !localTarget && privateAuditsEnabled(),
+            publicHosts: host => fontHosts.has(host),
         }));
         const requestPolicy = localTarget
             ? (request: string, resourceType?: string): boolean => {
                 const ok = isAuditRequestAllowed(url, request, { allowExternalFonts, resourceType });
+                if (ok && allowExternalFonts && isExternalFontRequest(request, resourceType)) {
+                    fontHosts.add(stripBrackets(new URL(request).hostname));
+                }
                 if (!ok && !allowExternalFonts && isExternalFontRequest(request, resourceType)) {
                     blockedByIsolationFonts.add(request);
                 }

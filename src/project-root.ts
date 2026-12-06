@@ -56,6 +56,13 @@ const PROJECT_MARKERS = [
 const LOCKING_MARKERS = PROJECT_MARKERS.filter((m) => m !== ".nreki.db");
 
 /**
+ * The folder the host started NREKI in, read before applyProjectRoot() moves to
+ * NREKI_PROJECT_ROOT (bootstrap-root.ts imports this module first). Claude
+ * Code's enforcer hook works in that folder (hooks/hook-dir.ts).
+ */
+export const launchDir = process.cwd();
+
+/**
  * `p` with its symbolic links and junctions resolved, also when its last parts
  * do not exist yet. Without it a folder reached through a link never matched:
  * on macOS the temp folder is /var/… for HOME but /private/var/… for

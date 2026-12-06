@@ -2,7 +2,7 @@
  * eslint-sidecar.ts — React/JSX Semantic Shield (Layer 1.5)
  *
  * Ejecuta validación intra-archivo en RAM para reglas críticas de React.
- * Cero I/O: Flat Config estricta, no lee configuración del usuario ni VFS.
+ * ESLint usa una Flat Config fija. Para JSX se consulta el runtime declarado por el proyecto.
  * Lazy-loaded: Instanciado solo en la primera mutación JSX/TSX.
  *
  * ESLint 10 (ESLint 9 is deprecated). `jsx-key` comes from eslint-plugin-react-x
@@ -12,6 +12,7 @@
  */
 
 import path from "path";
+import * as ts from "typescript";
 import { logger } from "./utils/logger.js";
 import type { NrekiStructuredError } from "./kernel/types.js";
 import { nrekiA11yPlugin } from "./eslint-alt-text.js";
@@ -24,7 +25,106 @@ import { nrekiA11yPlugin } from "./eslint-alt-text.js";
 const JSX_QUICK_DETECT = /<(?:[A-Za-z][A-Za-z0-9_.-]*[\s/>]|\/?\s*>)/;
 
 // Detecta hooks con convención use + mayúscula + (
-const HOOK_CALL_DETECT = /\buse[A-Z]\w*\s*\(/;
+const HOOK_CALL_DETECT = /\buse(?:[A-Z0-9]\w*)?\s*[<(]/;
+
+const isReactModule = (name: string) => /^(?:react|react-dom|react-native)(?:\/|$)/.test(name);
+const isOtherJsxModule = (name: string) => /^(?:solid-js|vue|@vue\/runtime-dom|hono\/jsx)(?:\/|$)/.test(name);
+
+function nearestJsxConfig(dir: string): string | undefined {
+    while (true) {
+        for (const name of ["tsconfig.json", "jsconfig.json"]) {
+            const file = path.join(dir, name);
+            if (ts.sys.fileExists(file)) return file;
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) return undefined;
+        dir = parent;
+    }
+}
+
+function usesReactJsx(content: string, file: string): boolean {
+    let pragmaSource: string | undefined;
+    for (const comment of ts.getLeadingCommentRanges(content, 0) ?? []) {
+        if (comment.kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
+        const text = content.slice(comment.pos + 2, comment.end - 2);
+        for (const match of text.matchAll(/(?:^|\s)@jsxImportSource\s+([^\s*]+)/gi)) pragmaSource = match[1];
+    }
+    if (pragmaSource) return !isOtherJsxModule(pragmaSource);
+
+    const ast = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, false,
+        path.extname(file).toLowerCase() === ".jsx" ? ts.ScriptKind.JSX : ts.ScriptKind.TSX);
+    let otherImport = false;
+    const visit = (node: ts.Node): boolean => {
+        let specifier: ts.Expression | undefined;
+        if (ts.isImportDeclaration(node)) {
+            const clause = node.importClause;
+            const bindings = clause?.namedBindings;
+            if (clause?.isTypeOnly || (!clause?.name && bindings && ts.isNamedImports(bindings)
+                && bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly))) return false;
+            specifier = node.moduleSpecifier;
+        } else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) {
+            specifier = node.moduleReference.expression;
+        } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+            || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
+            specifier = node.arguments[0];
+        }
+        if (specifier && ts.isStringLiteral(specifier)) {
+            if (isReactModule(specifier.text)) return true;
+            if (isOtherJsxModule(specifier.text)) otherImport = true;
+        }
+        return ts.forEachChild(node, visit) === true;
+    };
+    if (visit(ast)) return true;
+    const dir = path.dirname(path.resolve(file));
+    const config = nearestJsxConfig(dir);
+    if (config) {
+        // Resolve extends, but JSX detection never needs to enumerate the project.
+        const parsed = ts.getParsedCommandLineOfConfigFile(config, {}, {
+            ...ts.sys, readDirectory: () => [], onUnRecoverableConfigFileDiagnostic: () => {},
+        });
+        if (parsed?.options.jsxImportSource) return !isOtherJsxModule(parsed.options.jsxImportSource);
+    }
+    if (otherImport) return false;
+    const manifest = ts.findConfigFile(dir, ts.sys.fileExists, "package.json");
+    if (!manifest) return true;
+    const pkg = ts.readConfigFile(manifest, ts.sys.readFile).config;
+    const packages = Object.keys({ ...pkg?.dependencies, ...pkg?.devDependencies, ...pkg?.peerDependencies,
+        ...pkg?.optionalDependencies });
+    return packages.some(isReactModule) || !packages.some(name => name === "hono" || isOtherJsxModule(name));
+}
+
+function needsReactLint(content: string, ext: string, filePath: string): boolean {
+    const jsxCandidate = JSX_QUICK_DETECT.test(content);
+    const hookCandidate = HOOK_CALL_DETECT.test(content);
+    if (!jsxCandidate && !hookCandidate) return false;
+    if (ext === ".tsx" || ext === ".jsx") return usesReactJsx(content, filePath);
+    const js = ext.endsWith("js");
+    if (!(js && jsxCandidate) && !(hookCandidate && content.includes("react"))) return false;
+
+    const source = ts.createSourceFile("lint" + ext, content, ts.ScriptTarget.Latest, false,
+        js ? ts.ScriptKind.JS : ts.ScriptKind.TS);
+    const reactModule = (node: ts.Node | undefined) => node && ts.isStringLiteral(node)
+        && /^(?:react|react-dom|react-native)(?:\/|$)/.test(node.text);
+    const visit = (node: ts.Node): boolean => {
+        if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node)) return true;
+        if (hookCandidate) {
+            if (ts.isImportDeclaration(node) && reactModule(node.moduleSpecifier)) {
+                const clause = node.importClause;
+                if (!clause) return true;
+                const bindings = clause.namedBindings;
+                return !clause.isTypeOnly && (!!clause.name || !!bindings && (
+                    ts.isNamespaceImport(bindings) || bindings.elements.some(specifier => !specifier.isTypeOnly)
+                ));
+            }
+            if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)
+                && reactModule(node.moduleReference.expression)) return true;
+            if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+                (ts.isIdentifier(node.expression) && node.expression.text === "require")) && reactModule(node.arguments[0])) return true;
+        }
+        return ts.forEachChild(node, visit) === true;
+    };
+    return visit(source);
+}
 
 /** Rule id → the code agents see (REACT-<code>), unchanged since v10.12. */
 const TARGET_RULES = new Map([
@@ -126,10 +226,8 @@ export class ReactEslintSidecar {
             return [];
         }
 
-        // Fast-path: skip si no hay JSX ni hooks
-        if (!JSX_QUICK_DETECT.test(content) && !HOOK_CALL_DETECT.test(content)) return [];
-
         try {
+            if (!needsReactLint(content, ext, filePath)) return [];
             await this.initialize();
             if (!this.eslint) return [];
 
@@ -182,3 +280,22 @@ export class ReactEslintSidecar {
 }
 
 export const reactEslintSidecar = new ReactEslintSidecar();
+
+/** Format only diagnostics newly introduced by the proposed edit. */
+export async function newReactViolations(file: string, before: string | null, after: string): Promise<string> {
+    const errors = await reactEslintSidecar.validate(after, file);
+    if (!errors.length) return "";
+    const counts = new Map<string, number>();
+    const key = (error: NrekiStructuredError) => `${error.code}\0${error.message}`;
+    for (const error of before ? await reactEslintSidecar.validate(before, file) : []) {
+        const id = key(error);
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return errors.filter(error => {
+        const id = key(error);
+        const remaining = counts.get(id) ?? 0;
+        if (!remaining) return true;
+        counts.set(id, remaining - 1);
+        return false;
+    }).slice(0, 3).map(error => `  L${error.line}:${error.column} [${error.code}] - ${error.message}`).join("\n");
+}

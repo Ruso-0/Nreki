@@ -29,7 +29,8 @@ import { getOrGenerateRepoMap, type RepoMap, type DependencyGraph } from "./repo
 import { logger } from "./utils/logger.js";
 import { FastGrepRAMCache } from "./search/fastgrep-cache.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
-import { runRegexInWorker, type RegexMatch } from "./utils/regex-worker.js";
+import { runRegexOverBatches, type RegexMatch } from "./utils/regex-worker.js";
+import { nativeRegexScan } from "./native/accelerator.js";
 
 // ─── Sub-pipelines (v8.5 decomposition) ──────────────────────────────
 import { IndexPipeline, type IndexFileOptions } from "./engine/indexer.js";
@@ -48,7 +49,7 @@ const DEFAULT_EXTENSIONS = [
     ".ts", ".tsx", ".mts", ".cts",
     ".js", ".jsx", ".mjs", ".cjs",
     // Python/Go (LSP-backed)
-    ".py", ".go",
+    ".py", ".pyi", ".go",
     // Web (parser-active)
     ".css", ".json", ".html", ".htm",
     // v11.0.x multi-language activation
@@ -212,7 +213,10 @@ export class NrekiEngine {
     private externalFileChange: ((file: string) => Promise<void>) | null = null;
     private externalBatchChange: ((files: string[]) => Promise<void>) | null = null;
 
-    /** Keep semantic overlays in sync with edits made outside the MCP tools. */
+    /**
+     * One file changed outside the MCP tools. Only tests listen here: the server
+     * keeps the kernel in sync through onExternalBatchChange.
+     */
     public onExternalFileChange(listener: (file: string) => Promise<void>): void {
         this.externalFileChange = listener;
     }
@@ -317,8 +321,8 @@ export class NrekiEngine {
         );
         // Dense indexing starts only after indexDirectory has reconciled source files.
 
-        // Tier 2 Paso A: populate SoA cache from DB.
-        // Inert for now; it is not used in the hot path until Paso B.
+        // The fast_grep RAM cache (struct of arrays), loaded from the DB: fastGrep
+        // and its regex path scan it instead of querying SQLite.
         this.fgCache.populateFromDatabase(this.db);
 
         // Tier-write-behind: periodic flush of usage telemetry.
@@ -882,6 +886,52 @@ export class NrekiEngine {
         return results;
     }
 
+    /** A file's regex hits: under the most specific indexed chunk that holds each, else under its line. */
+    private regexHitsOfFile(file: string, text: string, found: readonly RegexMatch[], slots: readonly number[]): FastGrepHit[] {
+        const cache = this.fgCache;
+        const hits: FastGrepHit[] = [];
+        // Chunks whose recorded offsets still slice the same text out of the file.
+        const chunks = slots
+            .filter(i => cache.endIndexes[i] > cache.startIndexes[i] &&
+                text.slice(cache.startIndexes[i], cache.endIndexes[i]) === cache.rawCodes[i])
+            .sort((a, b) => (cache.endIndexes[a] - cache.startIndexes[a]) - (cache.endIndexes[b] - cache.startIndexes[b]) ||
+                Number(!cache.symbols[a]) - Number(!cache.symbols[b]));
+        const byChunk = new Map<number, RegexMatch[]>();
+        const byLine = new Map<number, RegexMatch[]>();
+        for (const m of found) {
+            const holder = chunks.find(i => cache.startIndexes[i] <= m.at &&
+                (m.at < cache.endIndexes[i] || (m.at === cache.endIndexes[i] && m.value === "")));
+            if (holder !== undefined) {
+                const list = byChunk.get(holder) ?? [];
+                list.push({ ...m, at: m.at - cache.startIndexes[holder] });
+                byChunk.set(holder, list);
+            } else {
+                const lineStart = text.lastIndexOf("\n", m.at - 1) + 1;
+                const list = byLine.get(lineStart) ?? [];
+                list.push({ ...m, at: m.at - lineStart });
+                byLine.set(lineStart, list);
+            }
+        }
+        for (const [slot, matches] of byChunk) {
+            hits.push({
+                path: file, raw_code: cache.rawCodes[slot], start_line: cache.startLines[slot], symbol_name: cache.symbols[slot],
+                start_index: cache.startIndexes[slot], end_index: cache.endIndexes[slot], regex_matches: matches,
+            });
+        }
+        for (const [lineStart, matches] of byLine) {
+            const nl = text.indexOf("\n", lineStart);
+            const lineEnd = nl === -1 ? text.length : nl;
+            let line = 1;
+            for (let p = text.indexOf("\n"); p !== -1 && p < lineStart; p = text.indexOf("\n", p + 1)) line++;
+            const raw = text.slice(lineStart, lineEnd).replace(/\r$/, "");
+            hits.push({
+                path: file, raw_code: raw, start_line: line, symbol_name: "",
+                start_index: lineStart, end_index: lineStart + raw.length, regex_matches: matches,
+            });
+        }
+        return hits;
+    }
+
     /**
      * fast_grep with a regex, on the files' physical lines (audit 2026-12-03 F10).
      * On AST chunks, `^name` matched a method in the middle of a line and the
@@ -905,63 +955,52 @@ export class NrekiEngine {
             .map((file, order) => ({ file, order, secondary: isSecondaryPath(path.relative(root, file)) }))
             .sort((a, b) => Number(a.secondary) - Number(b.secondary) || a.order - b.order)
             .map(f => f.file);
-        // The text the index was built from: BOM stripped (readSource). A file gone from disk is skipped.
-        const texts: Array<string | null> = new Array(files.length).fill(null);
-        for (let start = 0; start < files.length; start += 64) {
-            await Promise.all(files.slice(start, start + 64).map(async (file, k) => {
+        // Files go to the worker a batch at a time, read just before: the text the
+        // index was built from (BOM stripped, as readSource); a file gone from disk
+        // is skipped. The scan stops once `limit` hits are in, and the regex
+        // deadline applies per batch, not to the whole project (audit 2026-12-04 M2).
+        const results: FastGrepHit[] = [];
+        let live: Array<{ file: string; text: string }> = [];
+        let next = 0;
+        // The native accelerator scans the texts it reads exactly as the worker
+        // does; the worker gets the rest of each batch (src/native/accelerator.ts).
+        const native = nativeRegexScan(source, flags);
+        let nativeFound: Array<RegexMatch[] | null> = [];
+        let forWorker: number[] = [];
+        const collect = (found: ReadonlyArray<readonly RegexMatch[]>): boolean => {
+            for (let k = 0; k < live.length && results.length < limit; k++) {
+                if (found[k].length > 0) results.push(...this.regexHitsOfFile(live[k].file, live[k].text, found[k], slotsByFile.get(live[k].file)!));
+            }
+            return results.length >= limit;
+        };
+        const nextBatch = async (): Promise<string[] | null> => {
+            if (next >= files.length) return null;
+            const batch = files.slice(next, next + 64);
+            next += batch.length;
+            const texts = await Promise.all(batch.map(async file => {
                 try {
                     const text = await fs.promises.readFile(file, "utf-8");
-                    texts[start + k] = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-                } catch { /* deleted since indexing */ }
-            }));
-        }
-        const live = files.flatMap((file, k) => texts[k] === null ? [] : [{ file, text: texts[k]! }]);
-        const found = await runRegexInWorker(source, flags, live.map(f => f.text));
-
-        const results: FastGrepHit[] = [];
-        for (let k = 0; k < live.length && results.length < limit; k++) {
-            const { file, text } = live[k];
-            if (found[k].length === 0) continue;
-            // Chunks whose recorded offsets still slice the same text out of the file.
-            const chunks = slotsByFile.get(file)!
-                .filter(i => cache.endIndexes[i] > cache.startIndexes[i] &&
-                    text.slice(cache.startIndexes[i], cache.endIndexes[i]) === cache.rawCodes[i])
-                .sort((a, b) => (cache.endIndexes[a] - cache.startIndexes[a]) - (cache.endIndexes[b] - cache.startIndexes[b]) ||
-                    Number(!cache.symbols[a]) - Number(!cache.symbols[b]));
-            const byChunk = new Map<number, RegexMatch[]>();
-            const byLine = new Map<number, RegexMatch[]>();
-            for (const m of found[k]) {
-                const holder = chunks.find(i => cache.startIndexes[i] <= m.at &&
-                    (m.at < cache.endIndexes[i] || (m.at === cache.endIndexes[i] && m.value === "")));
-                if (holder !== undefined) {
-                    const list = byChunk.get(holder) ?? [];
-                    list.push({ ...m, at: m.at - cache.startIndexes[holder] });
-                    byChunk.set(holder, list);
-                } else {
-                    const lineStart = text.lastIndexOf("\n", m.at - 1) + 1;
-                    const list = byLine.get(lineStart) ?? [];
-                    list.push({ ...m, at: m.at - lineStart });
-                    byLine.set(lineStart, list);
+                    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+                } catch {
+                    return null; // deleted since indexing
                 }
-            }
-            for (const [slot, matches] of byChunk) {
-                results.push({
-                    path: file, raw_code: cache.rawCodes[slot], start_line: cache.startLines[slot], symbol_name: cache.symbols[slot],
-                    start_index: cache.startIndexes[slot], end_index: cache.endIndexes[slot], regex_matches: matches,
-                });
-            }
-            for (const [lineStart, matches] of byLine) {
-                const nl = text.indexOf("\n", lineStart);
-                const lineEnd = nl === -1 ? text.length : nl;
-                let line = 1;
-                for (let p = text.indexOf("\n"); p !== -1 && p < lineStart; p = text.indexOf("\n", p + 1)) line++;
-                const raw = text.slice(lineStart, lineEnd).replace(/\r$/, "");
-                results.push({
-                    path: file, raw_code: raw, start_line: line, symbol_name: "",
-                    start_index: lineStart, end_index: lineStart + raw.length, regex_matches: matches,
-                });
-            }
-        }
+            }));
+            live = batch.flatMap((file, k) => texts[k] === null ? [] : [{ file, text: texts[k]! }]);
+            const liveTexts = live.map(f => f.text);
+            if (!native) return liveTexts;
+            nativeFound = native.scan(liveTexts);
+            forWorker = nativeFound.flatMap((found, k) => found === null ? [k] : []);
+            if (forWorker.length > 0) return forWorker.map(k => liveTexts[k]);
+            // The whole batch was scanned natively: nothing for the worker, an empty
+            // batch that still counts against the regex deadline.
+            return collect(nativeFound.map(found => found ?? [])) ? null : [];
+        };
+        await runRegexOverBatches(source, flags, nextBatch, found => {
+            if (!native) return collect(found);
+            const merged = [...nativeFound];
+            forWorker.forEach((k, j) => { merged[k] = found[j]; });
+            return collect(merged.map(m => m ?? []));
+        });
         return results;
     }
 
@@ -970,7 +1009,10 @@ export class NrekiEngine {
         const graph = await this.getDependencyGraph();
         const normalized = filePath.replace(/\\/g, "/");
         const deps = graph.importedBy.get(normalized);
-        return deps ? [...deps] : [];
+        if (!normalized.endsWith(".pyi")) return deps ? [...deps] : [];
+        // A stub's importers are the importers of the module it describes.
+        const paired = graph.importedBy.get(normalized.slice(0, -1));
+        return [...new Set([...(deps ?? []), ...(paired ?? [])])];
     }
 
     // ─── File Watching ────────────────────────────────────────────

@@ -44,6 +44,8 @@ export interface ParsedChunk {
     cssFocusNames?: string[];
     /** Alternate names sharing this exact source range. */
     aliases?: string[];
+    /** Offset of the def after its decorators; overloads also identify the next sibling statement. */
+    decoratedFunction?: { definitionOffset: number; nextOverloadSibling?: number };
     /** Only this callable may be patched within a shared assignment or declaration. */
     sharedCallable?: { start: number; end: number };
     /**
@@ -83,6 +85,7 @@ export type SupportedExtension =
     | ".mts"
     | ".cts"
     | ".py"
+    | ".pyi"
     | ".go"
     | ".css"
     | ".json"
@@ -98,6 +101,10 @@ export type SupportedExtension =
     | ".hxx"
     | ".c"
     | ".h";
+
+function grammarExtension(ext: string): string {
+    return ext === ".pyi" ? ".py" : ext;
+}
 
 
 // ─── Language Configuration ──────────────────────────────────────────
@@ -170,38 +177,30 @@ const JS_CALLABLE_QUERY = `
       (#eq? @_getter_name "defineGetter"))
 `;
 
+const TYPESCRIPT_QUERY = `
+      (class_declaration name: (type_identifier) @class_name) @class
+      (abstract_class_declaration name: (type_identifier) @class_name) @class
+      (function_declaration name: (identifier) @func_name) @func
+      (method_definition name: (property_identifier) @method_name) @method
+      (interface_declaration name: (type_identifier) @iface_name) @interface
+      (enum_declaration name: (identifier) @type_name) @type_decl
+      (type_alias_declaration name: (type_identifier) @type_name) @type_alias
+      (export_statement declaration: (function_declaration name: (identifier) @exp_func_name)) @export_func
+      (export_statement declaration: (class_declaration name: (type_identifier) @exp_class_name)) @export_class
+      (lexical_declaration (variable_declarator name: (identifier) @var_name value: [(arrow_function) (function_expression)])) @arrow_func
+      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name value: [(arrow_function) (function_expression)]))) @export_arrow_func
+      (lexical_declaration (variable_declarator name: (identifier) @var_name)) @var_decl
+      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name))) @export_var_decl
+    `;
+
 const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     ".ts": {
         wasmFile: "tree-sitter-typescript.wasm",
-        query: `
-      (class_declaration name: (type_identifier) @class_name) @class
-      (function_declaration name: (identifier) @func_name) @func
-      (method_definition name: (property_identifier) @method_name) @method
-      (interface_declaration name: (type_identifier) @iface_name) @interface
-      (type_alias_declaration name: (type_identifier) @type_name) @type_alias
-      (export_statement declaration: (function_declaration name: (identifier) @exp_func_name)) @export_func
-      (export_statement declaration: (class_declaration name: (type_identifier) @exp_class_name)) @export_class
-      (lexical_declaration (variable_declarator name: (identifier) @var_name value: [(arrow_function) (function_expression)])) @arrow_func
-      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name value: [(arrow_function) (function_expression)]))) @export_arrow_func
-      (lexical_declaration (variable_declarator name: (identifier) @var_name)) @var_decl
-      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name))) @export_var_decl
-    `,
+        query: TYPESCRIPT_QUERY,
     },
     ".tsx": {
         wasmFile: "tree-sitter-tsx.wasm",
-        query: `
-      (class_declaration name: (type_identifier) @class_name) @class
-      (function_declaration name: (identifier) @func_name) @func
-      (method_definition name: (property_identifier) @method_name) @method
-      (interface_declaration name: (type_identifier) @iface_name) @interface
-      (type_alias_declaration name: (type_identifier) @type_name) @type_alias
-      (export_statement declaration: (function_declaration name: (identifier) @exp_func_name)) @export_func
-      (export_statement declaration: (class_declaration name: (type_identifier) @exp_class_name)) @export_class
-      (lexical_declaration (variable_declarator name: (identifier) @var_name value: [(arrow_function) (function_expression)])) @arrow_func
-      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name value: [(arrow_function) (function_expression)]))) @export_arrow_func
-      (lexical_declaration (variable_declarator name: (identifier) @var_name)) @var_decl
-      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name))) @export_var_decl
-    `,
+        query: TYPESCRIPT_QUERY,
     },
     ".js": {
         wasmFile: "tree-sitter-javascript.wasm",
@@ -234,6 +233,8 @@ const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
         query: `
       (class_definition name: (identifier) @class_name) @class
       (function_definition name: (identifier) @func_name) @func
+      (type_alias_statement (type (identifier) @type_name)) @type_alias
+      (expression_statement (assignment left: (identifier) @var_name type: (type))) @var_decl
     `,
     },
     ".go": {
@@ -249,35 +250,11 @@ const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     // LANGUAGE_CONFIGS inside its own initializer.
     ".mts": {
         wasmFile: "tree-sitter-typescript.wasm",
-        query: `
-      (class_declaration name: (type_identifier) @class_name) @class
-      (function_declaration name: (identifier) @func_name) @func
-      (method_definition name: (property_identifier) @method_name) @method
-      (interface_declaration name: (type_identifier) @iface_name) @interface
-      (type_alias_declaration name: (type_identifier) @type_name) @type_alias
-      (export_statement declaration: (function_declaration name: (identifier) @exp_func_name)) @export_func
-      (export_statement declaration: (class_declaration name: (type_identifier) @exp_class_name)) @export_class
-      (lexical_declaration (variable_declarator name: (identifier) @var_name value: [(arrow_function) (function_expression)])) @arrow_func
-      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name value: [(arrow_function) (function_expression)]))) @export_arrow_func
-      (lexical_declaration (variable_declarator name: (identifier) @var_name)) @var_decl
-      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name))) @export_var_decl
-    `,
+        query: TYPESCRIPT_QUERY,
     },
     ".cts": {
         wasmFile: "tree-sitter-typescript.wasm",
-        query: `
-      (class_declaration name: (type_identifier) @class_name) @class
-      (function_declaration name: (identifier) @func_name) @func
-      (method_definition name: (property_identifier) @method_name) @method
-      (interface_declaration name: (type_identifier) @iface_name) @interface
-      (type_alias_declaration name: (type_identifier) @type_name) @type_alias
-      (export_statement declaration: (function_declaration name: (identifier) @exp_func_name)) @export_func
-      (export_statement declaration: (class_declaration name: (type_identifier) @exp_class_name)) @export_class
-      (lexical_declaration (variable_declarator name: (identifier) @var_name value: [(arrow_function) (function_expression)])) @arrow_func
-      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name value: [(arrow_function) (function_expression)]))) @export_arrow_func
-      (lexical_declaration (variable_declarator name: (identifier) @var_name)) @var_decl
-      (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @exp_var_name))) @export_var_decl
-    `,
+        query: TYPESCRIPT_QUERY,
     },
     ".mjs": {
         wasmFile: "tree-sitter-javascript.wasm",
@@ -523,12 +500,12 @@ export class ASTParser {
 
     /** Check if a file extension is supported. */
     isSupported(ext: string): boolean {
-        return ext in LANGUAGE_CONFIGS;
+        return grammarExtension(ext) in LANGUAGE_CONFIGS;
     }
 
     /** Get supported file extensions. */
     getSupportedExtensions(): string[] {
-        return Object.keys(LANGUAGE_CONFIGS);
+        return [...Object.keys(LANGUAGE_CONFIGS), ".pyi"];
     }
 
     /** Load a Tree-sitter language grammar from WASM. A-08: Serializes concurrent loads.
@@ -605,7 +582,7 @@ export class ASTParser {
     async parse(filePath: string, content: string, purpose: "symbols" | "index" = "symbols"): Promise<ParseResult> {
         await this.initialize();
 
-        const ext = path.extname(filePath).toLowerCase();
+        const ext = grammarExtension(path.extname(filePath).toLowerCase());
 
         // ── Header routing (v11.0.1) ─────────────────────────────────────
         // .h files are ambiguous: C or C++. Detect C++ markers in the
@@ -754,6 +731,23 @@ export class ASTParser {
                 }
 
                 let node = jsCallable?.node ?? mainCapture.node;
+                // A named type edit owns the modifiers on its declaration, including
+                // both wrappers in `export declare enum`.
+                if (["abstract_class_declaration", "interface_declaration", "type_alias_declaration", "enum_declaration"].includes(node.type)) {
+                    if (node.parent?.type === "ambient_declaration") node = node.parent;
+                    if (node.parent?.type === "export_statement") node = node.parent;
+                }
+                let decoratedFunction: ParsedChunk["decoratedFunction"];
+                if (ext === ".py" && node.type === "function_definition" && node.parent?.type === "decorated_definition") {
+                    decoratedFunction = { definitionOffset: node.startIndex - node.parent.startIndex };
+                    node = node.parent;
+                    if (node.namedChildren.some(child => child.type === "decorator" &&
+                        /^(?:(?:typing|typing_extensions)\.)?overload$/.test(child.firstNamedChild?.text ?? ""))) {
+                        let next = node.nextNamedSibling;
+                        while (next?.type === "comment") next = next.nextNamedSibling;
+                        if (next) decoratedFunction.nextOverloadSibling = next.startIndex;
+                    }
+                }
                 // Keep compact ID anchors for page-wide wrapper containers (<main>, <div id="app">),
                 // while indexing leaf semantic landmarks (<section>, <article>, <dialog>, <form>...) whole
                 // so semantic search embeds cohesive topic sections instead of <top-level> slices.
@@ -762,7 +756,7 @@ export class ASTParser {
                     node = node.firstNamedChild;
                 }
 
-                if (mainCapture.name === "var_decl" && node.parent?.type !== "program") continue;
+                if (mainCapture.name === "var_decl" && node.parent?.type !== "program" && node.parent?.type !== "module") continue;
                 if (mainCapture.name === "export_var_decl" && node.parent?.type !== "program") continue;
 
                 // Fix Punto 1: minified JSON / multi-attr HTML dedup by absolute bytes + symbolName
@@ -805,7 +799,7 @@ export class ASTParser {
                 }
 
                 const rawCode = node.text;
-                const nodeType = !jsCallable && node !== mainCapture.node
+                const nodeType = isHtmlExt && node !== mainCapture.node
                     ? "html_anchor" : this.normalizeNodeType(mainCapture.name);
                 const startLine = node.startPosition.row + 1; // 1-indexed
                 const endLine = node.endPosition.row + 1;
@@ -914,6 +908,7 @@ export class ASTParser {
                 ];
                 result.push({
                     shorthand,
+                    ...(decoratedFunction && { decoratedFunction }),
                     ...(cssName && { cssName }),
                     ...(cssFocusNames.size && { cssFocusNames: [...cssFocusNames] }),
                     ...(mergedAliases.length > 0 && { aliases: mergedAliases }),
@@ -952,7 +947,7 @@ export class ASTParser {
         callback: (tree: Parser.Tree, language: Parser.Language) => T,
     ): Promise<T | null> {
         await this.initialize();
-        const ext = path.extname(filePath).toLowerCase();
+        const ext = grammarExtension(path.extname(filePath).toLowerCase());
         const language = await this.loadLanguage(ext);
         if (!language) return null;
         this.parser.setLanguage(language);

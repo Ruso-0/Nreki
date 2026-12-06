@@ -21,7 +21,7 @@ import { extractWebImports } from "./web-graph.js";
 /** File names that frameworks, bundlers, test runners and CLIs start from. */
 const ENTRY_NAMES: ReadonlyArray<RegExp> = [
     /^(?:index|main|app|setup|server|cli|vite-env)\./i,
-    /^(?:__main__|__init__|manage|wsgi|asgi|conftest)\.py$/i,
+    /^(?:__main__|__init__|manage|wsgi|asgi|conftest)\.pyi?$/i,
     /\.config\.[cm]?[jt]sx?$/i,                // vite / next / tailwind / postcss … configs
     /^(?:middleware|instrumentation)\./i,
     /^(?:sw|service-worker)\./i,

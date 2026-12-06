@@ -13,12 +13,20 @@ it("npm packs sources without nested local indexes, test output or prior tarball
         for (const name of ["module.ts", ".nreki/cache.json", ".nreki.db", ".nreki.db-wal", "old.tgz", "test-results.json"]) {
             fs.writeFileSync(path.join(root, "src", name), "fixture");
         }
+        const crate = "crates/nreki-core/";
+        const nativeSources = ["Cargo.toml", "Cargo.lock", "build.rs", "src/lib.rs"].map(f => crate + f);
+        const buildScripts = ["scripts/build-native.mjs", "scripts/download-wasm.js"];
+        for (const name of [...nativeSources, ...buildScripts, crate + "local.node", crate + "target/release/build-output"]) {
+            const file = path.join(root, name);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, "fixture");
+        }
         const args = ["pack", "--dry-run", "--ignore-scripts", "--json"];
         const win = process.platform === "win32";
         const output = execFileSync(win ? "cmd.exe" : "npm", win ? ["/d", "/c", "npm.cmd", ...args] : args,
             { cwd: root, encoding: "utf8", windowsHide: true });
         const [pack] = JSON.parse(output) as { files: { path: string }[] }[];
-        expect(pack.files.map(file => file.path).sort()).toEqual(["package.json", "src/module.ts"]);
+        expect(pack.files.map(file => file.path).sort()).toEqual(["package.json", "src/module.ts", ...nativeSources, ...buildScripts].sort());
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }

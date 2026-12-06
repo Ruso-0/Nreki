@@ -333,7 +333,7 @@ function extractForbiddenFiles(task: string): Set<string> {
     for (const clause of task.split(/(?<=[.!?;\n])\s+/)) {
         const trimmed = clause.trim().replace(/^\s*(?:\d+[.)]|[-*•])\s*/, "");
         if (!NEGATIVE_IMPERATIVE.test(trimmed)) continue;
-        for (const m of trimmed.matchAll(/`?([\w./\\-]+\.(?:[cm]?[jt]sx?|py|go|json))`?/gi)) {
+        for (const m of trimmed.matchAll(/`?([\w./\\-]+\.(?:[cm]?[jt]sx?|pyi|py|go|json|html?|css|kts?|java|cpp|cc|cxx|hpp|hh|hxx|c|h))(?![\w])`?/gi)) {
             const norm = m[1].replace(/\\/g, "/").replace(/^[./]+/, "").toLowerCase();
             if (norm) {
                 out.add(norm);
@@ -691,8 +691,14 @@ async function importedHelpers(
     used.sort((a, b) => firstUse(a.localName) - firstUse(b.localName));
     for (const dep of used) {
         const symbol = dep.symbol.replace(/^type\s+/, "");
-        const defs = (await engine.getChunksBySymbolExact(symbol, true)).filter(c =>
+        const rawDefs = (await engine.getChunksBySymbolExact(symbol, true)).filter(c =>
             c.symbol_name === symbol && !skipFiles.has(relOf(root, c.path)) && dep.holds(relOf(root, c.path)));
+        const defPathsLower = new Set(rawDefs.map(d => d.path.replace(/\\/g, "/").toLowerCase()));
+        // A companion .pyi stub duplicates its .py module's symbol names; keep the implementation when both match.
+        const defs = rawDefs.filter(d => {
+            const lp = d.path.replace(/\\/g, "/").toLowerCase();
+            return !(lp.endsWith(".pyi") && defPathsLower.has(lp.slice(0, -1)));
+        });
         if (defs.length === 0 || new Set(defs.map(d => d.path)).size !== 1) continue;
         // Prefer the longest body when TypeScript merges overloads or interface + value in one file.
         const def = [...defs].sort((a, b) => (b.end_line - b.start_line) - (a.end_line - a.start_line))[0];
@@ -911,14 +917,22 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
 
     // Try an explicit JS assignment name before looking up its individual words.
     const dottedNames = [...new Set(remainingTask.match(/(?<![\w$./\\#-])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+(?![\w$/\\-])/g) ?? [])]
-        .filter(name => !/\.(?:[cm]?[jt]sx?|html|css|json|md|py|go)$/i.test(name));
+        .filter(name => !/\.(?:[cm]?[jt]sx?|html?|css|json|md|pyi?|go)$/i.test(name));
     const conceptTerms = new Set((remainingTask.toLowerCase().match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? [])
         .filter(w => w.length >= 3 && !GENERIC_WORDS.has(w) && !TASK_WORDS.has(w) &&
             !/^(?:show|find|locate|where|definition|display)$/.test(w)));
     for (const [words, strength] of [[dottedNames.slice(0, STRONG_LOOKUPS), 2], [strong.slice(0, STRONG_LOOKUPS), 2], [weak.slice(0, WEAK_LOOKUPS), 1]] as const) {
         for (const word of words) {
             if (resolvedParts.has(word) && !new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`).test(remainingTask)) continue;
-            const defs = (await engine.getChunksBySymbolExact(word, true)).filter(c => inScope(c.path));
+            const rawMatches = (await engine.getChunksBySymbolExact(word, true)).filter(c => inScope(c.path));
+            const rawLower = new Set(rawMatches.map(d => d.path.replace(/\\/g, "/").toLowerCase()));
+            const wantsPyi = pathHints.some(h => h.endsWith(".pyi"));
+            const defs = wantsPyi
+                ? rawMatches
+                : rawMatches.filter(d => {
+                    const lp = d.path.replace(/\\/g, "/").toLowerCase();
+                    return !(lp.endsWith(".pyi") && rawLower.has(lp.slice(0, -1)));
+                });
             if (defs.length === 0) {
                 if (strength === 2) notSymbols.push(word);
                 continue;

@@ -11,7 +11,7 @@ import { sawSymbol, splitQualifiedName } from "../utils/qualified-name.js";
 import { removeStateFile, writeStateFile } from "../utils/path-jail.js";
 import { caseInsensitiveFs } from "../utils/path-case.js";
 import { escapeRegExp } from "../utils/imports.js";
-import { consumeToolUseBinding, isClientSessionId, isToolUseId, readNativeReceipts } from "./native-receipts.js";
+import { consumeToolUseBinding, isClientSessionId, isToolUseId, mergeRanges, readNativeReceipts } from "./native-receipts.js";
 
 /** Extensions steered by NREKI's read hook (`CODE_EXTS` in nreki-enforcer.mjs). Stylesheets/HTML/JSON/Markdown are read via native Read by design. */
 const BLIND_GATED_CODE_EXTS = new Set([
@@ -34,7 +34,7 @@ function findSymbolLineSpanSync(absPath: string, symbol: string): { startLine: n
         const esc = escapeRegExp(bare);
         const ext = path.extname(absPath).toLowerCase();
 
-        if (ext === ".py") {
+        if (ext === ".py" || ext === ".pyi") {
             const pyRe = new RegExp(`^([ \\t]*)(?:async\\s+)?(?:def|class)\\s+${esc}\\b`);
             for (let i = 0; i < lines.length; i++) {
                 const m = pyRe.exec(lines[i]);
@@ -143,6 +143,8 @@ export class CognitiveEnforcer {
     /** The session the latest MCP call came from (hook binding of `_meta["claudecode/toolUseId"]`). */
     private boundSession: string | null = null;
     private clientName: string | undefined;
+    /** Claude Code's folder when it is not the workspace: the hook writes its receipts and bindings there (A3). */
+    private hookRoot: string | null = null;
 
     constructor(projectRoot: string, private readonly persistence: "restore" | "new-session" = "restore") {
         this.projectRoot = projectRoot;
@@ -159,7 +161,9 @@ export class CognitiveEnforcer {
         readToken?: string | null;
         resolveSymbolSpan?: SymbolLineSpanResolver;
         launchSession?: string | null;
+        hookRoot?: string | null;
     }): void {
+        if (opts.hookRoot !== undefined) this.hookRoot = opts.hookRoot;
         if (opts.readToken !== undefined) this.sessionReadToken = opts.readToken;
         if (opts.resolveSymbolSpan !== undefined) this.symbolSpanResolver = opts.resolveSymbolSpan;
         if (opts.launchSession !== undefined) this.launchSession = isClientSessionId(opts.launchSession) ? opts.launchSession : null;
@@ -176,7 +180,8 @@ export class CognitiveEnforcer {
     public bindToolUse(toolUseId: string | undefined, clientName?: string): boolean {
         if (clientName !== undefined) this.clientName = clientName;
         if (!isToolUseId(toolUseId) || !this.sessionReadToken) return false;
-        const session = consumeToolUseBinding(this.projectRoot, toolUseId, this.sessionReadToken);
+        const session = consumeToolUseBinding(this.projectRoot, toolUseId, this.sessionReadToken)
+            ?? (this.hookRoot ? consumeToolUseBinding(this.hookRoot, toolUseId, this.sessionReadToken) : null);
         if (!session) return false;
         const previous = this.activeClientSession();
         this.boundSession = session;
@@ -197,6 +202,23 @@ export class CognitiveEnforcer {
     public activeClientSession(): string | null {
         if (this.boundSession) return this.boundSession;
         return this.launchSession && isClaudeCodeClient(this.clientName) ? this.launchSession : null;
+    }
+
+    /**
+     * Take `session` as this workspace's client session: a workspace back from
+     * the pool after a /clear elsewhere (audit 2026-12-04 M5). True when that
+     * drops another session's read passports; the caller then resets its own
+     * per-session state, as after bindToolUse.
+     */
+    public adoptClientSession(session: string | null): boolean {
+        if (!isClientSessionId(session)) return false;
+        const previous = this.activeClientSession();
+        if (previous === session) return false;
+        this.boundSession = session;
+        if (previous === null) return false;
+        this.passports.clear();
+        this.saveState();
+        return true;
     }
 
     private isBlindGatedCodeFile(absPath: string): boolean {
@@ -222,7 +244,12 @@ export class CognitiveEnforcer {
         const session = this.activeClientSession();
         if (!session || !this.sessionReadToken || !/^[a-f0-9]{64}$/.test(this.sessionReadToken)) return false;
         try {
-            const rec = readNativeReceipts(this.projectRoot, session, this.realPassportCandidates(absPath), this.sessionReadToken);
+            const keys = this.realPassportCandidates(absPath);
+            const own = readNativeReceipts(this.projectRoot, session, keys, this.sessionReadToken);
+            const hook = this.hookRoot ? readNativeReceipts(this.hookRoot, session, keys, this.sessionReadToken) : null;
+            const rec = own && hook
+                ? { whole: own.whole || hook.whole, ranges: mergeRanges([...own.ranges, ...hook.ranges]) }
+                : own ?? hook;
             if (!rec) return false;
             const pass = this.getPassport(absPath.replace(/\\/g, "/"));
             if (rec.whole) {

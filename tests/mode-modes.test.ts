@@ -67,21 +67,24 @@ describe("detectMode", () => {
         expect(detectMode(dir)).toBe("file");
     });
 
-    it("2b. returns 'project' for project with 201 .ts files", () => {
+    it("2b. switches from 'file' to 'project' when 201 TS files get a root config", () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 201, ".ts");
+        expect(detectMode(dir)).toBe("file");
+        createTsconfig(dir);
         expect(detectMode(dir)).toBe("project");
     });
 
-    it("3. returns 'hologram' for project with 2000 .ts files", () => {
+    it("3. switches from 'file' to 'hologram' when 2000 TS files get a root config", () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
-        // Spread across subdirectories so the count > 1000 check fires
-        // between directory pops (check is at start of each while iteration)
+        // Spread across subdirectories as in a workspace with multiple packages.
         for (let d = 0; d < 25; d++) {
             const subDir = path.join(dir, `pkg${d}`);
             fs.mkdirSync(subDir);
             generateFiles(subDir, 80, ".ts");
         }
+        expect(detectMode(dir)).toBe("file");
+        createTsconfig(dir);
         expect(detectMode(dir)).toBe("hologram");
     });
 
@@ -101,6 +104,7 @@ describe("detectMode", () => {
 
     it("5. stops counting at 1001 (does not read remaining dirs)", () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
+        createTsconfig(dir);
         // Spread across many subdirectories so count exceeds 1000
         // while there are still directories in the stack
         for (let d = 0; d < 15; d++) {

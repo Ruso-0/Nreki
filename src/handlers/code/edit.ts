@@ -260,7 +260,9 @@ type OutsideScope = Pick<DependentsScope, "notInProgram" | "otherConfigs" | "uns
 async function outsideProgramScope(deps: RouterDependencies, codeFiles: string[], outsideFromGraph: Iterable<string>): Promise<OutsideScope> {
     const outside = new Set<string>(outsideFromGraph);
     if (codeFiles.length === 0) return { notInProgram: outside.size };
-    const impact = await deps.kernel!.findOtherConfigImpact(codeFiles);
+    const impact = typeof deps.kernel?.findOtherConfigImpact === "function"
+        ? await deps.kernel.findOtherConfigImpact(codeFiles)
+        : { configs: [], importers: [], unsearched: [] };
     if (!impact) return { notInProgram: outside.size, unsearchedConfigs: ["this project (the search failed)"] };
     for (const f of impact.importers) outside.add(f);
     for (const f of codeFiles) outside.delete(f.replace(/\\/g, "/"));
@@ -273,7 +275,10 @@ async function typeScriptImporters(
     const codeFiles = files.filter(f => !isWebMarkupOrStyleFile(f));
     if (codeFiles.length === 0) return { inside: [], scope: { notInProgram: 0 } };
     const found = new Set<string>([...graphImporters].filter(d => !isWebMarkupOrStyleFile(d)));
-    for (const d of (await deps.kernel!.findTypeScriptImporters(codeFiles)) ?? []) {
+    const tsImporters = typeof deps.kernel?.findTypeScriptImporters === "function"
+        ? await deps.kernel.findTypeScriptImporters(codeFiles)
+        : undefined;
+    for (const d of tsImporters ?? []) {
         if (!isWebMarkupOrStyleFile(d)) found.add(d);
     }
     for (const f of files) found.delete(f.replace(/\\/g, "/"));
@@ -474,10 +479,10 @@ export async function handleEdit(
                 }
             } else if (deps.nrekiMode === "hologram" && !isWebMarkupOrStyleFile(resolvedPath)) {
                 try {
-                    const allDependents = (await engine.findDependents(relPath)).filter(d => !isWebMarkupOrStyleFile(d));
-                    Object.assign(depScope, { lookedUp: true, total: allDependents.length }, await importersOutsideProgram(deps, [relPath], false));
-                    if (allDependents.length <= DEPENDENT_CHECK_CAP) {
-                        dependentsToInject = allDependents;
+                    const { inside, scope } = await typeScriptImporters(deps, [relPath], await engine.findDependents(relPath));
+                    Object.assign(depScope, { lookedUp: true, total: inside.length, ...scope });
+                    if (inside.length <= DEPENDENT_CHECK_CAP) {
+                        dependentsToInject = inside;
                     } else {
                         // O(1) AST-based signature diff. The old split("\n")
                         // approach missed multiline exports (Prettier formatting) entirely.
@@ -501,7 +506,7 @@ export async function handleEdit(
                             return {
                                 content: [{
                                     type: "text" as const,
-                                    text: `Edit blocked: ${symbol === TOP_LEVEL ? "file-scope patch" : "signature change"} affects ${allDependents.length} files. ` +
+                                    text: `Edit blocked: ${symbol === TOP_LEVEL ? "file-scope patch" : "signature change"} affects ${inside.length} files. ` +
                                         `Validating this cascade exceeds safe limits. ` +
                                         `Use batch_edit to migrate callers explicitly.`
                                 }],
@@ -526,6 +531,10 @@ export async function handleEdit(
                 kernelResult = await deps.kernel.interceptAtomicBatch([
                     { targetFile: resolvedPath, proposedContent: result.newContent!, baseContent: result.baseContent },
                 ], dependentsToInject, params.compute_diff === true);
+                if (kernelResult.evaluatedDependents) {
+                    const tsSet = new Set(dependentsToInject.filter(d => !isLspCovered(deps.kernel!, d)));
+                    depScope.checked = kernelResult.evaluatedDependents.filter(d => tsSet.has(d)).length;
+                }
 
                 const verifyResult = await processKernelResult(
                     kernelResult,
@@ -602,6 +611,7 @@ export async function handleEdit(
                                 kernel: deps.kernel,
                                 mode: deps.nrekiMode,
                                 injected: dependentsToInject,
+                                evaluatedDependents: kernelResult?.evaluatedDependents,
                                 degradedLanguages: kernelResult?.degradedLanguages,
                                 lspCoverage: kernelResult?.lspCoverage,
                             }),
@@ -898,15 +908,8 @@ export async function handleBatchEdit(
                         }
                         for (const fp of batchFiles) allDepSet.delete(fp);
                         const tsFiles = [...batchFiles].filter(fp => !isLspFile(fp));
-                        let outsideScope: OutsideScope;
-                        if (deps.nrekiMode === "file") {
-                            const { inside, scope } = await typeScriptImporters(deps, tsFiles, allDepSet);
-                            allDepSet = new Set(inside.filter(d => !batchFiles.has(d)));
-                            outsideScope = scope;
-                        } else {
-                            // Hologram: the importers it injects come from the graph; the other tsconfigs are still named.
-                            outsideScope = await importersOutsideProgram(deps, tsFiles, false);
-                        }
+                        const { inside, scope: outsideScope } = await typeScriptImporters(deps, tsFiles, allDepSet);
+                        allDepSet = new Set(inside.filter(d => !batchFiles.has(d)));
                         Object.assign(batchDepScope, { lookedUp: true, total: allDepSet.size, ...outsideScope });
                     } catch { /* graph unavailable — reported in the banner */ }
 
@@ -949,6 +952,10 @@ export async function handleBatchEdit(
 
                 if (kernelEdits.length > 0) {
                     batchKernelResult = await deps.kernel.interceptAtomicBatch(kernelEdits, batchInjected, params.compute_diff === true);
+                    if (batchKernelResult.evaluatedDependents) {
+                        const batchTsSet = new Set(batchDependents);
+                        batchDepScope.checked = batchKernelResult.evaluatedDependents.filter(d => batchTsSet.has(d)).length;
+                    }
                     const committedFiles = Array.from(result.vfs!.keys());
 
                     const verifyResult = await processKernelResult(
@@ -1052,6 +1059,7 @@ export async function handleBatchEdit(
                             kernel: deps.kernel,
                             mode: deps.nrekiMode,
                             injected: batchInjected,
+                            evaluatedDependents: batchKernelResult?.evaluatedDependents,
                             degradedLanguages: batchKernelResult?.degradedLanguages,
                             lspCoverage: batchKernelResult?.lspCoverage,
                         }),

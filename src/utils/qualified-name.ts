@@ -51,19 +51,27 @@ interface ChunkLike {
  * (classes, Python classes, Rust impls), or a Go method whose receiver is that
  * type. `ambiguous` > 0 when several match — never guess between them.
  */
+export function findQualifiedChunks<T extends ChunkLike>(
+    chunks: readonly T[],
+    qualified: string,
+    nameOf: (c: T) => string,
+): T[] {
+    const q = splitQualifiedName(qualified);
+    if (!q) return [];
+    const containers = chunks.filter(c => nameOf(c) === q.container);
+    const goReceiver = new RegExp(`^\\s*func\\s*\\(\\s*(?:${IDENT}\\s+)?\\*?\\s*${q.container.replace(/\$/g, "\\$")}\\b`);
+    return chunks.filter(c => nameOf(c) === q.member && (
+        containers.some(o => o !== c && o.startIndex <= c.startIndex && c.endIndex <= o.endIndex) ||
+        goReceiver.test(c.rawCode)
+    ));
+}
+
 export function findQualifiedChunk<T extends ChunkLike>(
     chunks: readonly T[],
     qualified: string,
     nameOf: (c: T) => string,
 ): { chunk: T | null; ambiguous: number } {
-    const q = splitQualifiedName(qualified);
-    if (!q) return { chunk: null, ambiguous: 0 };
-    const containers = chunks.filter(c => nameOf(c) === q.container);
-    const goReceiver = new RegExp(`^\\s*func\\s*\\(\\s*(?:${IDENT}\\s+)?\\*?\\s*${q.container.replace(/\$/g, "\\$")}\\b`);
-    const members = chunks.filter(c => nameOf(c) === q.member && (
-        containers.some(o => o !== c && o.startIndex <= c.startIndex && c.endIndex <= o.endIndex) ||
-        goReceiver.test(c.rawCode)
-    ));
+    const members = findQualifiedChunks(chunks, qualified, nameOf);
     if (members.length === 1) return { chunk: members[0], ambiguous: 0 };
     return { chunk: null, ambiguous: members.length };
 }

@@ -20,9 +20,25 @@ jobs:
       - run: npm ci
       - name: Prepare Tree-sitter grammars
         run: node scripts/download-wasm.js
+      - name: Install Rust
+        if: matrix.node == 24
+        uses: dtolnay/rust-toolchain@stable
+      - name: Test Rust core
+        if: matrix.node == 24
+        run: cargo test --manifest-path crates/nreki-core/Cargo.toml --no-default-features
+      - name: Build native accelerator
+        if: matrix.node == 24
+        run: npm run build:native
       - run: npm run lint
       - run: npm run typecheck:tests
       - run: npm run build
+      - name: Verify accelerator backend
+        env:
+          EXPECTED_BACKEND: ${{ matrix.node == 24 && 'rust-napi' || 'js-fallback' }}
+        run: >
+          node --input-type=module -e "import assert from 'node:assert/strict';
+          import { nativeBackend } from './dist/native/accelerator.js';
+          assert.equal(nativeBackend(), process.env.EXPECTED_BACKEND)"
       - name: Tests
         run: npx vitest run --reporter=default --reporter=json --outputFile.json=test-results.json
       # Failed tests become annotations, readable from the run page and the

@@ -114,6 +114,8 @@ export interface CodeParams {
     replace_text?: string;
     _nreki_bypass?: string;
     since?: string;
+    /** undo: restore even though the file changed after the last edit. */
+    force?: boolean;
     edits?: Array<{ path: string; symbol: string; new_code?: string; mode?: string; search_text?: string; replace_text?: string }>;
     // Phase 4 Markov Blanket Foveal cross-file injection (Furia round 12):
     walk_depth?: number;
@@ -190,8 +192,14 @@ export function applyContextHeartbeat(
         const pinRoot = deps.engine.getProjectRoot?.();
         const pinnedText = pinRoot ? getPinnedText(pinRoot) : "";
         const pinsAlreadyShown = action === "map" && response.content[0].text.includes(pinnedText);
-        const newPins = pinnedText && deliveredPins.get(deps.engine) !== pinnedText;
-        deliveredPins.set(deps.engine, pinnedText);
+        // Once per client session: a /clear renews deps.sessionOutput, and the
+        // pins are shown again on its first read, not 50k tokens later (audit
+        // 2026-12-04 M6). Without session tracking, once per engine.
+        const pinsChanged = deps.sessionOutput
+            ? deps.sessionOutput.changed("pins", pinnedText)
+            : deliveredPins.get(deps.engine) !== pinnedText;
+        if (!deps.sessionOutput) deliveredPins.set(deps.engine, pinnedText);
+        const newPins = pinnedText !== "" && pinsChanged;
         if (driftDelta < TOKEN_DRIFT_THRESHOLD) {
             if (newPins && !pinsAlreadyShown) {
                 const [first, ...rest] = response.content;
@@ -347,16 +355,7 @@ export async function handleNavigate(
 ): Promise<McpToolResponse> {
     await deps.engine.initialize();
 
-    // ─── PRESSURE VALVE (v9.0) + Karma ────────────────────────────
-    try {
-        const sessionStart = deps.engine.getSessionStart?.(); // in memory: the old metadata was never written
-        const usage = deps.engine.getUsageStats(sessionStart);
-        const basePressure = usage.total_output / 150_000;
-        const karmaPenalty = deps.karmaPenalty ?? 0;
-        deps.pressure = Math.min(1.0, basePressure + karmaPenalty);
-    } catch {
-        deps.pressure = 0;
-    }
+    updatePressure(deps);
 
     let response: McpToolResponse;
     switch (action) {
@@ -413,6 +412,22 @@ function normalizeEditModes(action: string, params: CodeParams): void {
     }
 }
 
+/**
+ * PRESSURE VALVE (v9.0) + karma: the share of a 150k-token budget this session
+ * has put into the agent's context, plus the karma penalty, capped at 1.
+ */
+function updatePressure(deps: RouterDependencies): void {
+    try {
+        const sessionStart = deps.engine.getSessionStart?.(); // in memory: the old metadata was never written
+        const usage = deps.engine.getUsageStats(sessionStart);
+        const basePressure = usage.total_output / 150_000;
+        const karmaPenalty = deps.karmaPenalty ?? 0;
+        deps.pressure = Math.min(1.0, basePressure + karmaPenalty);
+    } catch {
+        deps.pressure = 0;
+    }
+}
+
 // ─── Facade: nreki_code ─────────────────────────────────────────────
 
 export async function handleCode(
@@ -425,16 +440,7 @@ export async function handleCode(
     // AUDIT FIX (Patch 2 / v10.5.8): Normaliza mode implícito ANTES del enforcer.
     normalizeEditModes(action, params);
 
-    // ─── PRESSURE VALVE (v9.0) + Karma ────────────────────────────
-    try {
-        const sessionStart = deps.engine.getSessionStart?.(); // in memory: the old metadata was never written
-        const usage = deps.engine.getUsageStats(sessionStart);
-        const basePressure = usage.total_output / 150_000;
-        const karmaPenalty = deps.karmaPenalty ?? 0;
-        deps.pressure = Math.min(1.0, basePressure + karmaPenalty);
-    } catch {
-        deps.pressure = 0;
-    }
+    updatePressure(deps);
 
     // ─── COGNITIVE ENFORCER (1ms) ───
     if (deps.enforcer) {
@@ -507,16 +513,7 @@ export async function handleGuard(
 ): Promise<McpToolResponse> {
     await deps.engine.initialize();
 
-    // ─── PRESSURE VALVE (v9.0) + Karma ───────────────────────────
-    try {
-        const sessionStart = deps.engine.getSessionStart?.(); // in memory: the old metadata was never written
-        const usage = deps.engine.getUsageStats(sessionStart);
-        const basePressure = usage.total_output / 150_000;
-        const karmaPenalty = deps.karmaPenalty ?? 0;
-        deps.pressure = Math.min(1.0, basePressure + karmaPenalty);
-    } catch {
-        deps.pressure = 0;
-    }
+    updatePressure(deps);
 
     let response: McpToolResponse;
     switch (action) {

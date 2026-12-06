@@ -1,0 +1,93 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { ensureHologramReady } from "../src/handlers/code/kernel-bridge.js";
+import { standaloneContractError, TsCompilerWrapper } from "../src/kernel/backends/ts-compiler-wrapper.js";
+import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+
+const roots: string[] = [];
+function project(files: Record<string, string>): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-scoped-"));
+    roots.push(dir);
+    for (const [name, content] of Object.entries(files)) {
+        const file = path.join(dir, name);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, content);
+    }
+    return dir;
+}
+afterEach(() => {
+    vi.restoreAllMocks();
+    for (const dir of roots.splice(0)) fs.rmSync(dir, { force: true, recursive: true, maxRetries: 3 });
+});
+
+it.each(["file", "hologram"] as const)("scopes diagnostics after a %s commit and validates the next edit from disk", async mode => {
+    const dir = project({
+        "tsconfig.json": '{"compilerOptions":{"strict":true,"skipLibCheck":true,"types":[]}}',
+        "globals.d.ts": "declare const externalNumber: number;",
+        "a.ts": "export const value: number = 'old error';",
+        "b.ts": "import { value } from './a'; export const copy: number = value;",
+    });
+    const kernel = new NrekiKernel();
+    await ensureHologramReady(kernel, mode, dir);
+    kernel.boot(dir, mode);
+    const ambientRoots = kernel.getTrackedFiles();
+    const capture = vi.spyOn(TsCompilerWrapper.prototype, "captureBaseline");
+    for (const [targetFile, proposedContent] of [
+        ["a.ts", "export const value: number = externalNumber;"],
+        ["b.ts", "import { value } from './a'; export const copy = value + 1;"],
+    ]) {
+        expect((await kernel.interceptAtomicBatch([{ targetFile, proposedContent }])).safe).toBe(true);
+        await kernel.commitToDisk();
+        expect(kernel.getStagingSize()).toBe(0);
+        expect(kernel.getCurrentErrorCount()).toBe(0);
+        expect(kernel.getTrackedFiles()).toBe(ambientRoots);
+        expect(fs.readFileSync(path.join(dir, targetFile), "utf8")).toBe(proposedContent);
+    }
+    expect(capture.mock.calls.length).toBeGreaterThan(0);
+    expect(capture.mock.calls.every(([files]) => files !== undefined)).toBe(true);
+    const bad = await kernel.interceptAtomicBatch([{ targetFile: "b.ts", proposedContent:
+        "import { value } from './a'; export const copy: string = value;" }]);
+    expect(bad.errorText).toContain("TS2322");
+    expect(kernel.getStagingSize()).toBe(0);
+    expect(kernel.getTrackedFiles()).toBe(ambientRoots);
+});
+
+it("checks warm subproject edits against current importers, config and file membership after discarded previews", async () => {
+    const dir = project({
+        "package.json": "{}",
+        "api/base.json": '{"compilerOptions":{"strict":true,"skipLibCheck":true,"types":[]}}',
+        "api/tsconfig.json": '{"extends":"./base.json"}',
+        "api/model.ts": "export const value: number = 1;",
+        "api/client.ts": "import {value} from './model'; export const copy: number = value;",
+    });
+    const backend = new TsCompilerWrapper();
+    backend.initConfig(dir);
+    const check = (proposedContent: string | null) => backend.validateEnclosingSubconfigs([{ targetFile: "api/model.ts", proposedContent }]);
+    expect((await check("export const value: string = 'x';")).errors).toContainEqual(expect.objectContaining({
+        file: "api/client.ts", code: "TS2322",
+    }));
+    expect((await check("export const value: number = 2;")).errors).toEqual([]);
+    expect((await check(null)).errors).toContainEqual(expect.objectContaining({ file: "api/client.ts", code: "TS2307" }));
+    const nullValue = "export const value: number = null;";
+    expect((await check(nullValue)).errors).toContainEqual(expect.objectContaining({ code: "TS2322" }));
+    fs.writeFileSync(path.join(dir, "api/base.json"), '{"compilerOptions":{"strict":false,"skipLibCheck":true,"types":[]}}');
+    expect((await check(nullValue)).errors).toEqual([]);
+    fs.writeFileSync(path.join(dir, "api/client.ts"), "export const copy = 0;");
+    expect((await check("export const value: string = 'x';")).errors).toEqual([]);
+    fs.writeFileSync(path.join(dir, "api/new.ts"), "import {value} from './model'; export const copy: number = value;");
+    expect((await check("export const value: string = 'x';")).errors).toContainEqual(expect.objectContaining({
+        file: "api/new.ts", code: "TS2322",
+    }));
+});
+
+it.each([
+    ["script.py", "def calc(x: int) -> int:\n    return x", "def calc(x):\n    return x"],
+    ["script.pyi", "def calc(x: int) -> int: ...", "def calc(x): ..."],
+    ["script.go", "package script\nfunc Calc(x int) int { return x }", "package script\nfunc Calc(x int) {}"],
+])("guards existing signatures in syntax mode for %s", async (file, before, after) => {
+    const check = (content: string) => standaloneContractError(process.cwd(), new Map([[file, before]]), new Map([[file, content]]));
+    expect(await check(after)).toMatch(/calc.*Lost return type/i);
+    expect(await check(before)).toBeNull();
+});

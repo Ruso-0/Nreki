@@ -1,0 +1,30 @@
+[package]
+name = "nreki-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Optional native accelerator for NREKI (napi-rs): fast_grep's regex scan over ASCII text and the Voyage index's int8 top-K, with the same results as the JavaScript paths."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["node"]
+# The Node-API bindings. `cargo test --no-default-features` tests the engines alone.
+node = ["dep:napi", "dep:napi-derive"]
+
+[dependencies]
+memchr = "2"
+rayon = "1"
+regex = "1"
+napi = { version = "2", default-features = false, features = ["napi6"], optional = true }
+napi-derive = { version = "2", optional = true }
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"

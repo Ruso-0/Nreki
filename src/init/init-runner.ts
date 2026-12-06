@@ -172,7 +172,8 @@ function planForAgent(agent: DetectedAgent): FileAction[] {
                     // v7 credits a native Read to the reading session's server.
                     // v8 credits it in PostToolUse, to that session only, and binds
                     // each MCP call to its session (PreToolUse on NREKI's tools).
-                    marker: "nreki-enforcer:v8",
+                    // v9 previews native writes to Python stubs (.pyi) too.
+                    marker: "nreki-enforcer:v9",
                     mode: "write",
                     executable: true,
                 },

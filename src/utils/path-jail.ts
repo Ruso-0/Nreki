@@ -40,6 +40,9 @@ const SENSITIVE_PATTERNS: RegExp[] = [
     /(?:^|[/\\])\.git[/\\]config$/i,          // Git config (may contain tokens)
     /(?:^|[/\\])\.docker[/\\]config\.json$/i, // Docker auth
     /(?:^|[/\\])credentials\.json$/i,         // GCP / generic credentials
+    /(?:^|[/\\])[^/\\]*service[-_.]?account[^/\\]*\.json$/i, // GCP / Firebase service-account keys (serviceAccountKey.json)
+    /(?:^|[/\\])[^/\\]*firebase-adminsdk[^/\\]*\.json$/i,     // Firebase Admin SDK keys
+    /(?:^|[/\\])local\.settings\.json$/i,     // Azure Functions local settings (connection strings, keys)
     /(?:^|[/\\])\.netrc$/i,                   // FTP/HTTP auth tokens
     /(?:^|[/\\])\.htpasswd$/i,               // Apache password file
     /(?:^|[/\\])\.git-credentials$/i,         // Git credential file
@@ -114,14 +117,15 @@ export function unsafeWriteTarget(root: string, target: string): string | null {
  * already exist (`wx`, so never through a planted link), renamed over the
  * target. Throws, writing nothing, when `unsafeWriteTarget` objects: a
  * repository can ship `.nreki` as a link to a folder outside the project, and
- * the repo map and Chronos history were written through it.
+ * the repo map and Chronos history were written through it. `mode`: the new
+ * file's permission bits from its creation on (a file holding a secret: 0600).
  */
-export function writeStateFile(root: string, target: string, data: string | Uint8Array): void {
+export function writeStateFile(root: string, target: string, data: string | Uint8Array, mode?: number): void {
     const why = unsafeWriteTarget(root, target);
     if (why) throw new Error(`not writing ${path.relative(root, target)}: ${why} (NREKI never writes its own files through one)`);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const tmp = `${target}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    writeExclusiveTemp(tmp, data);
+    writeExclusiveTemp(tmp, data, mode);
     renameOverOrDiscard(tmp, target);
 }
 

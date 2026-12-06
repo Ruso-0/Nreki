@@ -25,6 +25,8 @@ export interface VerifiedScope {
     degradedLanguages?: readonly string[];
     /** Per LSP language: dependents checked / left out by the cap. */
     lspCoverage?: ReadonlyArray<{ languageId: string; checked: number; skipped: number }>;
+    /** Exact subset of `injected` the compiler or LSP sidecar actually evaluated (when reported by the kernel). */
+    evaluatedDependents?: readonly string[];
 }
 
 /**
@@ -39,13 +41,15 @@ export function verifiedImporters(dependents: readonly string[], scope: Verified
     const kernel = scope.kernel;
     if (!scope.kernelRan || !kernel) return verified;
     const injected = new Set(scope.injected);
+    const evaluated = scope.evaluatedDependents ? new Set(scope.evaluatedDependents) : null;
     const degraded = new Set(scope.degradedLanguages ?? []);
     for (const dep of dependents) {
         let cov: ReturnType<NrekiKernel["getSemanticCoverage"]>;
         try { cov = kernel.getSemanticCoverage(dep); } catch { continue; }
         if (cov.backend === "typescript" && !cov.outsideProgram) {
-            if (scope.mode === "project" || injected.has(dep)) verified.add(dep);
-        } else if (cov.backend === "lsp" && cov.languageId && !degraded.has(cov.languageId) && injected.has(dep)) {
+            if (scope.mode === "project" || (evaluated ? evaluated.has(dep) : injected.has(dep))) verified.add(dep);
+        } else if (cov.backend === "lsp" && cov.languageId && !degraded.has(cov.languageId)
+            && (evaluated ? evaluated.has(dep) : injected.has(dep))) {
             const lsp = scope.lspCoverage?.find(c => c.languageId === cov.languageId);
             if (lsp && lsp.skipped === 0) verified.add(dep);
         }

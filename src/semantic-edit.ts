@@ -22,13 +22,15 @@ import { estimateTokens } from "./utils/token-estimator.js";
 import { readSource } from "./utils/read-source.js";
 import { readSourceForEdit, captureFileTraits, withTraits, applyModeTraits, detectEol, renameOverOrDiscard, writeExclusiveTemp } from "./utils/file-traits.js";
 import { findNewSuppressions, antiSweepMessage } from "./utils/suppression-guard.js";
+import { explicitAnyMessage, findNewAny } from "./utils/any-guard.js";
+import { newReactViolations } from "./eslint-sidecar.js";
+import { standaloneContractError } from "./kernel/backends/ts-compiler-wrapper.js";
 import { checkGeneratedEdit } from "./utils/generated-guard.js";
 import { isTestFile } from "./utils/file-filter.js";
-import { saveBackup, getBackupPath } from "./undo.js";
+import { saveBackup, getBackupPath, recordPostEdit } from "./undo.js";
 import { extractSignature, cleanSignature, extractImports, extractExports } from "./repo-map.js";
-import { logger } from "./utils/logger.js";
-import { SYMBOL_REPLACE_LIMIT } from "./limits.js";
-import { findQualifiedChunk } from "./utils/qualified-name.js";
+import { PAYLOAD_LINE_LIMIT, SYMBOL_REPLACE_LIMIT } from "./limits.js";
+import { findQualifiedChunk, findQualifiedChunks } from "./utils/qualified-name.js";
 import crypto from "crypto";
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -158,6 +160,7 @@ function detectLanguage(filePath: string): string | null {
         ".mjs": "javascript",
         ".cjs": "javascript",
         ".py": "python",
+        ".pyi": "python",
         ".go": "go",
         ".css": "css",
         ".json": "json",
@@ -180,12 +183,34 @@ function detectLanguage(filePath: string): string | null {
 // ─── Pure Functions (shared by single edit + batch edit) ────────────
 
 /** Resolve CSS against literal AST selectors. A unique patch anchor can select a media override. */
-function cssTargets(chunks: ParsedChunk[], name: string, anchor?: string): ParsedChunk[] {
-    const matches = chunks.filter(c => c.cssName === name || c.aliases?.includes(name) || c.symbolName === name);
+function narrowByAnchor(matches: ParsedChunk[], anchor?: string): ParsedChunk[] {
     if (matches.length < 2 || !anchor) return matches;
     const text = anchor.replace(/\r\n/g, "\n");
     const withAnchor = matches.filter(c => c.rawCode.replace(/\r\n/g, "\n").includes(text));
     return withAnchor.length === 1 ? withAnchor : matches;
+}
+
+function editTargets(chunks: ParsedChunk[], ext: string, name: string, mode?: EditMode, anchor?: string): ParsedChunk[] {
+    const patchAnchor = mode === "patch" ? anchor : undefined;
+    if (ext === ".css") return cssTargets(chunks, name, patchAnchor);
+    if (ext === ".html" || ext === ".htm") return htmlTargets(chunks, name, patchAnchor);
+    const nameOf = (chunk: ParsedChunk) => chunk.symbolName || extractName(chunk);
+    const matches = chunks.filter(c => nameOf(c) === name || c.aliases?.includes(name));
+    if (ext === ".py" || ext === ".pyi") {
+        const definitions = matches.length ? matches : findQualifiedChunks(chunks, name, nameOf);
+        // Insert before the first declaration only if every link is an overload in the same suite.
+        if (mode === "insert_before" && !anchor && definitions.length > 1 &&
+            definitions.slice(0, -1).every((c, i) => c.decoratedFunction?.nextOverloadSibling === definitions[i + 1].startIndex)) {
+            return [definitions[0]];
+        }
+        return narrowByAnchor(definitions, anchor);
+    }
+    return matches;
+}
+
+function cssTargets(chunks: ParsedChunk[], name: string, anchor?: string): ParsedChunk[] {
+    const matches = chunks.filter(c => c.cssName === name || c.aliases?.includes(name) || c.symbolName === name);
+    return narrowByAnchor(matches, anchor);
 }
 
 /** Resolve HTML elements by id, full class string, or individual `#id` / `.class` token, disambiguated by patch anchor. */
@@ -196,10 +221,7 @@ function htmlTargets(chunks: ParsedChunk[], name: string, anchor?: string): Pars
         c.aliases?.includes(name) || c.aliases?.includes(bare) ||
         c.aliases?.includes(`.${bare}`) || c.aliases?.includes(`#${bare}`) ||
         (c.symbolName?.split(/\s+/).includes(bare) ?? false));
-    if (matches.length < 2 || !anchor) return matches;
-    const text = anchor.replace(/\r\n/g, "\n");
-    const withAnchor = matches.filter(c => c.rawCode.replace(/\r\n/g, "\n").includes(text));
-    return withAnchor.length === 1 ? withAnchor : matches;
+    return narrowByAnchor(matches, anchor);
 }
 
 export interface SpliceTarget {
@@ -210,6 +232,7 @@ export interface SpliceTarget {
     startLine: number;
     /** Language of the file. "python" makes replace/insert indentation block-aware. */
     language?: string;
+    decoratedFunction?: ParsedChunk["decoratedFunction"];
     sharedCallable?: ParsedChunk["sharedCallable"];
 }
 
@@ -293,6 +316,18 @@ function pythonLogicalLine(lines: string[], start: number): { end: number; opens
     return { end: lines.length - 1, opensBlock: false };
 }
 
+/** First declaration line after decorators, blank lines and comments. */
+function pythonHeaderLine(lines: string[]): number {
+    let header = 0;
+    while (header < lines.length) {
+        const t = lines[header].trim();
+        if (t === "" || t.startsWith("#")) header++;
+        else if (t.startsWith("@")) header = pythonLogicalLine(lines, header).end + 1;
+        else break;
+    }
+    return header;
+}
+
 /**
  * Python: the indentation — in the payload's own coordinates — that its lines
  * AFTER the first must lose so the symbol lands on the file's indentation.
@@ -304,14 +339,7 @@ function pythonLogicalLine(lines: string[], start: number): { end: number; opens
  * function produced code that does not parse.
  */
 function pythonSymbolLevel(lines: string[], hostIndentLen: number): number | null {
-    // Decorators and comments precede the header on the symbol's own level.
-    let header = 0;
-    while (header < lines.length) {
-        const t = lines[header].trim();
-        if (t === "" || t.startsWith("#")) header++;
-        else if (t.startsWith("@")) header = pythonLogicalLine(lines, header).end + 1;
-        else break;
-    }
+    const header = pythonHeaderLine(lines);
     if (header >= lines.length) return null;
     if (header > 0) return leadingWs(lines[header]);
 
@@ -402,7 +430,12 @@ export function applySemanticSplice(
         if (sharedCallable && (start < sharedCallable.start || start + text.length > sharedCallable.end)) {
             throw new Error(`Patch for "${target.symbolName}" overlaps a shared binding. Target the function itself.`);
         }
-        const patchedRawCode = rawCode.slice(0, start) + replacement + rawCode.slice(start + text.length);
+        let patchedRawCode = rawCode.slice(0, start) + replacement + rawCode.slice(start + text.length);
+        if (target.decoratedFunction && !replacement.trim() && start + text.length === rawCode.length) {
+            // Deleting just the def must not attach its decorators to the next statement.
+            const remaining = patchedRawCode.split(/\r?\n/);
+            if (pythonHeaderLine(remaining) === remaining.length) patchedRawCode = "";
+        }
         return {
             newContent: content.slice(0, startIdx) + patchedRawCode + content.slice(endIdx),
             newRawCode: patchedRawCode,
@@ -410,6 +443,10 @@ export function applySemanticSplice(
     }
     // ─── END PHANTOM SCALPEL ─────────────────────────────────────
 
+    if (target.language === "python" && searchText &&
+        !rawCode.replace(/\r\n/g, "\n").includes(searchText.replace(/\r\n/g, "\n"))) {
+        throw new Error(`search_text does not match the selected definition of "${target.symbolName}".`);
+    }
     if (newCode === undefined) {
         throw new Error(`[NREKI] "new_code" is required for mode "${mode}".`);
     }
@@ -503,9 +540,13 @@ export function applySemanticSplice(
             newRawCode: formattedNewCode,
         };
     } else {
+        // A bare def payload edits the declaration, preserving the decorators existing callers omitted.
+        const replacedCode = target.decoratedFunction && /^(?:async\s+)?def\s/.test(formattedNewCode)
+            ? rawCode.slice(0, target.decoratedFunction.definitionOffset) + formattedNewCode
+            : formattedNewCode;
         return {
-            newContent: content.slice(0, startIdx) + formattedNewCode + content.slice(endIdx),
-            newRawCode: formattedNewCode,
+            newContent: content.slice(0, startIdx) + replacedCode + content.slice(endIdx),
+            newRawCode: replacedCode,
         };
     }
 }
@@ -690,21 +731,13 @@ export async function batchSemanticEdit(
             // detection silently.
             if (ext !== ".css") edit.symbol = normalizeWebSymbol(edit.symbol, ext);
 
-            const isHtml = ext === ".html" || ext === ".htm";
-            // AMBIGUITY CHECK: Reject if multiple symbols share the same name.
-            const allMatches = ext === ".css"
-                ? cssTargets(parseResult.chunks, edit.symbol, edit.mode === "patch" ? edit.search_text : undefined)
-                : isHtml
-                    ? htmlTargets(parseResult.chunks, edit.symbol, edit.mode === "patch" ? edit.search_text : undefined)
-                    : parseResult.chunks.filter(c => {
-                        const name = c.symbolName || extractName(c);
-                        return name === edit.symbol || c.aliases?.includes(edit.symbol);
-                    });
+            const allMatches = editTargets(parseResult.chunks, ext, edit.symbol, edit.mode, edit.search_text);
             if (allMatches.length > 1) {
                 return {
                     success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
                     error: `Ambiguous batch edit: ${allMatches.length} symbols named "${edit.symbol}" in ${edit.path}. ` +
-                           (ext === ".css" ? "Use the selector from outline or a unique patch anchor." :
+                           (ext === ".py" || ext === ".pyi" ? "Provide search_text unique to the intended definition." :
+                           ext === ".css" ? "Use the selector from outline or a unique patch anchor." :
                                `Name the one you mean as Class.${edit.symbol}, or use nreki_navigate action:"outline".`),
                 };
             }
@@ -835,10 +868,10 @@ export async function batchSemanticEdit(
                 const batchOldLines = chunk.rawCode.split("\n").length;
                 const batchMode = edit.mode || "replace";
 
-                if (batchPayloadLines > 80) {
+                if (batchPayloadLines > PAYLOAD_LINE_LIMIT) {
                     return {
                         success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                        error: `Blocked: Payload for "${symName}" is ${batchPayloadLines}L (limit: 80L). Decompose into smaller functions.`,
+                        error: `Blocked: Payload for "${symName}" is ${batchPayloadLines}L (limit: ${PAYLOAD_LINE_LIMIT}L). Decompose into smaller functions.`,
                     };
                 }
 
@@ -862,11 +895,12 @@ export async function batchSemanticEdit(
                                 symbolName: symName,
                                 startLine: chunk.startLine,
                                 language: fileLanguage,
+                                decoratedFunction: chunk.decoratedFunction,
                                 sharedCallable: chunk.sharedCallable,
                             },
                             edit.new_code,
                             batchMode as EditMode,
-                            undefined,
+                            edit.search_text,
                             undefined,
                             fileEol,
                         );
@@ -884,6 +918,7 @@ export async function batchSemanticEdit(
                         rawCode: currentRawCode,
                         symbolName: symName,
                         startLine: chunk.startLine,
+                        decoratedFunction: chunk.decoratedFunction,
                         sharedCallable: chunk.sharedCallable && {
                             start: chunk.sharedCallable.start,
                             end: chunk.sharedCallable.end + currentRawCode.length - chunk.rawCode.length,
@@ -981,49 +1016,29 @@ export async function batchSemanticEdit(
             };
         }
 
-        // ─── NREKI L1.5: REACT/JSX SEMANTIC SHIELD (BATCH, differential) ───
-        if (language === "typescript" || language === "tsx" || language === "javascript") {
-            try {
-                const { reactEslintSidecar } = await import("./eslint-sidecar.js");
-
-                const afterErrors = await reactEslintSidecar.validate(virtualContent, filePath);
-                if (afterErrors.length > 0) {
-                    const beforeErrors = beforeText ? await reactEslintSidecar.validate(beforeText, filePath) : [];
-                    const preCounts = new Map<string, number>();
-                    for (const be of beforeErrors) {
-                        const k = `${be.code}\0${be.message}`;
-                        preCounts.set(k, (preCounts.get(k) ?? 0) + 1);
-                    }
-                    const lintErrors = afterErrors.filter(ae => {
-                        const k = `${ae.code}\0${ae.message}`;
-                        const rem = preCounts.get(k) ?? 0;
-                        if (rem > 0) { preCounts.set(k, rem - 1); return false; }
-                        return true;
-                    });
-                    if (lintErrors.length > 0) {
-                        const errDetail = lintErrors.slice(0, 3).map(e =>
-                            `  L${e.line}:${e.column} [${e.code}] - ${e.message}`
-                        ).join("\n");
-
-                        return {
-                            success: false,
-                            editCount: edits.length,
-                            fileCount: editsByFile.size,
-                            files: [],
-                            error: `TRANSACTION ABORTED - React/JSX Rule Violation in ${path.relative(projectRoot, filePath)}:\n${errDetail}\n\nNo files were modified.\nFix the violation and resend the full batch. Do not use suppressions.`
-                        };
-                    }
-                }
-            } catch (e) {
-                logger.warn(`React shield bypassed in batch: ${(e as Error).message}`);
-            }
+        // ─── NO NEW EXPLICIT ANY (BATCH, differential; audit 2026-12-04 M1) ───
+        const addedAny = await findNewAny(filePath, beforeText, virtualContent, sandbox, { relPath: relFile });
+        if (addedAny) {
+            return {
+                success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                error: `TRANSACTION ABORTED - ${explicitAnyMessage(relFile, addedAny)} No files were modified.`,
+            };
         }
-        // ─── END REACT SHIELD (BATCH) ───
+
+        const lintErrors = await newReactViolations(filePath, beforeText, virtualContent);
+        if (lintErrors) {
+            return {
+                success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                error: `TRANSACTION ABORTED - React/JSX Rule Violation in ${path.relative(projectRoot, filePath)}:\n${lintErrors}\n\nNo files were modified.\nFix the violation and resend the full batch. Do not use suppressions.`,
+            };
+        }
     }
 
     // 5. COMMIT: Two-Phase Atomic Write with Unbreakable Rollback
     const writtenFiles: string[] = [];
     if (!dryRun) {
+        const contractError = await standaloneContractError(projectRoot, originalVfs, vfs);
+        if (contractError) return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [], error: contractError };
         const tmpFiles = new Map<string, string>();
         const renamedFiles: string[] = [];
 
@@ -1070,6 +1085,7 @@ export async function batchSemanticEdit(
                 renamedFiles.push(filePath);
                 writtenFiles.push(path.relative(projectRoot, filePath));
             }
+            recordPostEdit(projectRoot, renamedFiles);
         } catch (fatalErr) {
             // PHASE 3: ROLLBACK — Revert successful renames from backup
             for (const donePath of renamedFiles) {
@@ -1211,10 +1227,7 @@ export async function semanticEdit(
     // ".foo" / '"key"' match parser-normalized chunk.symbolName.
     const ext = path.extname(filePath).toLowerCase();
     if (ext !== ".css") symbolName = normalizeWebSymbol(symbolName, ext);
-    const isHtml = ext === ".html" || ext === ".htm";
-    const css = ext === ".css" ? cssTargets(parseResult.chunks, symbolName, mode === "patch" ? searchText : undefined) : undefined;
-    const html = isHtml ? htmlTargets(parseResult.chunks, symbolName, mode === "patch" ? searchText : undefined) : undefined;
-    const webTargetList = css ?? html;
+    const targets = editTargets(parseResult.chunks, ext, symbolName, mode, searchText);
 
     // Find matching chunks by name (prefer AST symbolName, fallback to regex)
     const matches: Array<{ chunk: ParsedChunk; name: string }> = [];
@@ -1223,13 +1236,13 @@ export async function semanticEdit(
     for (const chunk of parseResult.chunks) {
         const name = chunk.symbolName || extractName(chunk);
         if (name) allNames.push(`${name} (L${chunk.startLine}-L${chunk.endLine})`);
-        if (webTargetList ? webTargetList.includes(chunk) : name === symbolName || chunk.aliases?.includes(symbolName)) {
+        if (targets.includes(chunk)) {
             matches.push({ chunk, name });
         }
     }
 
     // `Class.method` (also ::, #, ->): the member inside that container.
-    if (matches.length === 0 && !css) {
+    if (matches.length === 0 && ext !== ".css") {
         const q = findQualifiedChunk(parseResult.chunks, symbolName, c => c.symbolName || extractName(c));
         if (q.chunk) {
             symbolName = q.chunk.symbolName || extractName(q.chunk);
@@ -1319,7 +1332,8 @@ export async function semanticEdit(
             syntaxValid: false,
             error:
                 `Multiple symbols named "${symbolName}" found at: ${locs}. ` +
-                (css ? "Use the selector from outline or a unique patch anchor." :
+                (ext === ".py" || ext === ".pyi" ? "Provide search_text unique to the intended definition." :
+                ext === ".css" ? "Use the selector from outline or a unique patch anchor." :
                     `Name the one you mean as Class.${symbolName}, or use nreki_navigate action:"definition".`),
         };
     }
@@ -1339,11 +1353,11 @@ export async function semanticEdit(
     const payloadLines = (newCode ?? replaceText ?? "").split("\n").length;
 
     // Filo 1: Bloquea payloads monstruosos
-    if (payloadLines > 80) {
+    if (payloadLines > PAYLOAD_LINE_LIMIT) {
         return {
             success: false, filePath, symbolName, oldLines,
             newLines: payloadLines, tokensAvoided: 0, syntaxValid: false,
-            error: `Blocked: Generated payload is ${payloadLines}L (limit: 80L). Decompose into smaller functions.`,
+            error: `Blocked: Generated payload is ${payloadLines}L (limit: ${PAYLOAD_LINE_LIMIT}L). Decompose into smaller functions.`,
         };
     }
     // Filo 2: Bloquea rewrite de símbolos grandes (excepto borrado explícito con new_code:"")
@@ -1368,6 +1382,7 @@ export async function semanticEdit(
                 symbolName: chunk.symbolName || extractName(chunk),
                 startLine: chunk.startLine,
                 language: detectLanguage(filePath) ?? undefined,
+                decoratedFunction: chunk.decoratedFunction,
                 sharedCallable: chunk.sharedCallable,
             },
             newCode,
@@ -1475,51 +1490,38 @@ export async function semanticEdit(
         };
     }
 
-    // ─── NREKI L1.5: REACT/JSX SEMANTIC SHIELD (differential) ───
-    if (language === "typescript" || language === "tsx" || language === "javascript") {
-        try {
-            const { reactEslintSidecar } = await import("./eslint-sidecar.js");
-            const payload = newCode ?? spliceRes.newRawCode ?? "";
-
-            const afterErrors = await reactEslintSidecar.validate(newContent, filePath);
-            if (afterErrors.length > 0) {
-                const beforeErrors = await reactEslintSidecar.validate(content, filePath);
-                const preCounts = new Map<string, number>();
-                for (const be of beforeErrors) {
-                    const k = `${be.code}\0${be.message}`;
-                    preCounts.set(k, (preCounts.get(k) ?? 0) + 1);
-                }
-                const lintErrors = afterErrors.filter(ae => {
-                    const k = `${ae.code}\0${ae.message}`;
-                    const rem = preCounts.get(k) ?? 0;
-                    if (rem > 0) { preCounts.set(k, rem - 1); return false; }
-                    return true;
-                });
-                if (lintErrors.length > 0) {
-                    const errDetails = lintErrors.slice(0, 3).map(e =>
-                        `  L${e.line}:${e.column} [${e.code}] - ${e.message}`
-                    ).join("\n");
-
-                    return {
-                        success: false,
-                        filePath,
-                        symbolName,
-                        oldLines: rawCode.split("\n").length,
-                        newLines: payload.split("\n").length,
-                        tokensAvoided: 0,
-                        syntaxValid: true,
-                        error: `React/JSX Rule Violation detected - file NOT modified:\n${errDetails}\n\nFix the violation and retry. Do not use suppressions.`
-                    };
-                }
-            }
-        } catch (e) {
-            logger.warn(`React shield bypassed: ${(e as Error).message}`);
-        }
+    // ─── NO NEW EXPLICIT ANY (differential; audit 2026-12-04 M1) ───
+    const addedAny = await findNewAny(filePath, content, newContent, sandbox, { relPath: relSingle });
+    if (addedAny) {
+        const payload = newCode ?? spliceRes.newRawCode ?? "";
+        return {
+            success: false,
+            filePath,
+            symbolName,
+            oldLines: rawCode.split("\n").length,
+            newLines: payload.split("\n").length,
+            tokensAvoided: 0,
+            syntaxValid: true,
+            error: explicitAnyMessage(relSingle, addedAny),
+        };
     }
-    // ─── END REACT SHIELD ───
+
+    const lintErrors = await newReactViolations(filePath, content, newContent);
+    if (lintErrors) {
+        return {
+            success: false, filePath, symbolName, oldLines: rawCode.split("\n").length,
+            newLines: (newCode ?? spliceRes.newRawCode ?? "").split("\n").length, tokensAvoided: 0, syntaxValid: true,
+            error: `React/JSX Rule Violation detected - file NOT modified:\n${lintErrors}\n\nFix the violation and retry. Do not use suppressions.`,
+        };
+    }
 
     // Save backup and write to disk ONLY if not dry run
     if (!dryRun) {
+        const contractError = await standaloneContractError(projectRoot, new Map([[filePath, content]]), new Map([[filePath, newContent]]));
+        if (contractError) return {
+            success: false, filePath, symbolName, oldLines, newLines: payloadLines, tokensAvoided: 0, syntaxValid: true,
+            error: contractError,
+        };
         // NREKI-INT-03: never clobber a change made by the user/IDE/another agent
         // while this edit was being validated.
         if (!diskStillMatches(filePath, content)) {
@@ -1538,6 +1540,7 @@ export async function semanticEdit(
         // Atomic write via temp+rename (writeFileSync alone is NOT atomic —
         // OOM/crash mid-write truncates the file), preserving BOM + mode bits.
         atomicWritePreservingTraits(filePath, newContent);
+        recordPostEdit(projectRoot, [filePath]);
     }
 
     // Tokens avoided: without NREKI Claude reads full file + sends old symbol code.

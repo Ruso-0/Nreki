@@ -6,6 +6,7 @@ import type Parser from "web-tree-sitter";
 import { isSensitivePath, safePath, unsafeWriteTarget, writeStateFile } from "../utils/path-jail.js";
 import { signState, verifyState } from "../utils/trust.js";
 import { readSource } from "../utils/read-source.js";
+import { extractPythonGraphImports } from "../repo-map.js";
 import { captureFileTraits, withTraits, applyModeTraits, contentDigest, readSourceForEdit } from "../utils/file-traits.js";
 import { toPosix as toPosixUtil } from "../utils/to-posix.js";
 import { logger, setTxId, clearTxId } from "../utils/logger.js";
@@ -19,7 +20,7 @@ import type {
     NrekiInterceptResult, LspDependentsCoverage,
     TsHealingContext, LspHealingContext,
 } from "./types.js";
-import { extractRawSignatures, detectSignatureRegression, isToxicType } from "./ttrd.js";
+import { detectFileSignatureRegressions, isToxicType } from "./ttrd.js";
 import { attemptAutoHealing, attemptLspAutoHealing } from "./healer.js";
 import { countErrors, errorsBeyondBaseline, type ErrorBaseline } from "./error-baseline.js";
 import { formatErrorList } from "./error-format.js";
@@ -140,6 +141,10 @@ export class NrekiKernel {
     private diskExpectations = new Map<string, string>();
     /** Watcher notifications wait until an approved MCP transaction is committed. */
     private pendingExternalChanges = new Set<string>();
+    private presentPythonStubs = new Set<string>();
+    private nativeStubProbes = new Set<string>();
+    /** Disk states discovered by this transaction before the watcher delivered the event. */
+    private validatedStubChanges = new Map<string, string | null>();
 
     // ─── LSP Sidecars (Go, Python — async child processes) ────
     private lspSidecars = new Map<string, LspSidecarBase>();
@@ -425,6 +430,34 @@ export class NrekiKernel {
         this.tsBuildInfoPath = this.tsBackend.tsBuildInfoPath;
     }
 
+    /**
+     * Hologram mode type-checks against shadow .d.ts files: keep only the .d.ts
+     * roots (JIT) or the ambient files (eager), and emit declarations only. Runs
+     * after the initConfig() of boot and of an outside config change (A1).
+     */
+    private applyHologramProgramShape(): void {
+        if (this.jitMode) {
+            // Keep only .d.ts/.d.mts/.d.cts from rootNames.
+            this.rootNames = new Set(
+                [...this.rootNames].filter(f => /\.d\.[mc]?ts$/i.test(f)),
+            );
+        } else {
+            const ambientSet = new Set(
+                this.ambientFiles.map(f => this.toPosix(path.resolve(this.projectRoot, f))),
+            );
+            this.rootNames = new Set(
+                [...this.rootNames].filter(f => ambientSet.has(f)),
+            );
+        }
+        // CompilerOptions: always set for hologram
+        this.compilerOptions.noEmit = false;
+        this.compilerOptions.declaration = true;
+        this.compilerOptions.emitDeclarationOnly = true;
+        this.compilerOptions.isolatedModules = false;
+        // Sync filtered rootNames back to backend (hologram creates new Set)
+        this.tsBackend.rootNames = this.rootNames;
+    }
+
     /** Validate cache against current TS version. Returns true if cache is usable. */
     private validateBuildInfoCache(): boolean {
         const versionFile = path.join(path.dirname(this.tsBuildInfoPath), "ts-version");
@@ -472,30 +505,12 @@ export class NrekiKernel {
 
         // Hologram mode: override rootNames and compilerOptions
         if (this.mode === "hologram") {
-            if (this.hasJitHologram() && this.prunedFiles.size === 0) {
-                // JIT mode: no pre-computed shadows. Keep only .d.ts/.d.mts/.d.cts from rootNames.
-                this.jitMode = true;
-                this.rootNames = new Set(
-                    [...this.rootNames].filter(f => /\.d\.[mc]?ts$/i.test(f)),
-                );
+            // JIT mode: no pre-computed shadows. Eager mode: pre-computed shadows available.
+            this.jitMode = this.hasJitHologram() && this.prunedFiles.size === 0;
+            this.applyHologramProgramShape();
+            if (this.jitMode) {
                 logger.info(`JIT Holography active. rootNames: ${this.rootNames.size} (.d.ts only). Shadows on-demand.`);
-            } else {
-                // Eager mode: pre-computed shadows available
-                this.jitMode = false;
-                const ambientSet = new Set(
-                    this.ambientFiles.map(f => this.toPosix(path.resolve(this.projectRoot, f))),
-                );
-                this.rootNames = new Set(
-                    [...this.rootNames].filter(f => ambientSet.has(f)),
-                );
             }
-            // CompilerOptions: always set for hologram
-            this.compilerOptions.noEmit = false;
-            this.compilerOptions.declaration = true;
-            this.compilerOptions.emitDeclarationOnly = true;
-            this.compilerOptions.isolatedModules = false;
-            // Sync filtered rootNames back to backend (hologram creates new Set)
-            this.tsBackend.rootNames = this.rootNames;
         }
 
         // ─── Delegate CompilerHost creation to backend (Strangler Fig 2B) ───
@@ -509,23 +524,26 @@ export class NrekiKernel {
 
                 // HOLOGRAM INTERCEPT: serve shadow .d.ts or hide pruned .ts
                 if (self.mode === "hologram") {
-                    if (/\.d\.[mc]?ts$/i.test(fileName)) {
+                    const isUnveiled = (p: string): boolean => self.currentEditTargets.has(p) || self.vfs.has(p);
+                    if (/\.d\.[mc]?ts$/i.test(fileName) && !isUnveiled(posixPath)) {
                         const tsPath = posixPath.replace(/\.d\.([mc]?)ts$/i, ".$1ts");
-                        const shadow = self.shadowContent.get(tsPath);
-                        if (shadow !== undefined) return shadow;
                         const tsxPath = posixPath.replace(/\.d\.([mc]?)ts$/i, ".$1tsx");
-                        const shadow2 = self.shadowContent.get(tsxPath);
-                        if (shadow2 !== undefined) return shadow2;
-                        if (self.jitMode) {
-                            if (!self.jitClassifiedCache.has(tsPath)) {
-                                self.jitClassifyFile(tsPath);
-                                const shadowJ = self.shadowContent.get(tsPath);
-                                if (shadowJ !== undefined) return shadowJ;
-                            }
-                            if (!self.jitClassifiedCache.has(tsxPath)) {
-                                self.jitClassifyFile(tsxPath);
-                                const shadowJ2 = self.shadowContent.get(tsxPath);
-                                if (shadowJ2 !== undefined) return shadowJ2;
+                        if (!isUnveiled(tsPath) && !isUnveiled(tsxPath)) {
+                            const shadow = self.shadowContent.get(tsPath);
+                            if (shadow !== undefined) return shadow;
+                            const shadow2 = self.shadowContent.get(tsxPath);
+                            if (shadow2 !== undefined) return shadow2;
+                            if (self.jitMode) {
+                                if (!self.jitClassifiedCache.has(tsPath)) {
+                                    self.jitClassifyFile(tsPath);
+                                    const shadowJ = self.shadowContent.get(tsPath);
+                                    if (shadowJ !== undefined) return shadowJ;
+                                }
+                                if (!self.jitClassifiedCache.has(tsxPath)) {
+                                    self.jitClassifyFile(tsxPath);
+                                    const shadowJ2 = self.shadowContent.get(tsxPath);
+                                    if (shadowJ2 !== undefined) return shadowJ2;
+                                }
                             }
                         }
                     }
@@ -557,10 +575,19 @@ export class NrekiKernel {
                 if (isSensitivePath(posixPath)) return false;
 
                 if (self.mode === "hologram") {
-                    if (self.currentEditTargets.has(posixPath)) {
+                    const isUnveiled = (p: string): boolean => self.currentEditTargets.has(p) || self.vfs.has(p);
+                    if (isUnveiled(posixPath)) {
+                        if (self.vfs.has(posixPath)) return self.vfs.get(posixPath) !== null;
                         return self.tsBackend.originalFileExists.call(self.tsBackend.host, fileName);
                     }
                     if (self.prunedTsLookup.has(posixPath)) return false;
+                    if (/\.d\.[mc]?ts$/i.test(fileName)) {
+                        const tsPath = posixPath.replace(/\.d\.([mc]?)ts$/i, ".$1ts");
+                        const tsxPath = posixPath.replace(/\.d\.([mc]?)ts$/i, ".$1tsx");
+                        if (isUnveiled(tsPath) || isUnveiled(tsxPath)) {
+                            return self.tsBackend.originalFileExists.call(self.tsBackend.host, fileName);
+                        }
+                    }
                     if (self.shadowDtsLookup.has(posixPath)) return true;
 
                     if (self.jitMode) {
@@ -786,6 +813,7 @@ export class NrekiKernel {
         edits: NrekiEdit[], dependents: string[], computeDiff: boolean, allowHealing = true,
     ): Promise<NrekiInterceptResult> {
         await this.flushExternalChangesLocked();
+        if (!this.mutatedFiles.size) this.validatedStubChanges.clear();
         // Corruption guard: if a previous timeout left the VFS in a partial state, rebuild
         // Moved inside mutex to prevent concurrent purgeCache() calls.
         if (this.tsBackend.isCorrupted) {
@@ -912,7 +940,28 @@ export class NrekiKernel {
                             this.rootNames.add(posixDep);
                         }
                         temporarilyUnveiled.add(posixDep);
+                    } else if (!this.rootNames.has(posixDep)) {
+                        const preExists = this.vfs.has(posixDep)
+                            ? this.vfs.get(posixDep) !== null
+                            : this.tsBackend.originalFileExists.call(this.tsBackend.host, posixDep);
+                        if (preExists && this.isTypeScriptFile(posixDep)) {
+                            this.currentEditTargets.add(posixDep);
+                            this.prunedTsLookup.delete(posixDep);
+                            this.shadowDtsLookup.delete(posixDep.replace(/\.([mc]?)tsx?$/, ".d.$1ts"));
+                            this.rootNames.add(posixDep);
+                            temporarilyUnveiled.add(posixDep);
+                        }
                     }
+                }
+            }
+
+            // Activate ambient @types/* BEFORE baseline/surface when any TS file is involved in implicit mode,
+            // so a brand-new .ts file's first native Write does not look like a global program change.
+            if (this.tsBackend.implicitJsMode) {
+                const touchesRealTs = [...explicitlyEditedFiles, ...filesToEvaluate]
+                    .some(f => /\.(?:d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(f));
+                if (touchesRealTs && this.tsBackend.ensureImplicitTsTypes(true)) {
+                    addedExistingRoot = true;
                 }
             }
 
@@ -929,14 +978,21 @@ export class NrekiKernel {
                 this.tsBackend.captureBaseline(undefined, this.mode);
             }
 
+            // Pre-edit .d.ts baseline when skipLibCheck is enabled.
+            const editedDts = [...explicitlyEditedFiles].filter(f => /\.d\.[cm]?ts$/i.test(f));
+            if (editedDts.length > 0) {
+                if (!this.tsBackend.tsProgram) this.tsBackend.updateProgram();
+                this.tsBackend.captureDtsBaseline(editedDts);
+            }
+
             // TTRD: Extract pre-mutation type contracts (before VFS injection)
             const preContracts = await this.tsBackend.extractCanonicalTypes(explicitlyEditedFiles);
 
             // File/hologram mode check the edited files and their direct importers;
             // native previews (!allowHealing) also compare surface for external importers.
-            // Plain JS files emit no reliable .d.ts surface under implicit checkJs.
+            // Plain JS files emit no .d.ts surface unless `declaration` is explicitly enabled.
             const surfaceFiles = new Set([...explicitlyEditedFiles].filter(
-                f => this.isTypeScriptFile(f) && !(this.tsBackend.implicitJsMode && /\.(?:jsx?|mjs|cjs)$/i.test(f)),
+                f => this.isTypeScriptFile(f) && !(!this.compilerOptions.declaration && /\.(?:jsx?|mjs|cjs)$/i.test(f)),
             ));
             const createdSurfaceFiles = new Set(
                 [...surfaceFiles].filter(f => !(this.vfs.has(f) ? this.vfs.get(f) !== null : this.tsBackend.host.fileExists(f))),
@@ -1016,7 +1072,7 @@ export class NrekiKernel {
             };
 
             // TTRD SINTÁCTICO PRE-SCAN: Python/Go
-            const preRawSignatures = new Map<string, Map<string, string>>();
+            const preRawTexts = new Map<string, string>();
             const rootPosixTTRD = this.toPosix(path.resolve(this.projectRoot));
             for (const edit of edits) {
                 if (edit.proposedContent !== null) {
@@ -1027,10 +1083,14 @@ export class NrekiKernel {
                         continue; // Phase 1 will throw the security error — skip silently here
                     }
                     const ext = path.extname(posixPath).toLowerCase();
-                    if (ext === ".py" || ext === ".go") {
+                    if (ext === ".py" || ext === ".pyi" || ext === ".go") {
                         const vfsEntry = this.vfs.has(posixPath) ? this.vfs.get(posixPath) : undefined;
-                        const oldContent = vfsEntry !== undefined ? (vfsEntry ?? "") : (this.tsBackend.host.readFile(posixPath) ?? "");
-                        preRawSignatures.set(posixPath, extractRawSignatures(oldContent, ext));
+                        const oldContent = vfsEntry !== undefined
+                            ? (vfsEntry ?? "")
+                            : edit.baseContent !== undefined
+                                ? (edit.baseContent ?? "")
+                                : (this.tsBackend.host.readFile(posixPath) ?? "");
+                        preRawTexts.set(posixPath, oldContent);
                     }
                 }
             }
@@ -1099,6 +1159,21 @@ export class NrekiKernel {
 
             // BUG 3 FIXED: Compute AI errors exactly ONCE.
             const originalFatalErrors = await this.tsBackend.getDiagnostics(filesToEvaluate, explicitlyEditedFiles, this.mode);
+            const subconfigCheck = this.tsBackend.implicitJsMode
+                ? await this.tsBackend.validateEnclosingSubconfigs(edits)
+                : { errors: [], regressions: [] };
+            if (subconfigCheck.errors.length > 0) {
+                const seenDiag = new Set(
+                    originalFatalErrors.map(e => `${this.toPosix(path.resolve(this.projectRoot, e.file))}:${e.line}:${e.column}:${e.code}`),
+                );
+                for (const e of subconfigCheck.errors) {
+                    const k = `${this.toPosix(path.resolve(this.projectRoot, e.file))}:${e.line}:${e.column}:${e.code}`;
+                    if (!seenDiag.has(k)) {
+                        seenDiag.add(k);
+                        originalFatalErrors.push(e);
+                    }
+                }
+            }
 
             // ─── Phase 2.5: LSP Sidecar Validation (Go, Python) ─────────
             const sidecarResult = await this.phase2_validateSidecars(edits, originalFatalErrors, rollbackState, lspDependents);
@@ -1108,23 +1183,27 @@ export class NrekiKernel {
                 ? sidecarResult.degradedLanguages : undefined;
             const lspCoverage = sidecarResult.lspCoverage.length > 0
                 ? sidecarResult.lspCoverage : undefined;
+            const collectEvaluatedDependents = (): string[] => {
+                const prog = this.tsBackend.tsProgram;
+                const evalSet = new Set<string>(sidecarResult.evaluatedLspDependents);
+                for (const dep of tsDependents) {
+                    const posixDep = this.toPosix(path.resolve(this.projectRoot, dep));
+                    if (prog?.getSourceFile(posixDep)) {
+                        evalSet.add(this.toPosix(path.relative(this.projectRoot, posixDep)));
+                    }
+                }
+                return [...evalSet];
+            };
             // ─── End Phase 2.5 ───────────────────────────────────────────
 
             // ─── TTRD SINTÁCTICO: Evaluación Post-Mutación ───
-            for (const [posixPath, oldSigsMap] of preRawSignatures.entries()) {
+            for (const [posixPath, oldContent] of preRawTexts.entries()) {
                 const newContent = this.vfs.get(posixPath) ?? "";
                 const ext = path.extname(posixPath).toLowerCase();
-                const newSigsMap = extractRawSignatures(newContent, ext);
-                for (const [symbol, oldSig] of oldSigsMap.entries()) {
-                    const newSig = newSigsMap.get(symbol);
-                    if (newSig) {
-                        const { isRegression, reason } = detectSignatureRegression(oldSig, newSig, ext);
-                        if (isRegression) {
-                            sidecarWarnings.push(
-                                `[⚠️ TTRD WARNING] Type degradation detected in ${path.basename(posixPath)}::${symbol}().\n  Reason: ${reason}\n  Old: \`${oldSig}\`\n  New: \`${newSig}\``
-                            );
-                        }
-                    }
+                for (const reg of detectFileSignatureRegressions(oldContent, newContent, ext)) {
+                    sidecarWarnings.push(
+                        `[⚠️ TTRD WARNING] Type degradation detected in ${path.basename(posixPath)}::${reg.symbol}().\n  Reason: ${reg.reason}\n  Old: \`${reg.oldSig}\`\n  New: \`${reg.newSig}\``
+                    );
                 }
             }
 
@@ -1172,7 +1251,11 @@ export class NrekiKernel {
                     const finalEditedFiles = new Set(explicitlyEditedFiles);
                     for (const f of healing.newlyTouchedFiles) finalEditedFiles.add(f);
                     const postContracts = await this.tsBackend.extractCanonicalTypes(finalEditedFiles);
-                    const regressions = this.tsBackend.computeTypeRegressions(preContracts, postContracts);
+                    const regressions = [
+                        ...this.tsBackend.computeTypeRegressions(preContracts, postContracts),
+                        ...subconfigCheck.regressions,
+                    ];
+                    const evaluatedDependents = collectEvaluatedDependents();
                     // The healer also edited other files: never claim an unchanged API here.
                     const { declaresGlobals, programChanged } = compareSurface();
 
@@ -1202,6 +1285,7 @@ export class NrekiKernel {
                         lspCoverage,
                         declaresGlobals,
                         programChanged,
+                        evaluatedDependents,
                     };
                 }
                 // ─── END Auto-Healing ────────────────────────────────────
@@ -1265,7 +1349,11 @@ export class NrekiKernel {
 
             // TTRD post-contracts (clean path)
             const postContracts = await this.tsBackend.extractCanonicalTypes(explicitlyEditedFiles);
-            const regressions = this.tsBackend.computeTypeRegressions(preContracts, postContracts);
+            const regressions = [
+                ...this.tsBackend.computeTypeRegressions(preContracts, postContracts),
+                ...subconfigCheck.regressions,
+            ];
+            const evaluatedDependents = collectEvaluatedDependents();
 
             // Same declarations and same program files: nothing beyond the checked
             // files can change. Otherwise the footer asks for tsc.
@@ -1289,6 +1377,7 @@ export class NrekiKernel {
                 architectureDiff,
                 degradedLanguages,
                 lspCoverage,
+                evaluatedDependents,
                 ...surface,
             };
 
@@ -1356,11 +1445,13 @@ export class NrekiKernel {
                 };
                 if (result.regressions?.length) return {
                     ...result, safe: false, exitCode: 2,
-                    errorText: "[NREKI] Native edit weakens type safety: " + result.regressions.map(r => r.symbol).join(", ") + ".",
+                    errorText: "[NREKI] Native edit weakens type safety: " + result.regressions.map(
+                        r => `${r.symbol}: ${r.oldType} -> ${r.newType}`,
+                    ).join("\n"),
                 };
                 const hasTypeScript = edits.some(e => {
                     const p = this.resolvePosixPath(e.targetFile);
-                    return this.isTypeScriptFile(p) && !(this.tsBackend.implicitJsMode && /\.(?:jsx?|mjs|cjs)$/i.test(p));
+                    return this.isTypeScriptFile(p) && !(!this.compilerOptions.declaration && /\.(?:jsx?|mjs|cjs)$/i.test(p));
                 });
                 const surfaceSafe = (result.exportedApiUnchanged === true || result.exportedApiAdditive === true)
                     && !result.declaresGlobals
@@ -1369,6 +1460,13 @@ export class NrekiKernel {
                     ...result, safe: false, exitCode: 2,
                     errorText: "[NREKI] Native edit changes declarations beyond this validation mode's coverage. Use nreki_code action:\"batch_edit\" and run the project compiler.",
                 };
+                // A native Write takes place after this preview releases the lock.
+                const stubs = edits.filter(e => e.proposedContent !== null && /\.pyi$/i.test(e.targetFile))
+                    .map(e => this.resolvePosixPath(e.targetFile)).filter(file => !fs.existsSync(file));
+                for (const stub of stubs) {
+                    this.nativeStubProbes.add(stub);
+                    if (this.nativeStubProbes.size > 256) this.nativeStubProbes.delete(this.nativeStubProbes.values().next().value!);
+                }
                 return result;
             } finally {
                 // Validation, rollback and sidecar resync share one lock: a MCP
@@ -1443,6 +1541,7 @@ export class NrekiKernel {
         degradedLanguages: string[];
         sidecarBaselines: Map<LspSidecarBase, ErrorBaseline>;
         lspCoverage: LspDependentsCoverage[];
+        evaluatedLspDependents: string[];
     }> {
         const sidecarEdits = new Map<LspSidecarBase, Array<{ filePath: string; content: string | null }>>();
         // The same files at their content BEFORE this transaction (baseline input).
@@ -1451,6 +1550,7 @@ export class NrekiKernel {
         const sidecarWarnings: string[] = [];
         const degradedLanguages: string[] = [];
         const lspCoverage: LspDependentsCoverage[] = [];
+        const evaluatedLspDependents: string[] = [];
 
         for (const edit of edits) {
             const posixPath = this.toPosix(path.resolve(this.projectRoot, edit.targetFile));
@@ -1497,8 +1597,10 @@ export class NrekiKernel {
                 // the baseline is taken: an edit that changed `Greet` to return int
                 // was accepted while main.go, never opened, no longer compiled.
                 const watch = this.sidecarWatchList(sidecar, scEdits, lspDependents);
+                const before = [...(preEdit.get(sidecar) ?? []), ...watch.staged];
+                if (sidecar.languageId === "python") this.refreshImportedStubs(sidecar, [...before, ...scEdits]);
                 const baseline = countErrors(await sidecar.baselineErrors(
-                    [...(preEdit.get(sidecar) ?? []), ...watch.staged],
+                    before,
                     watch.fromDisk,
                 ));
                 sidecarBaselines.set(sidecar, baseline);
@@ -1509,6 +1611,12 @@ export class NrekiKernel {
                     skipped: watch.skipped,
                 });
                 const sidecarErrors = await sidecar.validateEdits(scEdits);
+                for (const dep of lspDependents) {
+                    const posixDep = this.toPosix(path.resolve(this.projectRoot, dep));
+                    if (sidecar.hasOpenDocument(posixDep)) {
+                        evaluatedLspDependents.push(this.toPosix(path.relative(this.projectRoot, posixDep)));
+                    }
+                }
                 originalFatalErrors.push(...errorsBeyondBaseline(sidecarErrors, baseline));
             } catch (err) {
                 const reason = (err as Error)?.message ?? String(err);
@@ -1520,7 +1628,7 @@ export class NrekiKernel {
             }
         }
 
-        return { sidecarEdits, sidecarWarnings, degradedLanguages, sidecarBaselines, lspCoverage };
+        return { sidecarEdits, sidecarWarnings, degradedLanguages, sidecarBaselines, lspCoverage, evaluatedLspDependents };
     }
 
     /**
@@ -1843,10 +1951,14 @@ export class NrekiKernel {
             // An external dependency may have changed after validation. Its
             // notification was deferred to preserve this staged transaction;
             // abort rather than commit against a compiler state now outdated.
-            if (filesToCommit.size > 0 && this.pendingExternalChanges.size > 0) {
-                throw new NrekiConflictError([...this.pendingExternalChanges].map(
-                    file => path.relative(this.projectRoot, file).replace(/\\/g, "/"),
-                ));
+            if (filesToCommit.size > 0 && (this.pendingExternalChanges.size || this.validatedStubChanges.size)) {
+                const changed = new Set(this.pendingExternalChanges);
+                for (const [stub, digest] of this.validatedStubChanges) {
+                    if (this.stubDiskDigest(stub) !== digest) changed.add(stub);
+                    else if (!filesToCommit.has(stub)) changed.delete(stub);
+                }
+                if (changed.size) throw new NrekiConflictError([...changed].map(file =>
+                    path.relative(this.projectRoot, file).replace(/\\/g, "/")));
             }
             const conflicts = this.findDiskConflicts(filesToCommit);
             if (conflicts.length > 0) throw new NrekiConflictError(conflicts);
@@ -1922,6 +2034,11 @@ export class NrekiKernel {
                 this.bumpDiskVersion(posixPath);
             }
 
+            // The validated program still contains the edited sources before hologram roots are released.
+            if (this.mode !== "project" && filesToCommit.size > 0) {
+                this.tsBackend.captureBaseline(filesToCommit, this.mode);
+            }
+
             // INT-02: shadows (.d.ts served for pruned files) were generated from the
             // PREVIOUS disk content. Drop them for every committed file, otherwise the
             // next edit elsewhere type-checks against the stale signature.
@@ -1933,6 +2050,7 @@ export class NrekiKernel {
                     if (this.prunedFiles.delete(posixPath)) shadowsChanged = true;
                 }
                 if (shadowsChanged) this.buildShadowLookups();
+                this.applyHologramProgramShape();
             }
 
             // P18: VFS clear and rebuild
@@ -1947,7 +2065,7 @@ export class NrekiKernel {
             try {
                 this.tsBackend.updateProgram();
                 // DR/LS synced via tsBackend
-                this.tsBackend.captureBaseline(undefined, this.mode);
+                if (this.mode === "project") this.tsBackend.captureBaseline(undefined, this.mode);
             } catch (rebuildErr) {
                 // A-10: Force full rebuild on next operation
                 this.tsBackend.purgeCache();
@@ -2026,12 +2144,16 @@ export class NrekiKernel {
             this.mutatedFiles.clear();
             this.logicalTime += 1000;
 
-            // Force cold rebuild from disk reality
+            // Restore disk roots as well as overlays after a failed commit.
+            if (this.mode === "hologram") {
+                this.initConfig();
+                this.applyHologramProgramShape();
+            }
             this.tsBackend.purgeCache();
             try {
                 this.tsBackend.updateProgram();
                 // DR/LS synced via tsBackend
-                this.tsBackend.captureBaseline(undefined, this.mode);
+                if (this.mode === "project") this.tsBackend.captureBaseline(undefined, this.mode);
             } catch {
                 // If rebuild also fails, mark kernel for full reconstruction
                 this.tsBackend.purgeCache(true);
@@ -2077,6 +2199,9 @@ export class NrekiKernel {
         this.mutatedFiles.clear();
         this.diskExpectations.clear();
 
+        for (const { target, backup } of physicalUndoLog) {
+            if (/\.pyi$/i.test(target) && (!backup || !fs.existsSync(target))) this.notifyStubPresence(target);
+        }
         logger.info("Atomic commit materialized. Disk synchronized.");
         });
     }
@@ -2174,8 +2299,10 @@ export class NrekiKernel {
     private restoreHologramVeil(temporarilyUnveiled: Set<string>): void {
         if (this.mode === "hologram" && temporarilyUnveiled.size > 0) {
             for (const file of temporarilyUnveiled) {
-                this.prunedTsLookup.add(file);
-                this.shadowDtsLookup.add(file.replace(/\.([mc]?)tsx?$/, ".d.$1ts"));
+                if (this.prunedFiles.has(file)) {
+                    this.prunedTsLookup.add(file);
+                    this.shadowDtsLookup.add(file.replace(/\.([mc]?)tsx?$/, ".d.$1ts"));
+                }
                 this.rootNames.delete(file);
                 this.vfsClock.set(file, new Date(this.logicalTime + 1));
                 this.jitClassifiedCache.delete(file);
@@ -2328,15 +2455,22 @@ export class NrekiKernel {
      * diagnostics for .js files.
      */
     public getSemanticCoverage(
-        filePath: string,
-        options?: { treatAsExisting?: boolean },
-    ): { backend: "typescript" | "lsp" | null; languageId?: string; outsideProgram?: boolean; implicitJs?: boolean } {
-        const posixPath = this.resolvePosixPath(filePath);
-        // Not selected by the tsconfig (excluded, or a solution-style root config
-        // with "files": [] + references): the file was checked, its importers were
-        // not, so the banner must not claim a project-wide check (G-01).
-        const outsideProgram = () => !this.tsBackend.isInConfiguredProgram(posixPath, options?.treatAsExisting === true);
-        if (/\.(d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(posixPath)) return { backend: "typescript", outsideProgram: outsideProgram() };
+    filePath: string,
+    options?: { treatAsExisting?: boolean },
+): { backend: "typescript" | "lsp" | null; languageId?: string; outsideProgram?: boolean; implicitJs?: boolean; unconfiguredTs?: boolean } {
+    const posixPath = this.resolvePosixPath(filePath);
+    // Not selected by the tsconfig (excluded, or a solution-style root config
+    // with "files": [] + references): the file was checked, its importers were
+    // not, so the banner must not claim a project-wide check (G-01).
+    const outsideProgram = () => !this.tsBackend.implicitJsMode
+        && !this.tsBackend.isInConfiguredProgram(posixPath, options?.treatAsExisting === true);
+    if (/\.(d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(posixPath)) {
+        return {
+            backend: "typescript",
+            outsideProgram: outsideProgram(),
+            ...(this.tsBackend.implicitJsMode ? { unconfiguredTs: true } : {}),
+        };
+    }
         if (/\.(jsx?|mjs|cjs)$/i.test(posixPath)) {
             return this.compilerOptions?.allowJs && this.compilerOptions?.checkJs
                 ? {
@@ -2369,7 +2503,7 @@ export class NrekiKernel {
             return sf !== undefined && sf.text !== disk;
         }
         if (!this.rootNames.has(p)) {
-            return this.tsBackend.isInConfiguredProgram(p);
+            return (sf !== undefined && sf.text !== disk) || this.tsBackend.isInConfiguredProgram(p);
         }
         return !sf || sf.text !== disk;
     }
@@ -2392,13 +2526,95 @@ export class NrekiKernel {
     private async flushExternalChangesLocked(): Promise<void> {
         if (this.mutatedFiles.size > 0 || this.pendingExternalChanges.size === 0) return;
         const changed = [...this.pendingExternalChanges];
+        // Watcher batches coalesce add/change events. A stub now present on disk
+        // may be new even when its implementation and importers were already open.
+        for (const file of changed) {
+            if (/\.pyi$/i.test(file)) this.notifyStubPresence(file);
+        }
         await this.notifyExternalChangeLocked(changed);
         for (const file of changed) this.pendingExternalChanges.delete(file);
+    }
+
+    private pythonStubRoots(): string[] {
+        const roots = new Set([this.projectRoot, path.posix.join(this.projectRoot, "src")]);
+        const config = path.posix.join(this.projectRoot, "pyrightconfig.json");
+        if (ts.sys.fileExists(config)) {
+            const data = ts.readConfigFile(config, ts.sys.readFile).config;
+            const addPaths = (values: unknown): void => {
+                if (!Array.isArray(values)) return;
+                for (const item of values) {
+                    if (typeof item === "string") roots.add(this.resolvePosixPath(item));
+                }
+            };
+            addPaths(data?.extraPaths);
+            if (Array.isArray(data?.executionEnvironments)) {
+                for (const env of data.executionEnvironments) {
+                    if (typeof env?.root === "string") roots.add(this.resolvePosixPath(env.root));
+                    addPaths(env?.extraPaths);
+                }
+            }
+        }
+        return [...roots];
+    }
+
+    /** Undefined means unreadable. Such a watcher event must remain a conflict. */
+    private stubDiskDigest(file: string): string | null | undefined {
+        try {
+            const target = safePath(this.projectRoot, file);
+            return sha256File(target);
+        } catch (err) {
+            return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+        }
+    }
+
+    /** Flush local stub additions/removals before Pyright takes the transaction baseline. */
+    private refreshImportedStubs(sidecar: LspSidecarBase, docs: ReadonlyArray<{ filePath: string; content: string | null }>): void {
+        const candidates = new Set(this.nativeStubProbes);
+        const configuredRoots = this.pythonStubRoots();
+        for (const doc of docs) {
+            if (!doc.content) continue;
+            const dir = path.posix.dirname(doc.filePath);
+            for (const spec of extractPythonGraphImports(doc.content)) {
+                const dots = spec.match(/^\.+/)?.[0].length ?? 0;
+                const modulePath = spec.slice(dots).replaceAll(".", "/");
+                const roots = dots ? [this.toPosix(path.resolve(dir, "../".repeat(dots - 1)))]
+                    : [dir, ...configuredRoots];
+                for (const root of roots) {
+                    const base = path.posix.join(root, modulePath);
+                    if (base !== this.projectRoot && !base.startsWith(this.projectRoot + "/")) continue;
+                    if (modulePath) candidates.add(base + ".pyi");
+                    candidates.add(path.posix.join(base, "__init__.pyi"));
+                }
+            }
+        }
+        for (const file of candidates) {
+            const present = ts.sys.fileExists(file);
+            if (present) this.nativeStubProbes.delete(file);
+            if (present === this.presentPythonStubs.has(file)) continue;
+            // A late watcher event is redundant only if the same bytes still exist at commit.
+            const digest = this.stubDiskDigest(file);
+            if (digest !== undefined) this.validatedStubChanges.set(file, digest);
+            sidecar.notifyFilePresence(file, present);
+            if (present) this.presentPythonStubs.add(file);
+            else this.presentPythonStubs.delete(file);
+        }
+    }
+
+    private notifyStubPresence(file: string): void {
+        const sidecar = this.lspSidecars.get(".pyi");
+        if (!sidecar?.isHealthy()) return;
+        const present = ts.sys.fileExists(file);
+        sidecar.notifyFilePresence(file, present);
+        const key = this.resolvePosixPath(file);
+        if (present) this.presentPythonStubs.add(key);
+        else this.presentPythonStubs.delete(key);
+        if (present) this.nativeStubProbes.delete(key);
     }
 
     private async notifyExternalChangeLocked(filePaths: string[]): Promise<void> {
             const changed = filePaths.map(p => this.resolvePosixPath(p));
             let touchesTypeScript = false;
+            let touchesConfig = false;
             for (const p of changed) {
                 this.vfs.delete(p);
                 this.vfsClock.delete(p);
@@ -2407,6 +2623,7 @@ export class NrekiKernel {
                 this.bumpDiskVersion(p);
                 const isTsRelated = this.isTypeScriptFile(p) || /\.json$/i.test(p);
                 if (isTsRelated) touchesTypeScript = true;
+                if (this.tsBackend.isConfigFile(p)) touchesConfig = true;
                 if (this.mode === "hologram") {
                     this.jitClassifiedCache.delete(p);
                     this.shadowContent.delete(p);
@@ -2417,6 +2634,12 @@ export class NrekiKernel {
                 }
             }
             if (touchesTypeScript) {
+                // compilerOptions and the root files come from the config: read it
+                // again, as boot does, or edits are checked under the old options (A1).
+                if (touchesConfig) {
+                    this.initConfig();
+                    if (this.mode === "hologram") this.applyHologramProgramShape();
+                }
                 if (this.mode === "hologram") this.buildShadowLookups();
                 this.tsBackend.releaseMutatedDocuments(new Set(changed));
                 this.logicalTime += 1000;
@@ -2453,6 +2676,7 @@ export class NrekiKernel {
         return this.tsBackend.getTypeShape(posixPath, symbolName);
     }
 
+    /** Files staged in the VFS. Read by tests only. */
     public getStagingSize(): number { return this.vfs.size; }
     public getTrackedFiles(): number { return this.rootNames.size; }
     /**
@@ -2475,11 +2699,8 @@ export class NrekiKernel {
     }
 
     /**
-     * Current project error count via baseline cache.
-     *
-     * Between tool calls the VFS is empty (each intercept ends in
-     * commit → captureBaseline() or rollback → VFS clean).
-     * Therefore the baseline reflects the current disk state.
+     * Cached diagnostic count for the full project in project mode, or for the
+     * most recently checked files in file and hologram modes.
      *
      * Cost: O(1) - no compiler invocation needed.
      */
@@ -2522,12 +2743,12 @@ export class NrekiKernel {
         return !!this.jitParser && !!this.jitClassifyFn;
     }
 
-    /** Get number of files classified on-demand by JIT. */
+    /** Get number of files classified on-demand by JIT. Read by tests only. */
     public getJitCacheSize(): number {
         return this.jitClassifiedCache.size;
     }
 
-    /** Get the monotonic logical clock (for harvester epoch detection). */
+    /** The monotonic logical clock that stamps VFS writes. Read by tests only. */
     public getLogicalTime(): number {
         return this.logicalTime;
     }

@@ -373,10 +373,10 @@ describe("F10. smaller holes", () => {
     it("an older init never downgrades a newer hook", () => {
         const project = mkTmp("nreki-f10-down-");
         write(project, "package.json", "{}");
-        const hook = write(project, ".claude/hooks/nreki-enforcer.mjs", "#!/usr/bin/env node\n// nreki-enforcer:v9 — from a newer NREKI\n");
+        const hook = write(project, ".claude/hooks/nreki-enforcer.mjs", "#!/usr/bin/env node\n// nreki-enforcer:v10 — from a newer NREKI\n");
         const result = runInit({ cwd: project, home: mkTmp("nreki-f10-home-"), agent: "claude", mcp: false });
         expect(result.actions.find(a => a.path.endsWith("nreki-enforcer.mjs"))?.note).toContain("newer NREKI hook");
-        expect(fs.readFileSync(hook, "utf8")).toContain("v9");
+        expect(fs.readFileSync(hook, "utf8")).toContain("v10");
     });
 
     it("a file in a merge conflict (three index stages) is named once", () => {

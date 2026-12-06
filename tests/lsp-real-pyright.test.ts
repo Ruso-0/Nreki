@@ -120,6 +120,90 @@ describe.skipIf(!pyrightAvailable)("real pyright", () => {
         expect(fs.readFileSync(lib, "utf8")).toContain("n + 2");
     }, 120_000);
 
+    it.each(["native", "external", "commit"])("tracks stub precedence after %s creation and external deletion", async (route) => {
+        const dir = pyProject();
+        const kernel = new NrekiKernel();
+        kernel.boot(dir, "file");
+        const sidecar = new PythonLspSidecar(dir);
+        kernel.registerSidecar(".py", sidecar);
+        kernel.registerSidecar(".pyi", sidecar);
+        cleanups.push(() => kernel.shutdownSidecars());
+        const stub = path.join(dir, "lib.pyi");
+        const main = path.join(dir, "main.py");
+        const proposedContent = "def helper() -> int: ...\ndef extra() -> str: ...\n";
+        const edit = [{ targetFile: stub, proposedContent }];
+        if (route !== "commit") {
+            if (route === "native") {
+                expect((await kernel.previewAtomicBatch(edit, [main])).safe).toBe(true);
+            } else {
+                expect((await kernel.previewAtomicBatch([{ targetFile: main, proposedContent: MAIN }])).safe).toBe(true);
+            }
+            fs.writeFileSync(stub, proposedContent);
+        } else {
+            expect((await kernel.interceptAtomicBatch(edit, [main])).safe).toBe(true);
+            await kernel.commitToDisk();
+        }
+        const importer = "from lib import extra\n\nanswer: str = extra()\n";
+        const preview = (content: string) => kernel.previewAtomicBatch([{ targetFile: main, proposedContent: content }]);
+        const fromStub = await preview(importer);
+        expect(listed(fromStub.structured)).toEqual([]);
+        expect(fromStub.safe).toBe(true);
+        expect((await preview(importer.replace("answer: str", "answer: int"))).safe).toBe(false);
+
+        fs.unlinkSync(stub);
+        if (route === "commit") await kernel.notifyExternalChange([stub]);
+        const fromModule = await preview(importer);
+        expect(fromModule.safe).toBe(false);
+        expect(listed(fromModule.structured).join("\n")).toContain('"extra" is unknown import symbol');
+    }, 120_000);
+
+    it.each(["root", "extraPaths"])("validates an immediate batch against a package stub under %s and observes its deletion", async (layout) => {
+        const dir = pyProject();
+        const pkg = path.join(dir, layout === "root" ? "" : "vendor", "svc");
+        fs.mkdirSync(pkg, { recursive: true });
+        if (layout === "extraPaths") {
+            fs.writeFileSync(path.join(dir, "pyrightconfig.json"), '{"executionEnvironments":[{"root":".","extraPaths":["vendor"]}]}');
+        }
+        fs.writeFileSync(path.join(pkg, "__init__.py"), "value = 1\nimplementation_only = 2\n");
+        const clients = path.join(dir, "clients");
+        fs.mkdirSync(clients);
+        const main = path.join(clients, "client.py");
+        const code = "from svc import value\n\ndef read() -> int:\n    return value\n";
+        fs.writeFileSync(main, code);
+        const kernel = new NrekiKernel();
+        kernel.boot(dir, "file");
+        const sidecar = new PythonLspSidecar(dir);
+        kernel.registerSidecar(".py", sidecar);
+        kernel.registerSidecar(".pyi", sidecar);
+        cleanups.push(() => kernel.shutdownSidecars());
+        const check = (content: string) => kernel.interceptAtomicBatch([{ targetFile: main, proposedContent: content }]);
+        expect((await check(code)).safe).toBe(true);
+        await kernel.commitToDisk();
+        const stub = path.join(pkg, "__init__.pyi");
+        fs.writeFileSync(stub, "value: int\nextra: str\n");
+        const importer = code.replace("import value", "import extra").replace("-> int", "-> str").replace("return value", "return extra");
+        const fromStub = await check(importer);
+        expect(fromStub.safe, fromStub.errorText).toBe(true);
+        expect(fromStub.degradedLanguages).toBeUndefined();
+        // The watcher delivers the creation that this transaction already saw.
+        await kernel.notifyExternalChange([stub]);
+        await kernel.commitToDisk();
+        fs.unlinkSync(stub);
+        const implementation = code.replaceAll("value", "implementation_only");
+        const fromDisk = await check(implementation);
+        expect(fromDisk.safe, fromDisk.errorText).toBe(true);
+        await kernel.commitToDisk();
+        expect(fs.readFileSync(main, "utf8")).toBe(implementation);
+
+        fs.writeFileSync(stub, "value: int\nextra: str\n");
+        const staged = await check(importer);
+        expect(staged.safe, staged.errorText).toBe(true);
+        // A second write after validation is a real conflict, even before the watcher delivers it.
+        fs.writeFileSync(stub, "value: int\nextra: int\n");
+        await expect(kernel.commitToDisk()).rejects.toThrow(/conflict/i);
+        expect(fs.readFileSync(main, "utf8")).toBe(implementation);
+    }, 120_000);
+
     it("an empty overlay of a real file hides its symbols from importers; a buffer absent on disk is not importable (I-01)", async () => {
         const dir = pyProject();
         const sidecar = new PythonLspSidecar(dir);

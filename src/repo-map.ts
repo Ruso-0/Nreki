@@ -92,7 +92,7 @@ interface DependencyGraphData {
 const SUPPORTED_EXTENSIONS = new Set([
     ".ts", ".tsx", ".mts", ".cts",
     ".js", ".jsx", ".mjs", ".cjs",
-    ".py", ".go",
+    ".py", ".pyi", ".go",
     ".css", ".json", ".html",
     ".kt", ".kts",
     ".java",
@@ -240,12 +240,13 @@ export function extractExports(content: string, ext: string): string[] {
             const firstSel = cleanCss.split("{")[0]?.trim().slice(0, 40);
             exports.add(firstSel || "styles");
         }
-    } else if (ext === ".py") {
-        // Python: top-level def/class (non-underscore) are public
-        const pyRe = /^(?:async\s+)?(?:def|class)\s+(\w+)/gm;
+    } else if (ext === ".py" || ext === ".pyi") {
+        // Python: top-level def/class, `type Name = ...`, and typed module declarations (`Name: TypeAlias = ...`, `X: Final[int]`)
+        const pyRe = /^(?:(?:async\s+)?(?:def|class)|type)\s+([A-Za-z]\w*)|^([A-Za-z]\w*)\s*:/gm;
         let m;
         while ((m = pyRe.exec(content)) !== null) {
-            if (!m[1].startsWith("_")) exports.add(m[1]);
+            const sym = m[1] ?? m[2];
+            if (sym && !sym.startsWith("_")) exports.add(sym);
         }
     } else if (ext === ".go") {
         // Go: capitalized names are exported
@@ -277,7 +278,7 @@ export function extractImports(content: string, ext: string): string[] {
         while ((m = dynRe.exec(content)) !== null) imports.add(m[1]);
         const sideRe = /^\s*import\s+["']([^"']+)["']/gm;
         while ((m = sideRe.exec(content)) !== null) imports.add(m[1]);
-    } else if (ext === ".py") {
+    } else if (ext === ".py" || ext === ".pyi") {
         const pyFromRe = /^from\s+(\S+)\s+import/gm;
         let m;
         while ((m = pyFromRe.exec(content)) !== null) {
@@ -501,17 +502,22 @@ export function buildFastLookup(allFiles: string[]): Map<string, string> {
     const lookup = new Map<string, string>();
     for (const file of allFiles) {
         const normalized = file.replace(/\\/g, "/");
+        // A .pyi stub resolves an import only when no .py module of that name exists.
+        const isStub = normalized.endsWith(".pyi");
+        const setAlias = (key: string): void => {
+            if (!isStub || !lookup.has(key)) lookup.set(key, normalized);
+        };
         const noExt = normalized.replace(/\.[^/.]+$/, "");
-        lookup.set(noExt, normalized);
+        setAlias(noExt);
         lookup.set(normalized, normalized);
         if (noExt.startsWith("src/")) {
-            lookup.set(noExt.slice(4), normalized);
+            setAlias(noExt.slice(4));
         }
         if (noExt.endsWith("/index")) {
             const dir = noExt.slice(0, -6);
-            lookup.set(dir, normalized);
+            setAlias(dir);
             if (dir.startsWith("src/")) {
-                lookup.set(dir.slice(4), normalized);
+                setAlias(dir.slice(4));
             }
         }
         // Python package: `import pkg` / `from pkg import x` reads pkg/__init__.py
@@ -526,10 +532,10 @@ export function buildFastLookup(allFiles: string[]): Map<string, string> {
             const pkgName = match[1];
             const internalPath = match[2];
             const aliasKey = internalPath ? `${pkgName}/${internalPath}` : pkgName;
-            lookup.set(aliasKey, normalized);
+            setAlias(aliasKey);
             if (internalPath.endsWith("/index")) {
                 const dirAlias = internalPath.slice(0, -6);
-                lookup.set(dirAlias ? `${pkgName}/${dirAlias}` : pkgName, normalized);
+                setAlias(dirAlias ? `${pkgName}/${dirAlias}` : pkgName);
             }
         }
     }
@@ -546,7 +552,7 @@ export function resolveImportFast(
 ): string | null {
     // Python relative import: ".mod", "..pkg.mod", "." — dots then a dotted name,
     // never a "/". It used to be joined as a path ("pkg/.mod") and never resolved.
-    if (currentFile.endsWith(".py") && /^\.+[\w.]*$/.test(importStr)) {
+    if ((currentFile.endsWith(".py") || currentFile.endsWith(".pyi")) && /^\.+[\w.]*$/.test(importStr)) {
         const rest = importStr.replace(/^\.+/, "");
         const dots = importStr.length - rest.length;
         let dir = path.posix.dirname(currentFile.replace(/\\/g, "/"));
@@ -651,13 +657,15 @@ function goImportResolver(allFiles: string[], goModules: GoModule[]): (importPat
  * only strips leading components of the import; this strips them from the
  * file path. Among several candidates the one nearest to the importer wins.
  */
-function pythonSuffixResolver(allFiles: string[]): (importStr: string, importer: string) => string | null {
+function pythonSuffixResolver(allFiles: string[]): (importStr: string, importer: string) => string[] {
     let bySuffix: Map<string, string[]> | null = null;
     const build = (): Map<string, string[]> => {
         const map = new Map<string, string[]>();
+        const all = new Set(allFiles);
         for (const f of allFiles) {
-            if (!f.endsWith(".py")) continue;
-            const noExt = f.slice(0, -3);
+            // A stub stands in only for a module that has no .py beside it.
+            if (!f.endsWith(".py") && !(f.endsWith(".pyi") && !all.has(f.slice(0, -1)))) continue;
+            const noExt = f.replace(/\.pyi?$/, "");
             const segments = (noExt.endsWith("/__init__") ? noExt.slice(0, -9) : noExt).split("/");
             for (let i = 0; i < segments.length; i++) {
                 const key = segments.slice(i).join("/");
@@ -675,18 +683,40 @@ function pythonSuffixResolver(allFiles: string[]): (importStr: string, importer:
         return n;
     };
 
-    return (importStr: string, importer: string): string | null => {
-        if (importStr.startsWith(".") || !/^[\w.]+$/.test(importStr)) return null;
+    return (importStr: string, importer: string): string[] => {
+        if (importStr.startsWith(".") || !/^[\w.]+$/.test(importStr)) return [];
         bySuffix ??= build();
-        const candidates = bySuffix.get(importStr.replace(/\./g, "/"));
-        if (!candidates || candidates.length === 0) return null;
-        let best = candidates[0];
-        let bestShared = sharedPrefix(best, importer);
-        for (let i = 1; i < candidates.length; i++) {
-            const shared = sharedPrefix(candidates[i], importer);
-            if (shared > bestShared) { best = candidates[i]; bestShared = shared; }
+        const asPath = importStr.replace(/\./g, "/");
+        const candidates = bySuffix.get(asPath);
+        if (!candidates || candidates.length === 0) return [];
+        if (candidates.length === 1) return candidates;
+
+        const importerDir = path.posix.dirname(importer.replace(/\\/g, "/"));
+        const siblingPrefix = importerDir === "." ? "" : `${importerDir}/`;
+        // 1. Same-directory sibling (`pkg/main.py` -> `pkg/shared.py`) wins unambiguously.
+        const siblings = candidates.filter(c => {
+            const noExt = c.replace(/\.pyi?$/, "");
+            const mod = noExt.endsWith("/__init__") ? noExt.slice(0, -9) : noExt;
+            return mod === `${siblingPrefix}${asPath}`;
+        });
+        if (siblings.length > 0) return siblings;
+
+        // 2. Otherwise keep every candidate tied for the longest shared directory prefix
+        //    (up to 8 so homonymous modules across sibling services are never silently missed).
+        let bestShared = -1;
+        for (const c of candidates) {
+            const s = sharedPrefix(c, importer);
+            if (s > bestShared) bestShared = s;
         }
-        return best;
+        if (bestShared === 0) {
+            const exactRoot = candidates.filter(c => {
+                const noExt = c.replace(/\.pyi?$/, "");
+                const mod = noExt.endsWith("/__init__") ? noExt.slice(0, -9) : noExt;
+                return mod === asPath;
+            });
+            if (exactRoot.length > 0) return exactRoot;
+        }
+        return candidates.filter(c => sharedPrefix(c, importer) === bestShared).slice(0, 8);
     };
 }
 
@@ -699,7 +729,11 @@ export async function buildDependencyGraph(
     allFiles: string[],
     options: GraphOptions = {},
 ): Promise<DependencyGraph> {
-    const lookup = buildFastLookup(allFiles);
+    const isPyPath = (f: string): boolean => f.endsWith(".py") || f.endsWith(".pyi");
+    const pyFiles = allFiles.filter(isPyPath);
+    const nonPyFiles = allFiles.filter(f => !isPyPath(f));
+    const lookup = buildFastLookup(nonPyFiles);
+    const pyLookup = buildFastLookup(pyFiles);
     const importedBy = new Map<string, Set<string>>();
     const inDegree = new Map<string, number>();
 
@@ -719,7 +753,7 @@ export async function buildDependencyGraph(
     };
 
     const resolveGo = goImportResolver(allFiles, options.goModules ?? []);
-    const resolvePython = pythonSuffixResolver(allFiles);
+    const resolvePython = pythonSuffixResolver(pyFiles);
 
     // Build reverse graph
     for (const entry of entries) {
@@ -730,13 +764,29 @@ export async function buildDependencyGraph(
             }
             continue;
         }
-        const isPython = entry.filePath.endsWith(".py");
-        const imports = isPython && entry.graphImports
-            ? [...new Set([...entry.imports, ...entry.graphImports])]
-            : entry.imports;
-        for (const imp of imports) {
-            const resolved = resolveImportFast(imp, entry.filePath, lookup)
-                ?? (isPython ? resolvePython(imp, entry.filePath) : null);
+        const isPython = isPyPath(entry.filePath);
+        if (isPython) {
+            const imports = entry.graphImports
+                ? [...new Set([...entry.imports, ...entry.graphImports])]
+                : entry.imports;
+            for (const imp of imports) {
+                if (imp.startsWith(".")) {
+                    const relTarget = resolveImportFast(imp, entry.filePath, pyLookup);
+                    if (relTarget) addEdge(relTarget, entry.filePath);
+                    continue;
+                }
+                const targets = resolvePython(imp, entry.filePath);
+                if (targets.length > 0) {
+                    for (const t of targets) addEdge(t, entry.filePath);
+                } else {
+                    const fallback = resolveImportFast(imp, entry.filePath, pyLookup);
+                    if (fallback) addEdge(fallback, entry.filePath);
+                }
+            }
+            continue;
+        }
+        for (const imp of entry.imports) {
+            const resolved = resolveImportFast(imp, entry.filePath, lookup);
             if (resolved) addEdge(resolved, entry.filePath);
         }
     }
@@ -932,7 +982,7 @@ export async function generateRepoMap(
 
         const imports = extractImports(content, ext);
         const exports = extractExports(content, ext);
-        const graphImports = ext === ".py"
+        const graphImports = ext === ".py" || ext === ".pyi"
             ? extractPythonGraphImports(content).filter(i => !imports.includes(i))
             : [];
 
@@ -947,6 +997,7 @@ export async function generateRepoMap(
                     chunk.nodeType === "class" ? "class" :
                     chunk.nodeType === "interface" ? "iface" :
                     chunk.nodeType === "type" ? "type" :
+                    chunk.nodeType === "var" ? (/\bTypeAlias\b/.test(chunk.rawCode) ? "type" : "var") :
                     chunk.nodeType === "method" ? "method" : "fn";
                 signatures.push(`${prefix}: ${cleaned}`);
             }

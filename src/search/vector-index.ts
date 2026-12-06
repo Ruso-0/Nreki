@@ -17,6 +17,7 @@ import { isSensitivePath } from "../utils/path-jail.js";
 import { redactSecrets } from "../utils/imports.js";
 import { logger } from "../utils/logger.js";
 import { quantize, voyageEmbed, voyageLogOnce, type VoyageConfig, type RateLimits } from "./voyage.js";
+import { nativeTopK } from "../native/accelerator.js";
 
 const BODY_CHARS = 6000;          // ≈1.5k tokens per chunk
 const CLASS_HEADER_CHARS = 2500;  // a class's methods are embedded as their own chunks
@@ -449,6 +450,10 @@ export class VectorIndex {
         const n = this.ids.length;
         const dim = this.dim;
         const m = this.matrix;
+        // The same scores and order, rows in parallel (src/native/accelerator.ts).
+        const native = Number.isInteger(k) && k >= 0 && m.length >= n * dim
+            ? nativeTopK(m.subarray(0, n * dim), dim, q, k) : null;
+        if (native) return native.indices.map((i, j) => ({ id: this.ids[i], score: native.scores[j] }));
         const scores = new Float32Array(n);
         for (let i = 0; i < n; i++) {
             let s = 0;

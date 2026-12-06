@@ -49,6 +49,8 @@ export interface NrekiInterceptResult {
     declaresGlobals?: boolean;
     /** File mode: the program gained or lost files (an import added or removed): other files may see a different program. */
     programChanged?: boolean;
+    /** Project-relative POSIX paths of injected dependents actually evaluated by TS or an LSP sidecar. */
+    evaluatedDependents?: string[];
 }
 
 /**
@@ -68,8 +70,28 @@ export type NrekiMode = "auto" | "syntax" | "file" | "project" | "hologram";
 
 export interface PreEditContract {
     typeStr: string;
+    members: Map<string, {
+        typeStr: string;
+        toxicity: number;
+        /** The score from `unknown` and `object` under an optional field. */
+        optionalUnknown: number;
+        path?: string;
+        branch?: string;
+    }>;
+    /** Direct inputs the compiler can prove fit `object`, by signature and position. Ambiguous positions hold null. */
+    objectInputs?: Map<string, {
+        broad: boolean; nullish: number; toxicity: number;
+        optionalAt?: { signature: string; position: number };
+    } | null>;
+    /** Maximum accepted positional arguments of each input signature. Rest parameters accept unbounded arguments. */
+    inputArity?: Map<string, number>;
     toxicity: number;
+    /** The part of `toxicity` that comes from `any` and `Function`, never from `unknown`, `object` or `{}`. */
+    hardToxicity: number;
+    /** The type is `any` or `unknown` itself. */
     isUntyped: boolean;
+    /** A value typed with a top type, or a function returning one (TsCompilerWrapper.isOpaqueExport). */
+    opaque: boolean;
 }
 
 // ─── Healer IoC Types ─────────────────────────────────────────────

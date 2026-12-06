@@ -12,7 +12,9 @@
  *
  * The audit's origin is one of three policies, never a mix:
  *  - loopback: a local file or a localhost URL. The origin is 127.0.0.1 / ::1
- *    on the audit's exact port; with external fonts, public HTTPS (port 443).
+ *    on the audit's exact port; with external fonts, public HTTPS (port 443)
+ *    to the font hosts the audit approved (before audit 2026-12-04 B2: to any
+ *    public host).
  *  - remote: a public site. Every connection resolves the origin again and it
  *    must resolve to public addresses only: a name that later answers with a
  *    private or loopback address (DNS rebinding) is refused. The origin used to
@@ -34,7 +36,11 @@ export interface EgressOrigin {
 
 export type EgressPolicy =
     /** A local audit: loopback origin; public HTTPS (443) only with external fonts. */
-    | { mode: "loopback"; origin: EgressOrigin; allowPublic: boolean }
+    | {
+        mode: "loopback"; origin: EgressOrigin; allowPublic: boolean;
+        /** With allowPublic, when set: the public hosts allowed (lowercase, as stripBrackets gives them). */
+        publicHosts?: (host: string) => boolean;
+    }
     /** A public site: the origin and every other destination must resolve to public addresses. */
     | { mode: "remote"; origin: EgressOrigin }
     /** An authorized private staging host: the origin's first addresses and port, pinned. */
@@ -82,8 +88,11 @@ const isLoopbackAddress = (address: string): boolean => address === "127.0.0.1" 
 const LOOPBACK_NAMES = new Set(["localhost", "127.0.0.1", "::1"]);
 /** External fonts load over HTTPS only. */
 const FONT_PORT = 443;
+/** A public host the audit did not approve: refused, but not counted among the blocked destinations the report lists. */
+const NOT_APPROVED = "not one of the font hosts this audit approved";
 
-const stripBrackets = (host: string): string => host.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+/** A host as the policy compares it: lowercase, without IPv6 brackets or trailing dots. */
+export const stripBrackets = (host: string): string => host.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
 
 async function resolveAll(name: string, lookup: EgressLookup): Promise<string[] | null> {
     try {
@@ -116,6 +125,7 @@ export async function vetDestination(
         // Checked before any lookup: a denied name is not even resolved.
         if (!policy.allowPublic) return { denied: "not the audit's origin" };
         if (port !== FONT_PORT) return { denied: "external fonts load over HTTPS (port 443) only" };
+        if (policy.publicHosts && !policy.publicHosts(name)) return { denied: NOT_APPROVED };
         return vetPublic(name, lookup);
     }
     if (policy.mode === "staging") {
@@ -158,14 +168,18 @@ export function privateAuditsEnabled(env: NodeJS.ProcessEnv = process.env): bool
  */
 export async function auditEgressPolicy(
     target: URL,
-    opts: { allowExternalFonts: boolean; allowPrivate?: boolean },
+    opts: {
+        allowExternalFonts: boolean; allowPrivate?: boolean;
+        /** A local audit with external fonts: the public hosts it may reach (see EgressPolicy). */
+        publicHosts?: (host: string) => boolean;
+    },
     lookup: EgressLookup = systemLookup,
 ): Promise<EgressPolicy> {
     const origin: EgressOrigin = {
         host: stripBrackets(target.hostname),
         port: Number(target.port || (target.protocol === "https:" ? 443 : 80)),
     };
-    if (LOOPBACK_NAMES.has(origin.host)) return { mode: "loopback", origin, allowPublic: opts.allowExternalFonts };
+    if (LOOPBACK_NAMES.has(origin.host)) return { mode: "loopback", origin, allowPublic: opts.allowExternalFonts, publicHosts: opts.publicHosts };
     const resolved = await resolveAll(origin.host, lookup);
     if (!resolved || resolved.length === 0) throw new Error(`The audit origin ${origin.host} does not resolve.`);
     if (resolved.some(isLinkLocalAddress)) {
@@ -242,7 +256,7 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
             const port = Number(target.port || 80);
             const vetted = await vetDestination(policy, target.hostname, port, lookup);
             if ("denied" in vetted) {
-                blocked++;
+                if (vetted.denied !== NOT_APPROVED) blocked++;
                 res.writeHead(403, { "Content-Type": "text/plain" }).end("Blocked by the NREKI audit network policy.");
                 return;
             }
@@ -287,7 +301,7 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
             }
             const vetted = await vetDestination(policy, host, port, lookup);
             if ("denied" in vetted) {
-                blocked++;
+                if (vetted.denied !== NOT_APPROVED) blocked++;
                 client.end("HTTP/1.1 403 Forbidden\r\n\r\n");
                 return;
             }

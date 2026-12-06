@@ -42,3 +42,9 @@ export const SYMBOL_REPLACE_LIMIT: number = parseLimitEnv(
     SYMBOL_REPLACE_LIMIT_MAX,
     "NREKI_SYMBOL_LIMIT",
 );
+
+/**
+ * Maximum line count of one edit's payload (`new_code` or `replace_text`) in
+ * `edit` and `batch_edit`. A larger one is refused: decompose the change.
+ */
+export const PAYLOAD_LINE_LIMIT = 80;

@@ -53,7 +53,7 @@ export function detectMode(dir: string): "syntax" | "file" | "project" | "hologr
             ) {
                 if (/\.(?:[cm]?js|jsx)$/i.test(entry.name)) hasJavaScript = true;
                 count++;
-                if (count > 1000) return !hasExplicitTsConfig && hasJavaScript ? "file" : "hologram";
+                if (count > 1000) return !hasExplicitTsConfig ? "file" : "hologram";
             }
         }
     }
@@ -66,8 +66,9 @@ export function detectMode(dir: string): "syntax" | "file" | "project" | "hologr
     }
 
     // No marker at all (the server only asks when one exists; kept for callers
-    // that probe a bare folder): nothing to configure a checker from below 50 files.
+    // that probe a bare folder): nothing to configure a checker from below 50 files,
+    // and without a tsconfig/jsconfig only per-file + direct-importer mode applies.
     if (count < 50) return "syntax";
-    if (count <= 200) return "file";
+    if (!hasExplicitTsConfig || count <= 200) return "file";
     return "project";
 }

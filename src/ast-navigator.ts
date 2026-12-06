@@ -48,7 +48,7 @@ export type SymbolKind = "function" | "class" | "interface" | "type" | "variable
 const SUPPORTED_EXTENSIONS = new Set([
     ".ts", ".tsx", ".mts", ".cts",
     ".js", ".jsx", ".mjs", ".cjs",
-    ".py", ".go",
+    ".py", ".pyi", ".go",
     ".css", ".json", ".html",
     ".kt", ".kts",
     ".java",
@@ -69,6 +69,7 @@ const NODE_TYPE_TO_KIND: Record<string, string> = {
     interface: "interface",
     type: "type",
     type_decl: "type",
+    var: "variable",
 };
 
 // ─── File Walking ───────────────────────────────────────────────────

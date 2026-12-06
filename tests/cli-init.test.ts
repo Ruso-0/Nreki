@@ -237,8 +237,8 @@ describe("runInit — claude", () => {
         const hookAction = result.actions.find(a => a.path.endsWith("nreki-enforcer.mjs"));
         expect(hookAction?.op).toBe("rewritten");
         const final = fs.readFileSync(hookPath, "utf-8");
-        expect(final).toContain("nreki-enforcer:v8");
-        expect(final).toContain("cwdPosix"); // older servers' auto-patch must not mistake v8 for a legacy hook
+        expect(final).toContain("nreki-enforcer:v9");
+        expect(final).toContain("cwdPosix"); // older servers' auto-patch must not mistake the current hook for a legacy one
     });
 });
 

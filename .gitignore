@@ -105,3 +105,7 @@ repomix-*.txt
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Native accelerator build output (scripts/build-native.mjs)
+crates/nreki-core/target/
+crates/nreki-core/*.node

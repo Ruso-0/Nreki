@@ -32,6 +32,22 @@ export function getBackupPath(projectRoot: string, filePath: string): string {
     return path.join(getBackupsDir(projectRoot), encodeFilePath(normalized));
 }
 
+/** The record saveBackup's backup is paired with: the disk state the last edit left (A2). */
+function postEditPath(projectRoot: string, filePath: string): string {
+    // base64url never holds ".": no backup can be named like a record.
+    return `${getBackupPath(projectRoot, filePath)}.post`;
+}
+
+/** sha256 of the file's bytes, or "absent" when it does not exist. */
+function diskState(resolved: string): string {
+    try {
+        return crypto.createHash("sha256").update(fs.readFileSync(resolved)).digest("hex");
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+        throw err;
+    }
+}
+
 // ─── Public API ─────────────────────────────────────────────────────
 
 /**
@@ -42,6 +58,9 @@ export function getBackupPath(projectRoot: string, filePath: string): string {
 export function saveBackup(projectRoot: string, filePath: string): void {
     // AUDIT FIX: Always resolve against projectRoot (consistent with getBackupPath)
     const resolved = path.resolve(projectRoot, filePath);
+    // The record of the previous edit belongs to the backup this call replaces:
+    // recordPostEdit() writes the new one once the edit reached disk (A2).
+    removeStateFile(projectRoot, postEditPath(projectRoot, filePath));
 
     // Whenever the CURRENT state cannot be captured, a backup left over from an
     // earlier edit must not survive: undo would silently restore a version from
@@ -108,18 +127,18 @@ export function saveBackup(projectRoot: string, filePath: string): void {
  * before the last SUCCESSFUL edit (I-03).
  */
 export function snapshotBackups(projectRoot: string, filePaths: ReadonlyArray<string>): { restore: () => void } {
-    const saved = filePaths.map(fp => {
-        const backup = getBackupPath(projectRoot, fp);
+    // The record of the disk state after the edit goes with its backup (A2).
+    const saved = filePaths.flatMap(fp => [getBackupPath(projectRoot, fp), postEditPath(projectRoot, fp)]).map(file => {
         let content: Buffer | null = null;
-        try { content = fs.readFileSync(backup); } catch { /* no previous backup */ }
-        return { backup, content };
+        try { content = fs.readFileSync(file); } catch { /* none yet */ }
+        return { file, content };
     });
     return {
         restore: () => {
-            for (const { backup, content } of saved) {
+            for (const { file, content } of saved) {
                 try {
-                    if (content === null) removeStateFile(projectRoot, backup);
-                    else writeStateFile(projectRoot, backup, content);
+                    if (content === null) removeStateFile(projectRoot, file);
+                    else writeStateFile(projectRoot, file, content);
                 } catch { /* best effort: undo then reports the newer backup */ }
             }
         },
@@ -136,13 +155,32 @@ export function restoreBackup(projectRoot: string, filePath: string): string {
 }
 
 /**
+ * Call once an edit reached disk: records what NREKI left in each file that
+ * has a backup, so undo can tell a later change (IDE save, native edit,
+ * formatter, another tool) from its own write and refuse to wipe it (A2).
+ * Best effort: without a record undo restores as it did before.
+ */
+export function recordPostEdit(projectRoot: string, filePaths: ReadonlyArray<string>): void {
+    for (const fp of filePaths) {
+        if (!fs.existsSync(getBackupPath(projectRoot, fp))) continue; // nothing to undo
+        try {
+            writeStateFile(projectRoot, postEditPath(projectRoot, fp), diskState(path.resolve(projectRoot, fp)));
+        } catch { /* best effort: see above */ }
+    }
+}
+
+/**
  * Restore a file from its backup and return the restored content too.
  * Atomic (temp + rename, original permission bits kept): an interrupted
  * restore can no longer truncate the file, and the backup — the only copy of
  * the previous state — is deleted only AFTER the rename succeeded
  * (NREKI-INT-05).
  */
-export function restoreBackupWithContent(projectRoot: string, filePath: string): { message: string; content: string } {
+export function restoreBackupWithContent(
+    projectRoot: string,
+    filePath: string,
+    options: { force?: boolean } = {},
+): { message: string; content: string } {
     const backupPath = getBackupPath(projectRoot, filePath);
     const unsafe = unsafeWriteTarget(projectRoot, backupPath);
     if (unsafe) throw new Error(`The backup folder .nreki/backups is ${unsafe}: NREKI does not restore from it.`);
@@ -156,6 +194,17 @@ export function restoreBackupWithContent(projectRoot: string, filePath: string):
 
     const content = fs.readFileSync(backupPath, "utf-8");
     const resolved = path.resolve(projectRoot, filePath);
+    // A2: the file must still hold what the last edit left there, or undo wipes
+    // a later IDE save, native edit, formatter run or another tool's write.
+    const recordPath = postEditPath(projectRoot, filePath);
+    let recorded: string | null = null;
+    try { recorded = fs.readFileSync(recordPath, "utf-8").trim(); } catch { /* no record: a backup from an older NREKI */ }
+    if (recorded !== null && !options.force && diskState(resolved) !== recorded) {
+        throw new Error(
+            `"${filePath}" changed after the last nreki_code edit (IDE save, native edit, formatter or another tool): ` +
+            `undo would wipe that change. Re-read the file and edit it, or pass force:true to restore the version before that edit anyway.`,
+        );
+    }
     const traits = captureFileTraits(resolved);
     const tmpPath = `${resolved}.nreki-undo-${crypto.randomBytes(4).toString("hex")}.tmp`;
     try {
@@ -169,6 +218,7 @@ export function restoreBackupWithContent(projectRoot: string, filePath: string):
 
     // Remove the backup after restore (one-shot undo)
     fs.unlinkSync(backupPath);
+    removeStateFile(projectRoot, recordPath);
 
     return {
         message: `Restored "${filePath}" to its state before the last nreki_code action:"edit".`,

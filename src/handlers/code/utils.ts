@@ -42,7 +42,7 @@ export async function handleUndo(
     }
 
     try {
-        const { message, content } = restoreBackupWithContent(deps.engine.getProjectRoot(), resolvedPath);
+        const { message, content } = restoreBackupWithContent(deps.engine.getProjectRoot(), resolvedPath, { force: params.force === true });
 
         // Disk changed outside the kernel: re-sync VFS, LanguageService, baseline,
         // hologram shadows and LSP overlays, or later edits validate against the

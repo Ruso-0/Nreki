@@ -20,6 +20,8 @@ export type CoverageFn = (filePath: string) => {
     outsideProgram?: boolean;
     /** Plain JS file checked under NREKI's implicit checkJs high-confidence mode (no tsconfig.json). */
     implicitJs?: boolean;
+    /** TypeScript file checked without a tsconfig.json/jsconfig.json in the project root. */
+    unconfiguredTs?: boolean;
 };
 
 /** What the handler did about importers of the edited files (file/hologram mode; project mode: notInProgram only). */
@@ -73,14 +75,17 @@ export interface ValidationScope {
  * the parts of the project the search for them did not reach; "" when none.
  * An unsearched entry that is not a .json path is such a part.
  */
-function otherConfigsNote(d: DependentsScope | undefined): string {
+function otherConfigsNote(d: DependentsScope | undefined, implicitProject: boolean): string {
     const all = [...new Set([...(d?.otherConfigs ?? []), ...(d?.unsearchedConfigs ?? [])])];
     const toCompile = all.filter(c => /\.json$/i.test(c));
     const unreached = all.filter(c => !/\.json$/i.test(c));
     let note = "";
     if (toCompile.length > 0) {
         const shown = toCompile.length > 3 ? `${toCompile.slice(0, 3).join(", ")} +${toCompile.length - 3}` : toCompile.join(", ");
-        note += ` Not checked under ${shown} (another tsconfig) — compile ${toCompile.length > 1 ? "each" : "it"} (tsc -p <config>) before finishing.`;
+        // In an implicit project the enclosing package has also been checked for new diagnostics.
+        note += implicitProject
+            ? ` Run the full project check for ${shown} (tsc -p <config>).`
+            : ` Not checked under ${shown} (another tsconfig) — compile ${toCompile.length > 1 ? "each" : "it"} (tsc -p <config>) before finishing.`;
     }
     if (unreached.length > 0) {
         note += ` Other tsconfigs NOT searched in ${unreached.join("; ")} — compile any there (tsc -p <config>) before finishing.`;
@@ -113,6 +118,7 @@ export function buildValidationBanner(scope: ValidationScope): string {
     const degraded = new Set(scope.degradedLanguages ?? []);
     let tsCount = 0;
     let implicitJsCount = 0;
+    let unconfiguredTsCount = 0;
     const lspLangs = new Set<string>();
     const syntaxOnly: string[] = [];
     const offline: string[] = [];
@@ -127,6 +133,7 @@ export function buildValidationBanner(scope: ValidationScope): string {
             implicitJsCount++;
         } else if (cov.backend === "typescript") {
             tsCount++;
+            if (cov.unconfiguredTs) unconfiguredTsCount++;
             if (cov.outsideProgram) outsideProgram.push(f);
         }
         else if (cov.backend === "lsp" && cov.languageId && !degraded.has(cov.languageId)) lspLangs.add(cov.languageId);
@@ -146,7 +153,7 @@ export function buildValidationBanner(scope: ValidationScope): string {
         // The config the program came from, named in every mode: "this tsconfig"
         // told the agent nothing when a second one compiles the tests (F6).
         const config = scope.validatedConfig;
-        const under = config ? `, under ${config}` : "";
+        const under = config ? `, under ${config}` : unconfiguredTsCount > 0 ? ", no tsconfig.json at the workspace root" : "";
         if (outsideProgram.length > 0) {
             const modeTag = scope.mode && scope.mode !== "project" ? ` (${scope.mode} mode)` : "";
             checked.push(
@@ -212,7 +219,8 @@ export function buildValidationBanner(scope: ValidationScope): string {
                         : " Transitive importers (e.g. via re-exports) not checked — run tsc if the exported API changed.";
             }
         }
-        const others = otherConfigsNote(scope.dependents);
+        if (unconfiguredTsCount > 0) complete = false;
+        const others = otherConfigsNote(scope.dependents, unconfiguredTsCount > 0);
         if (others) {
             complete = false;
             caveat += others;

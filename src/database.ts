@@ -862,8 +862,7 @@ export class NrekiDB {
             const pages = Number(this.db.exec("PRAGMA page_count")[0]?.values[0]?.[0] ?? 0);
             if (free >= 256 && free * 4 >= pages) this.db.run("VACUUM");
         } catch { /* best-effort compaction */ }
-        const data = this.db.export();
-        const buffer = Buffer.from(data);
+        const data = this.db.export(); // written as is: no Buffer copy of the whole image
         const dir = path.dirname(this.dbPath);
         if (dir && !fs.existsSync(dir)) {
             fs.mkdirSync(dir, { recursive: true });
@@ -873,7 +872,7 @@ export class NrekiDB {
         const tmpDb = `${this.dbPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
         // `wx`: never through a link planted at the temporary's name. The rename
         // replaces a link at .nreki.db itself; it does not follow it.
-        writeExclusiveTemp(tmpDb, buffer);
+        writeExclusiveTemp(tmpDb, data);
         renameOverOrDiscard(tmpDb, this.dbPath);
         this.diskStamp = this.stampOnDisk();
         this.savedChunkGeneration = this._chunkGeneration;

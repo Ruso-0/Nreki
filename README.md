@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/npm/v/nreki?style=for-the-badge&color=blue" alt="npm version">
-  <img src="https://img.shields.io/badge/Tests-2097-brightgreen?style=for-the-badge" alt="2097 Tests">
+  <img src="https://img.shields.io/badge/Tests-2360%2B-brightgreen?style=for-the-badge" alt="2360+ Tests">
   <img src="https://img.shields.io/badge/AHI-9.7%2F10-brightgreen?style=for-the-badge" alt="AHI 9.7/10">
   <img src="https://img.shields.io/badge/Languages-TS%20%7C%20JS%20%7C%20Go%20%7C%20Python%20%7C%20Kotlin%20%7C%20Java%20%7C%20C%2B%2B-blue?style=for-the-badge" alt="Multi-language">
   <img src="https://img.shields.io/badge/Cloud-Zero-orange?style=for-the-badge" alt="Zero Cloud by default">
@@ -10,6 +10,14 @@
 </p>
 
 **MCP plugin that validates AI agent edits in RAM before they touch disk.** When Claude Code, Cursor, or Copilot changes a function signature in one file and breaks 30 others, NREKI catches it in milliseconds - the file is never written. If the error is structural (missing import, forgotten `await`), NREKI auto-fixes it in RAM. Zero tokens wasted on fix-retry doom loops.
+
+**v13.5 — Strict contracts and zero-`any` checks, warm workspaces and an optional Rust accelerator.**
+
+- `edit` and `batch_edit` block weakened exported contracts and newly introduced TypeScript `any` or Python `Any` before writing. Existing annotations can stay, and TypeScript mixin constructor signatures are supported.
+- Run `npx nreki@13.5.0 init --no-prompt` to install hook v9 and start the server with `NREKI_NATIVE_PREFLIGHT=1` to check Claude Code’s native `Edit`, `MultiEdit` and `Write`.
+- Switching projects keeps up to three workspaces warm by default, including the current one. Returning to a project reuses its index and compiler state.
+- The npm package runs in JavaScript by default. With Rust installed, run `npm run build:native` in a checkout or `npm --prefix node_modules/nreki run build:native` after a local install to accelerate supported regex searches and vector ranking.
+- Run `nreki_guard action:"status"` to see which backend is active.
 
 **v12.5 — one install per user + a Voyage setup card.** Run `npx nreki init` in a terminal: a local setup card opens in your browser (`127.0.0.1`, falling back to the Windows dialog or a hidden terminal prompt) so you can paste and verify your Voyage API key (`~/.nreki/voyage.key`), and NREKI registers once at **user scope** for Claude Code (`~/.claude.json`), Antigravity (`~/.gemini/config/plugins/nreki/`), Cursor (`~/.cursor/mcp.json`), Codex (`~/.codex/config.toml`), and VS Code (`Code/User/mcp.json`), with no per-project `.mcp.json` approval. NREKI works in the project the agent opens: the folder it was started in, the editor's MCP roots, or, for hosts that give neither (Antigravity's global plugin; Cursor may too), the `project_root` the agent passes on its first call. A tool call can never move it outside that workspace, nor onto your home folder, a hidden folder in it, or a system folder.
 
@@ -19,7 +27,7 @@
 
 **v12.2.0 — Spanish/hybrid recall, symbol deletion, and opt-in native edit preflight.** By default, NREKI writes its session marker without opening any local IPC socket or pipe: the Claude hook keeps large-file `Read` steering active and lets native `Edit`, `MultiEdit` and `Write` pass silently. Claude instructions (`CLAUDE.md`, `SKILL.md`, and MCP initialization) use native `Edit` for single-file changes and reserve `nreki_code action:"batch_edit"` for cross-file signature changes and renames (`AGENTS.md` keeps the `batch_edit` + checker workflow for Codex). `edit` and `batch_edit` also accept `mode:"replace"` with `new_code:""` to delete a symbol under full AST and compiler validation, and `context` / hybrid search bridges Spanish software/business terms into English on the lexical side while keeping exact names, paths and Voyage queries unchanged.
 
-Opting in with `NREKI_NATIVE_PREFLIGHT=1` enables the Claude hook v5 authenticated local IPC preview for native `Edit`, `MultiEdit` and `Write`: accepted edits add no hook output, and rejected edits return diagnostics before the native tool writes. That opt-in preview never writes proposed code or auto-heals, restores the kernel under the same lock, enforces comment-only Anti-Sweep checks plus an opt-in-only differential TypeScript AST zero-`any` check (`batch_edit` does not enforce zero-`any` by default), and batches external watcher refreshes without redundant compiler baseline rebuilds. Declaration surface checks strip JSDoc/comments (preserving triple-slash directives) so comment-only edits report an unchanged exported API in both `batch_edit` footers and preflight, while modules containing `export *` or `export =` are never treated as purely additive so new exports cannot silently shadow re-exported names in consumers outside the active `tsconfig`. This preflight cannot make the later native write atomic with validation: use `batch_edit` for transactional multi-file writes. The hook does not intercept shell writes.
+In v12.2.0, `NREKI_NATIVE_PREFLIGHT=1` enabled the Claude hook v5 preview for native `Edit`, `MultiEdit` and `Write` over authenticated local IPC. The hook returned diagnostics for rejected edits and stayed silent on success. It previewed changes without auto-healing, restored the kernel under the same lock and batched file watcher updates. Its checks covered added suppression comments and new explicit TypeScript `any` types. Version 13.5 also applies the zero-`any` check to `edit` and `batch_edit` by default. Declaration surface checks preserved triple-slash directives, ignored ordinary comments and JSDoc, and accounted for `export *` and `export =` when deciding whether changes were additive. Shell writes bypass the Claude hook. For transactional multi-file writes, use `batch_edit`.
 
 **v12.1.2 — fixes from an external audit of 12.1.1.**
 - Secrets are blanked across a typed or commented initializer before code is sent to the optional Voyage index.

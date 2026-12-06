@@ -24,6 +24,7 @@ import { VERSION } from "../version.js";
 import { projectNrekiVersions } from "../init/mcp-register.js";
 import { computeAudit, formatAuditReport } from "../audit.js";
 import { formatSearchProvenance } from "../engine/searcher.js";
+import { nativeBackend } from "../native/accelerator.js";
 
 // ─── Pin ────────────────────────────────────────────────────────────
 
@@ -226,6 +227,7 @@ export async function handleStatus(
         `  Chunks: ${stats.totalChunks}`,
         `  Compression: ${(stats.compressionRatio * 100).toFixed(1)}%`,
         `  Watched: ${stats.watchedPaths.join(", ")}`,
+        `  Accelerator: ${nativeBackend()}`,
         ...semanticLines,
         ...notes,
     ].join("\n");

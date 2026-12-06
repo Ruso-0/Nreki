@@ -293,6 +293,14 @@ export abstract class LspSidecarBase {
         return this.openedFiles.has(this.pathKey(filePath));
     }
 
+    /** An added or removed stub can change the module an already-open importer resolves. */
+    public notifyFilePresence(filePath: string, exists: boolean): void {
+        this.notifyLsp("workspace/didChangeWatchedFiles", {
+            changes: [{ uri: this.toUri(filePath), type: exists ? 1 : 3 }],
+        });
+        this.diagnosticsStale = true;
+    }
+
     /** Number of documents currently open in the server. */
     public openDocumentCount(): number {
         return this.openedFiles.size;
@@ -742,6 +750,7 @@ export abstract class LspSidecarBase {
         // publish that arrived while the pull was being refused still resolves
         // this wait: the settle timer reads the waiters when it fires.
         await this.waitForSettle(5_000, 150);
+        this.diagnosticsStale = false;
     }
 
     /**

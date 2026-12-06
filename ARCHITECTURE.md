@@ -108,6 +108,8 @@ The codebase follows a strict **Directed Acyclic Graph** — no circular imports
 | `search/fastgrep-cache.ts` | RAM-resident chunk cache behind `fast_grep` | — |
 | `search/vector-index.ts`, `search/voyage.ts` | Opt-in Voyage semantic index (BYOK; off unless `NREKI_SEMANTIC=voyage`) | ~330 |
 | `undo.ts` | One-shot backup/restore for rollback support | ~86 |
+| `workspace-pool.ts` | Workspaces kept warm after a switch: LRU (`NREKI_MAX_WORKSPACES`), 10-minute idle close | ~100 |
+| `native/accelerator.ts` | Optional native accelerator (Rust, napi-rs, `crates/nreki-core`): `fast_grep`'s regex, rewritten with JavaScript's meaning spelled out and scanned in parallel, and the Voyage top K. Same answers as the JavaScript paths, which run without it | ~440 |
 
 ### Layer 4: Kernel
 | Module | Purpose | Lines |
@@ -134,7 +136,7 @@ The codebase follows a strict **Directed Acyclic Graph** — no circular imports
 | `middleware/file-lock.ts` | Synchronous file mutex with immediate rejection (no queuing) |
 | `hooks/cognitive-enforcer.ts` | Blocks blind replace-mode edits (symbol not seen yet); signed passport state |
 | `templates/hooks/nreki-enforcer.mjs` | Claude Code PreToolUse hook: steers only large whole-file reads (outline in the message) |
-| `utils/*` | Path jail, logger, BOM stripping, POSIX normalization, Porter stemmer, `trust.ts` (HMAC-signed memory files), `safe-exec.ts`, `file-traits.ts`, `engram-identity.ts`, `suppression-guard.ts` |
+| `utils/*` | Path jail, logger, BOM stripping, POSIX normalization, Porter stemmer, `trust.ts` (HMAC-signed memory files), `safe-exec.ts`, `file-traits.ts`, `engram-identity.ts`, `suppression-guard.ts`, `any-guard.ts` (no new explicit `any`/`Any`, shared by every edit path) |
 
 ---
 
@@ -226,12 +228,13 @@ Defense-in-depth with 5 independent layers:
 - **NREKI's own files** (`.nreki/…`: caches, history, pins, backups, the transaction log) go through `writeStateFile`. It never writes through a link or a linked folder, because a repository can ship `.nreki` as one. Its temporary cannot already exist (`wx`).
 
 ### 2. Sensitive File Blocklist
-22 patterns blocking access to:
+`SENSITIVE_PATTERNS` in `path-jail.ts` blocks access to, among others:
 ```
 .env*  .ssh/  .gnupg/  .aws/  id_rsa  id_ed25519  .pem
 .key  .npmrc  .pypirc  .git/credentials  .git/config
 .docker/config.json  credentials.json  .netrc  .htpasswd
 .git-credentials  .kube/config  .age  vault-token  .terraform/
+*service-account*.json  *firebase-adminsdk*.json  local.settings.json
 ```
 
 ### 3. AST Sandbox (`ast-sandbox.ts`)
@@ -324,6 +327,10 @@ All heavy computation uses WASM:
 
 **Why:** npm install with zero compilation. Works on Windows, macOS, Linux without toolchain setup.
 
+The optional Rust accelerator scans `fast_grep` regexes and computes the Voyage top K. A checkout can build it with `npm run build:native`. The loader accepts a regular file at the checkout's own `crates/nreki-core/<addon>` path and rejects links that lead outside the checkout. An npm installation uses JavaScript, as does a checkout with `NREKI_NATIVE=0`. The two implementations share parity tests in `tests/native-accelerator-parity.test.ts`.
+
+Loading `@nreki/core-<platform>` packages requires a published scope under NREKI's control and exact versions in `optionalDependencies`. Any future lookup must stay within the NREKI package's own `node_modules` directory.
+
 ### 2. Strangler Fig Pattern (TypeScript Backend)
 The TypeScript compiler integration uses the "Strada" pattern:
 - `SolutionBuilder` for incremental builds
@@ -365,6 +372,8 @@ The spectral analysis uses power iteration with:
 |----------|---------|---------|
 | `NREKI_DEBUG` | unset | Enable debug-level logging to stderr |
 | `NREKI_MODE` | `auto` | Force performance mode: `syntax`, `file`, `project`, `hologram` |
+| `NREKI_MAX_WORKSPACES` | `3` | Workspaces kept open after a switch, the current one included (1–10; `1` closes the old one, as before). A parked workspace keeps its index, kernel and session state, without session marker or native-edit endpoint, and closes after 10 minutes unused (`src/workspace-pool.ts`) |
+| `NREKI_NATIVE` | unset | `0` leaves the optional native accelerator unloaded: `fast_grep`'s regex and the Voyage top K run in JavaScript, as without the addon (`src/native/accelerator.ts`) |
 
 ---
 
@@ -386,6 +395,7 @@ npm run test:watch # Watch mode
 
 ```bash
 npm run build     # TypeScript compilation → dist/
+npm run build:native  # Optional Rust accelerator (needs cargo) → crates/nreki-core/*.node
 npm start         # Run compiled MCP server
 npm run dev       # Run with tsx (development)
 ```

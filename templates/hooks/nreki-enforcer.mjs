@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-// nreki-enforcer:v8 — Claude Code PreToolUse/PostToolUse hook installed by `nreki init`.
+// nreki-enforcer:v9 — Claude Code PreToolUse/PostToolUse hook installed by `nreki init`.
+// v9: a native write to a Python stub (.pyi) is previewed by the server like a
+//     .py one (a new `Any` is refused). v8 let it through unchecked; a .pyi
+//     Read is still not sized.
 // v8: a native Read is credited only once it succeeded (PostToolUse), only to
 //     the session that made it (`session_id`), in a receipt file of its own under
 //     .nreki/receipts/ (two Reads at once keep both), signed for each live
@@ -44,7 +47,7 @@ import os from "os";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 
-const HOOK_VERSION = 8;
+const HOOK_VERSION = 9;
 
 const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
@@ -932,12 +935,14 @@ async function onPreToolUse(payload, tool) {
     // Receipts are written by PostToolUse, once the Read succeeded (v8): a Read
     // this hook blocks, or one that is cancelled or fails, never counts.
     const ext = path.extname(absPath).toLowerCase();
-    if (!CODE_EXTS.has(ext)) allow();
+    const pythonStub = ext === ".pyi";
+    if (!CODE_EXTS.has(ext) && !(pythonStub && kind === "write")) allow();
 
     if (kind === "write") {
         const result = await previewNativeEdit(tool, input);
         if (result?.status === "allow") allow();
         if (result?.status === "deny") deny(result.error || "NREKI: native edit rejected by validation.");
+        if (pythonStub) allow(); // Stubs use the native preview when the server is available.
     }
 
     let size = -1;

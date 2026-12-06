@@ -968,10 +968,19 @@ export async function handleOrphanOracle(
         }
     }
 
-    // 2. DFS Reachability (Mark)
+    // 2. DFS Reachability (Mark) — reaching a Python module (`foo.py` or `pkg/__init__.py`)
+    //    also activates its companion stub (`foo.pyi` / `pkg/__init__.pyi`) so type-only
+    //    modules imported by the stub are never misclassified as dead code.
     const stack = [...roots];
     while (stack.length > 0) {
         const current = stack.pop()!;
+        if (current.endsWith(".py")) {
+            const companionStub = `${current}i`;
+            if (forwardGraph.has(companionStub) && !reachable.has(companionStub)) {
+                reachable.add(companionStub);
+                stack.push(companionStub);
+            }
+        }
         const neighbors = forwardGraph.get(current) || [];
         for (const n of neighbors) {
             if (!reachable.has(n)) {
@@ -986,7 +995,7 @@ export async function handleOrphanOracle(
     let savedLines = 0;
 
     for (const entry of map.entries) {
-        if (!reachable.has(entry.filePath) && entry.exports.length > 0) {
+        if (!entry.filePath.endsWith(".pyi") && !reachable.has(entry.filePath) && entry.exports.length > 0) {
             orphanFiles.push({
                 file: entry.filePath,
                 lines: entry.lineCount,

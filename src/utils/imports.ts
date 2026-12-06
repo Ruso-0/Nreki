@@ -27,8 +27,12 @@ export function isSensitiveSignature(sig: string): boolean {
     return SENSITIVE_PATTERNS.some(p => p.test(sig));
 }
 
-/** Well-known token shapes: Stripe, OpenAI-style, GitHub, AWS, Slack, Voyage, Google. */
-const TOKEN_SHAPES = /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bpa-[A-Za-z0-9_-]{30,}|\bAIza[0-9A-Za-z_-]{35}/g;
+/**
+ * Well-known token shapes: Stripe, OpenAI-style, GitHub, AWS, Slack, Voyage,
+ * Google; JWTs (a Supabase service_role key is one), Supabase secret keys, npm,
+ * SendGrid and Slack webhook URLs (audit 2026-12-04 M4).
+ */
+const TOKEN_SHAPES = /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bpa-[A-Za-z0-9_-]{30,}|\bAIza[0-9A-Za-z_-]{35}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\bsb_secret_[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{36}\b|\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}|\bhooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]{10,}/g;
 const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
 /** Authorization header values written as literals: "Bearer eyJ…", "Basic dXNlcjpwYXNz". */
 const AUTH_HEADER_LITERAL = /(["'`])(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/-]{12,}=*\1/g;
@@ -39,14 +43,16 @@ const STRING_LITERAL = /(["'`])(?:\\.|(?!\1)[^\\])*\1/g;
  * greedy class stops at the last one before the host. No nested quantifier.
  */
 const URI_CREDENTIALS = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)[^\s:/?#@"'`]*:[^\s/?#"'`]+@/gi;
-/** `Password=…;` (ADO/JDBC/ODBC DSNs) and `?password=…&` query parameters. */
-const DSN_PASSWORD = /\b(password|passwd|pwd)=[^;&\s"'`]+/gi;
+/** `Password=…;` (ADO/JDBC/ODBC DSNs), `?password=…&` query parameters and Azure `AccountKey=…;` / `SharedAccessKey=…`. */
+const DSN_PASSWORD = /\b(password|passwd|pwd|AccountKey|SharedAccessKey)=[^;&\s"'`]+/gi;
 /**
  * A name that holds a secret: `apiKey`, `STRIPE_SECRET`, `client_secret`,
- * `dbPassword`, `x-api-key`, `$apiKey`, `accessToken`. `tokens = tokenize("…")`
- * (lexer or model tokens) is not one: its argument was blanked.
+ * `dbPassword`, `x-api-key`, `$apiKey`, `accessToken`, `SERVICE_ROLE_KEY`,
+ * `JWT_SIGNING_KEY`, `hmacKey`, `ENCRYPTION_KEY`. `tokens = tokenize("…")`
+ * (lexer or model tokens) is not one: its argument was blanked. Nor is any
+ * other `…Key` (`primaryKey`, `cacheKey`).
  */
-const SECRET_NAME = /[\w$-]*(?:passw(?:or)?d|pwd|secret|private.?key|api.?key|credential|master.?key|token(?!i[sz]|s(?![\w$])))[\w$-]*/gi;
+const SECRET_NAME = /[\w$-]*(?:passw(?:or)?d|pwd|secret|private.?key|api.?key|credential|master.?key|(?:service.?role|signing|hmac|encryption).?key|token(?!i[sz]|s(?![\w$])))[\w$-]*/gi;
 /** How far the value of one secret name is read. */
 const VALUE_SCAN_LIMIT = 10_000;
 /** A line ending in one of these continues the expression on the next line... */
@@ -294,7 +300,7 @@ export function extractDependencies(code: string, ext: string): ImportDependency
                 if (symbol.length > 2) deps.push({ symbol, localName, pathHint, source: match[2] });
             }
         }
-    } else if (ext === ".py") {
+    } else if (ext === ".py" || ext === ".pyi") {
         // ── Python 1: from X.Y import Z as W (single or parenthesized) ──
         const pyFromRe = /^from\s+([a-zA-Z0-9_.]+)\s+import\s+(?:\(([^)]*)\)|([^#\n]+))/gm;
         let match;
