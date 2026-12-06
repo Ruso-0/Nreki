@@ -57,7 +57,7 @@ import { onDiskCase } from "./utils/path-case.js";
 import { ensureGitExcludes, removeStaleTemps } from "./utils/state-hygiene.js";
 import { latencyTracker } from "./utils/latency-tracker.js";
 import { upgradeEnforcerHook } from "./init/hook-upgrade.js";
-import { detectMode as detectModePure } from "./detect-mode.js";
+import { detectMode as detectModePure, detectModeAsync } from "./detect-mode.js";
 import { startNativeEditServer, type NativeEditServer } from "./hooks/native-edit-ipc.js";
 import { validateNativeEdit } from "./hooks/native-edit-validator.js";
 import { ensureHologramReady } from "./handlers/code/kernel-bridge.js";
@@ -496,7 +496,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
     const pyMarkers = ["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"];
     const hasPyProject = pyMarkers.some(f => fs.existsSync(path.join(root, f)));
 
-    nrekiMode = detectMode(root);
+    nrekiMode = await detectModeAsync(root);
     if (nrekiMode !== "syntax") {
         const envs = [
             hasTsConfig ? "TS/JS" : hasJsProject || (!hasPyProject && !hasGoProject) ? "JS (implicit checkJs)" : "",

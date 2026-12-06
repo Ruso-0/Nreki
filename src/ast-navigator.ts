@@ -14,7 +14,7 @@ import { readSource } from "./utils/read-source.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { qualifiedNames } from "./utils/engram-identity.js";
 import { splitQualifiedName } from "./utils/qualified-name.js";
-import { isSensitivePath } from "./utils/path-jail.js";
+import { ProjectFilter, walkProjectFiles } from "./utils/project-filter.js";
 import type { NrekiEngine } from "./engine.js";
 import type { ChunkRecord } from "./database.js";
 
@@ -48,17 +48,12 @@ export type SymbolKind = "function" | "class" | "interface" | "type" | "variable
 const SUPPORTED_EXTENSIONS = new Set([
     ".ts", ".tsx", ".mts", ".cts",
     ".js", ".jsx", ".mjs", ".cjs",
-    ".py", ".pyi", ".go",
+    ".py", ".pyi", ".go", ".rs",
     ".css", ".json", ".html",
     ".kt", ".kts",
     ".java",
     ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx",
     ".c", ".h",
-]);
-
-const IGNORE_DIRS = new Set([
-    "node_modules", "dist", "build", ".git", "coverage",
-    ".next", "__pycache__", ".nreki",
 ]);
 
 // Map parser nodeType to user-facing kind
@@ -74,47 +69,15 @@ const NODE_TYPE_TO_KIND: Record<string, string> = {
 
 // ─── File Walking ───────────────────────────────────────────────────
 
-function walkFiles(dirPath: string): string[] {
+async function walkFiles(dirPath: string): Promise<string[]> {
     const files: string[] = [];
-
-    const walk = (dir: string) => {
-        let entries: fs.Dirent[];
+    const accept = (file: string) => SUPPORTED_EXTENSIONS.has(path.extname(file).toLowerCase()) && !file.endsWith(".d.ts");
+    for await (const file of walkProjectFiles(dirPath, new ProjectFilter(dirPath), { accept })) {
         try {
-            entries = fs.readdirSync(dir, { withFileTypes: true });
-        } catch {
-            return;
-        }
-
-        for (const entry of entries) {
-            const fullPath = path.join(dir, entry.name);
-
-            if (entry.isDirectory()) {
-                if (entry.name.startsWith(".")) continue;
-                if (!IGNORE_DIRS.has(entry.name)) walk(fullPath);
-                continue;
-            }
-            // Same jail as the read tools: no symlinks (they can point outside
-            // the project), no sensitive files.
-            if (entry.isSymbolicLink() || isSensitivePath(fullPath)) continue;
-
-            const ext = path.extname(entry.name).toLowerCase();
-            if (!SUPPORTED_EXTENSIONS.has(ext)) continue;
-            if (entry.name.endsWith(".d.ts")) continue;
-
-            try {
-                const stat = fs.statSync(fullPath);
-                const filter = shouldProcess(fullPath, stat.size);
-                if (filter.process) files.push(fullPath);
-            } catch {
-                // Skip inaccessible files
-            }
-        }
-    };
-
-    walk(dirPath);
-    // Locale-independent sort preserves Anthropic Prompt Cache.
-    // Default .sort() uses OS locale — Linux/macOS order differently → cache miss.
-    return files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+            if (shouldProcess(file, fs.statSync(file).size).process) files.push(file);
+        } catch { /* file removed during the walk */ }
+    }
+    return files.sort();
 }
 
 // ─── Signature Extraction ───────────────────────────────────────────
@@ -310,19 +273,19 @@ export async function findDefinition(
         if (direct.length) return direct;
         const owners = await findDefinition(projectRoot, parser, qualified.container, "any", engine);
         if (owners.length === 0) {
-            const inModule = members.filter(m => path.basename(m.filePath).replace(/\.[^.]+$/, "") === qualified.container);
+            const inModule = members.filter(m => !m.filePath.endsWith(".rs") && path.basename(m.filePath).replace(/\.[^.]+$/, "") === qualified.container);
             return inModule;
         }
         const goReceiver = new RegExp(`^\\s*func\\s*\\(\\s*(?:[\\w$]+\\s+)?\\*?\\s*${escapeRegExp(qualified.container)}\\b`);
-        return members.filter(m => goReceiver.test(m.body) || owners.some(o =>
+        return members.filter(m => !m.filePath.endsWith(".rs") && (goReceiver.test(m.body) || owners.some(o =>
             o.filePath === m.filePath && o.startLine <= m.startLine && m.endLine <= o.endLine &&
-            !(o.startLine === m.startLine && o.endLine === m.endLine)));
+            !(o.startLine === m.startLine && o.endLine === m.endLine))));
     }
 
     // Slow path: walk disk (original behavior, backward-compatible)
     await parser.initialize();
 
-    const files = walkFiles(projectRoot);
+    const files = await walkFiles(projectRoot);
     const exact: DefinitionResult[] = [];
     const partial: DefinitionResult[] = [];
     const lowerSymbol = symbolName.toLowerCase();
@@ -402,7 +365,7 @@ export async function findReferences(
     }
     if (!usedFastPath) {
         await parser.initialize();
-        candidatePaths = walkFiles(projectRoot);
+        candidatePaths = await walkFiles(projectRoot);
     }
 
     for (const filePath of candidatePaths) {

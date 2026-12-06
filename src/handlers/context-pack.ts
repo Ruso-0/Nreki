@@ -43,6 +43,8 @@ import { indexedCssRules, linkedStylesheetRules, resolveWebSelectorDefs, webMent
 import { findWebSelectorReferences, formatWebHitLocation } from "../utils/web-graph.js";
 import { visibleEngramsForFile, type VisibleEngram } from "../utils/engram-identity.js";
 import type { DeliveredCode } from "../session-output.js";
+import { boundedNavigation } from "./bounded-navigation.js";
+import { checkNavigationDeadline } from "../utils/navigation-timing.js";
 
 export { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
@@ -844,6 +846,34 @@ function definitionOrder(root: string, pathHints: string[]) {
 }
 
 export async function handleContext(params: NavigateParams, deps: RouterDependencies): Promise<McpToolResponse> {
+    const started = performance.now();
+    const task = (params.query ?? "").trim();
+    if (task.length < 3) return completeContext(params, deps);
+    const { engine } = deps;
+    const root = engine.getProjectRoot();
+    const { strong, weak, pathHints } = extractTaskIdentifiers(task);
+    const rustNames: string[] = task.match(/\b[A-Z][\w]*::[A-Za-z_][\w]*\b/g) ?? [];
+    const { scope } = resolveScope(root, params.path);
+    const forbidden = extractForbiddenFiles(task);
+    return boundedNavigation(engine, "context", started, {
+        terms: rustNames.length ? rustNames : strong.length ? strong : weak.length ? weak : [task],
+        pathHints,
+        definitionOffsets: rustNames.length ? async (file, source) => {
+            if (!rustNames.some(name =>
+                name.split("::").every(part => source.includes(part)))) return [];
+            const { chunks } = await engine.getParser().parse(file, source);
+            return chunks.filter(chunk => chunk.aliases?.some(alias => rustNames.includes(alias))).map(chunk => chunk.startIndex);
+        } : undefined,
+        ignoreCase: true,
+        scopePath: scope && params.path ? safePath(root, params.path) : undefined,
+        accepts: file => {
+            const rel = relOf(root, file).toLowerCase();
+            return !forbidden.has(rel) && !forbidden.has(path.posix.basename(rel)) && (!scope || scope(file));
+        },
+    }, () => completeContext(params, deps));
+}
+
+async function completeContext(params: NavigateParams, deps: RouterDependencies): Promise<McpToolResponse> {
     const { engine } = deps;
     const task = (params.query ?? "").trim();
     if (task.length < 3) {
@@ -916,8 +946,8 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     }
 
     // Try an explicit JS assignment name before looking up its individual words.
-    const dottedNames = [...new Set(remainingTask.match(/(?<![\w$./\\#-])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+(?![\w$/\\-])/g) ?? [])]
-        .filter(name => !/\.(?:[cm]?[jt]sx?|html?|css|json|md|pyi?|go)$/i.test(name));
+    const dottedNames = [...new Set(remainingTask.match(/(?<![\w$./\\#-])[A-Za-z_$][\w$]*(?:(?:\.|::)[A-Za-z_$][\w$]*)+(?![\w$/\\-])/g) ?? [])]
+        .filter(name => !/\.(?:[cm]?[jt]sx?|html?|css|json|md|pyi?|go|rs)$/i.test(name));
     const conceptTerms = new Set((remainingTask.toLowerCase().match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? [])
         .filter(w => w.length >= 3 && !GENERIC_WORDS.has(w) && !TASK_WORDS.has(w) &&
             !/^(?:show|find|locate|where|definition|display)$/.test(w)));
@@ -1007,7 +1037,18 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
         // Property-shaped only (camelCase / snake_case): a PascalCase word that is
         // no symbol here is usually a product or library name found in comments.
         if (!/^[a-z][a-z0-9]*[A-Z_]/.test(word) && !/_/.test(word)) continue;
-        const hits = await engine.fastGrep(word, 60);
+        let hits = await engine.fastGrep(word, 60);
+        if (engine.refreshFileChunksIfStale && hits.length > 0) {
+            const seenFiles = new Set<string>();
+            let staleHit = false;
+            for (const h of hits) {
+                if (!inScope(h.path) || seenFiles.has(h.path)) continue;
+                seenFiles.add(h.path);
+                const live = readFileText(root, relOf(root, h.path), false);
+                if ((await engine.refreshFileChunksIfStale(h.path, live)) !== null) staleHit = true;
+            }
+            if (staleHit) hits = await engine.fastGrep(word, 60);
+        }
         const whole = new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`);
         const at: string[] = [];
         const lines = new Set<string>();
@@ -1124,6 +1165,29 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     let rawFilesTokens = 0;
     const countedRawFiles = new Set<string>();
     for (const [file, items] of byFile) { // file: project-relative, POSIX
+        const absWhole = path.resolve(root, file);
+        const source = readFileText(root, file, false);
+        const refreshed = await engine.refreshFileChunksIfStale?.(absWhole, source) ?? null;
+        if (refreshed !== null) {
+            const remapped: Picked[] = [];
+            const usedIds = new Set<number>();
+            for (const p of items) {
+                const prev = p.chunk;
+                const match = refreshed.find(c => !usedIds.has(c.id) && (
+                    (prev.qualified_name && c.qualified_name === prev.qualified_name) ||
+                    (prev.symbol_name && c.symbol_name === prev.symbol_name && c.node_type === prev.node_type) ||
+                    (prev.symbol_name && c.symbol_name === prev.symbol_name) ||
+                    (!prev.symbol_name && c.node_type === prev.node_type &&
+                        c.start_line <= prev.end_line && c.end_line >= prev.start_line)
+                ));
+                if (match) {
+                    usedIds.add(match.id);
+                    remapped.push({ ...p, chunk: match });
+                }
+            }
+            if (remapped.length === 0) continue;
+            items.splice(0, items.length, ...remapped);
+        }
         items.sort((a, b) => a.chunk.start_line - b.chunk.start_line);
         const rel = file;
         let importers = "";
@@ -1137,13 +1201,11 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
                     : ` — imported by ${deps2.length} files: ${deps2.slice(0, 4).join(", ")}, …`;
             }
         } catch { /* graph unavailable: no importer line */ }
-        const source = readFileText(root, file, false);
         const fileText = source?.replace(/\r\n/g, "\n") ?? null;
         if (fileText !== null && !countedRawFiles.has(file)) {
             countedRawFiles.add(file);
             rawFilesTokens += estimateTokens(fileText);
         }
-        const absWhole = path.resolve(root, file);
         const notes = source ? await visibleEngramsForFile(engine, absWhole, source) : [];
         // Epicenters up to 135L whole; upstream helpers up to 80L whole; secondary tail up to 24L whole.
         const isEpicenter = epicenterSearch.has(rel);
@@ -1162,9 +1224,6 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
                 blocks.push(`${header}\n${body}`);
                 if (deps.sessionOutput) delivered.push({ file: absWhole, start: 1, body });
                 wholeShown.add(file);
-                engine.markFileRead?.(absWhole);
-                deps.enforcer?.registerRawRead(absWhole);
-                deps.chronos?.markReadUncompressed(absWhole);
                 shownByFile.set(file, items.map(p => p.chunk.qualified_name || p.chunk.symbol_name).filter(Boolean));
                 if (!secondaryOnly) shownCode.push({ file, text: fileText, code: body });
                 continue;
@@ -1323,6 +1382,13 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     }
 
     // What was shown in full counts as read for the blind-edit rule.
+    checkNavigationDeadline();
+    for (const file of wholeShown) {
+        const absolute = path.resolve(root, file);
+        engine.markFileRead?.(absolute);
+        deps.enforcer?.registerRawRead(absolute);
+        deps.chronos?.markReadUncompressed(absolute);
+    }
     for (const [file, names] of shownByFile) {
         deps.enforcer?.registerFocusedSymbols(file, names);
         deps.chronos?.markReadUncompressed(path.resolve(root, file), names);

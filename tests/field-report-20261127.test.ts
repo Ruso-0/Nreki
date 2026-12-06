@@ -439,15 +439,15 @@ describe("7b. hook v6: the project's copy steps aside for the user-level copy", 
 });
 
 describe("7c. installs", () => {
-    it("the server upgrades a v5 project hook to v9 and never downgrades a newer one", () => {
+    it("the server upgrades a v5 project hook to v10 and never downgrades a newer one", () => {
         const root = mkTmp("nreki-upgrade-");
         const hook = write(root, ".claude/hooks/nreki-enforcer.mjs", "#!/usr/bin/env node\n// nreki-enforcer:v5 — older build\n");
         const template = fs.readFileSync(HOOK_TEMPLATE, "utf8");
         expect(upgradeEnforcerHook(root, () => template)).toBe("upgraded");
-        expect(fs.readFileSync(hook, "utf8")).toContain("nreki-enforcer:v9");
-        fs.writeFileSync(hook, "// nreki-enforcer:v10 — from a newer init\n");
+        expect(fs.readFileSync(hook, "utf8")).toContain("nreki-enforcer:v10");
+        fs.writeFileSync(hook, "// nreki-enforcer:v11 — from a newer init\n");
         expect(upgradeEnforcerHook(root, () => template)).toBe("current");
-        expect(fs.readFileSync(hook, "utf8")).toContain("v10");
+        expect(fs.readFileSync(hook, "utf8")).toContain("v11");
     });
 
     it("the user-scope install takes over this folder's Claude install, keeping the user's own hooks and text", () => {

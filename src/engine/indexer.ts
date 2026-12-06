@@ -7,10 +7,10 @@
 
 import fs from "fs";
 import path from "path";
-import picomatch from "picomatch";
+import { ProjectFilter, walkProjectFiles } from "../utils/project-filter.js";
 import type { NrekiDB } from "../database.js";
 import type { ASTParser, ParseResult } from "../parser.js";
-import { shouldProcess, SECONDARY_DIRS } from "../utils/file-filter.js";
+import { shouldProcess } from "../utils/file-filter.js";
 import { safePath } from "../utils/path-jail.js";
 import { caseInsensitiveFs, onDiskCase } from "../utils/path-case.js";
 import { qualifiedNames } from "../utils/engram-identity.js";
@@ -46,12 +46,20 @@ export interface IndexFileOptions {
     verifyContent?: boolean;
 }
 
+export const newIndexProgress = () => ({
+    walkMs: 0, reconcileMs: 0, parseCount: 0, filesIndexed: 0, filesVerified: 0,
+    totalFiles: null as number | null, filesSkippedGitignore: 0,
+});
+
 export class IndexPipeline {
+    readonly verified = new Set<string>();
+    progress = newIndexProgress();
     constructor(
         private db: NrekiDB,
         private parser: ASTParser,
         private config: Required<EngineConfig>,
         private initCore: () => Promise<void>,
+        private publishVerified: (paths: string[]) => void,
     ) {}
 
     async indexFile(filePath: string, options: IndexFileOptions = {}): Promise<ParseResult | null> {
@@ -215,6 +223,7 @@ export class IndexPipeline {
         const ext = path.extname(filePath).toLowerCase();
         const isHtml = ext === ".html";
         const isJavaScript = /^\.[cm]?js$/.test(ext);
+        this.progress.parseCount++;
         const result = await this.parser.parse(filePath, content, "index");
         await this.initCore();
         const lines = content.split("\n");
@@ -376,6 +385,9 @@ export class IndexPipeline {
 
     async indexDirectory(dirPath: string): Promise<{ indexed: number; skipped: number; errors: number }> {
         await this.initCore();
+        const started = performance.now();
+        this.verified.clear();
+        this.progress = newIndexProgress();
 
         let indexed = 0;
         let skipped = 0;
@@ -385,7 +397,9 @@ export class IndexPipeline {
         // Walk the on-disk spelling, so every row is keyed one way (utils/path-case.ts).
         const walkRoot = path.isAbsolute(dirPath) ? onDiskCase(dirPath) : dirPath;
         const root = path.resolve(walkRoot);
-        const files = this.walkDirectory(walkRoot);
+        const files = await this.walkDirectory(walkRoot);
+        this.progress.totalFiles = files.length;
+        this.progress.walkMs = Math.round(performance.now() - started);
         const watchRoots = this.config.watchPaths.map(w => path.resolve(w));
         const isInsideDir = (parent: string, candidate: string): boolean => {
             const rel = path.relative(parent, path.resolve(candidate));
@@ -396,17 +410,27 @@ export class IndexPipeline {
         // the stale twin kept serving renamed files and old text). It is cleared
         // here and the walked spelling is re-indexed below.
         const current = new Set(files.map(file => path.resolve(file)));
+        let lastYield = performance.now();
         for (const previous of this.db.getIndexedPaths()) {
             const insideTarget = isInsideDir(root, previous);
             const insideWatched = insideTarget || watchRoots.some(w => isInsideDir(w, previous));
             if (!insideWatched || (insideTarget && !current.has(path.resolve(previous)))) {
-                this.db.clearChunks(previous);
+                this.db.removeInventoryFile(previous);
+            }
+            if (performance.now() - lastYield >= 20) {
+                await new Promise<void>(resolve => setImmediate(resolve));
+                await this.initCore();
+                lastYield = performance.now();
             }
         }
 
+        const batch: string[] = [];
         for (const file of files) {
             try {
                 const result = await this.indexFile(file);
+                this.verified.add(file);
+                batch.push(file);
+                this.progress.filesVerified++;
                 if (result && result.chunks.length > 0) indexed++;
                 else skipped++;
             } catch (err) {
@@ -415,67 +439,38 @@ export class IndexPipeline {
                 errors++;
             }
             // FIX 3: Yield event loop every 100 files to avoid blocking
-            if (++processedCount % 100 === 0) {
+            if (++processedCount % 100 === 0 || performance.now() - lastYield >= 20) {
+                this.publishVerified(batch.splice(0));
                 await new Promise<void>(resolve => setImmediate(resolve));
+                lastYield = performance.now();
             }
         }
 
         await this.initCore();
-        this.db.saveIndexChanges();
+        this.publishVerified(batch);
+        this.db.finishInventoryRemoval();
+        await this.db.saveIndexChangesAsync();
+        this.progress.filesIndexed = this.db.getFileCount();
+        this.progress.reconcileMs = Math.round(performance.now() - started);
+        logger.info(JSON.stringify({ event: "index.reconciled", ...this.progress, errors }));
         return { indexed, skipped, errors };
     }
 
-    private walkDirectory(dirPath: string): string[] {
-        const files: string[] = [];
-        const isIgnored = picomatch(this.config.ignorePaths);
-        // Explicitly indexed fallback languages remain managed across refreshes,
-        // also when their row was keyed with another spelling of the root.
-        const fold = (file: string) => (caseInsensitiveFs() ? path.resolve(file).toLowerCase() : path.resolve(file));
+    private async walkDirectory(dirPath: string): Promise<string[]> {
+        const absolute = path.resolve(dirPath);
+        const watchRoot = this.config.watchPaths.map(root => path.resolve(root)).find(root => {
+            const rel = path.relative(root, absolute);
+            return !rel || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep));
+        }) ?? absolute;
+        const filter = new ProjectFilter(watchRoot, this.config.ignorePaths);
+        const fold = (file: string) => caseInsensitiveFs() ? path.resolve(file).toLowerCase() : path.resolve(file);
         const known = new Set(this.db.getIndexedPaths().map(fold));
-
-        const walk = (dir: string) => {
-            let entries: fs.Dirent[];
-            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-
-            // Prioritize production source directories (src, lib, core, etc.) over
-            // scripts/tests/benchmarks so fgCache slots start with primary code.
-            // Key = (secondary dir?, name): a total order. Ranking only dir-vs-dir
-            // pairs was intransitive once files sat between them, which leaves
-            // the result up to the sort implementation.
-            const rank = (e: fs.Dirent) => (e.isDirectory() && SECONDARY_DIRS.has(e.name.toLowerCase()) ? 1 : 0);
-            entries.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
-
-            for (const entry of entries) {
-                const fullPath = path.join(dir, entry.name);
-                const relativePath = path.relative(dirPath, fullPath).replace(/\\/g, "/");
-
-                if (entry.isDirectory()) {
-                    // v11.2.1: skip dot-prefixed directories.
-                    // Covers .git, .next, .venv*, .eval-phase5-cache, .turbo,
-                    // .cache, .parcel-cache, .pytest_cache, .mypy_cache,
-                    // .ruff_cache, .idea, .vscode, .ipynb_checkpoints, .nreki,
-                    // .nreki-runtime without enumeration. Pre-v11.2.1 these
-                    // were walked synchronously by fs.readdirSync, blocking the
-                    // MCP event loop for tens of seconds on heavy dot-dirs and
-                    // surfacing to Claude Code as a tools/call EOF.
-                    if (entry.name.startsWith(".")) continue;
-                    if (!isIgnored(entry.name) && !isIgnored(relativePath) && !isIgnored(relativePath + "/")) {
-                        walk(fullPath);
-                    }
-                    continue;
-                }
-
-                if (isIgnored(relativePath) || isIgnored(entry.name)) continue;
-                // Symlinks are skipped: a planted `src/x.ts -> ~/.ssh/id_ed25519` would
-                // otherwise be read, indexed and served by fast_grep/search (and sent to
-                // Voyage when enabled), bypassing the jail every read tool applies.
-                if (entry.isSymbolicLink() || entry.isFIFO() || entry.isSocket()) continue;
-                const ext = path.extname(entry.name).toLowerCase();
-                if (this.config.extensions.includes(ext) || known.has(fold(fullPath))) files.push(fullPath);
-            }
-        };
-
-        walk(dirPath);
+        const accept = (file: string) => this.config.extensions.includes(path.extname(file).toLowerCase()) || known.has(fold(file));
+        const files: string[] = [];
+        for await (const file of walkProjectFiles(absolute, filter, { accept })) {
+            files.push(path.isAbsolute(dirPath) ? file : path.join(dirPath, path.relative(absolute, file)));
+        }
+        this.progress.filesSkippedGitignore = filter.filesSkippedGitignore;
         return files;
     }
 }

@@ -24,6 +24,8 @@ import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 
 // ─── Motores de Búsqueda (Segregación de Dominio) ───
 import { KeywordIndex } from "./search/keyword-index.js";
+import { embeddingHash, embeddingInput } from "./search/embedding-input.js";
+import { ProjectFilter } from "./utils/project-filter.js";
 
 /** An ISO time ("…T…Z") in the text form SQLite's datetime('now') writes ("YYYY-MM-DD HH:MM:SS", UTC). */
 export function toSqliteUtc(iso: string): string {
@@ -123,6 +125,7 @@ export class NrekiDB {
      * persisted, so the rebuilt index equals the one built during indexing).
      */
     private kwIndexLoaded = false;
+    private keywordBuild: Promise<void> | null = null;
     /** Absolute project root; path boosts are computed relative to it. */
     private projectRoot: string | null;
     /** Bumped on every chunk insert/delete: cheap staleness check for RAM caches (vector index). */
@@ -140,6 +143,7 @@ export class NrekiDB {
     private _hasIndexedFiles = false;
     private usageStmt: SqlJsStatement | null = null;
     private fastGrepCacheInvalidationHook: ((filePath?: string) => void) | null = null;
+    private onPeerFile: ((file: string) => void) | undefined;
 
     /**
      * Phase 5 Sprint 4.8 (Furia round 26+ post-INV-6):
@@ -177,7 +181,9 @@ export class NrekiDB {
     private clearChunksDeleteChunksStmt: SqlJsStatement | null = null;
     private clearChunksDeleteFilesStmt: SqlJsStatement | null = null;
 
-    constructor(dbPath: string = ".nreki.db", projectRoot?: string) {
+    constructor(dbPath: string = ".nreki.db", projectRoot?: string,
+        private readonly inventoryRoots: string[] = projectRoot ? [projectRoot] : [],
+        private readonly ignorePaths?: string[]) {
         this.dbPath = dbPath;
         this.projectRoot = projectRoot ? path.resolve(projectRoot) : null;
         registerTestResource(this);
@@ -206,6 +212,7 @@ export class NrekiDB {
 
         // Load existing database if it exists
         let loadedFromDisk = false;
+        this.diskStamp = this.stampOnDisk();
         if (fs.existsSync(this.dbPath)) {
             try {
                 const fileBuffer = fs.readFileSync(this.dbPath);
@@ -235,7 +242,7 @@ export class NrekiDB {
 
         // ─── Schema Version Gate ──────────────────────────────────────
         // Invalidate files whose parser output changed even if their source is unchanged.
-        const PARSER_SCHEMA_VERSION = 11;
+        const PARSER_SCHEMA_VERSION = 12;
         const storedSchema = parseInt(this.getMetadata("parser_schema_version") ?? "0", 10);
         if (storedSchema < PARSER_SCHEMA_VERSION) {
             this.db.run("BEGIN TRANSACTION");
@@ -244,7 +251,8 @@ export class NrekiDB {
                     this.wipeAllIndexedData();
                 } else {
                     // Rebuild only file types whose parser representation changed.
-                    const types = ["LOWER(path) LIKE '%.html'", "LOWER(path) LIKE '%.htm'", "LOWER(path) LIKE '%.css'"];
+                    const types = ["LOWER(path) LIKE '%.rs'"];
+                    if (storedSchema < 11) types.push("LOWER(path) LIKE '%.html'", "LOWER(path) LIKE '%.htm'", "LOWER(path) LIKE '%.css'");
                     if (storedSchema < 8) types.push("LOWER(path) LIKE '%.js'", "LOWER(path) GLOB '*.[cm]js'");
                     this.db.run("UPDATE files SET hash = '', mtime_ms = 0 WHERE " + types.join(" OR "));
                 }
@@ -264,7 +272,7 @@ export class NrekiDB {
         const anyChunk = this.db.exec("SELECT 1 FROM chunks LIMIT 1");
         this.kwIndexLoaded = !(anyChunk.length > 0 && anyChunk[0].values.length > 0);
 
-        this.diskStamp = this.stampOnDisk();
+        this.diskPruneId = this.getMetadata("index_prune_id");
         this._ready = true;
         const result = this.db.exec("SELECT 1 FROM files LIMIT 1");
         this._hasIndexedFiles = result.length > 0 && result[0].values.length > 0;
@@ -325,6 +333,12 @@ export class NrekiDB {
     private sqlModule: Awaited<ReturnType<typeof initSqlJs>> | null = null;
     /** Identity of the DB file as this process last read or wrote it (see stampOnDisk). */
     private diskStamp: string | null = null;
+    /** Last reconciled inventory published on disk. A later purge supersedes an older RAM image. */
+    private diskPruneId: string | null = null;
+    private removedSinceSave = new Set<string>();
+    private writtenSinceSave = new Set<string>();
+    private closing = false;
+    private asyncSaveChain: Promise<void> = Promise.resolve();
     /**
      * Engram keys this process changed since its last save, the last operation
      * per key winning. A single "dirty" flag made the merge keep EVERY local row:
@@ -371,8 +385,7 @@ export class NrekiDB {
                 )[0]?.values[0];
                 if (row) ours.push(row as Array<string | number | null>);
             }
-            // Atomic: save() logs a merge failure and still writes, so a half-applied
-            // merge (table emptied, rows not re-inserted) would reach disk.
+            // A failed merge rolls back in RAM and aborts the save before publishing it.
             this.db.run("SAVEPOINT nreki_merge");
             try {
                 // The disk copy already holds every other save (each save merges
@@ -389,13 +402,15 @@ export class NrekiDB {
                     if (v === undefined) this.db.run("DELETE FROM metadata WHERE key = ?", [key]);
                     else this.db.run("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", [key, String(v)]);
                 }
-                // Vectors are content-addressed (hash of the embedded text): a union is always safe.
+                const keep = this.mergeEmbeddingInventory(other);
                 const read = other.prepare("SELECT text_hash, model, dim, vec FROM embeddings");
                 const write = this.db.prepare("INSERT OR IGNORE INTO embeddings (text_hash, model, dim, vec) VALUES (?, ?, ?, ?)");
                 try {
                     while (read.step()) {
+                        const row = read.get();
+                        if (!keep.has(String(row[0]))) continue;
                         write.reset();
-                        write.bind(read.get());
+                        write.bind(row);
                         write.step();
                     }
                 } finally {
@@ -442,8 +457,9 @@ export class NrekiDB {
         );
     }
 
-    setFastGrepCacheInvalidationHook(hook: ((filePath?: string) => void) | null): void {
+    setFastGrepCacheInvalidationHook(hook: ((filePath?: string) => void) | null, onPeerFile?: (file: string) => void): void {
         this.fastGrepCacheInvalidationHook = hook;
+        this.onPeerFile = onPeerFile;
     }
 
     // ─── Schema ──────────────────────────────────────────────────
@@ -566,36 +582,38 @@ export class NrekiDB {
         }
     }
 
-    /** Build the in-memory keyword index from the DB on first use (see kwIndexLoaded). */
-    private ensureKeywordIndex(): void {
-        if (this.kwIndexLoaded) return;
-        this.kwIndex = new KeywordIndex();
-        // AUDIT FIX: Use prepared statement + iterator to avoid loading all rows into RAM
-        const stmt = this.db.prepare(
-            "SELECT id, path, shorthand, raw_code, node_type, symbol_name, context_comment FROM chunks",
-        );
-        try {
-            while (stmt.step()) {
-                const row = stmt.getAsObject() as {
-                    id: number;
-                    path: string;
-                    shorthand: string;
-                    raw_code: string;
-                    node_type: string;
-                    symbol_name: string;
-                    context_comment: string;
-                };
-                this.kwIndex.insert(
-                    row.id,
-                    this.buildKeywordIndexText(
-                        row.path, row.shorthand, row.raw_code, row.node_type, row.symbol_name, row.context_comment ?? "",
-                    ),
-                );
+    /** Keyset pages leave no open SQLite cursor across yields or an intervening DB export. */
+    private *keywordPages(): Generator<void> {
+        const index = new KeywordIndex();
+        const generation = this.chunkGeneration;
+        let lastId = 0;
+        for (;;) {
+            if (this.closed || this.kwIndexLoaded || generation !== this.chunkGeneration) return;
+            const rows = this.db.exec("SELECT id,path,shorthand,raw_code,node_type,symbol_name,context_comment FROM chunks WHERE id > ? ORDER BY id LIMIT 64", [lastId])[0]?.values;
+            if (!rows) break;
+            for (const [id, file, short, body, kind, symbol, comment] of rows) {
+                lastId = Number(id);
+                index.insert(lastId, this.buildKeywordIndexText(String(file), String(short), String(body),
+                    String(kind), String(symbol), String(comment ?? "")));
             }
-        } finally {
-            stmt.free();
+            yield;
         }
+        this.kwIndex = index;
         this.kwIndexLoaded = true;
+    }
+
+    private ensureKeywordIndex(): void {
+        if (!this.kwIndexLoaded) for (const _ of this.keywordPages()) { /* synchronous DB API */ }
+    }
+
+    async prepareKeywordIndex(): Promise<void> {
+        if (this.kwIndexLoaded) return;
+        this.keywordBuild ??= (async () => {
+            while (!this.kwIndexLoaded && !this.closed) {
+                for (const _ of this.keywordPages()) await new Promise<void>(resolve => setImmediate(resolve));
+            }
+        })().finally(() => { this.keywordBuild = null; });
+        return this.keywordBuild;
     }
 
     /**
@@ -832,9 +850,94 @@ export class NrekiDB {
         if (this.savedChunkGeneration !== this._chunkGeneration || this.statsTouched) this.save();
     }
 
+    /** Non-blocking variant for background indexing so lock contention never freezes MCP timers. */
+    async saveIndexChangesAsync(): Promise<void> {
+        if (this.savedChunkGeneration !== this._chunkGeneration || this.statsTouched) {
+            await this.saveAsync();
+        }
+    }
+
+    private tryAcquireWriteLock(lock: string, until: number): boolean {
+        for (;;) {
+            try {
+                fs.mkdirSync(lock);
+                return true;
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+                // The marker name is unique to the holder. Competing recoverers cannot
+                // unlink a successor's marker after a crashed writer releases its PID.
+                try {
+                    if (!fs.lstatSync(lock).isDirectory()) throw error;
+                    const [pid] = fs.readdirSync(lock);
+                    if (/^[1-9]\d*$/.test(pid)) {
+                        try { process.kill(Number(pid), 0); }
+                        catch (signalError) {
+                            if ((signalError as NodeJS.ErrnoException).code === "ESRCH") {
+                                fs.unlinkSync(path.join(lock, pid));
+                                fs.rmdirSync(lock);
+                                continue;
+                            }
+                        }
+                    } else if (!pid && Date.now() - fs.statSync(lock).mtimeMs > 60000) {
+                        fs.rmdirSync(lock); // interrupted before recording a holder
+                        continue;
+                    }
+                } catch { /* another writer released or recovered the lock */ }
+                if (Date.now() >= until) throw new Error(`Database is busy (write lock: ${lock}).`);
+                return false;
+            }
+        }
+    }
+
+    private finishLockedSave(lock: string): void {
+        const owner = path.join(lock, String(process.pid));
+        try {
+            fs.writeFileSync(owner, "", { flag: "wx" });
+            try { this.saveLocked(); }
+            finally { fs.unlinkSync(owner); }
+        } finally { fs.rmdirSync(lock); }
+    }
+
+    /** Persist database and vector index to disk without blocking the Node.js event loop while waiting on another process. */
+    saveAsync(): Promise<void> {
+        if (!this.db || this.closed || this.closing || this.dbPath === ":memory:") return Promise.resolve();
+        const lock = this.dbPath + ".write-lock";
+        if (!fs.lstatSync(lock, { throwIfNoEntry: false })) {
+            this.save();
+            return Promise.resolve();
+        }
+        const next = this.asyncSaveChain.then(async () => {
+            if (!this.db || this.closed || this.closing || this.dbPath === ":memory:") return;
+            fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+            const until = Date.now() + 15000;
+            while (!this.tryAcquireWriteLock(lock, until)) {
+                if (!this.db || this.closed || this.closing) return;
+                await new Promise<void>(resolve => setTimeout(resolve, 20));
+            }
+            // Release immediately so `this.save()` goes through its normal public entry point (keeping spies/hooks uniform).
+            try { fs.rmdirSync(lock); } catch { /* raced */ }
+            if (!this.db || this.closed || this.closing) return;
+            this.save();
+        });
+        this.asyncSaveChain = next.catch(() => {});
+        return next;
+    }
+
     /** Persist database and vector index to disk. */
     save(): void {
-        if (!this.db) return;
+        if (!this.db || this.dbPath === ":memory:") return;
+        fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+        // sql.js exports a whole image. Serialize stamp → merge → rename across
+        // processes, including two first writers with no DB on disk yet.
+        const lock = this.dbPath + ".write-lock";
+        const until = Date.now() + 15000;
+        while (!this.tryAcquireWriteLock(lock, until)) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        }
+        this.finishLockedSave(lock);
+    }
+
+    private saveLocked(): void {
         // Phase 5 Sprint 4.8 (Furia round 26+): sql.js's Database.export()
         // calls sqlite3_finalize on every active prepared statement as a
         // side effect. Any cached Statement handle we still hold becomes
@@ -851,8 +954,7 @@ export class NrekiDB {
         // ~50 000/engine that the caching avoided.
         const onDisk = this.stampOnDisk();
         if (onDisk !== null && onDisk !== this.diskStamp) {
-            try { this.mergeMemoryFromDisk(); }
-            catch (err) { logger.warn(`[NREKI] Could not merge memory written by another NREKI process: ${err}`); }
+            this.mergeMemoryFromDisk();
         }
         this.releaseCachedStatements();
         // Reclaim large dead-page runs (e.g. after v6 -> v7 HTML chunk compaction)
@@ -863,10 +965,6 @@ export class NrekiDB {
             if (free >= 256 && free * 4 >= pages) this.db.run("VACUUM");
         } catch { /* best-effort compaction */ }
         const data = this.db.export(); // written as is: no Buffer copy of the whole image
-        const dir = path.dirname(this.dbPath);
-        if (dir && !fs.existsSync(dir)) {
-            fs.mkdirSync(dir, { recursive: true });
-        }
         // Random suffix prevents collision between concurrent
         // MCP processes (Cursor + Claude Code terminal) writing the same DB.
         const tmpDb = `${this.dbPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
@@ -875,6 +973,9 @@ export class NrekiDB {
         writeExclusiveTemp(tmpDb, data);
         renameOverOrDiscard(tmpDb, this.dbPath);
         this.diskStamp = this.stampOnDisk();
+        this.diskPruneId = this.getMetadata("index_prune_id");
+        this.removedSinceSave.clear();
+        this.writtenSinceSave.clear();
         this.savedChunkGeneration = this._chunkGeneration;
         this.statsTouched = false;
         this.dirtyEngrams.clear();
@@ -991,6 +1092,8 @@ export class NrekiDB {
         stmt.step();
         this._chunkGeneration++;
         this._hasIndexedFiles = true;
+        this.writtenSinceSave.add(filePath);
+        this.removedSinceSave.delete(filePath);
     }
 
     clearChunks(filePath: string): void {
@@ -1050,9 +1153,14 @@ export class NrekiDB {
         delFiles.reset();
         delFiles.bind([filePath]);
         delFiles.step();
-        if (ids.length === 0 && this.db.getRowsModified() > 0) this._chunkGeneration++;
+        const hadFile = this.db.getRowsModified() > 0;
+        if (ids.length === 0 && hadFile) this._chunkGeneration++;
+        if (hadFile || ids.length) {
+            this.removedSinceSave.add(filePath);
+            this.writtenSinceSave.delete(filePath);
+            this.fastGrepCacheInvalidationHook?.(filePath);
+        }
         this._hasIndexedFiles = false;
-        this.fastGrepCacheInvalidationHook?.(filePath);
     }
 
     // ─── Chunk Operations ────────────────────────────────────────
@@ -1173,6 +1281,119 @@ export class NrekiDB {
             stmt.free();
         }
         return out;
+    }
+
+    private collectLiveHashes(db: SqlJsDatabase, hashes: Set<string>): void {
+        const select = "SELECT path, raw_code, node_type, context_comment FROM chunks";
+        const stmt = db.prepare(select);
+        const root = this.projectRoot ?? path.dirname(path.resolve(this.dbPath));
+        try {
+            while (stmt.step()) {
+                const [file, code, kind, comment] = stmt.get();
+                const input = embeddingInput(root, { path: String(file), raw_code: String(code),
+                    node_type: String(kind), context_comment: String(comment) });
+                if ("text" in input) hashes.add(embeddingHash(input.text));
+            }
+        } finally { stmt.free(); }
+    }
+
+    private restrictEmbeddings(hashes: ReadonlySet<string>): void {
+        this.db.run("CREATE TEMP TABLE IF NOT EXISTS nreki_live_vectors (hash TEXT PRIMARY KEY) WITHOUT ROWID");
+        this.db.run("DELETE FROM nreki_live_vectors");
+        const insert = this.db.prepare("INSERT INTO nreki_live_vectors VALUES (?)");
+        try {
+            for (const hash of hashes) insert.run([hash]);
+            this.db.run("DELETE FROM embeddings WHERE text_hash NOT IN (SELECT hash FROM nreki_live_vectors)");
+        } finally {
+            insert.free();
+            this.db.run("DROP TABLE nreki_live_vectors");
+        }
+    }
+
+    removeInventoryFile(file: string): void {
+        if (!this.removedSinceSave.size || this.getMetadata("index_prune_pending") !== "1") {
+            this.setMetadata("index_prune_id", crypto.randomUUID());
+            this.setMetadata("index_prune_pending", "1");
+        }
+        this.removedSinceSave.add(file);
+        this.writtenSinceSave.delete(file);
+        this.clearChunks(file);
+    }
+
+    /** A checkpoint saved during an interrupted reconciliation still needs its offline sweep. */
+    finishInventoryRemoval(): void {
+        if (this.getMetadata("index_prune_pending") !== "1") return;
+        if (this.db.exec("SELECT 1 FROM embeddings LIMIT 1").length) {
+            const live = new Set<string>();
+            this.collectLiveHashes(this.db, live);
+            this.restrictEmbeddings(live);
+        }
+        this.setMetadata("index_prune_pending", "0");
+        this.statsTouched = true;
+    }
+
+    private mergeEmbeddingInventory(other: SqlJsDatabase): Set<string> {
+        const id = other.exec("SELECT value FROM metadata WHERE key = 'index_prune_id'")[0]?.values[0]?.[0];
+        const peerId = typeof id === "string" ? id : null;
+        const files = (db: SqlJsDatabase) => new Map((db.exec("SELECT path,hash FROM files")[0]?.values ?? [])
+            .map(([file, hash]) => [String(file), String(hash)] as const));
+        const peerPaths = files(other);
+        const localPaths = files(this.db);
+        const filters = this.inventoryRoots.map(root => new ProjectFilter(root, this.ignorePaths));
+        const onDisk = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === true;
+        const admitted = (file: string) => !filters.length ||
+            (onDisk(file) && filters.some(filter => filter.allowsPath(file, false)));
+        const peerPurged = Boolean(peerId && peerId !== this.diskPruneId);
+        // Never resurrect a file (or its vectors) that is absent from the peer's saved
+        // inventory and either no longer exists on disk / fails ProjectFilter, or pre-dated a purge.
+        for (const file of localPaths.keys()) {
+            if (peerPaths.has(file)) continue;
+            if (!admitted(file) || (peerPurged && !this.writtenSinceSave.has(file))) {
+                this.clearChunks(file);
+            }
+        }
+        if (peerPurged && this.getMetadata("index_prune_id") === this.diskPruneId && peerId) {
+            this.setMetadata("index_prune_id", peerId);
+        }
+        const hashes = new Set<string>();
+        // Keep the peer's newly indexed files together with their vectors. Chunk ids
+        // are connection-local, so importing the raw ids would corrupt aliases and IO.
+        for (const [file, hash] of peerPaths) {
+            if (this.removedSinceSave.has(file) || this.writtenSinceSave.has(file) || localPaths.get(file) === hash) continue;
+            if (!admitted(file)) continue;
+            if (localPaths.has(file)) this.clearChunks(file);
+            this.importPeerFile(other, file);
+        }
+        if (!other.exec("SELECT 1 FROM embeddings LIMIT 1").length &&
+            !this.db.exec("SELECT 1 FROM embeddings LIMIT 1").length) return hashes;
+        this.collectLiveHashes(this.db, hashes);
+        this.restrictEmbeddings(hashes);
+        return hashes;
+    }
+
+    private importPeerFile(other: SqlJsDatabase, file: string): void {
+        const row = other.exec("SELECT path,hash,mtime_ms,size,stat_key,indexed_at FROM files WHERE path = ?", [file])[0].values[0];
+        this.db.run("INSERT INTO files (path,hash,mtime_ms,size,stat_key,indexed_at) VALUES (?,?,?,?,?,?)", row);
+        const chunks = other.prepare("SELECT id,path,shorthand,raw_code,node_type,start_line,end_line,start_index,end_index,symbol_name,context_comment,qualified_name FROM chunks WHERE path = ? ORDER BY id");
+        try {
+            chunks.bind([file]);
+            while (chunks.step()) {
+                const [id, ...fields] = chunks.get();
+                this.db.run("INSERT INTO chunks (path,shorthand,raw_code,node_type,start_line,end_line,start_index,end_index,symbol_name,context_comment,qualified_name) VALUES (?,?,?,?,?,?,?,?,?,?,?)", fields);
+                const newId = this.db.exec("SELECT last_insert_rowid()")[0].values[0][0];
+                for (const [alias] of other.exec("SELECT alias FROM chunk_aliases WHERE chunk_id = ?", [id])[0]?.values ?? []) {
+                    this.db.run("INSERT INTO chunk_aliases (alias,chunk_id) VALUES (?,?)", [alias, newId]);
+                }
+                for (const [kind, type] of other.exec("SELECT io_type,type_name FROM symbol_io WHERE chunk_id = ?", [id])[0]?.values ?? []) {
+                    this.db.run("INSERT INTO symbol_io (chunk_id,io_type,type_name) VALUES (?,?,?)", [newId, kind, type]);
+                }
+            }
+        } finally { chunks.free(); }
+        this._chunkGeneration++;
+        this._hasIndexedFiles = true;
+        this.kwIndexLoaded = false;
+        this.rawIdentsLoaded = false;
+        this.onPeerFile?.(file);
     }
 
     getEmbeddingHashes(model: string): Set<string> {
@@ -1603,6 +1824,20 @@ export class NrekiDB {
      * Exact symbol definition lookup. Used by ast-navigator findDefinition fast path.
      * Replaces the O(N) full-disk walk. Requires idx_chunks_symbol_name.
      */
+    /** Candidate paths only: a warming caller checks its verification set and reads
+     * current disk bytes. Avoid materializing large bodies or scanning raw_code. */
+    partialSymbolPaths(symbol: string): string[] {
+        const stmt = this.db.prepare(`SELECT path FROM chunks WHERE symbol_name = ?1
+            UNION SELECT c.path FROM chunk_aliases a JOIN chunks c ON c.id = a.chunk_id
+            WHERE a.alias = ?1 COLLATE NOCASE LIMIT 64`);
+        try {
+            stmt.bind([symbol]);
+            const paths: string[] = [];
+            while (stmt.step()) paths.push(String(stmt.get()[0]));
+            return paths;
+        } finally { stmt.free(); }
+    }
+
     getChunksBySymbolExact(symbolName: string, exact: boolean = true): ChunkRecord[] {
         if (!this._ready) return [];
         const match = exact ? "= ?1" : "= ?1 COLLATE NOCASE";
@@ -1616,6 +1851,36 @@ export class NrekiDB {
         const results: ChunkRecord[] = [];
         try {
             stmt.bind([symbolName]);
+            while (stmt.step()) {
+                const row = stmt.getAsObject() as Record<string, unknown>;
+                results.push({
+                    id: row.id as number,
+                    path: row.path as string,
+                    shorthand: row.shorthand as string,
+                    raw_code: row.raw_code as string,
+                    node_type: row.node_type as string,
+                    start_line: row.start_line as number,
+                    end_line: row.end_line as number,
+                    start_index: (row.start_index as number) ?? 0,
+                    end_index: (row.end_index as number) ?? 0,
+                    symbol_name: (row.symbol_name as string) ?? "",
+                    qualified_name: (row.qualified_name as string) ?? "",
+                });
+            }
+        } finally {
+            stmt.free();
+        }
+        return results;
+    }
+
+    getChunksByPath(filePath: string): ChunkRecord[] {
+        if (!this._ready) return [];
+        const stmt = this.db.prepare(
+            "SELECT id, path, shorthand, raw_code, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name FROM chunks WHERE path = ? ORDER BY start_line ASC, id ASC",
+        );
+        const results: ChunkRecord[] = [];
+        try {
+            stmt.bind([filePath]);
             while (stmt.step()) {
                 const row = stmt.getAsObject() as Record<string, unknown>;
                 results.push({
@@ -1892,6 +2157,7 @@ export class NrekiDB {
 
     close(): void {
         if (this.closed || !this.db) return;
+        this.closing = true;
         // save() releases cached statements internally before export.
         // We keep an explicit second release after save() in case future
         // operations between save() and db.close() re-prepare anything.

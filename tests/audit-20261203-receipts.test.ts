@@ -144,7 +144,7 @@ describe("F14 (v8): a native Read is credited to the session that made it, and t
         expect(other.activeClientSession()).toBe(SESSION_A);
     });
 
-    it("an installed v7 hook is upgraded to the current one (v9)", () => {
+    it("an installed v7 hook is upgraded to the current one (v10)", () => {
         const hookFile = path.join(root, ".claude", "hooks", "nreki-enforcer.mjs");
         fs.mkdirSync(path.dirname(hookFile), { recursive: true });
         fs.writeFileSync(hookFile, "#!/usr/bin/env node\n// nreki-enforcer:v7\nfunction isLinkedPackageRead() {}\nfunction recordNativeRead() {}\nconst receiptOwners = 1;\n", "utf8");
@@ -152,7 +152,7 @@ describe("F14 (v8): a native Read is credited to the session that made it, and t
 
         expect(upgradeEnforcerHook(root, () => upstream)).toBe("upgraded");
         const installed = fs.readFileSync(hookFile, "utf8");
-        expect(installed).toContain("nreki-enforcer:v9");
+        expect(installed).toContain("nreki-enforcer:v10");
         expect(installed).toContain("function onPostToolUse");
         expect(installed).not.toContain("receiptOwners");
         expect(upgradeEnforcerHook(root, () => upstream)).toBe("current");

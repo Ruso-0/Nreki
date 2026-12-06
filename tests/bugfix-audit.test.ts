@@ -37,10 +37,10 @@ describe("Bug 1: Path normalization in Circuit Breaker", () => {
 });
 
 describe("Bug 3: Plaintext fallback for unsupported languages", () => {
-    it("should index a .rs file as plaintext chunk", async () => {
+    it("should index a .zig file as plaintext chunk", async () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tg-lang-"));
-        const rustFile = path.join(tmpDir, "main.rs");
-        fs.writeFileSync(rustFile, 'fn main() {\n    println!("hello");\n}');
+        const sourceFile = path.join(tmpDir, "main.zig");
+        fs.writeFileSync(sourceFile, 'pub fn main() void {\n    return;\n}');
 
         const { NrekiEngine } = await import("../src/engine.js");
         const engine = new NrekiEngine({
@@ -49,7 +49,7 @@ describe("Bug 3: Plaintext fallback for unsupported languages", () => {
         });
         await engine.initialize();
 
-        const result = await engine.indexFile(rustFile);
+        const result = await engine.indexFile(sourceFile);
 
         // Should NOT be null - should have indexed as plaintext
         expect(result).not.toBeNull();
@@ -62,17 +62,14 @@ describe("Bug 3: Plaintext fallback for unsupported languages", () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     });
 
-    it("should find Rust code via BM25 search after plaintext indexing", async () => {
+    it("should find Zig code via BM25 search after plaintext indexing", async () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tg-search-"));
-        const rustFile = path.join(tmpDir, "auth.rs");
-        fs.writeFileSync(rustFile, [
-            "pub fn validate_token(token: &str) -> bool {",
-            "    token.len() > 0",
+        const sourceFile = path.join(tmpDir, "auth.zig");
+        fs.writeFileSync(sourceFile, [
+            "pub fn validate_token(token: []const u8) bool {",
+            "    return token.len > 0;",
             "}",
             "",
-            "pub fn hash_password(pwd: &str) -> String {",
-            '    format!("hashed_{}", pwd)',
-            "}",
         ].join("\n"));
 
         const { NrekiEngine } = await import("../src/engine.js");
@@ -81,9 +78,9 @@ describe("Bug 3: Plaintext fallback for unsupported languages", () => {
             watchPaths: [tmpDir],
         });
         await engine.initialize();
-        await engine.indexFile(rustFile);
+        await engine.indexFile(sourceFile);
 
-        // BM25 search should find the Rust file
+        // BM25 search should find the plaintext file.
         const results = await engine.search("validate_token", 5);
         expect(results.length).toBeGreaterThan(0);
         expect(results[0].rawCode).toContain("validate_token");

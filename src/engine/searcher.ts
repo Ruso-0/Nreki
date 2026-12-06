@@ -16,6 +16,7 @@ import { voyageLogOnce } from "../search/voyage.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
 export { resolveVoyageConfig, type VoyageConfig } from "../search/voyage.js";
+import { navigationStage } from "../utils/navigation-timing.js";
 
 export function formatSearchProvenance(p?: SearchProvenance | null): string {
     if (!p || p.mode === "bm25") return "[BM25 only]";
@@ -129,10 +130,10 @@ export class SearchEngine {
                 let bestRerankScore: number | undefined;
                 const rerankDiag: { reason?: string } = {};
                 if (reranker && !clearSymbol && rawResults.length > 2) {
-                    const ranked = typeof reranker.rankScored === "function"
-                        ? await reranker.rankScored(query, rawResults, this.db.chunkGeneration, rerankDiag)
+                    const ranked = await navigationStage("rerankMs", async () => typeof reranker.rankScored === "function"
+                        ? reranker.rankScored(query, rawResults, this.db.chunkGeneration, rerankDiag)
                         : (await reranker.rank(query, rawResults, this.db.chunkGeneration, rerankDiag))
-                            ?.map((id, i, arr) => ({ id, score: 1 - i / Math.max(1, arr.length) })) ?? null;
+                            ?.map((id, i, arr) => ({ id, score: 1 - i / Math.max(1, arr.length) })) ?? null);
                     if (ranked) {
                         didRerank = true;
                         bestRerankScore = ranked.reduce((max, r) => (r.score > max ? r.score : max), 0);

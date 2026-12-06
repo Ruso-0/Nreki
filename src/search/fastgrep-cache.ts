@@ -82,14 +82,19 @@ export class FastGrepRAMCache {
         const oldSize = this.size;
         const newSize = oldSize + rows.length;
 
-        const newChunkIds = new Uint32Array(newSize);
-        newChunkIds.set(this.chunkIds);
-        const newStartLines = new Uint32Array(newSize);
-        newStartLines.set(this.startLines);
-        const newStartIndexes = new Uint32Array(newSize);
-        newStartIndexes.set(this.startIndexes);
-        const newEndIndexes = new Uint32Array(newSize);
-        newEndIndexes.set(this.endIndexes);
+        // Repeated verified batches must not copy every preceding chunk. Public views
+        // keep their exact row count while the backing arrays grow geometrically.
+        const grow = (view: Uint32Array<ArrayBuffer>) => {
+            const capacity = view.buffer.byteLength / Uint32Array.BYTES_PER_ELEMENT;
+            if (capacity >= newSize) return new Uint32Array(view.buffer, 0, newSize);
+            const storage = new Uint32Array(Math.max(newSize, capacity * 2));
+            storage.set(view);
+            return storage.subarray(0, newSize);
+        };
+        const newChunkIds = grow(this.chunkIds);
+        const newStartLines = grow(this.startLines);
+        const newStartIndexes = grow(this.startIndexes);
+        const newEndIndexes = grow(this.endIndexes);
 
         for (let i = 0; i < rows.length; i++) {
             const row = rows[i];

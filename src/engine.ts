@@ -14,7 +14,7 @@
 import fs from "fs";
 import path from "path";
 import chokidar, { type FSWatcher } from "chokidar";
-import picomatch from "picomatch";
+import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, ProjectFilter } from "./utils/project-filter.js";
 
 import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
 import { estimateTokens } from "./utils/token-estimator.js";
@@ -25,7 +25,7 @@ import { shouldProcess, isSecondaryPath } from "./utils/file-filter.js";
 import { readSource } from "./utils/read-source.js";
 import { safePath } from "./utils/path-jail.js";
 import { caseInsensitiveFs, onDiskCase, onDiskCaseUnder } from "./utils/path-case.js";
-import { getOrGenerateRepoMap, type RepoMap, type DependencyGraph } from "./repo-map.js";
+import { generateDependencyGraph, getOrGenerateRepoMap, type RepoMap, type DependencyGraph } from "./repo-map.js";
 import { logger } from "./utils/logger.js";
 import { FastGrepRAMCache } from "./search/fastgrep-cache.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
@@ -33,7 +33,9 @@ import { runRegexOverBatches, type RegexMatch } from "./utils/regex-worker.js";
 import { nativeRegexScan } from "./native/accelerator.js";
 
 // ─── Sub-pipelines (v8.5 decomposition) ──────────────────────────────
-import { IndexPipeline, type IndexFileOptions } from "./engine/indexer.js";
+import { IndexPipeline, newIndexProgress, type IndexFileOptions } from "./engine/indexer.js";
+import { partialNavigation, type PartialQuery } from "./engine/partial-navigation.js";
+import { checkNavigationDeadline, navigationStage, type NavigationMetrics } from "./utils/navigation-timing.js";
 import { MIN_RERANK_RELEVANCE, SearchEngine } from "./engine/searcher.js";
 import { VectorIndex } from "./search/vector-index.js";
 import { resolveVoyageConfig } from "./search/voyage.js";
@@ -41,45 +43,6 @@ import { resolveVoyageConfig } from "./search/voyage.js";
 // ─── Shared types (re-exported for backward compatibility) ──────────
 export type { SearchResult, SearchProvenance, SemanticStatus, IndexStats, EngineConfig, SessionReport } from "./engine-types.js";
 import type { EngineConfig, IndexStats, SearchProvenance, SearchResult, SemanticStatus, SessionReport } from "./engine-types.js";
-
-// ─── Default config ──────────────────────────────────────────────────
-
-const DEFAULT_EXTENSIONS = [
-    // TypeScript/JavaScript family (full set, fixes drift from v10.12.0)
-    ".ts", ".tsx", ".mts", ".cts",
-    ".js", ".jsx", ".mjs", ".cjs",
-    // Python/Go (LSP-backed)
-    ".py", ".pyi", ".go",
-    // Web (parser-active)
-    ".css", ".json", ".html", ".htm",
-    // v11.0.x multi-language activation
-    ".kt", ".kts",
-    ".java",
-    ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx",
-    // v11.0.1: C activation + header routing
-    ".c", ".h",
-];
-
-const DEFAULT_IGNORE = [
-    "**/node_modules/**",
-    "**/dist/**",
-    "**/build/**",
-    "**/.git/**",
-    "**/coverage/**",
-    "**/.next/**",
-    "**/__pycache__/**",
-    "**/*.min.js",
-    "**/*.d.ts",
-    "**/package-lock.json",
-    "**/yarn.lock",
-    "**/pnpm-lock.yaml",
-    "**/repomix*.txt",
-    "**/repomix*.json",
-    // NREKI's own artifacts (prevents auto-indexing of self in dogfooding
-    // and contamination of corpus benchmarks against external repos)
-    "**/.nreki/**",
-    "**/.nreki.db*",
-];
 
 // ─── Session Tracker ─────────────────────────────────────────────────
 
@@ -169,6 +132,7 @@ class SessionTracker {
 
 export class NrekiEngine {
     public readonly fgCache = new FastGrepRAMCache();
+    private lastNavigation?: NavigationMetrics;
 
     private db: NrekiDB;
     private parser: ASTParser;
@@ -205,6 +169,17 @@ export class NrekiEngine {
 
     /** Lazy-loaded topology cache (invalidated on file changes). */
     private cachedGraph: DependencyGraph | null = null;
+    private graphBuild: Promise<DependencyGraph> | null = null;
+    private graphVersion = 0;
+    private lastGraphMs = 0;
+
+    get graphMs(): number { return this.lastGraphMs; }
+
+    private resetGraph(): void {
+        this.graphVersion++;
+        this.cachedGraph = null;
+        this.graphBuild = null;
+    }
 
     /** Cryptographic tickets for in-flight internal edits (ordered expected disk hashes). */
     private expectedInternalHashes = new Map<string, string[]>();
@@ -248,7 +223,7 @@ export class NrekiEngine {
             throw new Error("[NREKI] watchPaths cannot be empty");
         }
 
-        this.db = new NrekiDB(this.config.dbPath, this.config.watchPaths[0]);
+        this.db = new NrekiDB(this.config.dbPath, this.config.watchPaths[0], this.config.watchPaths, this.config.ignorePaths);
         this.parser = new ASTParser(this.config.wasmDir || undefined);
         this.compressor = new Compressor(this.parser);
         this.advancedCompressor = new AdvancedCompressor(this.parser);
@@ -286,6 +261,10 @@ export class NrekiEngine {
             } else {
                 this.fgCache.clear();
             }
+        }, file => {
+            this.indexReconciled = false;
+            this.fgCache.appendChunks(this.db.exportChunksByPath(file));
+            this.resetGraph();
         });
         await this.parser.initialize();
         if (this.closed || indexSession !== this.indexSession) {
@@ -303,6 +282,7 @@ export class NrekiEngine {
                 }
                 await this.initialize();
             },
+            files => this.fgCache.appendChunks(files.flatMap(file => this.db.exportChunksByPath(file))),
         );
         // Opt-in whole-repository dense index (NREKI_SEMANTIC=voyage + key).
         const voyage = resolveVoyageConfig();
@@ -323,7 +303,10 @@ export class NrekiEngine {
 
         // The fast_grep RAM cache (struct of arrays), loaded from the DB: fastGrep
         // and its regex path scan it instead of querying SQLite.
-        this.fgCache.populateFromDatabase(this.db);
+        // Loading tens of thousands of unverified rows here blocks the first call
+        // and makes each migration deletion walk that stale cache. The complete
+        // cache is published once all files reconcile; partial queries read verified files.
+        if (this.db.getFileCount() <= 256) this.fgCache.populateFromDatabase(this.db);
 
         // Tier-write-behind: periodic flush of usage telemetry.
         this.usageFlushTimer = setInterval(
@@ -345,6 +328,11 @@ export class NrekiEngine {
         // Limpieza.ts) reaches the watcher under both spellings, and each
         // became a row: the old one froze with stale text for the session.
         const file = path.isAbsolute(filePath) ? onDiskCaseUnder(this.getProjectRoot(), filePath) : filePath;
+        if (!this.config.watchPaths.some(root => new ProjectFilter(root, this.config.ignorePaths).allowsPath(file, false))) {
+            this.db.clearChunks(file);
+            this.fgCache.tombstoneByPath(file);
+            return null;
+        }
         if (caseInsensitiveFs()) {
             for (const twin of this.db.pathsSpelledOtherwise(file)) {
                 this.db.clearChunks(twin);
@@ -364,10 +352,13 @@ export class NrekiEngine {
     async indexDirectory(dirPath: string): Promise<{ indexed: number; skipped: number; errors: number }> {
         await this.initialize();
         const session = this.indexSession;
+        // Rebuild only from this reconciliation's verified batches. The final snapshot also
+        // covers sibling watch roots and canonical DB order for callers of exportAllChunksForCache.
+        this.fgCache.clear();
         const result = await this.indexer.indexDirectory(dirPath);
         if (this.closed || session !== this.indexSession) throw new Error("[NREKI] Index session closed.");
         this.fgCache.populateFromDatabase(this.db);
-        this.cachedGraph = null;
+        this.resetGraph();
         if (result.errors > 0) this.indexReconciled = false;
         else if (this.config.watchPaths.every(root => path.resolve(root) === path.resolve(dirPath))) {
             this.indexReconciled = true;
@@ -392,6 +383,54 @@ export class NrekiEngine {
     /** A persisted database is not proof that its source files are current. */
     hasFreshIndex(): boolean {
         return this.indexReconciled;
+    }
+
+    getIndexProgress() {
+        return { ...(this.indexer?.progress ?? newIndexProgress()) };
+    }
+
+    navigationVoyageState(): string {
+        if (!this.initialized) return "initializing";
+        if (this.vectors) return "enabled (vector coverage unverified)";
+        return process.env.NREKI_SEMANTIC?.trim().toLowerCase() === "voyage" ? "missing key" : "off";
+    }
+
+    getLastNavigationMetrics(): NavigationMetrics | undefined {
+        return this.lastNavigation ? { ...this.lastNavigation } : undefined;
+    }
+
+    recordNavigationMetrics(metrics: NavigationMetrics): void {
+        this.lastNavigation = { ...metrics };
+        logger.info(JSON.stringify({ event: "navigation", ...metrics }));
+    }
+
+    scanPartialNavigation(query: PartialQuery, deadline: number): Promise<string[]> {
+        const verified = this.indexer?.verified;
+        const priority = new Set<string>();
+        if (this.initialized && !query.regex) {
+            for (const term of query.terms.slice(0, 16)) {
+                if (Date.now() >= deadline) break;
+                for (const candidate of this.db.partialSymbolPaths(term)) {
+                    // An old path is only a disk-scan hint, never evidence:
+                    // the filter, safePath and actual current bytes are checked.
+                    priority.add(candidate);
+                }
+            }
+        }
+        if (verified && this.fgCache.size && !query.regex && !query.definitionOffsets) {
+            const cache = this.fgCache;
+            const terms = query.ignoreCase ? query.terms.map(t => t.toLowerCase()) : query.terms;
+            const until = Math.min(deadline, Date.now() + 25);
+            for (let i = 0; i < cache.size && priority.size < 64; i++) {
+                if (i % 32 === 0 && Date.now() >= until) break;
+                const file = cache.paths[i];
+                if (!verified.has(file) || priority.has(file)) continue;
+                const code = query.ignoreCase ? cache.rawCodes[i].toLowerCase() : cache.rawCodes[i];
+                if (terms.some(term => code.includes(term))) priority.add(file);
+            }
+        }
+        return partialNavigation(this.getProjectRoot(), this.config.ignorePaths, this.config.extensions,
+            priority, verified ?? [], query, deadline);
     }
 
     /** Share one disk reconciliation between every first indexed lookup. */
@@ -454,7 +493,11 @@ export class NrekiEngine {
         options?: { phrase?: string; rerank?: boolean; unrerankedReason?: string },
     ) {
         await this.ensureIndexed();
-        return this.searcher.search(query, limit, options);
+        return navigationStage("searchMs", async () => {
+            await this.db.prepareKeywordIndex();
+            checkNavigationDeadline();
+            return this.searcher.search(query, limit, options);
+        });
     }
 
     /** Combined single-call reranking over a multi-issue candidate pool. */
@@ -466,7 +509,7 @@ export class NrekiEngine {
         const reranker = this.vectors?.reranker;
         if (!reranker || !retrievals.length) return null;
         const diagnostic: { reason?: string } = {};
-        const ranked = await reranker.rankScored(query, chunks, this.db.chunkGeneration, diagnostic);
+        const ranked = await navigationStage("rerankMs", () => reranker.rankScored(query, chunks, this.db.chunkGeneration, diagnostic));
         const scores = ranked && new Map(ranked.map(item => [item.id, item.score]));
         const modes = retrievals.map((retrieval): SearchProvenance => {
             const { unrerankedReason: _deferred, ...base } = retrieval;
@@ -719,27 +762,31 @@ export class NrekiEngine {
 
     async getRepoMap(forceRefresh: boolean = false): Promise<{ map: RepoMap; text: string; fromCache: boolean }> {
         await this.initialize();
-        const result = await getOrGenerateRepoMap(this.getProjectRoot(), this.parser, forceRefresh);
-        if (result.map.graph && !this.cachedGraph && !forceRefresh) {
+        const version = this.graphVersion;
+        const result = await getOrGenerateRepoMap(this.getProjectRoot(), this.parser, forceRefresh, this.config);
+        if (result.map.graph && version === this.graphVersion) {
             this.cachedGraph = result.map.graph;
         }
         return result;
     }
 
-    /**
-     * Lazy-load and cache the dependency graph for T-RAG scoring.
-     * First call: O(N log N) in repo-map generation (parser scan + graph build).
-     * Subsequent calls: O(1) cache hit.
-     * Invalidated on file changes by the watcher.
-     */
+    /** Single-flight import graph. Explicit map output separately extracts signatures. */
     async getDependencyGraph(): Promise<DependencyGraph> {
         if (this.cachedGraph) return this.cachedGraph;
-        const { map } = await this.getRepoMap();
-        if (map.graph) {
-            this.cachedGraph = map.graph;
-            return map.graph;
-        }
-        return { importedBy: new Map(), inDegree: new Map(), tiers: new Map() };
+        if (this.graphBuild) return this.graphBuild;
+        const version = this.graphVersion;
+        const started = performance.now();
+        this.graphBuild = generateDependencyGraph(this.getProjectRoot(), this.config).then(graph => {
+            if (this.graphVersion === version) {
+                this.cachedGraph = graph;
+                this.lastGraphMs = Math.round(performance.now() - started);
+                logger.info(JSON.stringify({ stage: "dependencyGraph", graphMs: this.lastGraphMs, files: graph.tiers.size }));
+            }
+            return graph;
+        }).finally(() => {
+            if (this.graphVersion === version) this.graphBuild = null;
+        });
+        return this.graphBuild;
     }
 
     // ─── Cryptographic ticket API (internal-edit detection) ────────
@@ -787,7 +834,7 @@ export class NrekiEngine {
     }
 
     public invalidateCachedGraph(): void {
-        this.cachedGraph = null;
+        this.resetGraph();
         logger.info("Topology cache invalidated due to structural changes.");
     }
 
@@ -806,7 +853,28 @@ export class NrekiEngine {
      */
     async getChunksBySymbolExact(symbolName: string, exact: boolean = true): Promise<ChunkRecord[]> {
         await this.ensureIndexed();
-        return this.db.getChunksBySymbolExact(symbolName, exact);
+        return navigationStage("symbolLookupMs", async () => this.db.getChunksBySymbolExact(symbolName, exact));
+    }
+
+    /**
+     * Re-index a finalist file on demand when live disk bytes already read by the caller
+     * differ from the SQLite snapshot (for example during Chokidar's debounce window).
+     * Returns null when the snapshot is already current, or the refreshed file chunks.
+     */
+    async refreshFileChunksIfStale(filePath: string, diskSource: string | null): Promise<ChunkRecord[] | null> {
+        await this.initialize();
+        const file = path.isAbsolute(filePath) ? onDiskCaseUnder(this.getProjectRoot(), filePath) : filePath;
+        if (diskSource === null) {
+            await this.indexFile(file, { verifyContent: true });
+            if (!this.closed) this.scheduleSave();
+            this.resetGraph();
+            return [];
+        }
+        if (!this.db.fileNeedsUpdate(file, diskSource)) return null;
+        await this.indexFile(file, { verifyContent: true });
+        if (!this.closed) this.scheduleSave();
+        this.resetGraph();
+        return this.db.getChunksByPath(file);
     }
 
     /**
@@ -1020,28 +1088,33 @@ export class NrekiEngine {
     startWatcher(): Promise<void> {
         if (this.watcher) return this.watcherReady ?? Promise.resolve();
 
-        const shouldWatchFile = (fp: string) => this.config.extensions.includes(path.extname(fp).toLowerCase());
-
-        // v11.2.1: combine the configured globs with a dot-prefix predicate so
-        // chokidar's initial scan does not enumerate heavy dot-directories
-        // (.venv*, .eval-phase5-cache, .turbo, .cache, .parcel-cache,
-        // .pytest_cache, .nreki-runtime, etc.) Pre-v11.2.1 the watcher walked
-        // these synchronously during scan, holding the event loop and surfacing
-        // to MCP tool callers as an EOF crash.
-        const ignoredGlobs = this.config.ignorePaths;
-        const ignoredMatcher = (filePath: string): boolean => {
-            const base = path.basename(filePath);
-            if (base.startsWith(".")) {
-                // Always allow the project root itself even if it sits inside
-                // a dot-path the user explicitly chose to watch.
-                const isWatchRoot = this.config.watchPaths.some(w => path.resolve(w) === path.resolve(filePath));
-                if (!isWatchRoot) return true;
-            }
-            // Defer to the configured glob list for the remaining ignores.
-            for (const g of ignoredGlobs) {
-                if (picomatch.isMatch(filePath, g)) return true;
-            }
-            return false;
+        const filters = this.config.watchPaths.map(root => new ProjectFilter(root, this.config.ignorePaths));
+        let initialScan = true;
+        const admitted = (file: string, directory?: boolean) => filters.some(filter => filter.allowsPath(file, directory, initialScan));
+        const shouldWatchFile = (file: string) => this.config.extensions.includes(path.extname(file).toLowerCase()) &&
+            admitted(file, false);
+        // Rules are input to the walker. Observe rule changes even when no source file changed.
+        const ignoredMatcher = (file: string, stat?: fs.Stats): boolean => {
+            if (path.basename(file) === ".gitignore") return !admitted(path.dirname(file), true);
+            return !admitted(file, stat?.isDirectory());
+        };
+        const onPolicyChange = (file: string) => {
+            const name = path.basename(file);
+            if (name === "go.mod" || name === "Cargo.toml") this.invalidateCachedGraph();
+            if (name !== ".gitignore" || this.closed) return;
+            this.indexReconciled = false;
+            this.resetGraph();
+            this.stopWatcher();
+            void this.startWatcher().catch(err => logger.warn(`Watcher refresh failed: ${err.message}`));
+            // A concurrent reconciliation may have discovered files under the old policy.
+            // Run a new pass after it, including newly admitted subtrees.
+            const pending = this.backgroundIndexPromise ?? this.reconciliationPromise ?? Promise.resolve();
+            void pending.catch(() => {}).then(() => {
+                if (!this.closed) {
+                    this.indexReconciled = false;
+                    this.ensureIndexedBackground();
+                }
+            });
         };
 
         this.watcher = chokidar.watch(this.config.watchPaths, {
@@ -1053,11 +1126,16 @@ export class NrekiEngine {
         });
 
         this.watcherReady = new Promise((resolve, reject) => {
-            this.watcher!.once("ready", resolve);
+            this.watcher!.once("ready", () => {
+                initialScan = false;
+                for (const filter of filters) filter.finishInitialScan();
+                resolve();
+            });
             this.watcher!.once("error", reject);
         });
 
         this.watcher
+            .on("all", (_event, file) => onPolicyChange(file))
             .on("add", (fp: string) => { if (shouldWatchFile(fp)) this.queueIndexing(fp); })
             .on("change", (fp: string) => { if (shouldWatchFile(fp)) this.queueIndexing(fp); })
             .on("unlink", (fp: string) => {
@@ -1149,7 +1227,7 @@ export class NrekiEngine {
                 this.scheduleSave();
                 if (this.indexReconciled) void this.vectors?.sync();
                 if (externalTopologyChange) {
-                    this.cachedGraph = null;
+                    this.resetGraph();
                     logger.info("Topology cache invalidated by Watcher (external modification).");
                 }
             }
@@ -1250,7 +1328,9 @@ export class NrekiEngine {
         if (this.saveTimeout) clearTimeout(this.saveTimeout);
         this.saveTimeout = setTimeout(() => {
             this.saveTimeout = null;
-            this.db.save();
+            if (!this.closed) {
+                void this.db.saveAsync().catch(err => logger.warn(`Deferred DB save failed: ${(err as Error).message}`));
+            }
         }, 1_000);
     }
 
@@ -1267,6 +1347,7 @@ export class NrekiEngine {
     shutdown(): void {
         if (this.closed) return;
         this.closed = true;
+        this.resetGraph();
         this.indexSession++;
         this.backgroundIndexPromise = null;
         this.reconciliationPromise = null;

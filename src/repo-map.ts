@@ -10,12 +10,17 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { ASTParser } from "./parser.js";
+import { DEFAULT_EXTENSIONS, ProjectFilter, walkProjectFiles } from "./utils/project-filter.js";
+import type { EngineConfig } from "./engine-types.js";
+import { setImmediate as yieldToIO } from "node:timers/promises";
 import { shouldProcess } from "./utils/file-filter.js";
 import { extractWebImports } from "./utils/web-graph.js";
+import { discoverRustCrates, rustImportResolver, rustModuleFacts, type RustCrate } from "./utils/rust-modules.js";
+import { rustCharLiteralClose, rustRawStringClose } from "./utils/rust-lexer.js";
 import { readSource } from "./utils/read-source.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { signState, verifyState } from "./utils/trust.js";
-import { isSensitivePath, writeStateFile } from "./utils/path-jail.js";
+import { writeStateFile } from "./utils/path-jail.js";
 import { logger } from "./utils/logger.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -42,7 +47,9 @@ export interface GoModule {
 }
 
 export interface GraphOptions {
+    navigationOnly?: boolean;
     goModules?: GoModule[];
+    rustCrates?: RustCrate[];
 }
 
 export interface RepoMap {
@@ -55,7 +62,7 @@ export interface RepoMap {
 }
 
 /** Cache format version. Bump when CachedRepoMap structure changes. */
-const CACHE_FORMAT_VERSION = 5; // 5: Go package + Python relative/package edges in the graph
+const CACHE_FORMAT_VERSION = 6; // Shared project filter and Rust module edges.
 
 export interface CachedRepoMap {
     formatVersion?: number;
@@ -89,23 +96,10 @@ interface DependencyGraphData {
 
 // ─── Constants ──────────────────────────────────────────────────────
 
-const SUPPORTED_EXTENSIONS = new Set([
-    ".ts", ".tsx", ".mts", ".cts",
-    ".js", ".jsx", ".mjs", ".cjs",
-    ".py", ".pyi", ".go",
-    ".css", ".json", ".html",
-    ".kt", ".kts",
-    ".java",
-    ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx",
-    ".c", ".h",
-]);
-
-const IGNORE_DIRS = new Set([
-    "node_modules", "dist", "build", ".git", "coverage",
-    ".next", "__pycache__", ".nreki",
-]);
-
-const STRIP_KEYWORD = /^(?:export|default|declare|abstract|public|private|protected|static|readonly|async|function|class|interface|type|enum|const|let|var|def|func)\s+/;
+const STRIP_MODIFIER = /^(?:export|default|declare|abstract|public|private|protected|readonly|pub(?:\s*\([^)]*\))?|unsafe|safe|async|extern(?:\s+(?:r#*"[^"]*"#*|"[^"]*"))?|static(?:\s+mut)?(?=\s+[A-Za-z_$])|const(?=\s+(?:unsafe\s+|extern(?:\s+"[^"]*")?\s+)*fn\s+[A-Za-z_]))\s+/;
+const STRIP_DECL_KIND = /^(?:(?:function\*?|class|interface|type|enum|const|let|var|def|func|fn|struct|union|trait|mod|impl(?:\s*<[^>]*>)?)\s+|macro_rules!\s*)/;
+const RUST_DECL_START = /^(?:\s*(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/|#\[[\s\S]*?\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:unsafe\s+|safe\s+)?(?:async\s+)?(?:const\s+)?(?:extern(?:\s+(?:r#*"[^"]*"#*|"[^"]*"))?\s+)?(?:fn|struct|enum\s+[A-Za-z_]\w*\s*<'|union|trait|impl|mod|static|type\s+[A-Za-z_]\w*\s*<'|macro_rules!)\b/;
+const RUST_PUB_ENUM_OR_TYPE = /^(?:\s*(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/|#\[[\s\S]*?\]\s*)*)pub(?:\s*\([^)]*\))?\s+(?:enum|type|const)\b/;
 
 /** Byte-identical comparator - same result on every OS (no ICU dependency). */
 const stableCompare = (a: string, b: string): number =>
@@ -114,8 +108,9 @@ const stableCompare = (a: string, b: string): number =>
 // ─── Extraction Helpers ─────────────────────────────────────────────
 
 /** Extract signature from raw AST code (everything before opening `{` or `:` for Python). */
-export function extractSignature(rawCode: string): string {
+export function extractSignature(rawCode: string, isRustHint?: boolean): string {
     const lines = rawCode.split("\n");
+    const isRust = isRustHint ?? (RUST_DECL_START.test(rawCode) || RUST_PUB_ENUM_OR_TYPE.test(rawCode));
 
     let parenDepth = 0;
     let angleDepth = 0;
@@ -161,8 +156,22 @@ export function extractSignature(rawCode: string): string {
             continue;
         }
 
+        if (isRust && (ch === "r" || ch === "b" || ch === "c")) {
+            const rawEnd = rustRawStringClose(rawCode, i);
+            if (rawEnd >= 0) {
+                i = rawEnd;
+                continue;
+            }
+        }
+
+        if (isRust && ch === "'") {
+            const charEnd = rustCharLiteralClose(rawCode, i);
+            if (charEnd >= 0) i = charEnd;
+            continue;
+        }
+
         // Detect string start
-        if (ch === '"' || ch === "'" || ch === '`') {
+        if (ch === '"' || ch === "'" || (!isRust && ch === '`')) {
             inString = ch;
             continue;
         }
@@ -170,7 +179,7 @@ export function extractSignature(rawCode: string): string {
         if (ch === "(") parenDepth++;
         else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
         else if (ch === "<") angleDepth++;
-        else if (ch === ">" && !(i > 0 && rawCode[i - 1] === "=")) angleDepth = Math.max(0, angleDepth - 1);
+        else if (ch === ">" && !(i > 0 && (rawCode[i - 1] === "=" || rawCode[i - 1] === "-"))) angleDepth = Math.max(0, angleDepth - 1);
         else if (ch === "=" && i + 1 < rawCode.length && rawCode[i + 1] === ">" &&
                  parenDepth === 0 && angleDepth === 0 && topLevelAssignmentSeen) {
             return rawCode.slice(0, i + 2).trim();
@@ -197,13 +206,14 @@ export function cleanSignature(rawSig: string): string {
     let prev = "";
     while (prev !== sig) {
         prev = sig;
-        sig = sig.replace(STRIP_KEYWORD, "");
+        sig = sig.replace(STRIP_MODIFIER, "");
     }
-    return sig;
+    return sig.replace(STRIP_DECL_KIND, "").trim();
 }
 
 /** Extract exported symbol names from file content using regex. */
 export function extractExports(content: string, ext: string): string[] {
+    if (ext === ".rs") return rustModuleFacts(content).exports;
     const exports = new Set<string>();
 
     if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].includes(ext)) {
@@ -262,6 +272,7 @@ export function extractExports(content: string, ext: string): string[] {
 
 /** Extract import module names from file content. */
 export function extractImports(content: string, ext: string): string[] {
+    if (ext === ".rs") return rustModuleFacts(content).imports;
     const imports = new Set<string>();
 
     if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].includes(ext)) {
@@ -365,54 +376,18 @@ function shortenImport(imp: string): string {
 
 // ─── Directory Walking ──────────────────────────────────────────────
 
-function walkFiles(dirPath: string): string[] {
-    const files: string[] = [];
+type MapConfig = Pick<EngineConfig, "ignorePaths" | "extensions">;
+interface MapFile { file: string; size: number; mtimeMs: number }
 
-    const walk = (dir: string) => {
-        let entries: fs.Dirent[];
-        try {
-            entries = fs.readdirSync(dir, { withFileTypes: true });
-        } catch {
-            return;
-        }
-
-        // Sort directory entries for deterministic walk order
-        entries.sort((a, b) => stableCompare(a.name, b.name));
-
-        for (const entry of entries) {
-            const fullPath = path.join(dir, entry.name);
-
-            if (entry.isDirectory()) {
-                // v11.2.1: skip dot-prefixed directories (mirrors indexer.walkDirectory).
-                // Pre-v11.2.1 the repo-map walk was synchronous and traversed
-                // heavy dot-trees (.venv*, .eval-phase5-cache, .turbo, .cache),
-                // blocking the MCP event loop on first search()/map() call.
-                if (entry.name.startsWith(".")) continue;
-                if (!IGNORE_DIRS.has(entry.name)) walk(fullPath);
-                continue;
-            }
-            // Same jail as the read tools: no symlinks (they can point outside
-            // the project), no sensitive files.
-            if (entry.isSymbolicLink() || isSensitivePath(fullPath)) continue;
-
-            const ext = path.extname(entry.name).toLowerCase();
-            if (!SUPPORTED_EXTENSIONS.has(ext)) continue;
-
-            // Skip .d.ts files (auto-generated type definitions)
-            if (entry.name.endsWith(".d.ts")) continue;
-
-            try {
-                const stat = fs.statSync(fullPath);
-                const filter = shouldProcess(fullPath, stat.size);
-                if (filter.process) files.push(fullPath);
-            } catch {
-                // Skip inaccessible files
-            }
-        }
-    };
-
-    walk(dirPath);
-    return files.sort(stableCompare);
+async function walkFiles(root: string, config: MapConfig): Promise<MapFile[]> {
+    const files: MapFile[] = [];
+    const extensions = config.extensions ?? DEFAULT_EXTENSIONS;
+    const accept = (file: string) => extensions.includes(path.extname(file).toLowerCase());
+    for await (const file of walkProjectFiles(root, new ProjectFilter(root, config.ignorePaths), { accept })) {
+        const st = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (st?.isFile() && shouldProcess(file, st.size).process) files.push({ file, size: st.size, mtimeMs: st.mtimeMs });
+    }
+    return files.sort((a, b) => stableCompare(a.file, b.file));
 }
 
 // ─── PageRank ───────────────────────────────────────────────────────
@@ -430,6 +405,15 @@ export function computePageRank(
     files: string[],
     importedBy: Map<string, Set<string>>,
 ): Map<string, number> {
+    const steps = pageRankSteps(files, importedBy);
+    let result = steps.next();
+    while (!result.done) result = steps.next();
+    return result.value;
+}
+
+function* pageRankSteps(
+    files: string[], importedBy: Map<string, Set<string>>,
+): Generator<void, Map<string, number>> {
     const N = files.length;
     let pr = new Map<string, number>();
     if (N === 0) return pr;
@@ -471,6 +455,7 @@ export function computePageRank(
             nextPr.set(target, ((1 - d) / N) + d * (rankSum + sinkSum / N));
         }
         pr = nextPr;
+        if (N > 1000) yield;
     }
 
     // Normalize to 0-1 range for percentile calculation
@@ -731,7 +716,7 @@ export async function buildDependencyGraph(
 ): Promise<DependencyGraph> {
     const isPyPath = (f: string): boolean => f.endsWith(".py") || f.endsWith(".pyi");
     const pyFiles = allFiles.filter(isPyPath);
-    const nonPyFiles = allFiles.filter(f => !isPyPath(f));
+    const nonPyFiles = allFiles.filter(f => !isPyPath(f) && !f.endsWith(".rs"));
     const lookup = buildFastLookup(nonPyFiles);
     const pyLookup = buildFastLookup(pyFiles);
     const importedBy = new Map<string, Set<string>>();
@@ -754,9 +739,20 @@ export async function buildDependencyGraph(
 
     const resolveGo = goImportResolver(allFiles, options.goModules ?? []);
     const resolvePython = pythonSuffixResolver(pyFiles);
+    const resolveRust = rustImportResolver(allFiles.filter(f => f.endsWith(".rs")), options.rustCrates ?? [],
+        entries.filter(e => e.filePath.endsWith(".rs")));
 
     // Build reverse graph
+    let resolvedFiles = 0;
     for (const entry of entries) {
+        if (++resolvedFiles % 100 === 0) await yieldToIO();
+        if (entry.filePath.endsWith(".rs")) {
+            for (const imp of entry.imports) {
+                const target = resolveRust(entry.filePath, imp);
+                if (target) addEdge(target, entry.filePath);
+            }
+            continue;
+        }
         if (entry.filePath.endsWith(".go")) {
             // A Go import names a PACKAGE: every file of that directory is a target.
             for (const imp of entry.imports) {
@@ -792,7 +788,13 @@ export async function buildDependencyGraph(
     }
 
     // PageRank classification (recursive importance, not naive inDegree)
-    const prScores = computePageRank(allFiles, importedBy);
+    const steps = pageRankSteps(allFiles, importedBy);
+    let iteration = steps.next();
+    while (!iteration.done) {
+        await yieldToIO();
+        iteration = steps.next();
+    }
+    const prScores = iteration.value;
     const prScoresArray = Array.from(prScores.values()).sort((a, b) => a - b);
 
     // B.3 Fix: Symmetric Ecosystem Percentile.
@@ -816,6 +818,9 @@ export async function buildDependencyGraph(
     }
 
     // ─── MACRO-TOPOLOGY SPECTRAL CLUSTERING (Combinatorial Laplacian) ───
+    // Navigation needs edges and tiers. A spectral solve is optional and CPU-bound;
+    // large explicit maps still run it under the spectral kernel's own size guard.
+    if (options.navigationOnly && allFiles.length > 3000) return { importedBy, inDegree, tiers };
     const clusters = new Map<string, "cluster_a" | "cluster_b" | "bridge" | "orphan">();
     const v2Score = new Map<string, number>();
     let fiedler = 0;
@@ -959,16 +964,24 @@ function deserializeGraph(data: DependencyGraphData): DependencyGraph {
 // ─── Repo Map Generation ────────────────────────────────────────────
 
 export async function generateRepoMap(
-    projectRoot: string,
-    parser: ASTParser
+    projectRoot: string, parser: ASTParser, config: MapConfig = {},
 ): Promise<RepoMap> {
-    await parser.initialize();
+    return collectRepoMap(projectRoot, await walkFiles(projectRoot, config), parser);
+}
 
-    const files = walkFiles(projectRoot);
+/** Extract just lexical imports for navigation; signatures are required only for map output. */
+export async function generateDependencyGraph(projectRoot: string, config: MapConfig = {}): Promise<DependencyGraph> {
+    return (await collectRepoMap(projectRoot, await walkFiles(projectRoot, config))).graph;
+}
+
+async function collectRepoMap(projectRoot: string, files: MapFile[], parser?: ASTParser): Promise<RepoMap & { graph: DependencyGraph }> {
+    if (parser) await parser.initialize();
     const entries: RepoMapEntry[] = [];
     let totalLines = 0;
 
-    for (const filePath of files) {
+    let scanned = 0;
+    for (const { file: filePath } of files) {
+        if (++scanned % 64 === 0) await yieldToIO();
         let content: string;
         try {
             content = readSource(filePath);
@@ -977,21 +990,23 @@ export async function generateRepoMap(
         }
 
         const ext = path.extname(filePath).toLowerCase();
-        const lineCount = content.split("\n").length;
+        const lineCount = parser ? content.split("\n").length : 0;
         totalLines += lineCount;
 
-        const imports = extractImports(content, ext);
-        const exports = extractExports(content, ext);
+        const rust = ext === ".rs" ? rustModuleFacts(content) : undefined;
+        const imports = rust?.imports ?? extractImports(content, ext);
+        const exports = rust?.exports ?? (parser ? extractExports(content, ext) : []);
         const graphImports = ext === ".py" || ext === ".pyi"
             ? extractPythonGraphImports(content).filter(i => !imports.includes(i))
             : [];
 
         // Parse with tree-sitter for signatures
         const signatures: string[] = [];
-        if (parser.isSupported(ext)) {
+        if (parser?.isSupported(ext)) {
             const result = await parser.parse(filePath, content);
+            const isRustFile = ext === ".rs";
             for (const chunk of result.chunks) {
-                const rawSig = extractSignature(chunk.rawCode);
+                const rawSig = extractSignature(chunk.rawCode, isRustFile);
                 const cleaned = cleanSignature(rawSig);
                 const prefix =
                     chunk.nodeType === "class" ? "class" :
@@ -1006,7 +1021,7 @@ export async function generateRepoMap(
         // Sort signatures alphabetically for deterministic output
         signatures.sort(stableCompare);
 
-        const purpose = extractFilePurpose(content, path.basename(filePath));
+        const purpose = parser ? extractFilePurpose(content, path.basename(filePath)) : undefined;
         const relPath = path.relative(projectRoot, filePath).replace(/\\/g, "/");
         entries.push({
             filePath: relPath,
@@ -1024,7 +1039,9 @@ export async function generateRepoMap(
 
     const allRelPaths = entries.map(e => e.filePath);
     const graph = await buildDependencyGraph(entries, allRelPaths, {
+        navigationOnly: !parser,
         goModules: findGoModules(projectRoot, allRelPaths),
+        rustCrates: discoverRustCrates(projectRoot, allRelPaths),
     });
 
     return {
@@ -1215,31 +1232,38 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
 
 // ─── Caching ─────────────────────────────────────────────────────────
 
-function computeFileDigest(projectRoot: string): string {
-    const files = walkFiles(projectRoot);
+function computeFileDigest(projectRoot: string, files: MapFile[]): string {
     const hash = crypto.createHash("sha256");
-
-    for (const file of files) {
-        try {
-            const stat = fs.statSync(file);
-            const rel = path.relative(projectRoot, file).replace(/\\/g, "/");
-            hash.update(`${rel}:${stat.size}:${Math.floor(stat.mtimeMs)}\n`);
-        } catch {
-            // Skip
+    const manifests = new Set<string>();
+    for (const { file, size, mtimeMs } of files) {
+        const rel = path.relative(projectRoot, file).split(path.sep).join("/");
+        hash.update(`${rel}:${size}:${mtimeMs}\n`);
+        const manifest = file.endsWith(".rs") ? "Cargo.toml" : file.endsWith(".go") ? "go.mod" : null;
+        if (!manifest) continue;
+        let dir = path.dirname(file);
+        while (!manifests.has(path.join(dir, manifest))) {
+            manifests.add(path.join(dir, manifest));
+            if (dir === path.resolve(projectRoot)) break;
+            dir = path.dirname(dir);
         }
     }
-
+    for (const file of manifests) {
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (stat?.isFile()) hash.update(`${file}:${stat.size}:${stat.mtimeMs}\n`);
+    }
     return hash.digest("hex");
 }
 
 export async function getOrGenerateRepoMap(
     projectRoot: string,
     parser: ASTParser,
-    forceRefresh: boolean = false
+    forceRefresh: boolean = false,
+    config: MapConfig = {},
 ): Promise<{ map: RepoMap; text: string; fromCache: boolean }> {
     const cachePath = path.join(projectRoot, ".nreki", "repo-map.json");
 
-    const currentDigest = computeFileDigest(projectRoot);
+    const files = await walkFiles(projectRoot, config);
+    const currentDigest = computeFileDigest(projectRoot, files);
 
     // Check cache
     if (!forceRefresh && fs.existsSync(cachePath)) {
@@ -1265,7 +1289,7 @@ export async function getOrGenerateRepoMap(
     }
 
     // Generate fresh map (includes graph)
-    const map = await generateRepoMap(projectRoot, parser);
+    const map = await collectRepoMap(projectRoot, files, parser);
     const text = repoMapToText(map);
 
     // Save to cache (serialize graph for JSON storage)

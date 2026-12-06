@@ -217,7 +217,7 @@ export async function tfcCompress(
             if (!matches.length) missing.add(raw);
             continue;
         }
-        if (isPlainJs) {
+        if (isPlainJs || ext === ".rs") {
             const direct = parseResult.chunks.filter(c => c.symbolName === raw || c.aliases?.includes(raw));
             if (direct.length > 0) {
                 for (const chunk of direct) foveas.add(chunk);
@@ -227,6 +227,10 @@ export async function tfcCompress(
         // `Class.method` (also ::, #, ->): that member; else match its member name.
         const qualified = splitQualifiedName(raw);
         if (qualified) {
+            if (ext === ".rs") {
+                missing.add(raw);
+                continue;
+            }
             const hit = findQualifiedChunk(parseResult.chunks, raw, c => c.symbolName);
             if (hit.chunk) {
                 foveas.add(hit.chunk);

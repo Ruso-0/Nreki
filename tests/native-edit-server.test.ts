@@ -83,7 +83,7 @@ describe("built MCP server native-edit integration", () => {
             const init = await runNode(root, [builtServer, "init", "--agent", "claude"]);
             expect(init.code, init.stderr).toBe(0);
             const installedHook = path.join(root, ".claude", "hooks", "nreki-enforcer.mjs");
-            expect(fs.readFileSync(installedHook, "utf8")).toContain("nreki-enforcer:v9");
+            expect(fs.readFileSync(installedHook, "utf8")).toContain("nreki-enforcer:v10");
             expect(serverStderr).toContain("PROJECT mode detected");
             const pid = transport.pid;
             expect(pid).not.toBeNull();
@@ -119,6 +119,19 @@ describe("built MCP server native-edit integration", () => {
             expect(anyStub.stderr).toContain("explicit 'Any' is forbidden (svc.pyi:1:");
             expect(await stubEdit("list[float]"), serverStderr).toEqual({ code: 0, stdout: "", stderr: "" });
             expect(fs.readFileSync(stub, "utf8")).toBe(stubSource);
+
+            // Hook v10: native edits on Rust (.rs) files are previewed over IPC too.
+            const rsFile = path.join(root, "ffi.rs");
+            const rsSource = 'unsafe extern "system" {\n    safe fn get() -> i32;\n    safe static COUNT: i32;\n}\n';
+            fs.writeFileSync(rsFile, rsSource);
+            const rsEdit = (new_string: string) => runNode(root, [installedHook], JSON.stringify({
+                tool_name: "Edit", tool_input: { file_path: "ffi.rs", old_string: "safe fn get() -> i32;", new_string },
+            }));
+            const brokenRs = await rsEdit("safe fn get( -> i32;");
+            expect(brokenRs.code, brokenRs.stderr + serverStderr).toBe(2);
+            expect(brokenRs.stderr).toContain("ffi.rs:2:");
+            expect(await rsEdit("safe fn get() -> i64;"), serverStderr).toEqual({ code: 0, stdout: "", stderr: "" });
+            expect(fs.readFileSync(rsFile, "utf8")).toBe(rsSource);
 
             await client.close();
             await expect.poll(() => endpointLive(endpoint), { timeout: 5_000 }).toBe(false);

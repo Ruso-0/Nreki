@@ -18,6 +18,7 @@ import { logger } from "./utils/logger.js";
 import { extractTypeIO } from "./utils/type-extractor.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
 import { detectHeaderLanguage } from "./utils/header-router.js";
+import { normalizeRust2024, rustCharLiteralClose, rustRawStringClose } from "./utils/rust-lexer.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -87,6 +88,7 @@ export type SupportedExtension =
     | ".py"
     | ".pyi"
     | ".go"
+    | ".rs"
     | ".css"
     | ".json"
     | ".html"
@@ -194,6 +196,22 @@ const TYPESCRIPT_QUERY = `
     `;
 
 const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
+    ".rs": {
+        wasmFile: "tree-sitter-rust.wasm",
+        query: `
+            (function_item name: (identifier) @func_name) @func
+            (function_signature_item name: (identifier) @func_name) @func
+            (struct_item name: (type_identifier) @class_name) @class
+            (enum_item name: (type_identifier) @enum_name) @enum
+            (trait_item name: (type_identifier) @interface_name) @interface
+            (impl_item) @impl
+            (mod_item name: (identifier) @module_name) @module
+            (type_item name: (type_identifier) @type_name) @type_alias
+            (const_item name: (identifier) @var_name) @var
+            (static_item name: (identifier) @var_name) @var
+            (macro_definition name: (identifier) @macro_name) @macro
+        `,
+    },
     ".ts": {
         wasmFile: "tree-sitter-typescript.wasm",
         query: TYPESCRIPT_QUERY,
@@ -403,6 +421,13 @@ const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
         query: C_QUERY,
     },
 };
+
+/** The concrete receiver of an impl, stripping generic parameters and module prefixes. */
+function rustTypeName(node: Parser.SyntaxNode | null): string {
+    if (!node) return "";
+    const inner = node.childForFieldName("name") ?? node.childForFieldName("type");
+    return inner ? rustTypeName(inner) : node.text;
+}
 
 interface JsTarget {
     full: string;
@@ -626,10 +651,11 @@ export class ASTParser {
         }
 
         // Use safeParse to ensure tree.delete() is always called (FIX 2: WASM memory)
-        const chunks = safeParse(this.parser, content, (tree) => {
+        const chunks = safeParse(this.parser, ext === ".rs" ? normalizeRust2024(content) : content, (tree) => {
             const matches = query.matches(tree.rootNode);
             const result: ParsedChunk[] = [];
             const seen = new Set<string>(); // Deduplicate overlapping captures
+            const rustTraitQualifiers = new Map<ParsedChunk, string>();
 
             for (const match of matches) {
                 // Get the main capture (exclude _name suffix AND html attr_name)
@@ -643,6 +669,29 @@ export class ASTParser {
                     (c) => c.name.endsWith("_name") && c.name !== "attr_name"
                 );
                 let symbolName = nameCapture ? nameCapture.node.text : "";
+                const rustImpl = ext === ".rs" && mainCapture.node.type === "impl_item";
+                const rustImplAliases: string[] = [];
+                if (rustImpl) {
+                    const typeNode = mainCapture.node.childForFieldName("type");
+                    const owner = rustTypeName(typeNode);
+                    const ownerFull = typeNode ? content.slice(typeNode.startIndex, typeNode.endIndex).replace(/\s+/g, " ").trim() : owner;
+                    const trait = mainCapture.node.childForFieldName("trait");
+                    symbolName = trait ? `impl ${rustTypeName(trait)} for ${owner}` : `impl ${owner}`;
+                    if (trait) {
+                        const traitFull = content.slice(trait.startIndex, trait.endIndex).replace(/\s+/g, " ").trim();
+                        rustImplAliases.push(`impl ${traitFull} for ${owner}`, `impl ${traitFull} for ${ownerFull}`);
+                    } else if (ownerFull && ownerFull !== owner) {
+                        rustImplAliases.push(`impl ${ownerFull}`);
+                    }
+                }
+                const rustParent = ext === ".rs" && mainCapture.node.parent?.type === "declaration_list"
+                    ? mainCapture.node.parent.parent : null;
+                const rustOwner = rustParent?.type === "impl_item" ? rustTypeName(rustParent.childForFieldName("type"))
+                    : rustParent?.type === "trait_item" ? rustParent.childForFieldName("name")?.text : undefined;
+                const rustImplTraitNode = rustParent?.type === "impl_item" ? rustParent.childForFieldName("trait") : null;
+                const rustImplTraitText = rustImplTraitNode
+                    ? content.slice(rustImplTraitNode.startIndex, rustImplTraitNode.endIndex).replace(/\s+/g, " ").trim()
+                    : undefined;
                 const isJsCallableCapture = mainCapture.name.startsWith("js_");
                 const jsCallable = isJsCallableCapture ? jsCallableSymbol(mainCapture.name, mainCapture.node) : null;
                 if (isJsCallableCapture && !jsCallable) continue;
@@ -798,8 +847,8 @@ export class ASTParser {
                     break;
                 }
 
-                const rawCode = node.text;
-                const nodeType = isHtmlExt && node !== mainCapture.node
+                const rawCode = ext === ".rs" ? content.slice(node.startIndex, node.endIndex) : node.text;
+                const nodeType = rustOwner && mainCapture.name === "func" ? "method" : isHtmlExt && node !== mainCapture.node
                     ? "html_anchor" : this.normalizeNodeType(mainCapture.name);
                 const startLine = node.startPosition.row + 1; // 1-indexed
                 const endLine = node.endPosition.row + 1;
@@ -809,7 +858,8 @@ export class ASTParser {
                     rawCode,
                     nodeType,
                     startLine,
-                    endLine
+                    endLine,
+                    ext === ".rs",
                 );
 
                 let consumes: string[] | undefined;
@@ -904,9 +954,11 @@ export class ASTParser {
                         ...htmlAliases,
                         ...cssAliases,
                         ...(jsCallable?.aliases ?? []),
+                        ...rustImplAliases,
+                        ...(rustOwner ? [`${rustOwner}::${symbolName}`] : []),
                     ].filter(a => a && a !== symbolName)),
                 ];
-                result.push({
+                const parsedChunk: ParsedChunk = {
                     shorthand,
                     ...(decoratedFunction && { decoratedFunction }),
                     ...(cssName && { cssName }),
@@ -922,7 +974,29 @@ export class ASTParser {
                     ...(purpose !== "index" && jsCallable?.sharedCallable && { sharedCallable: jsCallable.sharedCallable }),
                     ...(consumes !== undefined && { consumes }),
                     ...(produces !== undefined && { produces }),
-                });
+                };
+                if (rustOwner && rustImplTraitText) {
+                    rustTraitQualifiers.set(parsedChunk, `<${rustOwner} as ${rustImplTraitText}>::${symbolName}`);
+                }
+                result.push(parsedChunk);
+            }
+
+            if (rustTraitQualifiers.size > 0) {
+                const aliasCounts = new Map<string, number>();
+                for (const chunk of result) {
+                    for (const alias of chunk.aliases ?? []) {
+                        aliasCounts.set(alias, (aliasCounts.get(alias) ?? 0) + 1);
+                    }
+                }
+                for (const [chunk, ufcs] of rustTraitQualifiers) {
+                    if (chunk.aliases?.some(alias => (aliasCounts.get(alias) ?? 0) > 1)) {
+                        const next = new Set(chunk.aliases);
+                        next.add(ufcs);
+                        const simpleTrait = /^<([^>]+)\s+as\s+(?:[\w]+::)*([A-Za-z_]\w*)(?:<[\s\S]*>)?\s*>::(.+)$/.exec(ufcs);
+                        if (simpleTrait) next.add(`<${simpleTrait[1]} as ${simpleTrait[2]}>::${simpleTrait[3]}`);
+                        chunk.aliases = [...next];
+                    }
+                }
             }
 
             return result;
@@ -947,11 +1021,13 @@ export class ASTParser {
         callback: (tree: Parser.Tree, language: Parser.Language) => T,
     ): Promise<T | null> {
         await this.initialize();
-        const ext = grammarExtension(path.extname(filePath).toLowerCase());
+        const rawExt = path.extname(filePath).toLowerCase();
+        const ext = grammarExtension(rawExt);
         const language = await this.loadLanguage(ext);
         if (!language) return null;
         this.parser.setLanguage(language);
-        return safeParse(this.parser, content, (tree) => callback(tree, language));
+        const source = rawExt === ".rs" ? normalizeRust2024(content) : content;
+        return safeParse(this.parser, source, (tree) => callback(tree, language));
     }
 
     // ─── Shorthand Generation ─────────────────────────────────────
@@ -971,7 +1047,8 @@ export class ASTParser {
         rawCode: string,
         nodeType: string,
         startLine: number,
-        endLine: number
+        endLine: number,
+        isRust: boolean = false,
     ): string {
         const lines = rawCode.split("\n");
 
@@ -988,7 +1065,21 @@ export class ASTParser {
         for (let i = 0; i < rawCode.length; i++) {
             const char = rawCode[i];
 
-            // Skip string literals to avoid counting brackets inside them
+            if (isRust && (char === "r" || char === "b" || char === "c")) {
+                const rawEnd = rustRawStringClose(rawCode, i);
+                if (rawEnd >= 0) {
+                    i = rawEnd;
+                    continue;
+                }
+            }
+
+            // Skip string literals to avoid counting brackets inside them.
+            // In Rust, `'db` is a lifetime (no closing `'`), whereas `'x'` is a char literal.
+            if (char === "'" && isRust) {
+                const charEnd = rustCharLiteralClose(rawCode, i);
+                if (charEnd >= 0) i = charEnd;
+                continue;
+            }
             if (char === '"' || char === "'" || char === "`") {
                 const quote = char;
                 i++;
@@ -1001,12 +1092,10 @@ export class ASTParser {
             }
 
             if (char === "(") braceDepth++;
-            if (char === ")") braceDepth--;
+            if (char === ")") braceDepth = Math.max(0, braceDepth - 1);
             if (char === "<") angleDepth++;
-            // PATCH-3: Guard against `=>` arrow operator decrementing angleDepth below 0.
-            // Without this, arrow functions never hit the `angleDepth === 0` exit condition,
-            // causing the entire function body to be extracted as the "signature".
-            if (char === ">" && !(i > 0 && rawCode[i - 1] === "=") && angleDepth > 0) angleDepth--;
+            // PATCH-3: Guard against `=>` / `->` arrows decrementing angleDepth prematurely.
+            if (char === ">" && !(i > 0 && (rawCode[i - 1] === "=" || rawCode[i - 1] === "-")) && angleDepth > 0) angleDepth--;
 
             // Signature ends at the first `{` at depth 0 (JS/TS/Go)
             // or first `:` at depth 0 for Python (A-02: skip colons inside parens)

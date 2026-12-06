@@ -73,6 +73,8 @@ export function qualifiedNames(chunks: ReadonlyArray<ParsedChunk>): string[] {
     const named = chunks.filter(c => c.symbolName && c.nodeType !== "top_level" && c.nodeType !== "file");
     return chunks.map(c => {
         if (c.cssName) return c.cssName;
+        const rustName = c.aliases?.find(name => name.endsWith(`::${c.symbolName}`));
+        if (rustName) return rustName;
         if (!c.symbolName) return "";
         let parent: ParsedChunk | undefined;
         for (const p of named) {

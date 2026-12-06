@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// nreki-enforcer:v9 — Claude Code PreToolUse/PostToolUse hook installed by `nreki init`.
+// nreki-enforcer:v10 — Claude Code PreToolUse/PostToolUse hook installed by `nreki init`.
+// v10: Rust (.rs) files enter native-edit preview and large-Read outlining.
 // v9: a native write to a Python stub (.pyi) is previewed by the server like a
 //     .py one (a new `Any` is refused). v8 let it through unchecked; a .pyi
 //     Read is still not sized.
@@ -47,7 +48,7 @@ import os from "os";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 
-const HOOK_VERSION = 9;
+const HOOK_VERSION = 10;
 
 const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
@@ -81,7 +82,7 @@ const NREKI_MCP_TOOL = /^mcp__.*nreki/i;
 const SESSION_ID = /^[A-Za-z0-9_-]{8,128}$/;
 const TOOL_USE_ID = /^[A-Za-z0-9_-]{1,200}$/;
 const JS_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
-const CODE_EXTS = new Set([...JS_EXTS, ".py", ".go", ".java", ".kt", ".kts",
+const CODE_EXTS = new Set([...JS_EXTS, ".py", ".go", ".rs", ".java", ".kt", ".kts",
     ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
 
 const allow = () => process.exit(0);
@@ -793,6 +794,7 @@ const NOT_MEMBER = new Set(["if", "for", "while", "switch", "catch", "return", "
     "super", "this", "else", "do", "try", "with", "yield", "typeof", "delete", "void", "throw", "case"]);
 const PY_DEF = /^( {0,4})(?:async\s+)?(def|class)\s+([A-Za-z_]\w*)/;
 const GO_DEF = /^(?:func\s+(?:\(\s*\w*\s*\*?\s*([A-Za-z_]\w*)[^)]*\)\s*)?([A-Za-z_]\w*)|type\s+([A-Za-z_]\w*))/;
+const RS_DEF = /^( {0,4})(?:pub(?:\([^)]*\))?\s+)?(?:(?:default|async|unsafe|const)\s+)*(?:extern(?:\s+"[^"]*")?\s+)?(fn|struct|enum|union|trait|impl|mod|type)\b\s*(?:<[^>]*>\s*)?([A-Za-z_]\w*|r#[A-Za-z_]\w*)?/;
 
 /** Class-member indentation of a JS/TS file: one level, whatever the file uses. */
 function memberIndentRegex(lines) {
@@ -831,6 +833,15 @@ function outlineOf(lines, ext) {
         } else if (ext === ".go") {
             const m = GO_DEF.exec(line);
             if (m) add(i, 0, m[3] ? `type ${m[3]}` : m[1] ? `func (${m[1]}) ${m[2]}` : `func ${m[2]}`);
+        } else if (ext === ".rs") {
+            const m = RS_DEF.exec(line);
+            if (!m) continue;
+            if (m[2] === "impl") {
+                const header = line.replace(/\{.*$/, "").replace(/\/\/.*$/, "").trim();
+                add(i, 0, header.slice(0, 64));
+            } else if (m[3]) {
+                add(i, m[1].length > 0 ? 1 : 0, `${m[2]} ${m[3]}`);
+            }
         }
     }
     for (let i = 0; i < items.length; i++) {

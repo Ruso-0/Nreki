@@ -246,7 +246,7 @@ const config = {
 
 describe("Edge cases", () => {
     it("should reject unsupported language", async () => {
-        const result = await sandbox.validateCode("fn main() {}", "rust" as any);
+        const result = await sandbox.validateCode("fn main() {}", "unsupported");
 
         expect(result.valid).toBe(false);
         expect(result.errors[0].nodeType).toBe("UNSUPPORTED");

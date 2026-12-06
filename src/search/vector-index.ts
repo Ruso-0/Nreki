@@ -9,18 +9,14 @@
  * never retrieved (no shared words with the question) can still be found.
  */
 
-import crypto from "crypto";
+import { EMBEDDING_BODY_CHARS, embeddingHash, embeddingInput } from "./embedding-input.js";
 import { VoyageReranker } from "./reranker.js";
-import path from "path";
 import type { EmbeddingSource, NrekiDB } from "../database.js";
-import { isSensitivePath } from "../utils/path-jail.js";
 import { redactSecrets } from "../utils/imports.js";
 import { logger } from "../utils/logger.js";
 import { quantize, voyageEmbed, voyageLogOnce, type VoyageConfig, type RateLimits } from "./voyage.js";
 import { nativeTopK } from "../native/accelerator.js";
 
-const BODY_CHARS = 6000;          // ≈1.5k tokens per chunk
-const CLASS_HEADER_CHARS = 2500;  // a class's methods are embedded as their own chunks
 const BATCH_TEXTS = 64;
 const BATCH_TOKENS = 60_000;      // well under the documented 120K tokens/request of the code models
 const CHARS_PER_TOKEN = 3.5;
@@ -47,7 +43,6 @@ export interface VectorIndexOptions {
     env?: NodeJS.ProcessEnv;
 }
 
-const sha = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
 const estimateTokens = (texts: string[]): number => Math.ceil(texts.reduce((n, t) => n + t.length, 0) / CHARS_PER_TOKEN);
 const sleep = (ms: number) => new Promise<void>(resolve => {
     const t = setTimeout(resolve, ms);
@@ -114,21 +109,8 @@ export class VectorIndex {
 
     /** What represents a chunk: where it lives, its comments, then its code. null = not embedded. */
     embedText(c: EmbeddingSource): string | null {
-        const input = this.embeddingInput(c);
+        const input = embeddingInput(this.projectRoot, c);
         return "text" in input ? input.text : null;
-    }
-
-    private embeddingInput(c: EmbeddingSource): { text: string } | { skipped: "skippedShort" | "skippedExcluded" } {
-        const rel = path.relative(this.projectRoot, c.path).split(path.sep).join("/");
-        if (isSensitivePath(c.path) || !rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
-            return { skipped: "skippedExcluded" };
-        }
-        // Import lines say little about what a file does; gap chunks are mostly imports.
-        const code = c.node_type === "top_level" ? c.raw_code.replace(/^\s*import\b[^\n]*$/gm, "").trim() : c.raw_code;
-        if (code.replace(/\s+/g, "").length < 40) return { skipped: "skippedShort" };
-        const limit = c.node_type === "class" || c.node_type === "element" || c.node_type === "html_anchor" ? CLASS_HEADER_CHARS : BODY_CHARS;
-        // Redacted before the cut, so a key block split by the limit is still blanked.
-        return { text: [rel, redactSecrets((c.context_comment ?? "").trim()), redactSecrets(code).slice(0, limit)].filter(Boolean).join("\n") };
     }
 
     /** Chunks with a vector / chunks eligible for one. */
@@ -203,7 +185,7 @@ export class VectorIndex {
                 }
                 voyageLogOnce("privacy", "info",
                     `[NREKI] Voyage semantic index ON (${this.cfg.model}): every code chunk (path, comments, up to ` +
-                    `${BODY_CHARS} chars) is sent once to api.voyageai.com; sensitive paths are excluded. ${this.reranker ? "Reranking also sends candidate excerpts." : "Searches send only the query."}`);
+                    `${EMBEDDING_BODY_CHARS} chars) is sent once to api.voyageai.com; sensitive paths are excluded. ${this.reranker ? "Reranking also sends candidate excerpts." : "Searches send only the query."}`);
                 logger.info(`[NREKI] Voyage: embedding ${todo.length} chunk(s), ~${estTokens.toLocaleString("en-US")} tokens.`);
 
                 let done = 0;
@@ -243,7 +225,7 @@ export class VectorIndex {
         const live = new Set<string>();
         for (const src of this.db.getEmbeddingSources()) {
             const text = this.embedText(src);
-            if (text) live.add(sha(text));
+            if (text) live.add(embeddingHash(text));
         }
         return live;
     }
@@ -255,7 +237,7 @@ export class VectorIndex {
         for (const src of this.db.getEmbeddingSources()) {
             const text = this.embedText(src);
             if (!text) continue;
-            const hash = sha(text);
+            const hash = embeddingHash(text);
             if (have.has(hash) || seen.has(hash)) continue;
             seen.add(hash);
             out.push({ hash, text });
@@ -365,13 +347,13 @@ export class VectorIndex {
         const counts = { eligibleChunks: 0, uniqueVectors: 0, skippedShort: 0, skippedExcluded: 0 };
         let dim = 0;
         for (const src of this.db.getEmbeddingSources()) {
-            const input = this.embeddingInput(src);
+            const input = embeddingInput(this.projectRoot, src);
             if ("skipped" in input) {
                 counts[input.skipped]++;
                 continue;
             }
             counts.eligibleChunks++;
-            const hash = sha(input.text);
+            const hash = embeddingHash(input.text);
             const vec = stored.get(hash);
             if (!vec) continue;
             if (dim === 0) dim = vec.length;

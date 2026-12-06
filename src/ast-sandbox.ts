@@ -13,6 +13,7 @@ import Parser from "web-tree-sitter";
 import path from "path";
 import { fileURLToPath } from "url";
 import { safeParse } from "./utils/safe-parse.js";
+import { rustSyntaxErrors } from "./utils/rust-syntax.js";
 import { ParserPool } from "./parser-pool.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
 import type { AnyReference } from "./utils/any-guard.js";
@@ -47,6 +48,7 @@ const LANGUAGE_MAP: Record<string, string> = {
     javascript: "tree-sitter-javascript.wasm",
     python: "tree-sitter-python.wasm",
     go: "tree-sitter-go.wasm",
+    rust: "tree-sitter-rust.wasm",
     css: "tree-sitter-css.wasm",
     json: "tree-sitter-json.wasm",
     html: "tree-sitter-html.wasm",
@@ -69,6 +71,7 @@ const EXT_TO_LANGUAGE: Record<string, string> = {
     ".py": "python",
     ".pyi": "python",  // stubs: edits are checked like .py ones (a new Any is refused)
     ".go": "go",
+    ".rs": "rust",
     ".css": "css",
     ".json": "json",
     ".html": "html",
@@ -182,7 +185,7 @@ export class AstSandbox {
      * ERROR and MISSING nodes. Returns specific error locations
      * with human-readable fix suggestions.
      */
-    async validateCode(code: string, language: string): Promise<ValidationResult> {
+    async validateCode(code: string, language: string, original?: string): Promise<ValidationResult> {
         await this.initialize();
 
         const lang = await this.loadLanguage(language);
@@ -203,6 +206,10 @@ export class AstSandbox {
 
         const parser = await this.pool.acquire(lang, language);
         try {
+            if (language === "rust") {
+                const errors = rustSyntaxErrors(parser, code, original);
+                return { valid: errors.length === 0, errors, suggestion: errors.length ? this.generateSuggestion(errors) : "" };
+            }
             return safeParse(parser, code, (tree) => {
                 const emptyBlocks = language === "python" ? this.findEmptyPythonBlocks(tree, lang, code) : [];
 
@@ -267,7 +274,7 @@ export class AstSandbox {
         newCode: string,
         language: string
     ): Promise<ValidationResult> {
-        const result = await this.validateCode(newCode, language);
+        const result = await this.validateCode(newCode, language, originalCode);
 
         if (!result.valid) {
             const origLines = originalCode.split("\n");

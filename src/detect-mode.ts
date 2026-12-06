@@ -6,6 +6,7 @@
  */
 import fs from "fs";
 import path from "path";
+import { ProjectFilter, walkProjectFiles } from "./utils/project-filter.js";
 
 /**
  * A project marker switches the kernel ON whatever the TS/JS file count:
@@ -21,54 +22,63 @@ const PROJECT_MARKERS = [
     "go.mod",
 ];
 
-// Bounded DFS. Uses stack.pop() which is O(1) in V8.
-// Array.shift() is O(N) in V8 because it reindexes the contiguous memory block.
-// Do not change pop() to shift().
-export function detectMode(dir: string): "syntax" | "file" | "project" | "hologram" {
-    const hasProjectMarker = PROJECT_MARKERS.some(m =>
-        fs.existsSync(path.join(dir, m))
-    );
-    const hasExplicitTsConfig = fs.existsSync(path.join(dir, "tsconfig.json")) ||
-        fs.existsSync(path.join(dir, "jsconfig.json"));
+type Mode = "syntax" | "file" | "project" | "hologram";
+const isJavaScript = (file: string) => /\.(?:[cm]?js|jsx)$/i.test(file);
+const isSource = (file: string) => /\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$/i.test(file) && !/\.d\.[mc]?ts$/i.test(file);
 
-    let count = 0;
-    let hasJavaScript = false;
-    const stack = [dir];
-    const ignore = new Set(["node_modules", "dist", "build", ".git", ".next", "coverage"]);
+class ModeProbe {
+    private readonly configured: boolean;
+    private count = 0;
+    mode: Mode;
 
-    while (stack.length > 0) {
-        const current = stack.pop()!;
-        let entries: fs.Dirent[];
-        try { entries = fs.readdirSync(current, { withFileTypes: true }); }
-        catch { continue; }
+    constructor(dir: string) {
+        this.configured = ["tsconfig.json", "jsconfig.json"].some(m => fs.existsSync(path.join(dir, m)));
+        this.mode = PROJECT_MARKERS.some(m => fs.existsSync(path.join(dir, m))) ? "file" : "syntax";
+    }
 
-        for (const entry of entries) {
-            if (entry.isDirectory()) {
-                if (!ignore.has(entry.name) && !entry.name.startsWith(".")) {
-                    stack.push(path.join(current, entry.name));
-                }
-            } else if (
-                /\.(ts|tsx|js|jsx|mts|cts|mjs|cjs)$/i.test(entry.name) &&
-                !/\.d\.[mc]?ts$/i.test(entry.name)
-            ) {
-                if (/\.(?:[cm]?js|jsx)$/i.test(entry.name)) hasJavaScript = true;
-                count++;
-                if (count > 1000) return !hasExplicitTsConfig ? "file" : "hologram";
-            }
+    get decided(): boolean {
+        return this.configured ? this.mode === "hologram" : this.mode === "file";
+    }
+
+    add(file: string): void {
+        this.count++;
+        if (this.configured) {
+            if (this.count > 1000) this.mode = "hologram";
+            else if (this.count > 200) this.mode = "project";
+        } else if (this.count >= 50 || isJavaScript(file)) {
+            this.mode = "file";
         }
     }
+}
 
-    // With a marker: never "syntax". "file" mode type-checks the edited files
-    // plus their direct importers, and registers the LSP sidecars.
-    if (hasProjectMarker || hasJavaScript) {
-        if (!hasExplicitTsConfig || count <= 200) return "file";
-        return "project";
+/** Synchronous API for callers that probe a local project directly. */
+export function detectMode(dir: string): Mode {
+    const filter = new ProjectFilter(dir);
+    const probe = new ModeProbe(dir);
+    const stack = [filter.root];
+    while (stack.length && !probe.decided) {
+        const current = stack.pop()!;
+        let entries: fs.Dirent[];
+        try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
+        for (const entry of entries) {
+            if (!entry.isDirectory() && !isSource(entry.name)) continue;
+            if (!filter.allowsEntry(current, entry)) continue;
+            if (entry.isDirectory()) stack.push(path.join(current, entry.name));
+            else probe.add(entry.name);
+            if (probe.decided) break;
+        }
     }
+    return probe.mode;
+}
 
-    // No marker at all (the server only asks when one exists; kept for callers
-    // that probe a bare folder): nothing to configure a checker from below 50 files,
-    // and without a tsconfig/jsconfig only per-file + direct-importer mode applies.
-    if (count < 50) return "syntax";
-    if (!hasExplicitTsConfig || count <= 200) return "file";
-    return "project";
+/** The MCP startup path keeps servicing IO while it checks a large project. */
+export async function detectModeAsync(dir: string): Promise<Mode> {
+    const probe = new ModeProbe(dir);
+    if (!probe.decided) {
+        for await (const file of walkProjectFiles(dir, new ProjectFilter(dir), { accept: isSource })) {
+            probe.add(file);
+            if (probe.decided) break;
+        }
+    }
+    return probe.mode;
 }

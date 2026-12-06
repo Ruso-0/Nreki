@@ -162,6 +162,7 @@ function detectLanguage(filePath: string): string | null {
         ".py": "python",
         ".pyi": "python",
         ".go": "go",
+        ".rs": "rust",
         ".css": "css",
         ".json": "json",
         ".html": "html",
@@ -196,6 +197,9 @@ function editTargets(chunks: ParsedChunk[], ext: string, name: string, mode?: Ed
     if (ext === ".html" || ext === ".htm") return htmlTargets(chunks, name, patchAnchor);
     const nameOf = (chunk: ParsedChunk) => chunk.symbolName || extractName(chunk);
     const matches = chunks.filter(c => nameOf(c) === name || c.aliases?.includes(name));
+    if (ext === ".rs") {
+        return narrowByAnchor(matches, patchAnchor);
+    }
     if (ext === ".py" || ext === ".pyi") {
         const definitions = matches.length ? matches : findQualifiedChunks(chunks, name, nameOf);
         // Insert before the first declaration only if every link is an overload in the same suite.
@@ -737,12 +741,13 @@ export async function batchSemanticEdit(
                     success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
                     error: `Ambiguous batch edit: ${allMatches.length} symbols named "${edit.symbol}" in ${edit.path}. ` +
                            (ext === ".py" || ext === ".pyi" ? "Provide search_text unique to the intended definition." :
+                           ext === ".rs" ? 'Use mode:"patch" with search_text unique to the intended definition, or qualify as <Type as Trait>::method.' :
                            ext === ".css" ? "Use the selector from outline or a unique patch anchor." :
                                `Name the one you mean as Class.${edit.symbol}, or use nreki_navigate action:"outline".`),
                 };
             }
 
-            const chunk = allMatches[0] || (ext === ".css" ? null : findChunkBySymbol(parseResult.chunks, edit.symbol));
+            const chunk = allMatches[0] || (ext === ".css" || ext === ".rs" ? null : findChunkBySymbol(parseResult.chunks, edit.symbol));
             if (!chunk) {
                 const available = parseResult.chunks
                     .map(c => c.symbolName || extractName(c))
@@ -978,7 +983,7 @@ export async function batchSemanticEdit(
         const language = detectLanguage(filePath);
         if (!language) continue;
 
-        const validation = await sandbox.validateCode(virtualContent, language);
+        const validation = await sandbox.validateCode(virtualContent, language, beforeText);
         if (!validation.valid) {
             const errDetail = validation.errors.slice(0, 3).map(e =>
                 `  L${e.line}:${e.column} - ${e.context.split("\n")[0].trim()}`
@@ -1242,7 +1247,7 @@ export async function semanticEdit(
     }
 
     // `Class.method` (also ::, #, ->): the member inside that container.
-    if (matches.length === 0 && ext !== ".css") {
+    if (matches.length === 0 && ext !== ".css" && ext !== ".rs") {
         const q = findQualifiedChunk(parseResult.chunks, symbolName, c => c.symbolName || extractName(c));
         if (q.chunk) {
             symbolName = q.chunk.symbolName || extractName(q.chunk);
@@ -1333,6 +1338,7 @@ export async function semanticEdit(
             error:
                 `Multiple symbols named "${symbolName}" found at: ${locs}. ` +
                 (ext === ".py" || ext === ".pyi" ? "Provide search_text unique to the intended definition." :
+                ext === ".rs" ? 'Use mode:"patch" with search_text unique to the intended definition, or qualify as <Type as Trait>::method.' :
                 ext === ".css" ? "Use the selector from outline or a unique patch anchor." :
                     `Name the one you mean as Class.${symbolName}, or use nreki_navigate action:"definition".`),
         };
@@ -1437,7 +1443,7 @@ export async function semanticEdit(
     }
 
     await sandbox.initialize();
-    const validation = await sandbox.validateCode(newContent, language);
+    const validation = await sandbox.validateCode(newContent, language, content);
 
     if (!validation.valid) {
         const errDetails = validation.errors

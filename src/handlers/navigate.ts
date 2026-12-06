@@ -32,6 +32,8 @@ import { splitQualifiedName } from "../utils/qualified-name.js";
 import { declaredEntries, isConventionalEntry } from "../utils/entry-points.js";
 import { ensureKernelBooted } from "./code/kernel-bridge.js";
 import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
+import { boundedNavigation } from "./bounded-navigation.js";
+import { navigationStage } from "../utils/navigation-timing.js";
 import { findRegexMatchesInChunk, RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
 import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSelectorQuery } from "../utils/web-graph.js";
 
@@ -52,6 +54,15 @@ export async function handleSearch(
     params: NavigateParams,
     deps: RouterDependencies,
 ): Promise<McpToolResponse> {
+    const started = performance.now();
+    const query = (params.query ?? "").trim();
+    const words = query.match(/[\p{L}\p{N}_$]{3,}/gu) ?? [];
+    return boundedNavigation(deps.engine, "search", started, {
+        terms: [query, ...words.filter(word => word !== query)], ignoreCase: true, limit: params.limit,
+    }, () => completeSearch(params, deps));
+}
+
+async function completeSearch(params: NavigateParams, deps: RouterDependencies): Promise<McpToolResponse> {
     const { engine } = deps;
     await engine.initialize();
 
@@ -96,7 +107,7 @@ export async function handleSearch(
                 type: "text" as const,
                 text:
                     `Index pending for: "${query}"\n\n` +
-                    `NREKI is verifying source files on disk since the last reload (embeddings are already cached). ` +
+                    `NREKI is verifying source files on disk; cached vector coverage is unverified. ` +
                     `Retry shortly, or use action:"fast_grep" for an exact substring.`,
             }],
         };
@@ -1234,8 +1245,8 @@ export async function handleFastGrep(
     params: NavigateParams,
     deps: RouterDependencies,
 ): Promise<McpToolResponse> {
+    const started = performance.now();
     const { engine } = deps;
-    await engine.initialize();
 
     const query = params.query ?? "";
     const useRegex = params.regex === true;
@@ -1299,6 +1310,19 @@ export async function handleFastGrep(
         }
         scopeRel = path.relative(root, absScope).replace(/\\/g, "/");
     }
+    return boundedNavigation(engine, "fast_grep", started, {
+        terms: [query], scopePath, regex: useRegex, ignoreCase: params.ignore_case === true, limit: params.limit,
+    }, () => completeFastGrep(params, deps, root, scopeRel, scopePath, groupBy));
+}
+
+async function completeFastGrep(
+    params: NavigateParams, deps: RouterDependencies, root: string, scopeRel: string, scopePath: string | undefined,
+    groupBy: "match" | "file" | "count" | undefined,
+): Promise<McpToolResponse> {
+    const { engine } = deps;
+    await engine.initialize();
+    const query = params.query ?? "";
+    const useRegex = params.regex === true;
     const explicitLimit = typeof params.limit === "number" ? Math.min(500, Math.max(1, params.limit)) : null;
     // Full-index scan when aggregating counts/values so inventories (e.g. 309 colors across 27 files) are 100% complete.
     const limit = groupBy ? 100_000 : (explicitLimit ?? 200);
@@ -1306,7 +1330,7 @@ export async function handleFastGrep(
     const runGrep = async (q: string, ignoreCase: boolean) => {
         const pattern = useRegex ? new RegExp(q, ignoreCase ? "im" : "m") : undefined;
         try {
-            return await engine.fastGrep(q, limit, { ignoreCase, scopePath, regex: useRegex, pattern });
+            return await navigationStage("searchMs", () => engine.fastGrep(q, limit, { ignoreCase, scopePath, regex: useRegex, pattern }));
         } catch (error) {
             if (error instanceof RegexExecutionTimeout || error instanceof RegexMatchLimitExceeded) {
                 regexFailure = error.message;

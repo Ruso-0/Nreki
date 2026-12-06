@@ -44,6 +44,7 @@ interface ChunkLike {
     rawCode: string;
     startIndex: number;
     endIndex: number;
+    aliases?: string[];
 }
 
 /**
@@ -58,6 +59,9 @@ export function findQualifiedChunks<T extends ChunkLike>(
 ): T[] {
     const q = splitQualifiedName(qualified);
     if (!q) return [];
+    const alias = `${q.container}::${q.member}`;
+    const receivers = chunks.filter(c => c.aliases?.includes(alias));
+    if (receivers.length) return receivers;
     const containers = chunks.filter(c => nameOf(c) === q.container);
     const goReceiver = new RegExp(`^\\s*func\\s*\\(\\s*(?:${IDENT}\\s+)?\\*?\\s*${q.container.replace(/\$/g, "\\$")}\\b`);
     return chunks.filter(c => nameOf(c) === q.member && (

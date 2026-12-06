@@ -100,7 +100,7 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
             const generated = checkGeneratedEdit(deps.engine.getProjectRoot(), file, original, proposed);
             if (generated?.shouldRedirect) return deny(generated.message);
         }
-        const syntax = await deps.sandbox.validateCode(proposed, language);
+        const syntax = await deps.sandbox.validateCode(proposed, language, original ?? undefined);
         if (!syntax.valid) {
             return deny(syntax.errors.length > 0
                 ? syntax.errors.map(e => `${target}:${e.line}:${e.column}: ${e.nodeType} — ${e.context}`).join("\n")
