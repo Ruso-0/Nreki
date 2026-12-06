@@ -17,7 +17,17 @@ export const DEFAULT_IGNORE = [
     "**/*.min.js", "**/*.d.ts", "**/package-lock.json", "**/yarn.lock",
     "**/pnpm-lock.yaml", "**/repomix*.txt", "**/repomix*.json", "**/.nreki.db*",
 ];
-const BUILD_DIRS = new Set(["node_modules", "dist", "build", "coverage", "__pycache__", "target", "out", "vendor", "third_party"]);
+const BUILD_DIRS = new Set(["node_modules", "dist", "build", "coverage", "__pycache__"]);
+/**
+ * Folder names that hold a tool's output or dependency copies only where the tool puts them:
+ * beside its manifest or, for `target`, at the project root. Elsewhere they are code
+ * (`src/modules/target`, `src/vendor`), and a .gitignore negation of the folder admits them.
+ */
+const TOOL_DIRS: ReadonlyMap<string, { atRoot: boolean; manifests: readonly string[] }> = new Map([
+    ["target", { atRoot: true, manifests: ["Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts"] }],
+    // cargo vendor; Go modules, dep and glide; Composer.
+    ["vendor", { atRoot: false, manifests: ["Cargo.toml", "go.mod", "Gopkg.toml", "glide.yaml", "composer.json"] }],
+]);
 const DATA_DIRS = new Set(["evidence", "runs", "artifacts", "__snapshots__", "snapshots", "test-results"]);
 const PRODUCTION_DIRS = new Set(["crates", "src", "lib", "core"]);
 const slash = (p: string) => p.split(path.sep).join("/");
@@ -94,13 +104,17 @@ export class ProjectFilter {
         if (this.custom(base) || this.custom(relative) || (directory && this.custom(relative + "/"))) return false;
         const rules = this.rules(path.dirname(file));
         if (!rules) return false;
-        let ignored = false;
+        let ignored = false, named = false;
         for (const rule of rules) {
             const match = rule.matcher.test(slash(path.relative(rule.dir, file)) + (directory ? "/" : ""));
-            if (match.ignored || match.unignored) ignored = match.ignored;
+            if (match.ignored || match.unignored) {
+                ignored = match.ignored;
+                named = true;
+            }
         }
         if (ignored) this.filesSkippedGitignore++;
         if (ignored || !directory) return !ignored;
+        if (!named && this.isToolFolder(file, base)) return false;
         try {
             return !fs.lstatSync(path.join(file, ".git"), { throwIfNoEntry: false });
         } catch (error) {
@@ -109,6 +123,23 @@ export class ProjectFilter {
             this.unreadable.add(file);
             return false;
         }
+    }
+
+    /** `dir` is where a build tool writes or copies dependencies (see TOOL_DIRS). */
+    private isToolFolder(dir: string, name: string): boolean {
+        const tool = TOOL_DIRS.get(name);
+        if (!tool) return false;
+        const parent = path.dirname(dir);
+        if (tool.atRoot && path.relative(this.root, parent) === "") return true;
+        return tool.manifests.some(manifest => {
+            try {
+                const entry = fs.lstatSync(path.join(parent, manifest), { throwIfNoEntry: false });
+                return entry !== undefined && !entry.isDirectory();
+            } catch (error) {
+                if (!isPermissionError(error)) throw error;
+                return false;
+            }
+        });
     }
 
     /** For watcher events and individual reads without a previously admitted parent. */

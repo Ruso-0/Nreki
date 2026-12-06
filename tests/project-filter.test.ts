@@ -28,12 +28,13 @@ describe("shared project discovery", () => {
         fs.mkdirSync(path.join(root, "vendored-clone", ".git"), { recursive: true });
         write("linked-tree/.git", "gitdir: elsewhere\n");
         const excluded = ["not-this/main.js", "at-root.js", "src/only-here.js", "src/other.ts",
-            "vendored-clone/a.js", "linked-tree/b.js", "blocked/no.js", "nested/target/a.rs",
-            "out/a.js", "vendor/a.js", "third_party/a.js", "audit/current/runs/a.json",
+            "vendored-clone/a.js", "linked-tree/b.js", "blocked/no.js", "audit/current/runs/a.json",
             "audit/evidence/a.json", "nested/__snapshots__/a.json", "dist/a.js"];
+        // vendor, out, third_party and a target with no build tool beside it are names, not build output.
         const kept = ["src/main.ts", "src/sub/only-here.js", "blocked/allowed.js",
             "audit/current/repro/differential.cjs", "audit/current/runs/helper.tsx",
-            "audit/current/probes.json", "nested/at-root.js"];
+            "audit/current/probes.json", "nested/at-root.js", "nested/target/a.rs",
+            "out/a.js", "vendor/a.js", "third_party/a.js"];
         for (const f of [...excluded, ...kept]) write(f);
         const filter = new ProjectFilter(root);
         const files: string[] = [];
@@ -44,6 +45,51 @@ describe("shared project discovery", () => {
         expect(files.sort()).toEqual(kept.sort());
         for (const f of excluded) expect(filter.allowsPath(path.join(root, f))).toBe(false);
         for (const f of kept) expect(filter.allowsPath(path.join(root, f))).toBe(true);
+    });
+
+    const walked = async (filter: ProjectFilter) => {
+        const files: string[] = [];
+        for await (const f of walkProjectFiles(root, filter, { accept: f => DEFAULT_EXTENSIONS.includes(path.extname(f)) })) {
+            files.push(path.relative(root, f).split(path.sep).join("/"));
+        }
+        return files.sort();
+    };
+
+    it("indexes code in folders named vendor, target, out or third_party; a tool's target or vendor stays out", async () => {
+        fs.mkdirSync(path.join(root, ".git"));
+        fs.mkdirSync(path.join(root, "vendored-clone", ".git"), { recursive: true });
+        const manifests = ["crates/core/Cargo.toml", "java/pom.xml", "android/build.gradle", "go/go.mod",
+            "legacy/Gopkg.toml", "php/composer.json"];
+        for (const manifest of manifests) write(manifest, "{}\n");
+        const kept = ["src/vendor/vendor.service.ts", "src/modules/target/aim.ts", "src/io/out/printer.ts",
+            "libs/third_party/shim.ts", "crates/core/src/lib.rs", "go/main.go"];
+        // Cargo, Maven and Gradle build into target beside their manifest (and at the root);
+        // cargo vendor, Go (modules, dep) and Composer copy dependencies into vendor beside theirs.
+        // A nested repository stays out.
+        const excluded = ["target/debug/build.rs", "crates/core/target/debug/gen.rs", "java/target/classes/Gen.java",
+            "android/target/Gen.kt", "crates/core/vendor/serde/src/lib.rs", "go/vendor/github.com/acme/lib/lib.go",
+            "legacy/vendor/github.com/pkg/errors/errors.go", "php/vendor/acme/lib.js",
+            "node_modules/pkg/index.js", "vendored-clone/a.js"];
+        for (const f of [...kept, ...excluded]) write(f, "// nreki-present-marker\n");
+        const filter = new ProjectFilter(root);
+        expect(await walked(filter)).toEqual([...kept, "php/composer.json"].sort());
+        for (const f of excluded) expect(filter.allowsPath(path.join(root, f)), f).toBe(false);
+        for (const f of kept) expect(filter.allowsPath(path.join(root, f)), f).toBe(true);
+        engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
+        await engine.ensureIndexed();
+        const hits = await engine.fastGrep("nreki-present-marker");
+        expect([...new Set(hits.map(hit => path.relative(root, hit.path).split(path.sep).join("/")))].sort()).toEqual([...kept].sort());
+    });
+
+    it("lets an explicit .gitignore negation admit a tool's folder, never node_modules", async () => {
+        write(".gitignore", "!/target/\n!node_modules/\n*.service.ts\n!src/vendor/**\n");
+        const kept = ["target/keep.ts", "src/vendor/vendor.service.ts"];
+        const excluded = ["node_modules/pkg/index.js", "src/other.service.ts"];
+        for (const f of [...kept, ...excluded]) write(f);
+        const filter = new ProjectFilter(root);
+        expect(await walked(filter)).toEqual([...kept].sort());
+        for (const f of excluded) expect(filter.allowsPath(path.join(root, f)), f).toBe(false);
+        for (const f of kept) expect(filter.allowsPath(path.join(root, f)), f).toBe(true);
     });
 
     it("keeps ignored JavaScript out of project mode detection", async () => {
