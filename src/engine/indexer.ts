@@ -63,6 +63,8 @@ export class IndexPipeline {
         private config: Required<EngineConfig>,
         private initCore: () => Promise<void>,
         private publishVerified: (paths: string[]) => void,
+        /** Retries, later and off the event loop, a reconciliation save that failed. */
+        private retrySave: () => void,
     ) {}
 
     async indexFile(filePath: string, options: IndexFileOptions = {}): Promise<ParseResult | null> {
@@ -467,7 +469,14 @@ export class IndexPipeline {
         }
         this.publishVerified(batch);
         this.db.finishInventoryRemoval();
-        await this.db.saveIndexChangesAsync();
+        // The reconciled index is served from memory from here on; the disk copy only spares the
+        // next start a re-read, so a failed save is retried instead of failing reconciliation.
+        try {
+            this.db.saveIndexChangesSoon();
+        } catch (err) {
+            logger.warn(`Saving the reconciled index failed; it is served from memory and the save will be retried: ${err instanceof Error ? err.message : String(err)}`);
+            this.retrySave();
+        }
         this.progress.filesIndexed = this.db.getFileCount();
         this.progress.reconcileMs = Math.round(performance.now() - started);
         logger.info(JSON.stringify({ event: "index.reconciled", ...this.progress, errors }));

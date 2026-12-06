@@ -288,6 +288,7 @@ export class NrekiEngine {
                 await this.initialize();
             },
             files => this.fgCache.appendChunks(files.flatMap(file => this.db.exportChunksByPath(file))),
+            () => this.scheduleSave(),
         );
         // Opt-in whole-repository dense index (NREKI_SEMANTIC=voyage + key).
         const voyage = resolveVoyageConfig();
@@ -809,7 +810,7 @@ export class NrekiEngine {
     setMetadata(key: string, value: string): void {
         if (!this.db.ready) return;
         this.db.setMetadata(key, value);
-        this.db.save();
+        this.db.saveSoon(); // never waits on another process's write lock
     }
 
     // ─── Repo Map ──────────────────────────────────────────────────
@@ -1397,7 +1398,8 @@ export class NrekiEngine {
             clearTimeout(this.saveTimeout);
             this.saveTimeout = null;
         }
-        if (!this.closed) this.db.save();
+        // Synchronous unless another process holds the write lock: then it saves in the background.
+        if (!this.closed) this.db.saveSoon();
     }
 
     /** Shutdown engine: stop watcher and close database. */
