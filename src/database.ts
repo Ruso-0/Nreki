@@ -29,6 +29,11 @@ import { isPermissionError, ProjectFilter } from "./utils/project-filter.js";
 import { readSource } from "./utils/read-source.js";
 import { statKeyOf } from "./engine/indexer.js";
 
+/** Chunks read per keyword-index page: one query per page, the page held in memory. */
+const KEYWORD_PAGE_ROWS = 256;
+/** Indexing work between two yields to the event loop while the keyword index builds. */
+const KEYWORD_SLICE_MS = 12;
+
 /** One process's saved row for a file, as the inventory merge compares it. */
 interface FileRevision { hash: string; mtime: number; size: number; statKey: string; indexedAt: string }
 
@@ -620,21 +625,30 @@ export class NrekiDB {
         }
     }
 
-    /** Keyset pages leave no open SQLite cursor across yields or an intervening DB export. */
+    /**
+     * Keyset pages leave no open SQLite cursor across yields or an intervening DB export: each
+     * page is read whole, then indexed row by row, yielding after KEYWORD_SLICE_MS of work.
+     */
     private *keywordPages(): Generator<void> {
         const index = new KeywordIndex();
         const generation = this.chunkGeneration;
+        const stale = () => this.closed || this.kwIndexLoaded || generation !== this.chunkGeneration;
         let lastId = 0;
+        let slice = performance.now();
         for (;;) {
-            if (this.closed || this.kwIndexLoaded || generation !== this.chunkGeneration) return;
-            const rows = this.db.exec("SELECT id,path,shorthand,raw_code,node_type,symbol_name,context_comment FROM chunks WHERE id > ? ORDER BY id LIMIT 64", [lastId])[0]?.values;
+            if (stale()) return;
+            const rows = this.db.exec(`SELECT id,path,shorthand,raw_code,node_type,symbol_name,context_comment FROM chunks WHERE id > ? ORDER BY id LIMIT ${KEYWORD_PAGE_ROWS}`, [lastId])[0]?.values;
             if (!rows) break;
             for (const [id, file, short, body, kind, symbol, comment] of rows) {
                 lastId = Number(id);
                 index.insert(lastId, this.buildKeywordIndexText(String(file), String(short), String(body),
                     String(kind), String(symbol), String(comment ?? "")));
+                if (performance.now() - slice >= KEYWORD_SLICE_MS) {
+                    yield;
+                    if (stale()) return;
+                    slice = performance.now();
+                }
             }
-            yield;
         }
         this.kwIndex = index;
         this.kwIndexLoaded = true;
