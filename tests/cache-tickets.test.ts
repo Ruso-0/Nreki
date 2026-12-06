@@ -6,7 +6,7 @@
  * the in-memory topology cache when the change is external or topology-changing.
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, afterEach, beforeEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -74,8 +74,10 @@ describe("cache-tickets: cryptographic ticket API", () => {
         await engine.getRepoMap();
     });
 
-    afterAll(() => {
+    // Each test has its own project and engine (beforeEach): release and remove both.
+    afterEach(() => {
         try { engine.shutdown(); } catch { /* ignore */ }
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 });
     });
 
     it("Test 1: cache persists across internal edits without import changes", async () => {

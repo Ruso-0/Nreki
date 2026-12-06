@@ -15,6 +15,14 @@ import initSqlJs from "sql.js";
 
 describe("Parser schema version gate", () => {
     let testDbPath: string;
+    /** Every database a test opens: closed before its file is removed, or the harness
+     * closes it after this suite and its final save writes the file again. */
+    const opened: NrekiDB[] = [];
+    const open = () => {
+        const db = new NrekiDB(testDbPath);
+        opened.push(db);
+        return db;
+    };
 
     beforeEach(() => {
         testDbPath = path.join(
@@ -24,11 +32,12 @@ describe("Parser schema version gate", () => {
     });
 
     afterEach(() => {
+        for (const db of opened.splice(0)) db.close();
         try { fs.unlinkSync(testDbPath); } catch { /* ignore */ }
     });
 
     it("Test 1: fresh DB sets schema version on first init", async () => {
-        const db = new NrekiDB(testDbPath);
+        const db = open();
         await db.initialize();
 
         expect(db.getMetadata("parser_schema_version")).toBe("12");
@@ -37,7 +46,7 @@ describe("Parser schema version gate", () => {
     it.each([false, true])("indexes case-sensitive and folded qualified lookups (legacy columns missing: %s)", async legacy => {
         const SQL = await initSqlJs();
         if (legacy) {
-            const original = new NrekiDB(testDbPath);
+            const original = open();
             await original.initialize();
             original.setMetadata("test_migration_marker", "keep");
             original.close();
@@ -46,7 +55,7 @@ describe("Parser schema version gate", () => {
             fs.writeFileSync(testDbPath, raw.export());
             raw.close();
         }
-        const db = new NrekiDB(testDbPath);
+        const db = open();
         await db.initialize();
         if (legacy) expect(db.getMetadata("test_migration_marker")).toBe("keep");
         const id = db.insertChunk("/test/a.ts", "run", "run() {}", "method", 1, 1, 0, 8, "run", "", "One.run");
@@ -63,7 +72,7 @@ describe("Parser schema version gate", () => {
 
     it("Test 2: older schema triggers full wipe (chunks, sequence)", async () => {
         // Setup: DB con 2 chunks. Verificar que IDs son 1 y 2 (sequence virgen).
-        const db1 = new NrekiDB(testDbPath);
+        const db1 = open();
         await db1.initialize();
 
         const id1 = db1.insertChunk(
@@ -83,7 +92,7 @@ describe("Parser schema version gate", () => {
         db1.save();
 
         // Reabrir la base con una versión anterior a la migración selectiva.
-        const db2 = new NrekiDB(testDbPath);
+        const db2 = open();
         await db2.initialize();
 
         // Assert lógico: chunks borrados (snake_case según TokenStats)
@@ -103,7 +112,7 @@ describe("Parser schema version gate", () => {
     });
 
     it("Test 3: current schema preserves data (no wipe)", async () => {
-        const db1 = new NrekiDB(testDbPath);
+        const db1 = open();
         await db1.initialize();
 
         db1.insertChunk(
@@ -116,14 +125,14 @@ describe("Parser schema version gate", () => {
         db1.save();
 
         // Reabrir con schema actual -> gate no entra -> datos preservados
-        const db2 = new NrekiDB(testDbPath);
+        const db2 = open();
         await db2.initialize();
 
         expect(db2.getStats().total_chunks).toBe(1);
     });
 
     it.each(["6", "7", "8", "9", "10", "11"])("selectively invalidates schema v%s and keeps vectors and signed memories", async (version) => {
-        const legacy = new NrekiDB(testDbPath);
+        const legacy = open();
         await legacy.initialize();
         const html = path.join(path.dirname(testDbPath), "index.HTML");
         const ts = path.join(path.dirname(testDbPath), "main.ts");
@@ -136,7 +145,7 @@ describe("Parser schema version gate", () => {
         legacy.setMetadata("parser_schema_version", version);
         legacy.close();
 
-        const current = new NrekiDB(testDbPath);
+        const current = open();
         await current.initialize();
         expect(current.getMetadata("parser_schema_version")).toBe("12");
         expect(files.filter(file => current.fileNeedsUpdate(file, file)).map(file => path.basename(file)))
@@ -149,7 +158,7 @@ describe("Parser schema version gate", () => {
     });
 
     it("can retry initialization after the migration fails to set the schema version", async () => {
-        const legacy = new NrekiDB(testDbPath);
+        const legacy = open();
         await legacy.initialize();
         const file = path.join(path.dirname(testDbPath), "module.js");
         const content = "module.exports = function answer() { return 42; };";
@@ -158,7 +167,7 @@ describe("Parser schema version gate", () => {
         legacy.close();
         const before = fs.readFileSync(testDbPath);
 
-        const current = new NrekiDB(testDbPath);
+        const current = open();
         vi.spyOn(current, "setMetadata").mockImplementationOnce(key => {
             expect(key).toBe("parser_schema_version");
             expect(current.fileNeedsUpdate(file, content)).toBe(true);
@@ -177,7 +186,7 @@ describe("Parser schema version gate", () => {
     });
 
     it("compacts >=1 MB of dead freelist pages on save() after clearing bloated HTML chunks", async () => {
-        const legacy = new NrekiDB(testDbPath);
+        const legacy = open();
         await legacy.initialize();
         const html = path.join(path.dirname(testDbPath), "bloated.html");
         const ts = path.join(path.dirname(testDbPath), "keep.ts");
@@ -195,7 +204,7 @@ describe("Parser schema version gate", () => {
         const bloatedBytes = fs.statSync(testDbPath).size;
         expect(bloatedBytes).toBeGreaterThan(1_500_000);
 
-        const compacted = new NrekiDB(testDbPath);
+        const compacted = open();
         await compacted.initialize();
         compacted.clearChunks(html);
         compacted.save();
@@ -204,7 +213,7 @@ describe("Parser schema version gate", () => {
         const compactedBytes = fs.statSync(testDbPath).size;
         expect(compactedBytes).toBeLessThan(bloatedBytes * 0.25);
 
-        const reopened = new NrekiDB(testDbPath);
+        const reopened = open();
         await reopened.initialize();
         expect(reopened.getChunksBySymbolExact("keep")[0].id).toBe(keptId);
         expect(reopened.getEmbeddings("voyage-code-4").get("h1")?.[0]).toBe(7);

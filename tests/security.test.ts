@@ -8,7 +8,7 @@
  * - Fix 3D: Pin text sanitization
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -29,6 +29,9 @@ describe("safePath - Symlink Resolution", () => {
     beforeEach(() => {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tg-security-"));
     });
+    afterEach(() => {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
 
     it("allows normal files within workspace", () => {
         const testFile = path.join(tmpDir, "src", "index.ts");
@@ -46,21 +49,22 @@ describe("safePath - Symlink Resolution", () => {
     it("blocks symlinks that escape workspace", () => {
         // Create a symlink pointing outside the workspace
         const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "tg-outside-"));
-        const outsideFile = path.join(outsideDir, "secret.txt");
-        fs.writeFileSync(outsideFile, "secret data");
-
-        const symlinkPath = path.join(tmpDir, "escape-link");
         try {
-            fs.symlinkSync(outsideFile, symlinkPath);
-        } catch {
-            // Symlinks may require elevated permissions on Windows - skip test
-            return;
+            const outsideFile = path.join(outsideDir, "secret.txt");
+            fs.writeFileSync(outsideFile, "secret data");
+
+            const symlinkPath = path.join(tmpDir, "escape-link");
+            try {
+                fs.symlinkSync(outsideFile, symlinkPath);
+            } catch {
+                // Symlinks may require elevated permissions on Windows - skip test
+                return;
+            }
+
+            expect(() => safePath(tmpDir, "escape-link")).toThrow("Symlink escape blocked");
+        } finally {
+            fs.rmSync(outsideDir, { recursive: true, force: true });
         }
-
-        expect(() => safePath(tmpDir, "escape-link")).toThrow("Symlink escape blocked");
-
-        // Cleanup
-        fs.rmSync(outsideDir, { recursive: true });
     });
 
     it("allows symlinks that stay within workspace", () => {
@@ -93,6 +97,9 @@ describe("safePath - Sensitive File Blocklist", () => {
 
     beforeEach(() => {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tg-security-"));
+    });
+    afterEach(() => {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
     });
 
     it("blocks .env files", () => {

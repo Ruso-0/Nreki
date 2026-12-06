@@ -46,8 +46,14 @@ const ROUTE = "import { RecoveryCodes } from './recovery.js';\n\nexport function
 
 const textOf = (r: { content: Array<{ text?: string }> }) => r.content.map(c => c.text ?? "").join("\n");
 
+const tmpDirs: string[] = [];
+afterAll(() => {
+    for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+});
+
 function tmp(files: Record<string, string>): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-qualified-"));
+    tmpDirs.push(dir);
     for (const [rel, content] of Object.entries(files)) {
         fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
         fs.writeFileSync(path.join(dir, rel), content);

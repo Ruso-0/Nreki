@@ -10,7 +10,7 @@
  * Furia round 18: schema migrated to PolyBenchTask.
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as fs from "node:fs/promises";
@@ -94,6 +94,9 @@ describe("Phase 5 repo-cloner: legacy cloneTaskRepo", () => {
     beforeEach(async () => {
         tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "p5-cloner-"));
     });
+    afterEach(async () => {
+        await fs.rm(tmpRoot, { recursive: true, force: true });
+    });
 
     it("returns a workspace path under task-workspaces/ with the expected naming", async () => {
         const { runner, invocations } = makeMockRunner();
@@ -164,6 +167,9 @@ describe("Phase 5 repo-cloner: getRepoCache", () => {
     beforeEach(async () => {
         tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "p5-cache-"));
     });
+    afterEach(async () => {
+        await fs.rm(tmpRoot, { recursive: true, force: true });
+    });
 
     it("creates a shallow clone on first call", async () => {
         const { runner, invocations } = makeMockRunner();
@@ -201,6 +207,9 @@ describe("Phase 5 repo-cloner: checkoutTaskWorkspace", () => {
 
     beforeEach(async () => {
         tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "p5-ws-"));
+    });
+    afterEach(async () => {
+        await fs.rm(tmpRoot, { recursive: true, force: true });
     });
 
     it("creates a fresh workspace from a hydrated cache + verifies HEAD", async () => {

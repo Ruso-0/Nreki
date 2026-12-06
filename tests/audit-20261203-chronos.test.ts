@@ -90,6 +90,8 @@ beforeEach(async () => {
 afterEach(() => {
     deps.engine.shutdown();
     deps.sandbox.shutdown();
+    // Chronos saves 1.5 s after a change: written now, its history is not written into a removed root later.
+    deps.chronos?.forcePersist();
     vi.unstubAllEnvs();
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });

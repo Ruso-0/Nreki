@@ -231,9 +231,11 @@ describe("SpectralMath.analyzeTopology", () => {
 
 describe("SpectralTopologist integration", () => {
     let tmpDir: string;
+    const tmpDirs: string[] = []; // a test may create a project before and after a change
 
     function createProject(files: Record<string, string>): ts.Program {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-spectral-"));
+        tmpDirs.push(tmpDir);
         const filePaths: string[] = [];
         for (const [name, content] of Object.entries(files)) {
             const fullPath = path.join(tmpDir, name);
@@ -252,9 +254,7 @@ describe("SpectralTopologist integration", () => {
     }
 
     afterEach(() => {
-        if (tmpDir && fs.existsSync(tmpDir)) {
-            fs.rmSync(tmpDir, { recursive: true, force: true });
-        }
+        for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
     });
 
     it("should extract nodes and edges from a simple project", () => {

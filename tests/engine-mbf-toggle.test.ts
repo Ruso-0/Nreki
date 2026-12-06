@@ -127,6 +127,9 @@ describe("EngineConfig.enableMarkovBlanket", () => {
             expect(engine.isMarkovBlanketEnabled()).toBe(true);
             expect(engineOff.isMarkovBlanketEnabled()).toBe(false);
         } finally {
+            // Shut down first: its final save would write ws2 again after the removal.
+            engineOff?.shutdown();
+            engineOff = undefined;
             await fs.rm(ws2, { recursive: true, force: true });
         }
     });

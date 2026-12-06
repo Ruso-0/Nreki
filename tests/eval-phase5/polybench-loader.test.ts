@@ -9,7 +9,7 @@
  * (would make tests brittle to dataset version drift).
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -79,8 +79,18 @@ function csvRow(row: MockRow): string {
     ].join(",");
 }
 
-async function writeTmpCsv(rows: MockRow[]): Promise<string> {
+const tmpDirs: string[] = [];
+const tmpDir = async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "polybench-loader-"));
+    tmpDirs.push(dir);
+    return dir;
+};
+afterAll(async () => {
+    for (const dir of tmpDirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
+});
+
+async function writeTmpCsv(rows: MockRow[]): Promise<string> {
+    const dir = await tmpDir();
     const file = path.join(dir, "test.csv");
     const content = [HEADER, ...rows.map(csvRow)].join("\n") + "\n";
     await fs.writeFile(file, content, "utf-8");
@@ -240,7 +250,7 @@ describe("Phase 5 C.2.B: loadPolyBenchVerified", () => {
     });
 
     it("throws when CSV missing a required column", async () => {
-        const dir = await fs.mkdtemp(path.join(os.tmpdir(), "polybench-loader-"));
+        const dir = await tmpDir();
         const file = path.join(dir, "broken.csv");
         // Header missing 'F2P'
         await fs.writeFile(
