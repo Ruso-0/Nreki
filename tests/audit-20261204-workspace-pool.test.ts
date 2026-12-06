@@ -88,6 +88,27 @@ async function waitFor(check: () => boolean): Promise<boolean> {
 }
 
 describe("M5: warm workspaces (built server)", () => {
+    it("accepts absolute paths under a shared alias of the launch directory", async () => {
+        const alias = path.join(parent, "shared-alpha");
+        fs.symlinkSync(dirs.a, alias, "junction");
+        const server = await startServer(dirs.a, [alias]);
+        try {
+            const file = path.join(alias, "a.ts");
+            const first = await read(server.client, file);
+            expect(first.text).toContain("a0 = 0");
+            const edit = await server.client.callTool({ name: "nreki_code", arguments: {
+                action: "batch_edit", edits: [{ path: file, symbol: "a0", mode: "patch",
+                    search_text: "a0 = 0", replace_text: "a0 = 17" }],
+            } });
+            expect(edit.isError, JSON.stringify(edit.content)).not.toBe(true);
+            expect(fs.readFileSync(path.join(dirs.a, "a.ts"), "utf8")).toContain("a0 = 17");
+            const outside = await server.client.callTool({ name: "nreki_code", arguments: {
+                action: "read", path: path.join(dirs.b, "b.ts"),
+            } });
+            expect(outside.isError).toBe(true);
+        } finally { await server.close(); }
+    }, 90_000);
+
     it("A → B → A takes A back warm: its read receipts still hold; only the current workspace is live; none is left at exit", async () => {
         const server = await startServer(dirs.a, [dirs.a, dirs.b]);
         try {

@@ -52,7 +52,7 @@ import { SessionOutput } from "./session-output.js";
 import { NrekiKernel } from "./kernel/nreki-kernel.js";
 import { ChronosMemory } from "./chronos-memory.js";
 import { logger } from "./utils/logger.js";
-import { unsafeWriteTarget, writeStateFile } from "./utils/path-jail.js";
+import { isSensitivePath, unsafeWriteTarget, writeStateFile } from "./utils/path-jail.js";
 import { onDiskCase } from "./utils/path-case.js";
 import { ensureGitExcludes, removeStaleTemps } from "./utils/state-hygiene.js";
 import { latencyTracker } from "./utils/latency-tracker.js";
@@ -1037,6 +1037,35 @@ function namesRelativePath(args: Record<string, unknown>): boolean {
     return paths.some(p => typeof p === "string" && p.trim() !== "" && !path.isAbsolute(p.trim()));
 }
 
+/** Rebase a shared root's alias, leaving all components below it for safePath. */
+function rebaseWorkspacePaths(args: Record<string, unknown>, root: string): void {
+    const inside = (rel: string) => rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+    const fields: unknown[] = [args, ...(Array.isArray(args.edits) ? args.edits : [])];
+    let aliases: string[] | undefined;
+    for (const field of fields) {
+        if (!field || typeof field !== "object" || !("path" in field) || typeof field.path !== "string") continue;
+        const file = field.path;
+        if (!path.isAbsolute(file) || inside(path.relative(root, file)) || isSensitivePath(file)) continue;
+        if (!aliases) {
+            let real: string;
+            try { real = fs.realpathSync.native(root); } catch { return; }
+            aliases = [real];
+            const granted = pinnedByEnv ? [process.env.NREKI_PROJECT_ROOT!] : [...clientRootDirs, ...configuredExtraRootDirs()];
+            for (const dir of granted) {
+                try { if (fs.realpathSync.native(dir) === real) aliases.push(dir); }
+                catch { /* A removed grant cannot supply an alias. */ }
+            }
+        }
+        for (const alias of aliases) {
+            const relative = path.relative(alias, file);
+            if (inside(relative)) {
+                field.path = path.join(root, relative);
+                break;
+            }
+        }
+    }
+}
+
 async function withWorkspace(
     args: Record<string, unknown>,
     run: (deps: RouterDependencies) => Promise<McpToolResponse>,
@@ -1062,6 +1091,7 @@ async function withWorkspace(
         const showRoot = clientRootDirs.length > 1 || currentWorkspace?.source === "explicit" || currentWorkspace?.source === "roots";
         let label = "";
         const root = deps.engine.getProjectRoot();
+        rebaseWorkspacePaths(args, root);
         if (showRoot && (["context", "search", "fast_grep"].includes(String(args.action)) || namesRelativePath(args))) {
             const name = path.basename(root);
             const ambiguous = clientRootDirs.filter(dir => path.basename(dir) === name).length > 1;
