@@ -914,20 +914,22 @@ export class NrekiEngine {
      * differ from the SQLite snapshot (for example during Chokidar's debounce window).
      * Returns null when the snapshot is already current, or the refreshed file chunks.
      */
-    async refreshFileChunksIfStale(filePath: string, diskSource: string | null): Promise<ChunkRecord[] | null> {
+    /**
+     * Re-index a file whose bytes no longer match its rows. Returns null when the rows
+     * are current; otherwise the file's chunks before and after (none after when the
+     * file is gone or unreadable), so a caller can find the same symbols again.
+     */
+    async refreshFileChunksIfStale(
+        filePath: string, diskSource: string | null,
+    ): Promise<{ before: ChunkRecord[]; after: ChunkRecord[] } | null> {
         await this.initialize();
         const file = path.isAbsolute(filePath) ? onDiskCaseUnder(this.getProjectRoot(), filePath) : filePath;
-        if (diskSource === null) {
-            await this.indexFile(file, { verifyContent: true });
-            if (!this.closed) this.scheduleSave();
-            this.resetGraph();
-            return [];
-        }
-        if (!this.db.fileNeedsUpdate(file, diskSource)) return null;
+        if (diskSource !== null && !this.db.fileNeedsUpdate(file, diskSource)) return null;
+        const before = this.db.getChunksByPath(file);
         await this.indexFile(file, { verifyContent: true });
         if (!this.closed) this.scheduleSave();
         this.resetGraph();
-        return this.db.getChunksByPath(file);
+        return { before, after: diskSource === null ? [] : this.db.getChunksByPath(file) };
     }
 
     /**

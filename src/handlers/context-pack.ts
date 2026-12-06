@@ -633,6 +633,36 @@ function readFileText(root: string, file: string, normalize = true): string | nu
     }
 }
 
+/**
+ * `prev` in its file's current version, or undefined when no chunk is certainly it
+ * (renamed, removed, ambiguous). A same-named method of another class never matches.
+ */
+function currentChunk(
+    prev: ChunkRecord, before: readonly ChunkRecord[], after: readonly ChunkRecord[], used: ReadonlySet<number>,
+): ChunkRecord | undefined {
+    if (prev.qualified_name) {
+        const now = after.filter(c => c.qualified_name === prev.qualified_name);
+        const then = before.filter(c => c.qualified_name === prev.qualified_name);
+        let match: ChunkRecord | undefined;
+        if (now.length === 1 && then.length <= 1) match = now[0];
+        // Several definitions can share a name (Rust trait impls, overloads): the same
+        // position among them while their number is unchanged, otherwise identical code.
+        else if (then.length === now.length) match = now[then.findIndex(c => c.id === prev.id)];
+        if (!match) {
+            const same = now.filter(c => !used.has(c.id) && c.raw_code === prev.raw_code);
+            if (same.length === 1) match = same[0];
+        }
+        return match && !used.has(match.id) ? match : undefined;
+    }
+    const free = after.filter(c => !used.has(c.id));
+    const unique = (list: ChunkRecord[]) => (list.length === 1 ? list[0] : undefined);
+    if (prev.symbol_name) {
+        return unique(free.filter(c => c.symbol_name === prev.symbol_name && c.node_type === prev.node_type))
+            ?? unique(free.filter(c => c.symbol_name === prev.symbol_name));
+    }
+    return free.find(c => c.node_type === prev.node_type && c.start_line <= prev.end_line && c.end_line >= prev.start_line);
+}
+
 const JS_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 
 /** One import the shown code uses, and how to tell the file that declares it. */
@@ -1164,6 +1194,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
 
     let rawFilesTokens = 0;
     const countedRawFiles = new Set<string>();
+    const gone: string[] = []; // asked symbols absent from the file's current version
     for (const [file, items] of byFile) { // file: project-relative, POSIX
         const absWhole = path.resolve(root, file);
         const source = readFileText(root, file, false);
@@ -1172,17 +1203,12 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             const remapped: Picked[] = [];
             const usedIds = new Set<number>();
             for (const p of items) {
-                const prev = p.chunk;
-                const match = refreshed.find(c => !usedIds.has(c.id) && (
-                    (prev.qualified_name && c.qualified_name === prev.qualified_name) ||
-                    (prev.symbol_name && c.symbol_name === prev.symbol_name && c.node_type === prev.node_type) ||
-                    (prev.symbol_name && c.symbol_name === prev.symbol_name) ||
-                    (!prev.symbol_name && c.node_type === prev.node_type &&
-                        c.start_line <= prev.end_line && c.end_line >= prev.start_line)
-                ));
+                const match = currentChunk(p.chunk, refreshed.before, refreshed.after, usedIds);
                 if (match) {
                     usedIds.add(match.id);
                     remapped.push({ ...p, chunk: match });
+                } else if (p.chunk.qualified_name || p.chunk.symbol_name) {
+                    gone.push(`${p.chunk.qualified_name || p.chunk.symbol_name} (${file})`);
                 }
             }
             if (remapped.length === 0) continue;
@@ -1376,7 +1402,8 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             content: [{
                 type: "text" as const,
                 text: `context${provBadge}: nothing in the index matches this task. Try fast_grep with an exact string, or search with other words.` +
-                    (scopeNote ? ` (${scopeNote})` : ""),
+                    (scopeNote ? ` (${scopeNote})` : "") +
+                    (gone.length > 0 ? `\nno longer in the current file (it changed since indexing): ${gone.join("; ")}` : ""),
             }],
         };
     }
@@ -1422,6 +1449,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     if (unfound.length > 0) {
         parts.push(`no code found for: ${unfound.map(i => `"${i.length > 70 ? `${i.slice(0, 70)}…` : i}"`).join("; ")}`);
     }
+    if (gone.length > 0) parts.push(`no longer in the current file (it changed since indexing): ${gone.join("; ")}`);
     if (scopeNote) parts.push(scopeNote);
     // In the Codex A/Bs agents sent batch_edit alone and ran the checker on the
     // next turn (~20k tokens re-sent); with apply_patch they did both in one cell.
