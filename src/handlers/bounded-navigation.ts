@@ -4,9 +4,20 @@ import type { McpToolResponse } from "../router.js";
 import { beforeDeadline, NavigationTimeout, navigationScope, type NavigationMetrics } from "../utils/navigation-timing.js";
 import { RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
 
+/** The files a warming index has verified (a snapshot), out of all it walked. */
+export interface WarmingCoverage { files: ReadonlySet<string>; total: number | null }
+
+/**
+ * A navigation answer within ~2.5 s. From a reconciled index it is `complete()`, whatever its
+ * local stages take: only its auxiliary stages (dependency graph, Voyage) are bounded, and
+ * the answer says what they left out. While the index warms it is `partial(coverage)` when the
+ * caller has one (grouped counts over the verified files) and it found something; otherwise
+ * lines found on disk.
+ */
 export async function boundedNavigation(
     engine: NrekiEngine, action: NavigationMetrics["action"], started: number,
     query: PartialQuery, complete: () => Promise<McpToolResponse>,
+    partial?: (coverage: WarmingCoverage) => Promise<McpToolResponse | null>,
 ): Promise<McpToolResponse> {
     // Older engine adapters implement only the complete query operations.
     if (!engine.getIndexProgress) return complete();
@@ -65,15 +76,32 @@ export async function boundedNavigation(
                 if (!(err instanceof NavigationTimeout) && !String(err).includes("Index reconciliation failed")) throw err;
             }
         }
-        if (engine.hasFreshIndex() && performance.now() < richDeadline) {
+        if (engine.hasFreshIndex()) {
+            const skipped = new Set<string>();
             try {
-                return await navigationScope.run({ metrics, started, deadline: richDeadline },
-                    () => beforeDeadline(complete(), richDeadline));
+                const answer = await navigationScope.run({ metrics, started, deadline: richDeadline, skipped }, complete);
+                if (skipped.size === 0) return answer;
+                const note = `[Left out to stay within the time budget: ${[...skipped].join("; ")}.]`;
+                const [first, ...rest] = answer.content;
+                return { ...answer, content: first ? [{ ...first, text: `${first.text}\n\n${note}` }, ...rest] : [{ type: "text", text: note }] };
             } catch (err) {
+                // The index went stale during the answer and did not reconcile within the budget.
                 if (!(err instanceof NavigationTimeout)) throw err;
             }
         }
         metrics.partial = true;
+        if (partial && engine.verifiedFiles) {
+            const coverage = { files: engine.verifiedFiles(), total: engine.getIndexProgress().totalFiles ?? null };
+            try {
+                const answer = await beforeDeadline(partial(coverage), deadline);
+                if (answer) {
+                    metrics.timeToFirstMatchMs = Math.round(performance.now() - started);
+                    return answer;
+                }
+            } catch (err) {
+                if (!(err instanceof NavigationTimeout)) throw err;
+            }
+        }
         // Discard any provisional hit from the abandoned rich answer. Only evidence
         // actually included in the partial response counts as its first match.
         await scan();

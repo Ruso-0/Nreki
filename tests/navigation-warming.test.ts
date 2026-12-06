@@ -8,28 +8,63 @@ import { handleContext } from "../src/handlers/context-pack.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
 import type { RouterDependencies } from "../src/router.js";
 
-it("returns a verified Rust method during a slow graph and does not mistake a free function for a method", async () => {
+const RUST_LIB = "struct Resolver;\nimpl Resolver {\n    fn run(&self) {}\n}\nfn resolve_module() {}\n";
+const RUST_QUERIES = ["Resolver::run", "Resolver::resolve_module"];
+
+it("with a fresh index and a slow graph, a Rust lookup is the answer it gets with the graph built, plus what was left out", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-rust-warming-"));
     const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
     const deps = { engine } as RouterDependencies;
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     try {
-        fs.writeFileSync(path.join(root, "lib.rs"), "struct Resolver;\nimpl Resolver {\n    fn run(&self) {}\n}\nfn resolve_module() {}\n");
+        fs.writeFileSync(path.join(root, "lib.rs"), RUST_LIB);
         await engine.ensureIndexed();
+        const built = await Promise.all(RUST_QUERIES.map(query => handleContext({ action: "context", query }, deps)));
         const lookup = engine.getDependencyGraph.bind(engine);
         vi.spyOn(engine, "getDependencyGraph").mockImplementation(async () => { await gate; return lookup(); });
         const started = performance.now();
-        const [pos, neg] = await Promise.all(["Resolver::run", "Resolver::resolve_module"].map(query =>
-            handleContext({ action: "context", query }, deps)));
+        const slow = await Promise.all(RUST_QUERIES.map(query => handleContext({ action: "context", query }, deps)));
         expect(performance.now() - started).toBeLessThan(2500);
-        expect(pos.content[0].text).toContain("lib.rs:L3");
-        expect(neg.content[0].text).toContain("absence not proven");
-        expect(neg.content[0].text).not.toContain("lib.rs:L5");
+        expect(slow[0].content[0].text).toContain("lib.rs:L3");
+        for (const [i, answer] of slow.entries()) {
+            expect(answer.content[0].text).toBe(`${built[i].content[0].text}\n\n[Left out to stay within the time budget: dependency graph (still building).]`);
+        }
     } finally {
         release();
         await new Promise<void>(resolve => setImmediate(resolve));
         engine.shutdown();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+it("while the index warms, a Rust lookup returns the verified method and does not mistake a free function for a method", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-rust-warming-"));
+    const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
+    const deps = { engine } as RouterDependencies;
+    let resume!: () => void;
+    const pause = new Promise<void>(resolve => { resume = resolve; });
+    const parse = ASTParser.prototype.parse;
+    const parses = vi.spyOn(ASTParser.prototype, "parse").mockImplementation(async function (
+        this: ASTParser, file, source, purpose = "symbols",
+    ) {
+        if (purpose === "index") await pause; // the reconciliation never verifies lib.rs
+        return parse.call(this, file, source, purpose);
+    });
+    try {
+        fs.writeFileSync(path.join(root, "lib.rs"), RUST_LIB);
+        const started = performance.now();
+        const [pos, neg] = await Promise.all(RUST_QUERIES.map(query => handleContext({ action: "context", query }, deps)));
+        expect(performance.now() - started).toBeLessThan(2500);
+        expect(engine.hasFreshIndex()).toBe(false);
+        expect(pos.content[0].text).toContain("lib.rs:L3");
+        expect(neg.content[0].text).toContain("absence not proven");
+        expect(neg.content[0].text).not.toContain("lib.rs:L5");
+    } finally {
+        resume();
+        await engine.ensureIndexed().catch(() => {});
+        engine.shutdown();
+        parses.mockRestore();
         fs.rmSync(root, { recursive: true, force: true });
     }
 });

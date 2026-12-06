@@ -35,7 +35,9 @@ import { nativeRegexScan } from "./native/accelerator.js";
 // ─── Sub-pipelines (v8.5 decomposition) ──────────────────────────────
 import { IndexPipeline, newIndexProgress, type IndexFileOptions } from "./engine/indexer.js";
 import { partialNavigation, type PartialQuery } from "./engine/partial-navigation.js";
-import { checkNavigationDeadline, navigationStage, type NavigationMetrics } from "./utils/navigation-timing.js";
+import {
+    auxiliaryStage, beforeDeadline, DEPENDENCY_GRAPH, navigationScope, navigationStage, VOYAGE_RERANK, type NavigationMetrics,
+} from "./utils/navigation-timing.js";
 import { MIN_RERANK_RELEVANCE, SearchEngine } from "./engine/searcher.js";
 import { VectorIndex } from "./search/vector-index.js";
 import { resolveVoyageConfig } from "./search/voyage.js";
@@ -444,6 +446,12 @@ export class NrekiEngine {
         return { ...(this.indexer?.progress ?? newIndexProgress()) };
     }
 
+    /** The files the current reconciliation has verified so far, each searchable by fastGrep
+     *  from the moment it was verified (pass them as `onlyFiles`). */
+    verifiedFiles(): ReadonlySet<string> {
+        return new Set(this.indexer?.verified);
+    }
+
     navigationVoyageState(): string {
         if (!this.initialized) return "initializing";
         if (this.vectors) return "enabled (vector coverage unverified)";
@@ -510,6 +518,18 @@ export class NrekiEngine {
         }
         await this.reconciliationPromise;
     }
+
+    /**
+     * The reconciliation a lookup waits for. A navigation answer starts on a reconciled index;
+     * one that went stale meanwhile (a peer's save, a .gitignore change) is waited for no longer
+     * than the answer's budget, after which NavigationTimeout sends it to disk evidence.
+     */
+    private async ensureIndexedForLookup(): Promise<void> {
+        const scope = navigationScope.getStore();
+        if (!scope || this.indexReconciled) return this.ensureIndexed();
+        await beforeDeadline(this.ensureIndexed(), scope.deadline);
+    }
+
     ensureIndexedBackground(): boolean {
         if (this.backgroundIndexPromise || this.indexReconciled) return false;
         const session = this.indexSession;
@@ -547,10 +567,9 @@ export class NrekiEngine {
         limit: number = 10,
         options?: { phrase?: string; rerank?: boolean; unrerankedReason?: string },
     ) {
-        await this.ensureIndexed();
+        await this.ensureIndexedForLookup();
         return navigationStage("searchMs", async () => {
             await this.db.prepareKeywordIndex();
-            checkNavigationDeadline();
             return this.searcher.search(query, limit, options);
         });
     }
@@ -564,7 +583,10 @@ export class NrekiEngine {
         const reranker = this.vectors?.reranker;
         if (!reranker || !retrievals.length) return null;
         const diagnostic: { reason?: string } = {};
-        const ranked = await navigationStage("rerankMs", () => reranker.rankScored(query, chunks, this.db.chunkGeneration, diagnostic));
+        const ranked = await auxiliaryStage(VOYAGE_RERANK,
+            () => reranker.rankScored(query, chunks, this.db.chunkGeneration, diagnostic), null, "rerankMs");
+        // rankScored always gives the reason of a null; none means the stage ran out of time.
+        if (!ranked) diagnostic.reason ??= "no answer in time";
         const scores = ranked && new Map(ranked.map(item => [item.id, item.score]));
         const modes = retrievals.map((retrieval): SearchProvenance => {
             const { unrerankedReason: _deferred, ...base } = retrieval;
@@ -898,7 +920,7 @@ export class NrekiEngine {
      * Used by AST navigator for definition/references lookup.
      */
     async searchFilesBySymbol(symbolName: string): Promise<string[]> {
-        await this.ensureIndexed();
+        await this.ensureIndexedForLookup();
         return this.db.searchRawCode(symbolName).filter(file => !this.isUnreadable(file));
     }
 
@@ -907,7 +929,7 @@ export class NrekiEngine {
      * Returns chunks matching symbol_name. If exact=false, COLLATE NOCASE fallback.
      */
     async getChunksBySymbolExact(symbolName: string, exact: boolean = true): Promise<ChunkRecord[]> {
-        await this.ensureIndexed();
+        await this.ensureIndexedForLookup();
         return navigationStage("symbolLookupMs", async () => this.db.getChunksBySymbolExact(symbolName, exact)
             .filter(row => !this.isUnreadable(row.path)));
     }
@@ -942,9 +964,10 @@ export class NrekiEngine {
     async fastGrep(
         queryText: string,
         limit: number = 50,
-        opts: { ignoreCase?: boolean; scopePath?: string; regex?: boolean; pattern?: RegExp } = {},
+        opts: { ignoreCase?: boolean; scopePath?: string; regex?: boolean; pattern?: RegExp; onlyFiles?: ReadonlySet<string> } = {},
     ): Promise<FastGrepHit[]> {
-        await this.ensureIndexed();
+        // `onlyFiles` (from verifiedFiles) searches a warming index as it stands, without waiting for it.
+        if (!opts.onlyFiles) await this.ensureIndexedForLookup();
         if (this.fgCache.size === 0) return [];
 
         const regexMatcher = opts.pattern
@@ -957,6 +980,7 @@ export class NrekiEngine {
         const spansLines = opts.regex !== true && queryText.includes("\n");
         const joinedGaps = spansLines ? this.db.coalesceJavaScriptGaps() : undefined;
         const inScope = (i: number): boolean => {
+            if (opts.onlyFiles && !opts.onlyFiles.has(cache.paths[i])) return false;
             if (!opts.scopePath) return true;
             const rel = path.relative(opts.scopePath, cache.paths[i]);
             return !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
@@ -1132,7 +1156,10 @@ export class NrekiEngine {
 
     /** Find all files that import the given file path (relative). */
     async findDependents(filePath: string): Promise<string[]> {
-        const graph = await this.getDependencyGraph();
+        const graph = await auxiliaryStage(DEPENDENCY_GRAPH, () => this.getDependencyGraph(), null);
+        // Within a navigation answer the importers wait no longer than its budget; an empty
+        // list would claim there are none, so a graph still building is an error, as before.
+        if (!graph) throw new Error("[NREKI] The dependency graph is still building.");
         const normalized = filePath.replace(/\\/g, "/");
         const deps = graph.importedBy.get(normalized);
         if (!normalized.endsWith(".pyi")) return deps ? [...deps] : [];

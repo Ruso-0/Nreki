@@ -32,7 +32,7 @@ import { splitQualifiedName } from "../utils/qualified-name.js";
 import { declaredEntries, isConventionalEntry } from "../utils/entry-points.js";
 import { ensureKernelBooted } from "./code/kernel-bridge.js";
 import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
-import { boundedNavigation } from "./bounded-navigation.js";
+import { boundedNavigation, type WarmingCoverage } from "./bounded-navigation.js";
 import { navigationStage } from "../utils/navigation-timing.js";
 import { findRegexMatchesInChunk, RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
 import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSelectorQuery } from "../utils/web-graph.js";
@@ -1312,13 +1312,26 @@ export async function handleFastGrep(
     }
     return boundedNavigation(engine, "fast_grep", started, {
         terms: [query], scopePath, regex: useRegex, ignoreCase: params.ignore_case === true, limit: params.limit,
-    }, () => completeFastGrep(params, deps, root, scopeRel, scopePath, groupBy));
+    }, () => completeFastGrep(params, deps, root, scopeRel, scopePath, groupBy),
+    // While the index warms, grouped counts over the files verified so far, marked partial.
+    groupBy ? warming => completeFastGrep(params, deps, root, scopeRel, scopePath, groupBy, warming) : undefined);
 }
 
+type FastGrepGrouping = "match" | "file" | "count" | undefined;
+/** With `warming` (grouped answers only), it counts only the verified files, and finding
+ *  nothing there gives null. */
+function completeFastGrep(
+    params: NavigateParams, deps: RouterDependencies, root: string, scopeRel: string, scopePath: string | undefined,
+    groupBy: FastGrepGrouping,
+): Promise<McpToolResponse>;
+function completeFastGrep(
+    params: NavigateParams, deps: RouterDependencies, root: string, scopeRel: string, scopePath: string | undefined,
+    groupBy: Exclude<FastGrepGrouping, undefined>, warming: WarmingCoverage,
+): Promise<McpToolResponse | null>;
 async function completeFastGrep(
     params: NavigateParams, deps: RouterDependencies, root: string, scopeRel: string, scopePath: string | undefined,
-    groupBy: "match" | "file" | "count" | undefined,
-): Promise<McpToolResponse> {
+    groupBy: FastGrepGrouping, warming?: WarmingCoverage,
+): Promise<McpToolResponse | null> {
     const { engine } = deps;
     await engine.initialize();
     const query = params.query ?? "";
@@ -1330,7 +1343,9 @@ async function completeFastGrep(
     const runGrep = async (q: string, ignoreCase: boolean) => {
         const pattern = useRegex ? new RegExp(q, ignoreCase ? "im" : "m") : undefined;
         try {
-            return await navigationStage("searchMs", () => engine.fastGrep(q, limit, { ignoreCase, scopePath, regex: useRegex, pattern }));
+            return await navigationStage("searchMs", () => engine.fastGrep(q, limit, {
+                ignoreCase, scopePath, regex: useRegex, pattern, ...(warming ? { onlyFiles: warming.files } : {}),
+            }));
         } catch (error) {
             if (error instanceof RegexExecutionTimeout || error instanceof RegexMatchLimitExceeded) {
                 regexFailure = error.message;
@@ -1422,6 +1437,8 @@ async function completeFastGrep(
 
     const scopeSuffix = scopeRel ? ` in "${scopeRel}"` : "";
     if (chunks.length === 0) {
+        // Nothing in the verified files proves nothing yet: the caller looks on disk instead.
+        if (warming && !regexFailure) return null;
         if (regexFailure) {
             return {
                 isError: true,
@@ -1611,10 +1628,15 @@ async function completeFastGrep(
         }
     }
 
+    // While the index warms, a total covers only the files verified so far.
+    const partialOver = warming
+        ? `Partial (index warming), over ${warming.files.size}/${warming.total ?? "?"} files verified:`
+        : "";
     if (groupBy === "count" || groupBy === "file") {
+        const totals = `${totalOccurrenceCount} occurrence(s) on ${matchCount} line(s) across ${hitsByFile.length} file(s)`;
         const header =
             `## Semantic Fast Grep (${groupBy}): "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}\n` +
-            `Exact total: ${totalOccurrenceCount} occurrence(s) on ${matchCount} line(s) across ${hitsByFile.length} file(s) (complete).\n`;
+            (warming ? `${partialOver} ${totals}.\n` : `Exact total: ${totals} (complete).\n`);
         const fileLines = [...hitsByFile]
             .sort((a, b) => b.occurrenceCount - a.occurrenceCount || a.relPath.localeCompare(b.relPath))
             .slice(0, groupBy === "count" ? 30 : Math.max(100, explicitLimit ?? 100))
@@ -1633,9 +1655,10 @@ async function completeFastGrep(
         const rows = sortedValues.slice(0, cap).map(([val, info]) =>
             `  ${JSON.stringify(val)} — ${info.count}× in ${info.files.size} file(s) (${info.samples.join(", ")}${info.files.size > info.samples.length ? ", …" : ""})`);
         const extra = sortedValues.length > rows.length ? `\n  … +${sortedValues.length - rows.length} more distinct value(s)` : "";
+        const inventory = `${totalOccurrenceCount} occurrence(s), ${sortedValues.length} distinct value(s) across ${hitsByFile.length} file(s)`;
         const outText =
             `## Semantic Fast Grep (grouped by match): "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}\n` +
-            `Exact inventory: ${totalOccurrenceCount} occurrence(s), ${sortedValues.length} distinct value(s) across ${hitsByFile.length} file(s) (complete).\n` +
+            (warming ? `${partialOver} ${inventory}.\n` : `Exact inventory: ${inventory} (complete).\n`) +
             rows.join("\n") + extra;
         const tok = estimateTokens(outText);
         engine.logUsage?.("nreki_fast_grep", tok, tok, 0);

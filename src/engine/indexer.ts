@@ -433,12 +433,12 @@ export class IndexPipeline {
             }
         }
 
-        const batch: string[] = [];
         for (const file of files) {
             try {
                 const result = await this.indexFile(file);
+                // Searchable as soon as it counts as verified: a partial count covers exactly these files.
+                this.publishVerified([file]);
                 this.verified.add(file);
-                batch.push(file);
                 this.progress.filesVerified++;
                 if (result && result.chunks.length > 0) indexed++;
                 else skipped++;
@@ -453,7 +453,6 @@ export class IndexPipeline {
             }
             // FIX 3: Yield event loop every 100 files to avoid blocking
             if (++processedCount % 100 === 0 || performance.now() - lastYield >= 20) {
-                this.publishVerified(batch.splice(0));
                 await new Promise<void>(resolve => setImmediate(resolve));
                 lastYield = performance.now();
             }
@@ -467,7 +466,6 @@ export class IndexPipeline {
             const shown = [...unreadable].slice(0, 5).map(entry => path.relative(root, entry) || ".").join(", ");
             logger.warn(`${unreadable.size} path(s) could not be read (permission denied); their indexed rows are kept but not served: ${shown}${unreadable.size > 5 ? ", …" : ""}`);
         }
-        this.publishVerified(batch);
         this.db.finishInventoryRemoval();
         // The reconciled index is served from memory from here on; the disk copy only spares the
         // next start a re-read, so a failed save is retried instead of failing reconciliation.

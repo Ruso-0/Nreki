@@ -10,22 +10,23 @@ export interface NavigationMetrics {
     partial: boolean;
 }
 
+/**
+ * A navigation answer from a reconciled index. Its local stages (symbols, BM25, grep over the
+ * index) always finish; only auxiliary stages give up at `deadline`, and the answer goes on
+ * without them.
+ */
 interface NavigationScope {
     started: number;
     deadline: number;
     metrics: NavigationMetrics;
+    /** What auxiliary stages left out of this answer to stay within the budget. */
+    skipped: Set<string>;
 }
 
 export const navigationScope = new AsyncLocalStorage<NavigationScope>();
 export class NavigationTimeout extends Error {}
 
-export function checkNavigationDeadline(): void {
-    const scope = navigationScope.getStore();
-    if (scope && performance.now() >= scope.deadline) throw new NavigationTimeout();
-}
-
-/** Also interrupts async stages of the rich response, so a late Voyage/graph reply
- * cannot restart rendering or record symbols the caller never saw. */
+/** Rejects with NavigationTimeout at `deadline`; `work` itself is not cancelled. */
 export async function beforeDeadline<T>(work: Promise<T>, deadline: number): Promise<T> {
     const remaining = deadline - performance.now();
     if (remaining <= 0) {
@@ -50,19 +51,48 @@ export function noteNavigationMatch(): void {
     }
 }
 
-export async function navigationStage<T>(
-    key: "symbolLookupMs" | "searchMs" | "rerankMs",
-    work: () => Promise<T>,
-): Promise<T> {
+type StageKey = "symbolLookupMs" | "searchMs" | "rerankMs";
+
+/** Auxiliary stages, as a navigation answer names what they left out. */
+export const DEPENDENCY_GRAPH = "dependency graph (still building)";
+export const VOYAGE_RECALL = "Voyage semantic recall";
+export const VOYAGE_RERANK = "Voyage rerank";
+
+/** Times a local stage of a navigation answer. It is never cut short: the index's own answer
+ *  is what the caller asked for. */
+export async function navigationStage<T>(key: StageKey, work: () => Promise<T>): Promise<T> {
     const scope = navigationScope.getStore();
     if (!scope) return work();
-    if (performance.now() >= scope.deadline) throw new NavigationTimeout();
     const start = performance.now();
     try {
-        const result = await beforeDeadline(work(), scope.deadline);
+        const result = await work();
         if (Array.isArray(result) && result.length) noteNavigationMatch();
         return result;
     } finally {
         scope.metrics[key] += performance.now() - start;
+    }
+}
+
+/**
+ * Runs an auxiliary stage of a navigation answer (the dependency graph, a Voyage embedding or
+ * rerank) within the answer's budget. Past it, the answer goes on with `fallback` and notes
+ * `what` it left out; the work keeps going for later answers. Once the budget is spent, work
+ * already done (a built graph, a cached result) still counts. Outside a navigation answer the
+ * stage just runs.
+ */
+export async function auxiliaryStage<T, F>(what: string, work: () => Promise<T>, fallback: F, key?: StageKey): Promise<T | F> {
+    const scope = navigationScope.getStore();
+    if (!scope) return work();
+    const start = performance.now();
+    try {
+        const pending = work();
+        // A finished promise settles before a 1 ms timer: only pending work is left out.
+        return await beforeDeadline(pending, Math.max(scope.deadline, performance.now() + 1));
+    } catch (err) {
+        if (!(err instanceof NavigationTimeout)) throw err;
+        scope.skipped.add(what);
+        return fallback;
+    } finally {
+        if (key) scope.metrics[key] += performance.now() - start;
     }
 }

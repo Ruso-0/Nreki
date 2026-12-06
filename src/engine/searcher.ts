@@ -16,7 +16,7 @@ import { voyageLogOnce } from "../search/voyage.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
 export { resolveVoyageConfig, type VoyageConfig } from "../search/voyage.js";
-import { navigationStage } from "../utils/navigation-timing.js";
+import { auxiliaryStage, DEPENDENCY_GRAPH, VOYAGE_RECALL, VOYAGE_RERANK } from "../utils/navigation-timing.js";
 
 export function formatSearchProvenance(p?: SearchProvenance | null): string {
     if (!p || p.mode === "bm25") return "[BM25 only]";
@@ -119,7 +119,9 @@ export class SearchEngine {
         let provenance: SearchProvenance;
         if (vectors) {
             const diag: { fromCache: boolean; reason?: string } = { fromCache: false };
-            const dense = await vectors.searchQuery(query, fetchLimit, diag);
+            const dense = await auxiliaryStage(VOYAGE_RECALL, () => vectors.searchQuery(query, fetchLimit, diag), null);
+            // searchQuery always gives the reason of a null; none means the stage ran out of time.
+            if (!dense) diag.reason ??= "no answer in time";
             if (dense?.length) {
                 const lexicalHead = rawResults[0];
                 const consensus = lexicalHead && lexicalHead.id === dense[0].id;
@@ -134,10 +136,12 @@ export class SearchEngine {
                 let bestRerankScore: number | undefined;
                 const rerankDiag: { reason?: string } = {};
                 if (reranker && !clearSymbol && rawResults.length > 2) {
-                    const ranked = await navigationStage("rerankMs", async () => typeof reranker.rankScored === "function"
+                    const ranked = await auxiliaryStage(VOYAGE_RERANK, async () => typeof reranker.rankScored === "function"
                         ? reranker.rankScored(query, rawResults, this.db.chunkGeneration, rerankDiag)
                         : (await reranker.rank(query, rawResults, this.db.chunkGeneration, rerankDiag))
-                            ?.map((id, i, arr) => ({ id, score: 1 - i / Math.max(1, arr.length) })) ?? null);
+                            ?.map((id, i, arr) => ({ id, score: 1 - i / Math.max(1, arr.length) })) ?? null, null, "rerankMs");
+                    // A rerank's null always comes with its reason; none means it ran out of time.
+                    if (!ranked) rerankDiag.reason ??= "no answer in time";
                     if (ranked) {
                         didRerank = true;
                         bestRerankScore = ranked.reduce((max, r) => (r.score > max ? r.score : max), 0);
@@ -235,8 +239,10 @@ export class SearchEngine {
         }
         if (rawResults.length === 0) return finish([]);
 
-        // 2. Load Topological Graph (cached after first call)
-        const graph = await this.getGraphFn();
+        // 2. Load Topological Graph (cached after first call). A navigation answer that cannot
+        //    wait for it ranks without the graph's boost and says so.
+        const graphless: DependencyGraph = { importedBy: new Map(), inDegree: new Map(), tiers: new Map() };
+        const graph = await auxiliaryStage(DEPENDENCY_GRAPH, () => this.getGraphFn(), graphless);
         const projectRoot = this.getProjectRootFn();
 
         // 3. Identify Epicenters (Top 3 pure semantic matches)

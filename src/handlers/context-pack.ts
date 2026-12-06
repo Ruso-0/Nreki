@@ -44,7 +44,6 @@ import { findWebSelectorReferences, formatWebHitLocation } from "../utils/web-gr
 import { visibleEngramsForFile, type VisibleEngram } from "../utils/engram-identity.js";
 import type { DeliveredCode } from "../session-output.js";
 import { boundedNavigation } from "./bounded-navigation.js";
-import { checkNavigationDeadline } from "../utils/navigation-timing.js";
 
 export { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
@@ -1409,7 +1408,6 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     }
 
     // What was shown in full counts as read for the blind-edit rule.
-    checkNavigationDeadline();
     for (const file of wholeShown) {
         const absolute = path.resolve(root, file);
         engine.markFileRead?.(absolute);
