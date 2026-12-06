@@ -25,7 +25,10 @@ import { shouldProcess, isSecondaryPath } from "./utils/file-filter.js";
 import { readSource } from "./utils/read-source.js";
 import { safePath } from "./utils/path-jail.js";
 import { caseInsensitiveFs, onDiskCase, onDiskCaseUnder } from "./utils/path-case.js";
-import { generateDependencyGraph, getOrGenerateRepoMap, type RepoMap, type DependencyGraph } from "./repo-map.js";
+import {
+    BRIDGE_GUARD_MAX_FILES, generateDependencyGraph, getOrGenerateRepoMap, withSpectralTopology,
+    type RepoMap, type DependencyGraph,
+} from "./repo-map.js";
 import { logger } from "./utils/logger.js";
 import { FastGrepRAMCache } from "./search/fastgrep-cache.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
@@ -176,6 +179,8 @@ export class NrekiEngine {
     private cachedGraph: DependencyGraph | null = null;
     private graphBuild: Promise<DependencyGraph> | null = null;
     private graphVersion = 0;
+    /** Each graph's spectral topology, solved once, when the edit Bridge Guard asks for it. */
+    private readonly topologies = new WeakMap<DependencyGraph, Promise<DependencyGraph>>();
     private lastGraphMs = 0;
 
     get graphMs(): number { return this.lastGraphMs; }
@@ -840,7 +845,7 @@ export class NrekiEngine {
     async getRepoMap(forceRefresh: boolean = false): Promise<{ map: RepoMap; text: string; fromCache: boolean }> {
         await this.initialize();
         const version = this.graphVersion;
-        const result = await getOrGenerateRepoMap(this.getProjectRoot(), this.parser, forceRefresh, this.config);
+        const result = await getOrGenerateRepoMap(this.getProjectRoot(), this.parser, forceRefresh, this.config, this.db.unchangedHashes());
         if (result.map.graph && version === this.graphVersion) {
             this.cachedGraph = result.map.graph;
         }
@@ -864,6 +869,22 @@ export class NrekiEngine {
             if (this.graphVersion === version) this.graphBuild = null;
         });
         return this.graphBuild;
+    }
+
+    /**
+     * The dependency graph with its spectral topology (clusters, v2 scores, Fiedler value),
+     * for the edit Bridge Guard. Navigation reads edges and tiers only; the CPU-bound solve
+     * runs here, once per graph, for graphs of up to BRIDGE_GUARD_MAX_FILES files.
+     */
+    async getDependencyTopology(): Promise<DependencyGraph> {
+        const graph = await this.getDependencyGraph();
+        if (graph.clusters || graph.tiers.size > BRIDGE_GUARD_MAX_FILES) return graph;
+        let topology = this.topologies.get(graph);
+        if (!topology) {
+            topology = withSpectralTopology(graph);
+            this.topologies.set(graph, topology);
+        }
+        return topology;
     }
 
     // ─── Cryptographic ticket API (internal-edit detection) ────────

@@ -1157,6 +1157,29 @@ export class NrekiDB {
         return paths;
     }
 
+    /**
+     * Each indexed file's content hash, given only while the file's stat proves it unchanged
+     * since it was hashed (the rule of fileUnchangedByStat): a rewrite that keeps size and
+     * mtime still moves the change time, and that file must be read again.
+     */
+    unchangedHashes(): (file: string, stat: fs.Stats) => string | undefined {
+        const rows = new Map<string, Omit<FileRevision, "indexedAt">>();
+        const stmt = this.db.prepare("SELECT path, hash, mtime_ms, size, stat_key FROM files WHERE hash != '' AND stat_key != ''");
+        try {
+            while (stmt.step()) {
+                const [file, hash, mtime, size, statKey] = stmt.get();
+                rows.set(String(file), { hash: String(hash), mtime: Number(mtime), size: Number(size), statKey: String(statKey) });
+            }
+        } finally {
+            stmt.free();
+        }
+        return (file, stat) => {
+            const row = rows.get(file);
+            return row && row.statKey === statKeyOf(stat) && row.size === stat.size && row.mtime > 0 &&
+                Math.abs(row.mtime - stat.mtimeMs) < 1 ? row.hash : undefined;
+        };
+    }
+
     /** Rows of the same file under another spelling (ASCII case; case-insensitive file systems only). */
     pathsSpelledOtherwise(filePath: string): string[] {
         const stmt = this.db.prepare("SELECT path FROM files WHERE lower(path) = lower(?) AND path != ?");

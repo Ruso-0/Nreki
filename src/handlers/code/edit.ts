@@ -624,7 +624,7 @@ export async function handleEdit(
         // ─── FIEDLER BRIDGE GUARD (v₂ ≈ 0 detection) ────────────────
         let bridgeGuard = "";
         try {
-            const graph = await engine.getDependencyGraph();
+            const graph = await engine.getDependencyTopology();
             if (graph.clusters) {
                 const relPath = path.relative(engine.getProjectRoot(), resolvedPath).replace(/\\/g, "/");
                 const cluster = graph.clusters.get(relPath);

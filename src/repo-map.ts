@@ -377,7 +377,7 @@ function shortenImport(imp: string): string {
 // ─── Directory Walking ──────────────────────────────────────────────
 
 type MapConfig = Pick<EngineConfig, "ignorePaths" | "extensions">;
-interface MapFile { file: string; size: number; mtimeMs: number }
+interface MapFile { file: string; stat: fs.Stats }
 
 async function walkFiles(root: string, config: MapConfig): Promise<MapFile[]> {
     const files: MapFile[] = [];
@@ -385,7 +385,7 @@ async function walkFiles(root: string, config: MapConfig): Promise<MapFile[]> {
     const accept = (file: string) => extensions.includes(path.extname(file).toLowerCase());
     for await (const file of walkProjectFiles(root, new ProjectFilter(root, config.ignorePaths), { accept })) {
         const st = fs.lstatSync(file, { throwIfNoEntry: false });
-        if (st?.isFile() && shouldProcess(file, st.size).process) files.push({ file, size: st.size, mtimeMs: st.mtimeMs });
+        if (st?.isFile() && shouldProcess(file, st.size).process) files.push({ file, stat: st });
     }
     return files.sort((a, b) => stableCompare(a.file, b.file));
 }
@@ -817,10 +817,25 @@ export async function buildDependencyGraph(
         else tiers.set(file, "leaf");
     }
 
+    // Navigation needs edges and tiers only, at any size: the spectral solve is CPU-bound.
+    if (options.navigationOnly) return { importedBy, inDegree, tiers };
+    return withSpectralTopology({ importedBy, inDegree, tiers }, allFiles);
+}
+
+/** Past this many files an edit's Bridge Guard does not solve the spectral topology. */
+export const BRIDGE_GUARD_MAX_FILES = 3000;
+
+/**
+ * The graph with its spectral topology (clusters, v2 scores, Fiedler value), computed only
+ * where it is read: the edit Bridge Guard and `map`. `allFiles` orders the nodes as
+ * buildDependencyGraph does; a graph's tiers hold every file in that order.
+ */
+export async function withSpectralTopology(
+    graph: DependencyGraph, allFiles: readonly string[] = [...graph.tiers.keys()],
+): Promise<DependencyGraph> {
+    const { importedBy, inDegree } = graph;
     // ─── MACRO-TOPOLOGY SPECTRAL CLUSTERING (Combinatorial Laplacian) ───
-    // Navigation needs edges and tiers. A spectral solve is optional and CPU-bound;
-    // large explicit maps still run it under the spectral kernel's own size guard.
-    if (options.navigationOnly && allFiles.length > 3000) return { importedBy, inDegree, tiers };
+    // Large explicit maps run it under the spectral kernel's own size guard.
     const clusters = new Map<string, "cluster_a" | "cluster_b" | "bridge" | "orphan">();
     const v2Score = new Map<string, number>();
     let fiedler = 0;
@@ -904,7 +919,7 @@ export async function buildDependencyGraph(
         }
     }
 
-    return { importedBy, inDegree, tiers, clusters, v2Score, fiedler };
+    return { ...graph, clusters, v2Score, fiedler };
 }
 
 /** Serialize DependencyGraph to JSON-safe format. */
@@ -1232,24 +1247,63 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
 
 // ─── Caching ─────────────────────────────────────────────────────────
 
-function computeFileDigest(projectRoot: string, files: MapFile[]): string {
+/**
+ * A file's content hash as the index stored it, given its stat now, or undefined when that
+ * stat does not prove the file unchanged since it was hashed.
+ */
+export type VerifiedHash = (file: string, stat: fs.Stats) => string | undefined;
+
+/** The manifests that resolve a source file's imports, by name, in its folder or above. */
+const IMPORT_MANIFESTS: ReadonlyArray<{ kind: string; source: RegExp; name: RegExp }> = [
+    { kind: "cargo", source: /\.rs$/i, name: /^Cargo\.toml$/ },
+    { kind: "go", source: /\.go$/i, name: /^go\.mod$/ },
+    { kind: "tsconfig", source: /\.[cm]?[jt]sx?$/i, name: /^tsconfig.*\.json$/i },
+];
+
+/** SHA-256 of a file's text as the index reads it (the hash the index stores), or null when unreadable. */
+function contentHash(file: string): string | null {
+    try {
+        return crypto.createHash("sha256").update(readSource(file)).digest("hex");
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The map cache's key: each file's content hash (the index's, while the file's stat proves it
+ * unchanged since then, else read now) and the content of the manifests that resolve its
+ * imports. Size and mtime prove nothing: `import "./a"` → `import "./b"` keeps the size and
+ * can keep the mtime.
+ */
+function computeFileDigest(projectRoot: string, files: MapFile[], verifiedHash?: VerifiedHash): string {
     const hash = crypto.createHash("sha256");
+    const root = path.resolve(projectRoot);
     const manifests = new Set<string>();
-    for (const { file, size, mtimeMs } of files) {
-        const rel = path.relative(projectRoot, file).split(path.sep).join("/");
-        hash.update(`${rel}:${size}:${mtimeMs}\n`);
-        const manifest = file.endsWith(".rs") ? "Cargo.toml" : file.endsWith(".go") ? "go.mod" : null;
-        if (!manifest) continue;
-        let dir = path.dirname(file);
-        while (!manifests.has(path.join(dir, manifest))) {
-            manifests.add(path.join(dir, manifest));
-            if (dir === path.resolve(projectRoot)) break;
-            dir = path.dirname(dir);
+    const visited = new Set<string>();
+    const listings = new Map<string, string[]>();
+    const list = (dir: string): string[] => {
+        let names = listings.get(dir);
+        if (!names) {
+            try { names = fs.readdirSync(dir); } catch { names = []; }
+            listings.set(dir, names);
+        }
+        return names;
+    };
+    for (const { file, stat } of files) {
+        const rel = path.relative(root, file).split(path.sep).join("/");
+        hash.update(`${rel}:${verifiedHash?.(file, stat) ?? contentHash(file) ?? "unreadable"}\n`);
+        for (const manifest of IMPORT_MANIFESTS) {
+            if (!manifest.source.test(file)) continue;
+            for (let dir = path.dirname(file); !visited.has(`${manifest.kind}\0${dir}`); dir = path.dirname(dir)) {
+                visited.add(`${manifest.kind}\0${dir}`);
+                for (const name of list(dir)) if (manifest.name.test(name)) manifests.add(path.join(dir, name));
+                if (dir === root || path.dirname(dir) === dir) break;
+            }
         }
     }
-    for (const file of manifests) {
+    for (const file of [...manifests].sort(stableCompare)) {
         const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-        if (stat?.isFile()) hash.update(`${file}:${stat.size}:${stat.mtimeMs}\n`);
+        if (stat?.isFile()) hash.update(`${path.relative(root, file).split(path.sep).join("/")}:${contentHash(file) ?? "unreadable"}\n`);
     }
     return hash.digest("hex");
 }
@@ -1259,11 +1313,13 @@ export async function getOrGenerateRepoMap(
     parser: ASTParser,
     forceRefresh: boolean = false,
     config: MapConfig = {},
+    /** The index's content hashes, which spare reading the files they still prove unchanged. */
+    verifiedHash?: VerifiedHash,
 ): Promise<{ map: RepoMap; text: string; fromCache: boolean }> {
     const cachePath = path.join(projectRoot, ".nreki", "repo-map.json");
 
     const files = await walkFiles(projectRoot, config);
-    const currentDigest = computeFileDigest(projectRoot, files);
+    const currentDigest = computeFileDigest(projectRoot, files, verifiedHash);
 
     // Check cache
     if (!forceRefresh && fs.existsSync(cachePath)) {
