@@ -21,17 +21,14 @@ describe("DEFAULT_IGNORE for NREKI artifacts", () => {
         tmpDir = fs.mkdtempSync(
             path.join(os.tmpdir(), `nreki-ignore-test-${Date.now()}-`)
         );
-        // dbPath fuera de tmpDir para que no intervenga en el indexing
-        dbPath = path.join(
-            os.tmpdir(),
-            `nreki-ignore-db-${Date.now()}-${Math.random().toString(36).slice(2)}.db`
-        );
+        // dbPath fuera de tmpDir para que no intervenga en el indexing; en su propia carpeta,
+        // porque NREKI guarda .nreki/ (candado del índice, memoria) junto a la base.
+        dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nreki-ignore-db-")), "ignore.db");
     });
 
     afterEach(() => {
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        try { fs.unlinkSync(dbPath); } catch { /* ignore */ }
-        try { fs.unlinkSync(dbPath.replace(/\.db$/, ".vec")); } catch { /* ignore */ }
+        fs.rmSync(path.dirname(dbPath), { recursive: true, force: true });
     });
 
     it("Test 1: indexDirectory ignores files inside .nreki/ directory", async () => {

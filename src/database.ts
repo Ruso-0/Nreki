@@ -15,12 +15,14 @@
 import initSqlJs, { type Database as SqlJsDatabase, type Statement as SqlJsStatement } from "sql.js";
 import crypto from "crypto";
 import fs from "fs";
+import { DatabaseSync } from "node:sqlite";
 import { renameOverOrDiscard, writeExclusiveTemp } from "./utils/file-traits.js";
 import path from "path";
 import { logger } from "./utils/logger.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
 import { quarantineFile, signState, verifyState } from "./utils/trust.js";
+import { unsafeWriteTarget } from "./utils/path-jail.js";
 import { MEMORY_KEYS, MemoryStore, type LegacyMemory, type MemoryChange, type MemoryKey, type MemoryWrite } from "./memory-store.js";
 import type { StoredEngram } from "./utils/engram-identity.js";
 
@@ -42,21 +44,9 @@ interface FileRevision { hash: string; mtime: number; size: number; statKey: str
 /** Image metadata: this image's own memory (NREKI 13.5 and earlier) was imported into a memory file. */
 const MEMORY_MIGRATED_KEY = "memory_file_migrated";
 
-function errnoCode(error: unknown): string | undefined {
-    return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
-}
-
-/** The fencing token in a write-lock record, or null when it has none: gone, written partially,
- *  or written empty, as the lock's first, never released version did. */
-function readLockToken(file: string): string | null {
-    let record: unknown;
-    try {
-        record = JSON.parse(fs.readFileSync(file, "utf8"));
-    } catch {
-        return null;
-    }
-    return typeof record === "object" && record !== null && "token" in record && typeof record.token === "string"
-        ? record.token : null;
+/** SQLITE_BUSY: another connection holds the lock (errcode carries extended codes in its high bits). */
+function sqliteBusy(error: unknown): boolean {
+    return error instanceof Error && "errcode" in error && typeof error.errcode === "number" && (error.errcode & 0xff) === 5;
 }
 
 /** An ISO time ("…T…Z") in the text form SQLite's datetime('now') writes ("YYYY-MM-DD HH:MM:SS", UTC). */
@@ -839,154 +829,83 @@ export class NrekiDB {
     }
 
     /** Reconciliation saves its changes now, or in the background while another process holds
-     *  the write lock: the reconciled index is served from memory meanwhile. */
+     *  the index lock: the reconciled index is served from memory meanwhile. */
     saveIndexChangesSoon(onFailure?: (error: Error) => void): void {
         if (this.savedChunkGeneration !== this._chunkGeneration || this.statsTouched) this.saveSoon(onFailure);
     }
 
     /**
-     * Saves now when the write lock can be taken. Otherwise the save waits for the lock in the
-     * background (reclaiming it once stale) instead of blocking the event loop. Never throws: a
-     * failure, now or after that wait, goes to `onFailure`, which logs it by default.
+     * Saves now when the index lock is free. Otherwise the save waits for it in the background
+     * instead of blocking the event loop. Never throws: a failure, now or after that wait, goes
+     * to `onFailure`, which logs it by default.
      */
     saveSoon(onFailure: (error: Error) => void = error => logger.warn(`Deferred DB save failed: ${error.message}`)): void {
         this.saveAsync().catch((error: unknown) => onFailure(error instanceof Error ? error : new Error(String(error))));
     }
 
-    /** Longest a save blocks the event loop waiting for the write lock (close, CLI). */
+    /** Longest a save blocks the event loop waiting for the index lock (close, CLI). */
     static LOCK_WAIT_MS = 15_000;
-    /**
-     * No save holds the write lock this long. Past it, a holder whose PID still answers (reused
-     * after a crash, another user's process, or a machine suspended mid-save) loses the lock: the
-     * fencing check before publishing stops it from replacing the next holder's image.
-     */
-    static STALE_LOCK_MS = 60_000;
+    /** Longest a background save waits for the index lock before it gives up (and is retried later). */
+    static ASYNC_LOCK_WAIT_MS = 75_000;
 
-    /**
-     * Takes the write lock when it is free or stale. Returns this save's fencing token, or null
-     * while a live holder keeps it. The holder's record is a file named after its PID holding
-     * { pid, token, acquiredAt }. No released version reads this lock: NREKI 13.5.0 and earlier
-     * write .nreki.db without it, so a process of theirs on the same database is not excluded.
-     */
-    private tryAcquireWriteLock(lock: string): string | null {
-        const token = crypto.randomBytes(16).toString("hex");
-        // One retry after reclaiming a stale lock: losing that race means a live holder won it.
-        for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-                fs.mkdirSync(lock);
-            } catch (error) {
-                if (errnoCode(error) !== "EEXIST") throw error;
-                if (!NrekiDB.reclaimStaleWriteLock(lock)) return null;
-                continue;
-            }
-            try {
-                fs.writeFileSync(path.join(lock, String(process.pid)),
-                    JSON.stringify({ pid: process.pid, token, acquiredAt: Date.now() }), { flag: "wx" });
-                return token;
-            } catch (error) {
-                const code = errnoCode(error);
-                // Moved aside by a recoverer that misjudged it, or recorded by another holder first.
-                if (code === "ENOENT" || code === "EEXIST") return null;
-                try { fs.rmdirSync(lock); } catch { /* not empty: no longer this save's */ }
-                throw error;
-            }
-        }
-        return null;
+    /** `<folder of the index>/.nreki/index-lock.sqlite`: an empty file whose SQLite lock is the index lock. */
+    private indexLockFile(): string {
+        return path.join(path.dirname(path.resolve(this.dbPath)), ".nreki", "index-lock.sqlite");
     }
 
     /**
-     * Removes a stale write lock. It is moved aside under a unique name first, so that of
-     * several recoverers only one takes it; a lock that a new holder made meanwhile is put back.
+     * Takes the index lock, serializing stamp, merge, export and rename across processes: SQLite's
+     * write lock (BEGIN IMMEDIATE) on an empty file. The operating system holds it for this
+     * process until it is released or the process ends, so a holder that is only suspended
+     * keeps it, and a holder that died frees it at once. Waits up to `waitMs`; returns null
+     * while another process holds it.
      */
-    private static reclaimStaleWriteLock(lock: string): boolean {
-        const id = NrekiDB.lockIdentity(lock);
-        if (!id) return false; // released, or not a directory: never removed
+    private lockIndex(waitMs: number): DatabaseSync | null {
+        const file = this.indexLockFile();
+        const root = path.dirname(path.dirname(file));
+        const unsafe = unsafeWriteTarget(root, file);
+        if (unsafe) throw new Error(`not writing ${path.relative(root, file)}: ${unsafe} (NREKI never writes its own files through one)`);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const lock = new DatabaseSync(file);
         try {
-            if (!NrekiDB.writeLockIsStale(lock)) return false;
-        } catch {
-            return false; // released while it was inspected
-        }
-        const grave = `${lock}.stale-${crypto.randomBytes(6).toString("hex")}`;
-        try {
-            fs.renameSync(lock, grave);
-        } catch {
-            return false; // released, or reclaimed by another recoverer first
-        }
-        if (NrekiDB.lockIdentity(grave) !== id) {
-            try {
-                fs.renameSync(grave, lock);
-                return false;
-            } catch { /* a third writer holds the lock now; the displaced one fails its fencing check */ }
-        }
-        fs.rmSync(grave, { recursive: true, force: true });
-        return true;
-    }
-
-    /**
-     * Whether the holder of `lock` is gone: its process exited, or its record is older than any
-     * save takes. A recent record of a live process, or of another user's, is never stale.
-     */
-    private static writeLockIsStale(lock: string): boolean {
-        const entries = fs.readdirSync(lock);
-        let pid: number | null = null;
-        let recordedAt = fs.lstatSync(lock).mtimeMs; // a holder that has not recorded itself yet
-        if (entries.length === 1 && /^[1-9]\d*$/.test(entries[0])) {
-            pid = Number(entries[0]);
-            recordedAt = fs.lstatSync(path.join(lock, entries[0])).mtimeMs;
-        }
-        if (Date.now() - recordedAt > NrekiDB.STALE_LOCK_MS) return true;
-        if (pid === null) return false;
-        try {
-            process.kill(pid, 0);
-            return false;
+            lock.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(waitMs))}`);
+            lock.exec("BEGIN IMMEDIATE");
+            return lock;
         } catch (error) {
-            return errnoCode(error) === "ESRCH"; // EPERM: alive, another user's process
+            lock.close();
+            if (sqliteBusy(error)) return null;
+            throw error;
         }
     }
 
-    /** The lock directory's identity: a holder's mkdir makes a new one, a move keeps it. */
-    private static lockIdentity(dir: string): string | null {
+    private static unlockIndex(lock: DatabaseSync): void {
         try {
-            const stat = fs.lstatSync(dir, { bigint: true });
-            return stat.isDirectory() ? `${stat.ino}:${stat.birthtimeNs}` : null;
-        } catch {
-            return null;
-        }
-    }
-
-    /** Whether `lock` still names this save: a holder suspended past STALE_LOCK_MS may have
-     *  lost it to another writer. */
-    private static holdsWriteLock(lock: string, token: string): boolean {
-        return readLockToken(path.join(lock, String(process.pid))) === token;
-    }
-
-    private static releaseWriteLock(lock: string, token: string): void {
-        if (!NrekiDB.holdsWriteLock(lock, token)) return; // reclaimed meanwhile: the new holder's
-        fs.unlinkSync(path.join(lock, String(process.pid)));
-        fs.rmdirSync(lock);
-    }
-
-    private finishLockedSave(lock: string, token: string): void {
-        try {
-            this.saveLocked(lock, token);
+            lock.exec("ROLLBACK");
         } finally {
-            NrekiDB.releaseWriteLock(lock, token);
+            lock.close();
+        }
+    }
+
+    private saveUnderLock(lock: DatabaseSync): void {
+        try {
+            this.saveLocked();
+        } finally {
+            NrekiDB.unlockIndex(lock);
         }
     }
 
     /**
      * Persist database and vector index to disk without blocking the Node.js event loop while
-     * waiting on another process. Saved at once when the lock can be taken now; a holder, even
-     * one that took it an instant after a check, is waited for below. A failure is a rejection.
+     * waiting on another process. Saved at once when the lock is free; otherwise the save waits
+     * for it below. A failure is a rejection.
      */
     saveAsync(): Promise<void> {
         if (!this.db || this.closed || this.closing || this.dbPath === ":memory:") return Promise.resolve();
-        const lock = this.dbPath + ".write-lock";
         try {
             fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-            const token = this.tryAcquireWriteLock(lock);
-            if (token) {
-                this.finishLockedSave(lock, token);
+            const lock = this.lockIndex(0);
+            if (lock) {
+                this.saveUnderLock(lock);
                 return Promise.resolve();
             }
         } catch (error) {
@@ -995,17 +914,16 @@ export class NrekiDB {
         const next = this.asyncSaveChain.then(async () => {
             if (!this.db || this.closed || this.closing || this.dbPath === ":memory:") return;
             fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-            // Waiting here blocks nothing, so it outlasts a stale lock until it can be reclaimed.
-            const until = Date.now() + NrekiDB.STALE_LOCK_MS + NrekiDB.LOCK_WAIT_MS;
+            // Waiting here blocks nothing. A save holds the lock for seconds at most: a holder still
+            // there after this long is suspended or stuck, and this save is retried later.
+            const until = Date.now() + NrekiDB.ASYNC_LOCK_WAIT_MS;
             for (;;) {
-                const token = this.tryAcquireWriteLock(lock);
-                if (token) {
-                    // Saved under the lock it waited for: releasing it first would let another
-                    // writer in and leave this save waiting synchronously behind it.
-                    this.finishLockedSave(lock, token);
+                const lock = this.lockIndex(0);
+                if (lock) {
+                    this.saveUnderLock(lock);
                     return;
                 }
-                if (Date.now() >= until) throw new Error(`Database is busy (write lock: ${lock}).`);
+                if (Date.now() >= until) throw new Error(`Database is busy (index lock: ${this.indexLockFile()}).`);
                 await new Promise<void>(resolve => setTimeout(resolve, 20));
                 if (!this.db || this.closed || this.closing) return;
             }
@@ -1014,26 +932,18 @@ export class NrekiDB {
         return next;
     }
 
-    /** Persist database and vector index to disk. */
+    /** Persist database and vector index to disk, waiting up to LOCK_WAIT_MS for the index lock. */
     save(): void {
         if (!this.db || this.dbPath === ":memory:") return;
         fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-        // sql.js exports a whole image. Serialize stamp → merge → rename across
-        // processes, including two first writers with no DB on disk yet.
-        const lock = this.dbPath + ".write-lock";
-        const until = Date.now() + NrekiDB.LOCK_WAIT_MS;
-        for (;;) {
-            const token = this.tryAcquireWriteLock(lock);
-            if (token) {
-                this.finishLockedSave(lock, token);
-                return;
-            }
-            if (Date.now() >= until) throw new Error(`Database is busy (write lock: ${lock}).`);
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-        }
+        // sql.js exports a whole image: one process at a time stamps, merges, exports and
+        // renames, including two first writers with no DB on disk yet.
+        const lock = this.lockIndex(NrekiDB.LOCK_WAIT_MS);
+        if (!lock) throw new Error(`Database is busy (index lock: ${this.indexLockFile()}).`);
+        this.saveUnderLock(lock);
     }
 
-    private saveLocked(lock: string, token: string): void {
+    private saveLocked(): void {
         // Phase 5 Sprint 4.8 (Furia round 26+): sql.js's Database.export()
         // calls sqlite3_finalize on every active prepared statement as a
         // side effect. Any cached Statement handle we still hold becomes
@@ -1067,12 +977,6 @@ export class NrekiDB {
         // `wx`: never through a link planted at the temporary's name. The rename
         // replaces a link at .nreki.db itself; it does not follow it.
         writeExclusiveTemp(tmpDb, data);
-        // Fencing: a writer suspended past STALE_LOCK_MS may have lost the lock to the next one,
-        // whose image this one must not replace.
-        if (!NrekiDB.holdsWriteLock(lock, token)) {
-            try { fs.unlinkSync(tmpDb); } catch { /* already gone */ }
-            throw new Error(`[NREKI] Another process took over the write lock (${lock}); this save was discarded and nothing was written.`);
-        }
         renameOverOrDiscard(tmpDb, this.dbPath);
         this.diskStamp = this.stampOnDisk();
         this.diskPruneId = this.getMetadata("index_prune_id");

@@ -49,17 +49,15 @@ describe("Phase 4: extractTypeLedgerParafovea", () => {
     let testDbPath: string;
 
     beforeEach(async () => {
-        testDbPath = path.join(
-            os.tmpdir(),
-            `nreki-p4xfile-${Date.now()}-${Math.random().toString(36).slice(2)}.db`,
-        );
+        // A folder of its own: NREKI keeps .nreki/ (index lock, memory) beside the database.
+        testDbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nreki-p4xfile-")), "p4xfile.db");
         db = new NrekiDB(testDbPath);
         await db.initialize();
     });
 
     afterEach(() => {
         try { db.close(); } catch { /* ignore */ }
-        try { fs.unlinkSync(testDbPath); } catch { /* ignore */ }
+        fs.rmSync(path.dirname(testDbPath), { recursive: true, force: true });
     });
 
     function mkChunk(filePath: string, symbolName: string): number {

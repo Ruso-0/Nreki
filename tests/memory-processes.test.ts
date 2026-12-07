@@ -10,7 +10,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { spawn, spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { NrekiDB } from "../src/database.js";
@@ -100,6 +101,35 @@ describe("memory and the index between NREKI processes", () => {
         expect(reply.isError).toBe(false);
         expect(reply.text).toContain("[Engram Anchored]");
         expect(await savedEngram()).toBe("not held back by the index");
+    });
+
+    it("never takes the index lock from a live holder however long it has held it, and takes a dead holder's at once", async () => {
+        const marker = path.join(root, "holding");
+        const holder = spawn(process.execPath, [tsxCli, helper, "hold-index", root, dbPath, marker], { cwd: repoRoot, stdio: "ignore" });
+        const exited = once(holder, "exit");
+        try {
+            await vi.waitFor(() => expect(fs.existsSync(marker)).toBe(true), { timeout: 60_000, interval: 50 });
+            const db = new NrekiDB(dbPath, root);
+            await db.initialize();
+            NrekiDB.LOCK_WAIT_MS = 300;
+            // As seen from here, the holder took the lock more than a minute ago.
+            const realNow = Date.now.bind(Date);
+            const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 61_000);
+            expect(() => db.save()).toThrow(/busy/);
+            clock.mockRestore();
+
+            holder.kill();
+            await exited;
+            const started = performance.now();
+            db.save();
+            expect(performance.now() - started).toBeLessThan(5_000);
+            db.close();
+        } finally {
+            if (holder.exitCode === null && holder.signalCode === null) {
+                holder.kill();
+                await exited;
+            }
+        }
     });
 
     it("shows in the heartbeat a note another server saved, without restarting", async () => {

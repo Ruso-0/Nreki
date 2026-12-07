@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { ASTParser } from "../src/parser.js";
@@ -127,19 +128,20 @@ it("answers concurrent cold lookups from this generation and shares the complete
     }
 });
 
-it("stays within the 2.5s budget and returns local evidence even while another process holds .write-lock", async () => {
+it("stays within the 2.5s budget and returns local evidence even while another process holds the index lock", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-lock-contention-"));
     const dbPath = path.join(root, ".nreki.db");
-    const lockDir = dbPath + ".write-lock";
     const engine = new NrekiEngine({ watchPaths: [root], dbPath });
     const deps = { engine } as RouterDependencies;
     fs.writeFileSync(path.join(root, "solo.ts"), "export function contendedTarget() { return 77; }\n");
-    fs.mkdirSync(lockDir);
-    fs.writeFileSync(path.join(lockDir, String(process.pid)), "");
-    const releaseTimer = setTimeout(() => {
-        try { fs.unlinkSync(path.join(lockDir, String(process.pid))); } catch {}
-        try { fs.rmdirSync(lockDir); } catch {}
-    }, 3_000);
+    // Another process in the middle of its save: SQLite's write lock on .nreki/index-lock.sqlite.
+    fs.mkdirSync(path.join(root, ".nreki"));
+    const holder = new DatabaseSync(path.join(root, ".nreki", "index-lock.sqlite"));
+    holder.exec("BEGIN IMMEDIATE");
+    const release = () => {
+        try { holder.close(); } catch { /* released already */ }
+    };
+    const releaseTimer = setTimeout(release, 3_000);
     try {
         const started = performance.now();
         const res = await handleContext({ action: "context", query: "contendedTarget" }, deps);
@@ -148,8 +150,7 @@ it("stays within the 2.5s budget and returns local evidence even while another p
         expect(res.content[0].text).toContain("contendedTarget");
     } finally {
         clearTimeout(releaseTimer);
-        try { fs.unlinkSync(path.join(lockDir, String(process.pid))); } catch {}
-        try { fs.rmdirSync(lockDir); } catch {}
+        release();
         await engine.ensureIndexed().catch(() => {});
         engine.shutdown();
         fs.rmSync(root, { recursive: true, force: true });

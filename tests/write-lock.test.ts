@@ -1,28 +1,30 @@
+/**
+ * The index lock: one NREKI process at a time stamps, merges, exports and renames the
+ * .nreki.db image. It is SQLite's write lock (BEGIN IMMEDIATE) on the empty file
+ * .nreki/index-lock.sqlite, held by the operating system for its process: a holder that is
+ * only suspended keeps it however long, and one that dies frees it at once
+ * (tests/memory-processes.test.ts runs that across processes). There is no staleness to judge,
+ * so no lock is ever taken from a live holder.
+ */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import initSqlJs, { type Database } from "sql.js";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
 import { logger } from "../src/utils/logger.js";
 
-/** Alive, and not a writer of these databases: what a dead holder's reused PID looks like. */
-const LIVE_PID = process.ppid;
-/** PIDs the process.kill spy reports as exited, and as another user's live process (EPERM). */
-const EXITED_PID = 999_999_001;
-const PROTECTED_PID = 999_999_002;
-/** Longer than any save holds the lock. */
-const OLD = 120_000;
-
-describe("the .write-lock shared by NREKI processes", () => {
+describe("the index lock shared by NREKI processes", () => {
     let sqlite: Awaited<ReturnType<typeof initSqlJs>>;
     let root: string;
     let dbPath: string;
-    let lock: string;
+    let lockFile: string;
     const dbs: NrekiDB[] = [];
     const engines: NrekiEngine[] = [];
-    const limits = { wait: NrekiDB.LOCK_WAIT_MS, stale: NrekiDB.STALE_LOCK_MS };
+    const holders: DatabaseSync[] = [];
+    const limits = { wait: NrekiDB.LOCK_WAIT_MS };
 
     const open = async () => {
         const db = new NrekiDB(dbPath, root);
@@ -35,22 +37,35 @@ describe("the .write-lock shared by NREKI processes", () => {
         engines.push(engine);
         return engine;
     };
-    const backdate = (file: string, ms: number) => {
-        const then = new Date(Date.now() - ms);
-        fs.utimesSync(file, then, then);
+    /** Another writer takes the lock, as a NREKI process in the middle of its save holds it. */
+    const hold = (): DatabaseSync => {
+        fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+        const holder = new DatabaseSync(lockFile);
+        holder.exec("BEGIN IMMEDIATE");
+        holders.push(holder);
+        return holder;
     };
-    const hold = (pid: number, content: string, ageMs: number) => {
-        fs.mkdirSync(lock);
-        const record = path.join(lock, String(pid));
-        fs.writeFileSync(record, content);
-        if (ageMs) backdate(record, ageMs);
+    const release = (holder: DatabaseSync) => {
+        try {
+            holder.close();
+        } catch {
+            // Released already.
+        }
     };
-    /** An empty record named after the holder's PID, as the lock's first, never released version wrote it. */
-    const holdLegacy = (pid: number, ageMs = 0) => hold(pid, "", ageMs);
-    /** A lock as this version records it: the same file, holding the save's fencing token. */
-    const holdOwned = (pid: number, ageMs = 0, token = "another-writer") =>
-        hold(pid, JSON.stringify({ pid, token, acquiredAt: Date.now() - ageMs }), ageMs);
-    const release = () => fs.rmSync(lock, { recursive: true, force: true });
+    /** Whether a third writer could take the lock right now. */
+    const lockIsFree = (): boolean => {
+        const probe = new DatabaseSync(lockFile);
+        try {
+            probe.exec("PRAGMA busy_timeout = 0");
+            probe.exec("BEGIN IMMEDIATE");
+            probe.exec("ROLLBACK");
+            return true;
+        } catch {
+            return false;
+        } finally {
+            probe.close();
+        }
+    };
     /** Reads the saved image without opening it as NREKI, which saves when it closes. */
     const saved = <T>(read: (db: Database) => T, fallback: T): T => {
         if (!fs.existsSync(dbPath)) return fallback;
@@ -76,158 +91,67 @@ describe("the .write-lock shared by NREKI processes", () => {
     beforeEach(() => {
         root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-lock-"));
         dbPath = path.join(root, ".nreki.db");
-        lock = dbPath + ".write-lock";
-        const kill = process.kill.bind(process);
-        vi.spyOn(process, "kill").mockImplementation((pid: number, signal?: string | number) => {
-            if (pid === EXITED_PID) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
-            if (pid === PROTECTED_PID) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
-            return kill(pid, signal);
-        });
+        lockFile = path.join(root, ".nreki", "index-lock.sqlite");
     });
     afterEach(() => {
         vi.restoreAllMocks();
-        release();
+        for (const holder of holders.splice(0)) release(holder);
         NrekiDB.LOCK_WAIT_MS = limits.wait;
-        NrekiDB.STALE_LOCK_MS = limits.stale;
         for (const engine of engines.splice(0)) engine.shutdown();
         for (const db of dbs.splice(0)) db.close();
         fs.rmSync(root, { recursive: true, force: true });
     });
 
-    it("records its holder as one file named after its PID, holding its token", async () => {
+    it("holds the lock on an empty .nreki/index-lock.sqlite only while it saves", async () => {
         const db = await open();
         const realOpen = fs.openSync;
-        const seen: string[][] = [];
-        let token: unknown;
+        const heldDuringSave: boolean[] = [];
         vi.spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
-            if (String(target).startsWith(`${dbPath}.`) && String(target).endsWith(".tmp")) {
-                seen.push(fs.readdirSync(lock));
-                const record: unknown = JSON.parse(fs.readFileSync(path.join(lock, String(process.pid)), "utf8"));
-                if (typeof record === "object" && record !== null && "token" in record) token = record.token;
-            }
+            if (String(target).startsWith(`${dbPath}.`) && String(target).endsWith(".tmp")) heldDuringSave.push(!lockIsFree());
             return realOpen(target, flags, mode);
         });
-        db.save();
-        expect(seen).toEqual([[String(process.pid)]]);
-        expect(token).toMatch(/^[0-9a-f]{32}$/);
-        expect(fs.existsSync(lock)).toBe(false);
-    });
-
-    it.each([
-        ["an empty record", () => holdLegacy(LIVE_PID, OLD)],
-        ["a record with a fencing token", () => holdOwned(LIVE_PID, OLD)],
-        ["another user's process (EPERM)", () => holdOwned(PROTECTED_PID, OLD)],
-    ])("reclaims a lock that a live PID has held longer than any save: %s", async (_label, hold) => {
-        const db = await open();
-        hold();
         db.setMetadata("probe", "saved");
-        expect(elapsed(() => db.save())).toBeLessThan(5_000);
-        expect(fs.existsSync(lock)).toBe(false);
+        db.save();
+        expect(heldDuringSave).toEqual([true]);
+        expect(lockIsFree()).toBe(true);
+        expect(fs.statSync(lockFile).size).toBe(0);
         expect(savedMeta("probe")).toBe("saved");
     });
 
-    it("reclaims at once a lock whose process exited, in either format", async () => {
+    it("never takes the lock from a live holder, however long ago it took it", async () => {
         const db = await open();
-        for (const hold of [() => holdLegacy(EXITED_PID), () => holdOwned(EXITED_PID)]) {
-            hold();
-            expect(elapsed(() => db.save())).toBeLessThan(5_000);
-            expect(fs.existsSync(lock)).toBe(false);
-        }
-    });
-
-    it.each([
-        ["an empty record", () => holdLegacy(LIVE_PID)],
-        ["a record with a fencing token", () => holdOwned(LIVE_PID)],
-        ["another user's process (EPERM)", () => holdOwned(PROTECTED_PID)],
-        ["a holder that has not recorded itself yet", () => fs.mkdirSync(lock)],
-    ])("never takes a recent lock from a live holder: %s", async (_label, hold) => {
-        const db = await open();
-        hold();
-        const before = fs.readdirSync(lock);
+        const holder = hold();
         NrekiDB.LOCK_WAIT_MS = 300;
+        const realNow = Date.now.bind(Date);
+        vi.spyOn(Date, "now").mockImplementation(() => realNow() + 3_600_000);
+        db.setMetadata("probe", "waited");
         expect(() => db.save()).toThrow(/busy/);
-        expect(fs.readdirSync(lock)).toEqual(before);
+        expect(lockIsFree()).toBe(false);
+        expect(savedMeta("probe")).toBeUndefined();
+        release(holder);
+        db.save();
+        expect(savedMeta("probe")).toBe("waited");
     });
 
-    it("puts back a lock that a new holder took while the stale one was being reclaimed", async () => {
+    it("saveAsync returns at once while another writer holds the lock, and saves once it is released", async () => {
         const db = await open();
-        holdOwned(LIVE_PID, OLD);
-        const realRename = fs.renameSync;
-        let raced = false;
-        vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-            if (!raced && String(from) === lock) {
-                raced = true;
-                // Another recoverer reclaimed the stale lock first, and a new holder took it.
-                release();
-                holdOwned(LIVE_PID, 0, "new-holder");
-            }
-            realRename(from, to);
-        });
-        NrekiDB.LOCK_WAIT_MS = 300;
-        expect(() => db.save()).toThrow(/busy/);
-        expect(raced).toBe(true);
-        const record: unknown = JSON.parse(fs.readFileSync(path.join(lock, String(LIVE_PID)), "utf8"));
-        expect(record).toMatchObject({ token: "new-holder" });
-        expect(fs.readdirSync(root).filter(name => name.includes(".stale-"))).toEqual([]);
-    });
-
-    it("discards its image when another writer reclaimed the lock during the save (fencing)", async () => {
-        const file = path.join(root, "a.ts");
-        const peer = await open();
-        peer.setMetadata("peer_state", "first");
-        peer.save();
-        const own = await open();
-        own.setMetadata("own_state", "own");
-        const realOpen = fs.openSync;
-        let suspended = true;
-        vi.spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
-            if (suspended && String(target).startsWith(`${dbPath}.`) && String(target).endsWith(".tmp")) {
-                suspended = false;
-                // This writer was suspended past the stale limit: a peer reclaimed the lock and saved.
-                fs.renameSync(lock, `${lock}.reclaimed`);
-                fs.rmSync(`${lock}.reclaimed`, { recursive: true, force: true });
-                peer.setMetadata("peer_state", "second");
-                peer.saveSoon();
-                // Memory is not in the image: the peer's note is on disk whatever happens to it.
-                expect(peer.upsertEngram(file, "noted", "h1", "peer's note").state).toBe("saved");
-            }
-            return realOpen(target, flags, mode);
-        });
-        expect(() => own.save()).toThrow(/write lock/);
-        expect(savedMeta("peer_state")).toBe("second");
-        expect(savedMeta("own_state")).toBeUndefined();
-        expect(fs.readdirSync(root).filter(name => name.endsWith(".tmp"))).toEqual([]);
-        own.save();
-        expect(savedMeta("own_state")).toBe("own");
-        expect(own.getEngramsForFile(file).get("noted")?.insight).toBe("peer's note");
-    });
-
-    it("saveAsync keeps the lock it waited for until its save is published", async () => {
-        const db = await open();
-        db.setMetadata("probe", "async");
-        holdLegacy(LIVE_PID);
-        const pending = db.saveAsync();
+        const holder = hold();
+        NrekiDB.LOCK_WAIT_MS = 2_000;
+        let pending: Promise<void> | undefined;
+        expect(elapsed(() => { pending = db.saveAsync(); })).toBeLessThan(1_000);
+        db.setMetadata("written_after_wait", "yes");
         await new Promise(resolve => setTimeout(resolve, 100));
-        release();
-        // A competing writer takes the lock the moment it is released.
-        const realRmdir = fs.rmdirSync;
-        let competitor = false;
-        vi.spyOn(fs, "rmdirSync").mockImplementation((target, options) => {
-            realRmdir(target, options);
-            if (!competitor && String(target) === lock) {
-                competitor = true;
-                holdLegacy(LIVE_PID);
-            }
-        });
+        expect(savedMeta("written_after_wait")).toBeUndefined();
+        release(holder);
         const started = performance.now();
         await expect(pending).resolves.toBeUndefined();
         expect(performance.now() - started).toBeLessThan(5_000);
-        expect(savedMeta("probe")).toBe("async");
+        expect(savedMeta("written_after_wait")).toBe("yes");
     });
 
     it("serves the reconciled index from memory while another process holds the lock, then saves it", async () => {
         fs.writeFileSync(path.join(root, "a.ts"), "export function lockedTarget() { return 1; }\n");
-        holdLegacy(LIVE_PID);
+        const holder = hold();
         const engine = engineOn();
         const started = performance.now();
         await engine.ensureIndexed();
@@ -235,7 +159,7 @@ describe("the .write-lock shared by NREKI processes", () => {
         expect(engine.hasFreshIndex()).toBe(true);
         expect((await engine.getChunksBySymbolExact("lockedTarget")).length).toBe(1);
         expect(savedSymbols()).not.toContain("lockedTarget");
-        release();
+        release(holder);
         await vi.waitFor(() => expect(savedSymbols()).toContain("lockedTarget"), { timeout: 5_000, interval: 50 });
     });
 
@@ -272,10 +196,10 @@ describe("the .write-lock shared by NREKI processes", () => {
         expect(() => { pending = db.saveAsync(); }).not.toThrow();
         await expect(pending).rejects.toThrow(/EIO/);
         expect(() => db.saveSoon()).not.toThrow();
-        expect(() => engine.setMetadata("nreki_master_plan", "PLAN.md")).not.toThrow();
+        expect(() => engine.setMetadata("nreki_plan_last_drift", "1234")).not.toThrow();
         failing = false;
-        engine.setMetadata("nreki_master_plan", "PLAN.md");
-        await vi.waitFor(() => expect(savedMeta("nreki_master_plan")).toBe("PLAN.md"), { timeout: 5_000, interval: 50 });
+        engine.setMetadata("nreki_plan_last_drift", "1234");
+        await vi.waitFor(() => expect(savedMeta("nreki_plan_last_drift")).toBe("1234"), { timeout: 5_000, interval: 50 });
     });
 
     it("logs a debounced save that fails again instead of throwing out of its timer", async () => {
@@ -299,22 +223,6 @@ describe("the .write-lock shared by NREKI processes", () => {
         expect((await engine.getChunksBySymbolExact("stillServed")).length).toBe(1);
     });
 
-    it("saveAsync never blocks the event loop on a lock another writer takes as it saves", async () => {
-        const db = await open();
-        holdOwned(LIVE_PID);
-        NrekiDB.LOCK_WAIT_MS = 2_000;
-        const realLstat = fs.lstatSync;
-        // The lock was free when this writer looked, and taken an instant later.
-        vi.spyOn(fs, "lstatSync").mockImplementation((target, options) =>
-            String(target) === lock && options?.throwIfNoEntry === false ? undefined : realLstat(target, options));
-        let pending: Promise<void> | undefined;
-        expect(elapsed(() => { pending = db.saveAsync(); })).toBeLessThan(1_000);
-        db.setMetadata("written_after_wait", "yes");
-        release();
-        await pending;
-        expect(savedMeta("written_after_wait")).toBe("yes");
-    });
-
     it("returns from metadata writes at once while another process holds the lock and saves them later; engrams are saved at once", async () => {
         const file = path.join(root, "a.ts");
         fs.writeFileSync(file, "export function noted() { return 1; }\n");
@@ -322,7 +230,7 @@ describe("the .write-lock shared by NREKI processes", () => {
         await engine.ensureIndexed();
         const db = await open();
         const reader = await open();
-        holdLegacy(LIVE_PID);
+        const holder = hold();
         expect(elapsed(() => engine.setMetadata("nreki_plan_last_drift", "1234"))).toBeLessThan(1_000);
         const writes = [
             db.upsertEngram(file, "noted", "h", "kept note"),
@@ -331,13 +239,13 @@ describe("the .write-lock shared by NREKI processes", () => {
         ];
         expect(writes.map(w => w.state)).toEqual(["saved", "saved", "saved"]);
         expect(reader.getEngramsForFile(file)).toEqual(new Map([["Noted.noted", { astHash: "h", insight: "kept note" }]]));
-        release();
+        release(holder);
         await vi.waitFor(() => expect(savedMeta("nreki_plan_last_drift")).toBe("1234"), { timeout: 5_000, interval: 50 });
     });
 
     it("releases the database even when its final save cannot take the lock", async () => {
         const db = await open();
-        holdOwned(LIVE_PID);
+        hold();
         NrekiDB.LOCK_WAIT_MS = 300;
         expect(() => db.close()).toThrow(/busy/);
         expect(db.ready).toBe(false);

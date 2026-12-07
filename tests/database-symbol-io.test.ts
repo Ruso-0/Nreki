@@ -6,23 +6,18 @@ import os from "os";
 
 describe("symbol_io ledger (v10.20.0)", () => {
     let testDbPath: string;
-    let testVecPath: string;
     let db: NrekiDB;
 
     beforeEach(async () => {
-        testDbPath = path.join(
-            os.tmpdir(),
-            `nreki-symio-test-${Date.now()}-${Math.random().toString(36).slice(2)}.db`
-        );
-        testVecPath = testDbPath.replace(/\.db$/, ".vec");
+        // A folder of its own: NREKI keeps .nreki/ (index lock, memory) beside the database.
+        testDbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nreki-symio-test-")), "symio.db");
         db = new NrekiDB(testDbPath);
         await db.initialize();
     });
 
     afterEach(() => {
         try { db.close(); } catch { /* ignore */ }
-        try { fs.unlinkSync(testDbPath); } catch { /* ignore */ }
-        try { fs.unlinkSync(testVecPath); } catch { /* ignore */ }
+        fs.rmSync(path.dirname(testDbPath), { recursive: true, force: true });
     });
 
     function insertFakeChunk(filePath: string, symbolName: string): number {

@@ -253,10 +253,12 @@ describe("FIX 7: shouldProcess - File Size and Extension Filter", () => {
 
 describe("FIX 5 Integration: Code-aware search matching", () => {
     let db: NrekiDB;
-    const testDbPath = path.join(os.tmpdir(), `tg-tokenizer-test-${Date.now()}.db`);
+    let testDir: string;
 
     beforeAll(async () => {
-        db = new NrekiDB(testDbPath);
+        // A folder of its own: NREKI keeps .nreki/ (index lock, memory) beside the database.
+        testDir = fs.mkdtempSync(path.join(os.tmpdir(), "tg-tokenizer-test-"));
+        db = new NrekiDB(path.join(testDir, "tokenizer.db"));
         await db.initialize();
 
         db.insertChunk(
@@ -269,9 +271,7 @@ describe("FIX 5 Integration: Code-aware search matching", () => {
 
     afterAll(() => {
         db.close();
-        try {
-            fs.unlinkSync(testDbPath);
-        } catch { /* ignore */ }
+        fs.rmSync(testDir, { recursive: true, force: true });
     });
 
     it("should find camelCase function by sub-token 'user'", () => {

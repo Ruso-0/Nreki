@@ -258,7 +258,8 @@ describe("memory in .nreki/memory.sqlite", () => {
             expect(refused.state === "failed" ? refused.reason : "").toMatch(/link/);
             expect(db.getMemoryNote("nreki_scratchpad")).toBe("old notes");
         } finally {
-            db.close();
+            // The index lock is not taken through the link either.
+            expect(() => db.close()).toThrow(/link/);
         }
         expect(fs.readdirSync(outside)).toEqual([]);
     });

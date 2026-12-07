@@ -62,21 +62,18 @@ export function createMiddleware(service: AuthService) {
 
 describe("NrekiDB", () => {
     let db: NrekiDB;
-    const testDbPath = path.join(os.tmpdir(), `nreki-test-${Date.now()}.db`);
+    let testDir: string;
 
     beforeAll(async () => {
-        db = new NrekiDB(testDbPath);
+        // A folder of its own: NREKI keeps .nreki/ (index lock, memory) beside the database.
+        testDir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-test-"));
+        db = new NrekiDB(path.join(testDir, "test.db"));
         await db.initialize();
     });
 
     afterAll(() => {
         db.close();
-        // Clean up test database
-        try {
-            fs.unlinkSync(testDbPath);
-        } catch {
-            // Files may not exist
-        }
+        fs.rmSync(testDir, { recursive: true, force: true });
     });
 
     it("should create database with correct schema", () => {
@@ -279,18 +276,18 @@ describe("CognitiveEnforcer", () => {
 
 describe("Porter Stemmer (via KeywordIndex)", () => {
     let db: NrekiDB;
-    const stemDbPath = path.join(os.tmpdir(), `nreki-stem-test-${Date.now()}.db`);
+    let stemDir: string;
 
     beforeAll(async () => {
-        db = new NrekiDB(stemDbPath);
+        // A folder of its own: NREKI keeps .nreki/ (index lock, memory) beside the database.
+        stemDir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-stem-test-"));
+        db = new NrekiDB(path.join(stemDir, "stem.db"));
         await db.initialize();
     });
 
     afterAll(() => {
         db.close();
-        try {
-            fs.unlinkSync(stemDbPath);
-        } catch { /* ignore */ }
+        fs.rmSync(stemDir, { recursive: true, force: true });
     });
 
     it("should find keyword matches in shorthand", () => {
