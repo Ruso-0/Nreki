@@ -121,19 +121,28 @@ describe("shared project discovery", () => {
         expect(parse).toHaveBeenCalledTimes(3);
     });
 
-    it("applies the policy to watcher changes after its initial scan", async () => {
-        write("src/ok.js");
-        write(".gitignore", "ignored/\n");
-        engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
-        await engine.initialize();
-        await engine.startWatcher();
-        const watchIndex = vi.spyOn(engine, "indexFile");
-        write("ignored/a.js");
-        write("audit/test-results/skipped.json", "{}");
-        write("src/after.js");
-        await vi.waitFor(() => expect(watchIndex.mock.calls.some(([file]) => file.endsWith("after.js"))).toBe(true));
-        expect(watchIndex.mock.calls.some(([file]) => /a\.js$|skipped\.json$/.test(file))).toBe(false);
-    });
+    // macOS FSEvents can report the .gitignore written just before the watch began. That event
+    // restarts the watcher, and the reconciliation it starts indexes the new file instead of the
+    // watcher: the test waited for the watcher's own call and failed on macOS (CI, 2026-12-07).
+    for (const lateIgnoreEvent of [false, true]) {
+        it(`applies the policy to watcher changes after its initial scan${lateIgnoreEvent ? ", also after a late .gitignore event" : ""}`, async () => {
+            write("src/ok.js");
+            write(".gitignore", "ignored/\n");
+            engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
+            await engine.initialize();
+            await engine.startWatcher();
+            const watchIndex = vi.spyOn(engine, "indexFile");
+            if (lateIgnoreEvent) write(".gitignore", "ignored/\n");
+            write("ignored/a.js");
+            write("audit/test-results/skipped.json", "{}");
+            write("src/after.js");
+            // The index itself, whoever filled it: a query would reconcile it on its own.
+            const indexed = (file: string) => engine!.getChunkIdByPathAndSymbol(path.join(root, file), "present") !== null;
+            await vi.waitFor(() => expect(indexed("src/after.js")).toBe(true), { timeout: 10_000 });
+            expect(indexed("ignored/a.js")).toBe(false);
+            expect(watchIndex.mock.calls.some(([file]) => /a\.js$|skipped\.json$/.test(file))).toBe(false);
+        });
+    }
 
     it("reconciles both exclusions and new inclusions after an ignore file changes", async () => {
         write("one/a.js");
