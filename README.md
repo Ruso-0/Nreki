@@ -11,6 +11,14 @@
 
 **MCP plugin that validates AI agent edits in RAM before they touch disk.** When Claude Code, Cursor, or Copilot changes a function signature in one file and breaks 30 others, NREKI catches it in milliseconds - the file is never written. If the error is structural (missing import, forgotten `await`), NREKI auto-fixes it in RAM. Zero tokens wasted on fix-retry doom loops.
 
+**v14.0 — Memory in its own file, an operating-system index lock, Rust, and a `batch_edit` that reads the patch.**
+
+- Engrams, `memorize` notes and the plan pointer live in `.nreki/memory.sqlite`, one transaction per change: agent sessions sharing a project see each other's notes at once and never overwrite them. The memory tools answer *saved* only once a change is on disk. Memory from 13.5 and earlier is imported once.
+- Saves of the index take a lock the operating system holds for its process. An unreadable `.nreki.db` is never deleted, and a damaged one no longer stops NREKI from starting.
+- Rust: tree-sitter-rust 0.23.3, Rust 2024 syntax, crate and module imports, hook v10.
+- `batch_edit`: a patch whose `search_text` is unique in the file needs no `symbol`, and a patch keeps its indentation when it starts on a declaration's line.
+- Run `npx nreki@latest init` in the project to update (Node.js 22.13 or later), then restart the editors that run NREKI.
+
 **v13.5 — Strict contracts and zero-`any` checks, warm workspaces and an optional Rust accelerator.**
 
 - `edit` and `batch_edit` block weakened exported contracts and newly introduced TypeScript `any` or Python `Any` before writing. Existing annotations can stay, and TypeScript mixin constructor signatures are supported.
