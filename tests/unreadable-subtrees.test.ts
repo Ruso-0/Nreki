@@ -6,13 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { NrekiDB } from "../src/database.js";
 import { detectMode, detectModeAsync } from "../src/detect-mode.js";
-import { ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
+import { isPermissionError, ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
 import type { RouterDependencies } from "../src/router.js";
 
-// A real loss of access: an ACL deny on Windows, mode bits elsewhere. Root ignores mode bits.
-const canDenyRead = process.platform === "win32" || process.getuid?.() !== 0;
 const user = os.userInfo().username;
 const denied: Array<{ target: string; mode: number }> = [];
 
@@ -33,6 +31,31 @@ function restoreRead(): void {
         else fs.chmodSync(target, mode);
     }
 }
+
+// A real loss of access: an ACL deny on Windows, mode bits elsewhere. Root ignores mode bits and
+// a sandboxed process (a Windows AppContainer) can ignore the deny, so it is measured, not assumed.
+const canDenyRead = (() => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-deny-probe-"));
+    const file = path.join(dir, "probe.txt");
+    const readDenied = () => {
+        try {
+            fs.readFileSync(file);
+            return false;
+        } catch (error) {
+            return isPermissionError(error);
+        }
+    };
+    try {
+        fs.writeFileSync(file, "probe");
+        denyRead(file);
+        return readDenied();
+    } catch {
+        return false; // the deny itself failed
+    } finally {
+        try { restoreRead(); } catch { /* the deny itself failed */ }
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+})();
 
 const permissionError = (code: "EACCES" | "EPERM", syscall: string, file: string): NodeJS.ErrnoException =>
     Object.assign(new Error(`${code}: permission denied, ${syscall} '${file}'`), { code, syscall, path: file });
