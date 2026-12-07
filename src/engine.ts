@@ -25,6 +25,7 @@ import { Compressor, type CompressionResult } from "./compressor.js";
 import { AdvancedCompressor, type CompressionLevel, type AdvancedCompressionResult } from "./compressor.js";
 import { shouldProcess, isSecondaryPath } from "./utils/file-filter.js";
 import { readSource } from "./utils/read-source.js";
+import { readAdmittedSource, type FolderChecks } from "./utils/safe-read.js";
 import { safePath } from "./utils/path-jail.js";
 import { caseInsensitiveFs, onDiskCase, onDiskCaseUnder } from "./utils/path-case.js";
 import {
@@ -1011,7 +1012,11 @@ export class NrekiEngine {
     async fastGrep(
         queryText: string,
         limit: number = 50,
-        opts: { ignoreCase?: boolean; scopePath?: string; regex?: boolean; pattern?: RegExp; onlyFiles?: ReadonlySet<string> } = {},
+        opts: {
+            ignoreCase?: boolean; scopePath?: string; regex?: boolean; pattern?: RegExp; onlyFiles?: ReadonlySet<string>;
+            /** Filled by a regex search: files read, and files it could not read under the index's rules. */
+            coverage?: { examined: number; skipped: number };
+        } = {},
     ): Promise<FastGrepHit[]> {
         // `onlyFiles` (from verifiedFiles) searches a warming index as it stands, without waiting for it.
         if (!opts.onlyFiles) await this.ensureIndexedForLookup();
@@ -1039,6 +1044,7 @@ export class NrekiEngine {
                 (opts.pattern?.flags ?? (opts.ignoreCase ? "i" : "")).replace(/[gy]/g, ""),
                 limit,
                 inScope,
+                opts.coverage,
             );
         }
         const results: FastGrepHit[] = [];
@@ -1138,6 +1144,7 @@ export class NrekiEngine {
      */
     private async fastGrepRegexOnFiles(
         source: string, flags: string, limit: number, inScope: (slot: number) => boolean,
+        coverage?: { examined: number; skipped: number },
     ): Promise<FastGrepHit[]> {
         const cache = this.fgCache;
         const slotsByFile = new Map<string, number[]>();
@@ -1152,10 +1159,14 @@ export class NrekiEngine {
             .map((file, order) => ({ file, order, secondary: isSecondaryPath(path.relative(root, file)) }))
             .sort((a, b) => Number(a.secondary) - Number(b.secondary) || a.order - b.order)
             .map(f => f.file);
-        // Files go to the worker a batch at a time, read just before: the text the
-        // index was built from (BOM stripped, as readSource); a file gone from disk
-        // is skipped. The scan stops once `limit` hits are in, and the regex
-        // deadline applies per batch, not to the whole project (audit 2026-12-04 M2).
+        // Files go to the worker a batch at a time, read just before under the rules that
+        // admitted them (utils/safe-read.ts): a file gone, grown past the limit or reached
+        // through a link since indexing is skipped and counted, never followed. The scan
+        // stops once `limit` hits are in, and the regex deadline applies per batch, not to
+        // the whole project (audit 2026-12-04 M2).
+        const roots = this.config.watchPaths.map(r => path.resolve(r));
+        const folders: FolderChecks = new Map();
+        if (coverage) { coverage.examined = 0; coverage.skipped = 0; }
         const results: FastGrepHit[] = [];
         let live: Array<{ file: string; text: string }> = [];
         let next = 0;
@@ -1174,15 +1185,18 @@ export class NrekiEngine {
             if (next >= files.length) return null;
             const batch = files.slice(next, next + 64);
             next += batch.length;
+            const rootOf = (file: string) => roots.find(r => file.startsWith(r + path.sep)) ?? roots.find(r => isInsidePath(r, file));
             const texts = await Promise.all(batch.map(async file => {
-                try {
-                    const text = await fs.promises.readFile(file, "utf-8");
-                    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-                } catch {
-                    return null; // deleted since indexing
-                }
+                const root = this.isUnreadable(file) ? undefined : rootOf(file);
+                if (root === undefined) return null;
+                const read = await readAdmittedSource(root, file, folders);
+                return "text" in read ? read.text : null;
             }));
             live = batch.flatMap((file, k) => texts[k] === null ? [] : [{ file, text: texts[k]! }]);
+            if (coverage) {
+                coverage.examined += live.length;
+                coverage.skipped += batch.length - live.length;
+            }
             const liveTexts = live.map(f => f.text);
             if (!native) return liveTexts;
             nativeFound = native.scan(liveTexts);

@@ -42,6 +42,8 @@ const WEAK_JS_REF_NOTE = "[JS?] = the name only appears as a word inside a JS st
 
 /** Default cap on fast_grep output lines (~4k tokens); `limit` can raise it. */
 const FAST_GREP_MAX_LINES = 120;
+/** Why a regex search did not read an indexed file again (utils/safe-read.ts). */
+const SKIP_WHY = "gone, grown past 500 KB, unreadable or now a link since indexing";
 /** A line repeated this often is printed once, with every location. */
 const FAST_GREP_GROUP_MIN = 3;
 const FAST_GREP_GROUP_FILES = 40;
@@ -1351,11 +1353,14 @@ async function completeFastGrep(
     // Full-index scan when aggregating counts/values so inventories (e.g. 309 colors across 27 files) are 100% complete.
     const limit = groupBy ? 100_000 : (explicitLimit ?? 200);
     let regexFailure: string | undefined;
+    // A regex search reads the files again; it reports those it could not read (examined -1: not reported).
+    const readCoverage = { examined: -1, skipped: 0 };
     const runGrep = async (q: string, ignoreCase: boolean) => {
         const pattern = useRegex ? new RegExp(q, ignoreCase ? "im" : "m") : undefined;
         try {
             return await navigationStage("searchMs", () => engine.fastGrep(q, limit, {
                 ignoreCase, scopePath, regex: useRegex, pattern, ...(warming ? { onlyFiles: warming.files } : {}),
+                coverage: readCoverage,
             }));
         } catch (error) {
             if (error instanceof RegexExecutionTimeout || error instanceof RegexMatchLimitExceeded) {
@@ -1461,11 +1466,14 @@ async function completeFastGrep(
             ? "\nHint: fast_grep matches literal substrings, not regular expressions (pass regex:true for regular expressions, or use term1|term2 to search several literal terms at once)."
             : "";
         // Only what was read, never "absent" (2026-12-07): literal mode reads the indexed
-        // declarations (not text beside one on its line), regex the indexed files' lines.
-        const files = engine.countIndexedFiles?.(scopePath) ?? engine.getStats().filesIndexed;
-        const coverage = files === 0 && scopeRel
+        // declarations (not text beside one on its line), regex the indexed files' lines,
+        // minus the files it could not read again under the index's rules.
+        const indexed = engine.countIndexedFiles?.(scopePath) ?? engine.getStats().filesIndexed;
+        const files = readCoverage.examined >= 0 ? readCoverage.examined : indexed;
+        const skipped = readCoverage.skipped > 0 ? `; ${readCoverage.skipped} skipped (${SKIP_WHY})` : "";
+        const coverage = indexed === 0 && scopeRel
             ? `Nothing searched: NREKI indexes no file in "${scopeRel}". Use your own grep there.`
-            : `Searched the indexed code of ${files} file${files === 1 ? "" : "s"}. Not searched: ` +
+            : `Searched the indexed code of ${files} file${files === 1 ? "" : "s"}${skipped}. Not searched: ` +
               (useRegex ? "" : "text beside a declaration on its line (regex:true reads whole lines) and ") +
               "files NREKI does not index (.md, .yml, .toml, .d.ts, dot-folders, >500 KB): use your own grep for those.";
         const missText = `No matches found for ${useRegex ? "regex" : "substring"}: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}`;
@@ -1528,7 +1536,9 @@ async function completeFastGrep(
         byFile.set(c.path, arr);
     }
 
-    const lines = [`## Semantic Fast Grep: "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}${ignoreCase ? " (any case)" : ""}\n${caseNote}`];
+    const skippedFiles = readCoverage.skipped > 0 ? `${readCoverage.skipped} file(s) skipped: ${SKIP_WHY}` : "";
+    const lines = [`## Semantic Fast Grep: "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}${ignoreCase ? " (any case)" : ""}\n${caseNote}` +
+        (skippedFiles ? `${skippedFiles}.\n` : "")];
     let matchCount = 0;
     let totalOccurrenceCount = 0;
     let shownCount = 0;
@@ -1657,7 +1667,9 @@ async function completeFastGrep(
         const totals = `${totalOccurrenceCount} occurrence(s) on ${matchCount} line(s) across ${hitsByFile.length} file(s)`;
         const header =
             `## Semantic Fast Grep (${groupBy}): "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}\n` +
-            (warming ? `${partialOver} ${totals}.\n` : `Exact total: ${totals} (complete).\n`);
+            (warming ? `${partialOver} ${totals}.\n`
+                : skippedFiles ? `Total over the files read: ${totals} (${skippedFiles}).\n`
+                : `Exact total: ${totals} (complete).\n`);
         const fileLines = [...hitsByFile]
             .sort((a, b) => b.occurrenceCount - a.occurrenceCount || a.relPath.localeCompare(b.relPath))
             .slice(0, groupBy === "count" ? 30 : Math.max(100, explicitLimit ?? 100))
@@ -1679,7 +1691,9 @@ async function completeFastGrep(
         const inventory = `${totalOccurrenceCount} occurrence(s), ${sortedValues.length} distinct value(s) across ${hitsByFile.length} file(s)`;
         const outText =
             `## Semantic Fast Grep (grouped by match): "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}\n` +
-            (warming ? `${partialOver} ${inventory}.\n` : `Exact inventory: ${inventory} (complete).\n`) +
+            (warming ? `${partialOver} ${inventory}.\n`
+                : skippedFiles ? `Inventory over the files read: ${inventory} (${skippedFiles}).\n`
+                : `Exact inventory: ${inventory} (complete).\n`) +
             rows.join("\n") + extra;
         const tok = estimateTokens(outText);
         engine.logUsage?.("nreki_fast_grep", tok, tok, 0);

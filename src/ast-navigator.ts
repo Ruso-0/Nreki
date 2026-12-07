@@ -11,6 +11,7 @@ import path from "path";
 import { ASTParser, type ParsedChunk } from "./parser.js";
 import { shouldProcess } from "./utils/file-filter.js";
 import { readSource } from "./utils/read-source.js";
+import { readAdmittedSource, type FolderChecks } from "./utils/safe-read.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { qualifiedNames } from "./utils/engram-identity.js";
 import { splitQualifiedName } from "./utils/qualified-name.js";
@@ -368,12 +369,22 @@ export async function findReferences(
         candidatePaths = await walkFiles(projectRoot);
     }
 
+    // Index candidates are read again under the rules that indexed them (utils/safe-read.ts):
+    // a folder or file swapped for a link since indexing is not followed. The walk applies them.
+    const folders: FolderChecks = new Map();
+    const absRoot = path.resolve(projectRoot);
     for (const filePath of candidatePaths) {
         let content: string;
-        try {
-            content = readSource(filePath);
-        } catch {
-            continue;
+        if (usedFastPath) {
+            const read = await readAdmittedSource(absRoot, filePath, folders);
+            if (!("text" in read)) continue;
+            content = read.text;
+        } else {
+            try {
+                content = readSource(filePath);
+            } catch {
+                continue;
+            }
         }
 
         // AST-light: zero out string/comment content (preserves line/column geometry)
