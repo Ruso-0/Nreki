@@ -10,6 +10,7 @@
 - **Previews show the match's whole physical line**, in both modes: a chunk that starts or ends mid-line cut a second declaration or a comment out of it. A match past 160 characters gets a window around it.
 - **`limit` counts hits exactly** (a chunk that holds matches whole, and one per file for the lines of the rest), so one file's many matches no longer crowd the others out.
 - A multi-line literal query matches across declarations and across the gaps split at 2,500 characters, as regex did; the database no longer joins JavaScript gaps for it.
+- **`references` and `prepare_refactor` find uses outside every indexed declaration.** They picked their candidate files from the identifiers of the indexed chunks and, once that found any, read no other file: in C, a macro before declarations in a header (`PyAPI_FUNC(int) Foo(`) left the header out, so a rename planned with `prepare_refactor` would have missed it. Files whose text holds the name (the literal search above) are candidates too.
 
 ## [14.0.0] - 2026-12-07
 

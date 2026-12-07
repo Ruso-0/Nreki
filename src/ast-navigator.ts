@@ -358,8 +358,12 @@ export async function findReferences(
     if (engine) {
         try {
             const relCandidates = await engine.searchFilesBySymbol(symbolName);
-            if (relCandidates.length > 0) {
-                candidatePaths = relCandidates.map((rel) => path.resolve(projectRoot, rel));
+            // The identifier index covers the indexed declarations only; a use beside one on its
+            // line (a macro before C declarations) is in the files' physical text (14.1).
+            const inText = (await engine.fastGrep(symbolName, 100_000)).map(hit => hit.path);
+            const all = new Set([...relCandidates.map((rel) => path.resolve(projectRoot, rel)), ...inText]);
+            if (all.size > 0) {
+                candidatePaths = [...all];
                 usedFastPath = true;
             }
         } catch { /* SQLite unavailable — fall through */ }

@@ -858,8 +858,10 @@ export async function handlePrepareRefactor(
 
     const parser = engine.getParser();
 
+    // Files whose declarations name the symbol, and those whose text holds it beside one (14.1).
     const candidatePaths = await engine.searchFilesBySymbol(symbolName);
-    const candidateFiles = new Set(candidatePaths);
+    const inText = (await engine.fastGrep(symbolName, 100_000)).map(hit => hit.path);
+    const candidateFiles = new Set([...candidatePaths, ...inText]);
 
     const highConfidence: Array<{ file: string; line: number; context: string }> = [];
     const reviewManually: Array<{ file: string; line: number; context: string; reason: string }> = [];

@@ -12,7 +12,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { NrekiEngine } from "../src/engine.js";
-import { handleFastGrep, handleReferences, handleSearch } from "../src/handlers/navigate.js";
+import { handleFastGrep, handlePrepareRefactor, handleReferences, handleSearch } from "../src/handlers/navigate.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
 import type { NavigateParams, RouterDependencies } from "../src/router.js";
 
@@ -340,6 +340,23 @@ describe("literal fast_grep reads whole physical lines", () => {
         }
         expect(await grep(deps, "NEW_NOTE")).toContain("src/note.ts");
         expect(await grep(deps, "OLD_NOTE")).toContain("No matches found");
+    });
+
+    // references picked its candidate files from the identifiers of the indexed declarations
+    // and, once that found any, read no other file: a macro before C declarations in a header
+    // (outside every declaration) left the header out (audit 2026-12-07).
+    it("references finds a use beside a declaration, outside every indexed chunk", async () => {
+        const { deps } = await indexedDeps({
+            "include/api.h": "PyAPI_FUNC(int) PyFoo(void);\nPyAPI_FUNC(long) PyBar(int x);\n",
+            "src/impl.c": "int probe(void) { return sizeof(PyAPI_FUNC); }\n",
+        });
+        const text = textOf(await handleReferences({ action: "references", symbol: "PyAPI_FUNC" }, deps));
+        expect(text).toContain("impl.c");
+        expect(text).toContain("api.h");
+        // prepare_refactor chose its files the same way: a rename would have missed the header.
+        const sites = textOf(await handlePrepareRefactor({ action: "prepare_refactor", symbol: "PyAPI_FUNC" }, deps));
+        expect(sites).toContain("impl.c");
+        expect(sites).toContain("api.h");
     });
 
     it("keeps serving the indexed text of a file it cannot read now", async () => {
