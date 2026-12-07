@@ -1161,7 +1161,7 @@ server.registerTool(
         description:
             "read: whole file, since:receipt skips known lines. compress focus:\"a,b\" (walk_depth). " +
             "edit/batch_edit: change or delete (new_code:\"\") a symbol by name; syntax and types are checked before writing, nothing is written on error. " +
-            "mode patch: replace search_text with replace_text inside the symbol (cheapest). undo: revert the last edit of path. " +
+            "mode patch: replace search_text with replace_text inside the symbol (cheapest; without symbol, a search_text unique in the file picks it). undo: revert the last edit of path. " +
             "filter_output: shrink terminal text (output). Also: compress:true or level for skeletons, project_root.",
         inputSchema: z.object({
             action: z.enum(["read", "compress", "edit", "batch_edit", "undo", "filter_output"]),
@@ -1179,7 +1179,7 @@ server.registerTool(
                 },
                 z.array(z.object({
                     path: z.string(),
-                    symbol: z.string(),
+                    symbol: z.string().optional(),
                     new_code: z.string().optional(),
                     mode: z.enum(["replace", "insert_before", "insert_after", "patch"]).optional(),
                     search_text: z.string().optional(),

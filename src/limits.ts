@@ -44,7 +44,18 @@ export const SYMBOL_REPLACE_LIMIT: number = parseLimitEnv(
 );
 
 /**
- * Maximum line count of one edit's payload (`new_code` or `replace_text`) in
- * `edit` and `batch_edit`. A larger one is refused: decompose the change.
+ * Maximum line count of a patch's `replace_text` in `edit` and `batch_edit`: a patch is a
+ * diff, not a rewrite. A larger one is refused: decompose the change.
  */
 export const PAYLOAD_LINE_LIMIT = 80;
+/** A replace's `new_code`: a symbol of up to SYMBOL_REPLACE_LIMIT lines may grow a little. */
+export const REPLACE_PAYLOAD_LINE_LIMIT = 120;
+/** An insert's `new_code`: room for a declaration moved in from another file in the same batch. */
+export const INSERT_PAYLOAD_LINE_LIMIT = 160;
+
+/** The payload cap of one edit in `mode`. */
+export function payloadLineLimit(mode: string | undefined): number {
+    if (mode === "patch") return PAYLOAD_LINE_LIMIT;
+    if (mode === "insert_before" || mode === "insert_after") return INSERT_PAYLOAD_LINE_LIMIT;
+    return REPLACE_PAYLOAD_LINE_LIMIT;
+}

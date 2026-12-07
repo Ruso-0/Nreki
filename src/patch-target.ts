@@ -1,5 +1,6 @@
 import type { ParsedChunk, ParseResult } from "./parser.js";
 import { detectEol } from "./utils/file-traits.js";
+import { qualifiedNames } from "./utils/engram-identity.js";
 
 export const TOP_LEVEL = "<top-level>";
 
@@ -94,21 +95,49 @@ export function matchPatch(symbolContent: string, symbolName: string, searchText
     return { start: symbolContent.indexOf(finalSearchText), text: finalSearchText, replacement: finalReplaceText };
 }
 
+/** Where a patch applies when its edit names no symbol, or names <top-level>: the text decides. */
+export type PatchLocation =
+    | { kind: "symbol"; chunk: ParsedChunk; name: string }
+    | { kind: "top-level"; chunk: ParsedChunk };
+
+/**
+ * The innermost declaration holding the patch's unique search_text, under its qualified name,
+ * or the file scope when the text lies outside every declaration. Text that runs across a
+ * declaration's edge is refused: it would change that declaration without its symbol-level
+ * signature checks. Markup, style and JSON have no callable signatures and often repeat
+ * selector or key names, so their patches stay file-scope.
+ */
+export function locatePatch(file: ParseResult, content: string, search: string | undefined): PatchLocation {
+    if (file.language === "unsupported") throw new Error("Unsupported file type for syntax validation.");
+    if (!search?.trim()) throw new Error("A patch without a named symbol requires a non-blank search_text.");
+    const match = matchPatch(content, TOP_LEVEL, search, undefined, detectEol(content));
+    const end = match.start + match.text.length;
+    if (!["html", "css", "json"].includes(file.language)) {
+        const names = qualifiedNames(file.chunks);
+        const declared = (i: number) => names[i] !== "" && file.chunks[i].nodeType !== "top_level" && file.chunks[i].nodeType !== "file";
+        let inner = -1;
+        for (let i = 0; i < file.chunks.length; i++) {
+            const c = file.chunks[i];
+            if (!declared(i) || c.startIndex > match.start || c.endIndex < end) continue;
+            if (inner < 0 || c.endIndex - c.startIndex < file.chunks[inner].endIndex - file.chunks[inner].startIndex) inner = i;
+        }
+        if (inner >= 0) return { kind: "symbol", chunk: file.chunks[inner], name: names[inner] };
+        const crossed = [...new Set(file.chunks.flatMap((c, i) => declared(i) && c.startIndex < end && match.start < c.endIndex ? [names[i]] : []))];
+        if (crossed.length > 0) {
+            throw new Error(`search_text runs across ${crossed.map(name => `"${name}"`).join(" and ")}. ` +
+                "Patch each declaration on its own (name it as symbol), or narrow the text to one of them.");
+        }
+    }
+    const startLine = content.slice(0, match.start).split("\n").length;
+    return { kind: "top-level", chunk: { symbolName: TOP_LEVEL, nodeType: "top_level", shorthand: "", rawCode: match.text,
+        startIndex: match.start, endIndex: end, startLine, endLine: startLine + match.text.split("\n").length - 1 } };
+}
+
 /** File-scope edits use the matched span, so disjoint edits retain their original coordinates. */
 export function topLevelPatchTarget(file: ParseResult, content: string, mode: string | undefined,
     search: string | undefined): ParsedChunk {
     if (mode !== "patch") throw new Error('Use mode:"patch" for <top-level>.');
-    if (file.language === "unsupported") throw new Error("Unsupported file type for syntax validation.");
-    if (!search?.trim()) throw new Error("A <top-level> patch requires a non-blank search_text.");
-    const match = matchPatch(content, TOP_LEVEL, search, undefined, detectEol(content));
-    const end = match.start + match.text.length;
-    // In code, named declarations must pass their normal symbol-level signature checks.
-    // Markup, style and JSON have no callable signatures and often repeat selector/key names.
-    if (!["html", "css", "json"].includes(file.language)) {
-        const named = file.chunks.find(c => c.startIndex < end && match.start < c.endIndex);
-        if (named) throw new Error(`<top-level> overlaps symbol "${named.symbolName}". Target that symbol directly.`);
-    }
-    const startLine = content.slice(0, match.start).split("\n").length;
-    return { symbolName: TOP_LEVEL, nodeType: "top_level", shorthand: "", rawCode: match.text,
-        startIndex: match.start, endIndex: end, startLine, endLine: startLine + match.text.split("\n").length - 1 };
+    const located = locatePatch(file, content, search);
+    if (located.kind === "symbol") throw new Error(`<top-level> text lies inside symbol "${located.name}". Target that symbol directly.`);
+    return located.chunk;
 }

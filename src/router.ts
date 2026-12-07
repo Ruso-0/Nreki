@@ -116,7 +116,8 @@ export interface CodeParams {
     since?: string;
     /** undo: restore even though the file changed after the last edit. */
     force?: boolean;
-    edits?: Array<{ path: string; symbol: string; new_code?: string; mode?: string; search_text?: string; replace_text?: string }>;
+    /** `symbol` may be left out in mode "patch": the unique search_text picks the declaration. */
+    edits?: Array<{ path: string; symbol?: string; new_code?: string; mode?: string; search_text?: string; replace_text?: string }>;
     // Phase 4 Markov Blanket Foveal cross-file injection (Furia round 12):
     walk_depth?: number;
     max_cross_file?: number;

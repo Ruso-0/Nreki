@@ -64,8 +64,13 @@ describe("file-scope patch coordinates and validation", () => {
     });
     it("keeps named code scoped and requires patch mode and supported syntax validation", async () => {
         const file = fixture("hero.js", "boot();\nfunction applyBeat(i) { return i; }\n");
+        // Text across a declaration's edge would change it without its signature checks.
+        const crossing = await batchSemanticEdit([patch("hero.js", "boot();\nfunction applyBeat", "start();\nfunction applyBeat")], parser, sandbox, dir);
+        expect(crossing.error).toContain("runs across \"applyBeat\"");
+        // Text inside one declaration edits that declaration, with those checks.
         const named = await batchSemanticEdit([patch("hero.js", "return i;", "return 1;")], parser, sandbox, dir);
-        expect(named.error).toContain("overlaps symbol");
+        expect(named.error).toBeUndefined();
+        expect(fs.readFileSync(file, "utf8")).toBe("boot();\nfunction applyBeat(i) { return 1; }\n");
         const replace = await semanticEdit(file, "<top-level>", "", parser, sandbox, dir);
         expect(replace.error).toContain('mode:"patch"');
         const batch = await batchSemanticEdit([{ path: "hero.js", symbol: "<top-level>", new_code: "" }], parser, sandbox, dir);

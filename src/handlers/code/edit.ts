@@ -340,8 +340,16 @@ export async function handleEdit(
         ? params.mode as EditMode
         : "replace";
 
+    // A patch without a symbol, or a <top-level> one, is located by its text: the batch path
+    // resolves it (one engine for both, so the two never disagree).
+    if (mode === "patch" && (!symbol || symbol === TOP_LEVEL)) {
+        return handleBatchEdit({
+            ...params, action: "batch_edit",
+            edits: [{ path: file, symbol, mode: "patch", search_text, replace_text }],
+        }, deps);
+    }
     if (!symbol) {
-        return { content: [{ type: "text" as const, text: `Error: "symbol" is required.` }], isError: true };
+        return { content: [{ type: "text" as const, text: `Error: "symbol" is required (except in mode:"patch").` }], isError: true };
     }
     if (mode === "replace" && !hasNewCode) {
         return { content: [{ type: "text" as const, text: `Error: "new_code" is required for mode "replace" (pass "" to delete the symbol).` }], isError: true };
@@ -706,11 +714,12 @@ export async function handleBatchEdit(
 
     for (let i = 0; i < edits.length; i++) {
         const e = edits[i];
-        if (!e.path || !e.symbol) {
+        // A patch may leave the symbol out: its unique search_text picks the declaration.
+        if (!e.path || (!e.symbol && e.mode !== "patch")) {
             return {
                 content: [{
                     type: "text" as const,
-                    text: `Error: edit[${i}] missing required fields (path, symbol).`,
+                    text: `Error: edit[${i}] missing required fields (path, symbol). Only mode:"patch" may leave symbol out.`,
                 }],
                 isError: true,
             };
@@ -815,7 +824,7 @@ export async function handleBatchEdit(
         const parser = engine.getParser();
         const batchOps: BatchEditOp[] = edits.map(e => ({
             path: e.path,
-            symbol: e.symbol,
+            symbol: e.symbol ?? "",
             new_code: e.new_code,
             mode: (e.mode && ["replace", "insert_before", "insert_after", "patch"].includes(e.mode))
                 ? e.mode as EditMode

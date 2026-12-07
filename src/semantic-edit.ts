@@ -14,7 +14,7 @@
 
 import fs from "fs";
 import * as ts from "typescript";
-import { matchPatch, topLevelPatchTarget, TOP_LEVEL } from "./patch-target.js";
+import { locatePatch, matchPatch, topLevelPatchTarget, TOP_LEVEL } from "./patch-target.js";
 import path from "path";
 import { ASTParser, type ParsedChunk, normalizeWebSymbol } from "./parser.js";
 import { AstSandbox } from "./ast-sandbox.js";
@@ -29,7 +29,7 @@ import { checkGeneratedEdit } from "./utils/generated-guard.js";
 import { isTestFile } from "./utils/file-filter.js";
 import { saveBackup, getBackupPath, recordPostEdit } from "./undo.js";
 import { extractSignature, cleanSignature, extractImports, extractExports } from "./repo-map.js";
-import { PAYLOAD_LINE_LIMIT, SYMBOL_REPLACE_LIMIT } from "./limits.js";
+import { payloadLineLimit, SYMBOL_REPLACE_LIMIT } from "./limits.js";
 import { findQualifiedChunk, findQualifiedChunks } from "./utils/qualified-name.js";
 import crypto from "crypto";
 
@@ -209,7 +209,8 @@ function editTargets(chunks: ParsedChunk[], ext: string, name: string, mode?: Ed
         }
         return narrowByAnchor(definitions, anchor);
     }
-    return matches;
+    // Same-named methods of several classes: a patch's anchor found in one of them picks it.
+    return narrowByAnchor(matches, patchAnchor);
 }
 
 function cssTargets(chunks: ParsedChunk[], name: string, anchor?: string): ParsedChunk[] {
@@ -240,6 +241,26 @@ export interface SpliceTarget {
     sharedCallable?: ParsedChunk["sharedCallable"];
     /** Indentation before the symbol on its first line, when `rawCode` was detached from its file. */
     leadingIndent?: string;
+}
+
+/**
+ * The lines a named insert, replace or delete may change around its declaration: the
+ * declaration's own lines, the comments, decorators and blank lines right above it, and one
+ * blank line below. A file-scope patch outside this span keeps its offsets.
+ */
+function reachOf(content: string, chunk: ParsedChunk): [number, number] {
+    let from = content.lastIndexOf("\n", chunk.startIndex - 1) + 1;
+    while (from > 0) {
+        const previous = content.lastIndexOf("\n", from - 2) + 1;
+        const line = content.slice(previous, from).trim();
+        if (line !== "" && !/^(\/\/|\/\*|\*|#|@)/.test(line)) break;
+        from = previous;
+    }
+    const lineEnd = content.indexOf("\n", chunk.endIndex);
+    let to = lineEnd < 0 ? content.length : lineEnd + 1;
+    const next = content.indexOf("\n", to);
+    if (next >= 0 && content.slice(to, next).trim() === "") to = next + 1;
+    return [from, to];
 }
 
 /** The indentation before `index` on its line, or "" when other text precedes it there. */
@@ -728,10 +749,24 @@ export async function batchSemanticEdit(
 
         const filePatches: Array<{ chunk: ParsedChunk; edits: BatchEditOp[] }> = [];
         for (const edit of fileEdits) {
-            if (edit.symbol === TOP_LEVEL) {
+            if (!edit.symbol || edit.symbol === TOP_LEVEL) {
+                // The text decides: a unique search_text inside a declaration edits that
+                // declaration, under its qualified name and with its signature checks.
+                if (edit.mode !== "patch") {
+                    return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                        error: `${edit.path}: ${edit.symbol ? 'Use mode:"patch" for <top-level>.' : `Name the symbol: only mode:"patch" finds its target from search_text.`}` };
+                }
                 try {
-                    const chunk = topLevelPatchTarget(parseResult, virtualCode, edit.mode, edit.search_text);
-                    filePatches.push({ chunk, edits: [edit] });
+                    const located = locatePatch(parseResult, virtualCode, edit.search_text);
+                    if (located.kind === "top-level") {
+                        edit.symbol = TOP_LEVEL;
+                        filePatches.push({ chunk: located.chunk, edits: [edit] });
+                    } else {
+                        edit.symbol = located.name;
+                        const group = chunkGroups.get(located.chunk.startIndex) || { chunk: located.chunk, edits: [] };
+                        group.edits.push(edit);
+                        chunkGroups.set(located.chunk.startIndex, group);
+                    }
                 } catch (err) {
                     return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
                         error: `${edit.path}: ${(err as Error).message}` };
@@ -779,10 +814,18 @@ export async function batchSemanticEdit(
             chunkGroups.set(chunk.startIndex, group);
         }
 
-        // A named insert/delete can extend to adjacent lines beyond the AST range.
-        if (filePatches.length && fileEdits.some(edit => edit.mode !== "patch")) {
-            return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                error: 'Combine <top-level> only with mode:"patch" edits in the same file.' };
+        // A named insert, replace or delete changes lines around its declaration as well (an
+        // attached comment, a blank separator): it goes in one call with a file-scope patch only
+        // when neither reaches the other's lines.
+        for (const group of chunkGroups.values()) {
+            const named = group.edits.find(e => (e.mode || "replace") !== "patch");
+            if (!named || filePatches.length === 0) continue;
+            const [from, to] = reachOf(virtualCode, group.chunk);
+            if (filePatches.some(p => p.chunk.startIndex < to && from < p.chunk.endIndex)) {
+                return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                    error: `The <top-level> patch and the ${named.mode || "replace"} of "${named.symbol}" change the same lines in ` +
+                        `${path.relative(projectRoot, filePath)}. Send them in two calls.` };
+            }
         }
         const uniqueChunks = [...chunkGroups.values(), ...filePatches];
 
@@ -885,11 +928,12 @@ export async function batchSemanticEdit(
                 const batchPayloadLines = (edit.new_code ?? edit.replace_text ?? "").split("\n").length;
                 const batchOldLines = chunk.rawCode.split("\n").length;
                 const batchMode = edit.mode || "replace";
+                const batchLimit = payloadLineLimit(batchMode);
 
-                if (batchPayloadLines > PAYLOAD_LINE_LIMIT) {
+                if (batchPayloadLines > batchLimit) {
                     return {
                         success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                        error: `Blocked: Payload for "${symName}" is ${batchPayloadLines}L (limit: ${PAYLOAD_LINE_LIMIT}L). Decompose into smaller functions.`,
+                        error: `Blocked: Payload for "${symName}" is ${batchPayloadLines}L (limit: ${batchLimit}L for mode "${batchMode}"). Decompose into smaller functions.`,
                     };
                 }
 
@@ -1373,11 +1417,12 @@ export async function semanticEdit(
     const payloadLines = (newCode ?? replaceText ?? "").split("\n").length;
 
     // Filo 1: Bloquea payloads monstruosos
-    if (payloadLines > PAYLOAD_LINE_LIMIT) {
+    const payloadLimit = payloadLineLimit(mode);
+    if (payloadLines > payloadLimit) {
         return {
             success: false, filePath, symbolName, oldLines,
             newLines: payloadLines, tokensAvoided: 0, syntaxValid: false,
-            error: `Blocked: Generated payload is ${payloadLines}L (limit: ${PAYLOAD_LINE_LIMIT}L). Decompose into smaller functions.`,
+            error: `Blocked: Generated payload is ${payloadLines}L (limit: ${payloadLimit}L for mode "${mode}"). Decompose into smaller functions.`,
         };
     }
     // Filo 2: Bloquea rewrite de símbolos grandes (excepto borrado explícito con new_code:"")
