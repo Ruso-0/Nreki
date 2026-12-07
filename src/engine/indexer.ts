@@ -228,7 +228,7 @@ export class IndexPipeline {
         statKey: string = "",
     ): Promise<ParseResult | null> {
         const ext = path.extname(filePath).toLowerCase();
-        const isHtml = ext === ".html";
+        const isHtml = ext === ".html" || ext === ".htm";
         const isJavaScript = /^\.[cm]?js$/.test(ext);
         this.progress.parseCount++;
         const result = await this.parser.parse(filePath, content, "index");

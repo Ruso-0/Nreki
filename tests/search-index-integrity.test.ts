@@ -210,6 +210,36 @@ describe("JavaScript top-level gaps", () => {
             fs.rmSync(root, { recursive: true, force: true });
         }
     });
+
+    // The indexer kept whole-line coverage and the 2,000-character gap cutoff for ".html" only:
+    // an .htm page lost the text beside an id element on its line, and its uncovered markup
+    // became one unbounded gap (audit 2026-12-07). The parser always read .htm as HTML.
+    it("indexes an .htm page as it indexes the same .html page", async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-htm-"));
+        const dbPath = path.join(root, ".nreki.db");
+        const page = "<div id=\"hero\">Hello</div> <span>side text</span>\n" +
+            "<p>filler paragraph text that no id names</p>\n".repeat(150) +
+            "<section id=\"end\">End</section>\n";
+        fs.writeFileSync(path.join(root, "page.html"), page);
+        fs.writeFileSync(path.join(root, "page.htm"), page);
+        const engine = new NrekiEngine({ dbPath, watchPaths: [root] });
+        try {
+            expect(await engine.indexDirectory(root)).toMatchObject({ indexed: 2, errors: 0 });
+            engine.shutdown();
+            const db = new NrekiDB(dbPath, root);
+            await db.initialize();
+            try {
+                const rows = (name: string) => db.exportChunksByPath(path.join(root, name)).map(row => [row[3], row[4]]);
+                expect(rows("page.html").length).toBeGreaterThan(3); // id chunks and gaps cut at 2,000 characters
+                expect(rows("page.htm")).toEqual(rows("page.html"));
+            } finally {
+                db.close();
+            }
+        } finally {
+            engine.shutdown();
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
 });
 
 describe("NrekiDB: schema upgrade wipe and path boosts", () => {

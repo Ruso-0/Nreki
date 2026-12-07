@@ -12,6 +12,10 @@
 - A multi-line literal query matches across declarations and across the gaps split at 2,500 characters, as regex did; the database no longer joins JavaScript gaps for it.
 - **`references` and `prepare_refactor` find uses outside every indexed declaration.** They picked their candidate files from the identifiers of the indexed chunks and, once that found any, read no other file: in C, a macro before declarations in a header (`PyAPI_FUNC(int) Foo(`) left the header out, so a rename planned with `prepare_refactor` would have missed it. Files whose text holds the name (the literal search above) are candidates too.
 
+### Index
+
+- **`.htm` pages are indexed like `.html` ones.** The indexer kept whole-line coverage and the 2,000-character gap cutoff for `.html` only: an `.htm` page lost from its chunks the text beside an id element on its line, and its uncovered markup became one unbounded chunk. The index schema moves to 13; on upgrade only `.htm` files are reindexed.
+
 ## [14.0.0] - 2026-12-07
 
 **Upgrading.** Clients are registered with an exact package version. For a project installation, run `npx nreki@14.0.0 init --project` in the project. For a user installation, run `npx nreki@14.0.0 init --global`. Add `--no-prompt` to keep your Voyage settings. Then restart every editor that uses the registration. The installer also updates hook v10. Supported Node.js versions are 22.x from 22.13 and 24 or later.

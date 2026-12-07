@@ -41,7 +41,7 @@ describe("Parser schema version gate", () => {
         const db = open();
         await db.initialize();
 
-        expect(db.getMetadata("parser_schema_version")).toBe("12");
+        expect(db.getMetadata("parser_schema_version")).toBe("13");
     });
 
     it.each([false, true])("indexes case-sensitive and folded qualified lookups (legacy columns missing: %s)", async legacy => {
@@ -109,7 +109,7 @@ describe("Parser schema version gate", () => {
         expect(newId).toBe(1);
 
         // Schema version actualizada
-        expect(db2.getMetadata("parser_schema_version")).toBe("12");
+        expect(db2.getMetadata("parser_schema_version")).toBe("13");
     });
 
     it("Test 3: current schema preserves data (no wipe)", async () => {
@@ -132,7 +132,7 @@ describe("Parser schema version gate", () => {
         expect(db2.getStats().total_chunks).toBe(1);
     });
 
-    it.each(["6", "7", "8", "9", "10", "11"])("selectively invalidates schema v%s and keeps vectors and signed memories", async (version) => {
+    it.each(["6", "7", "8", "9", "10", "11", "12"])("selectively invalidates schema v%s and keeps vectors and signed memories", async (version) => {
         const legacy = open();
         await legacy.initialize();
         const html = path.join(path.dirname(testDbPath), "index.HTML");
@@ -148,10 +148,12 @@ describe("Parser schema version gate", () => {
 
         const current = open();
         await current.initialize();
-        expect(current.getMetadata("parser_schema_version")).toBe("12");
+        expect(current.getMetadata("parser_schema_version")).toBe("13");
+        // v13: .htm is chunked as HTML (indexer), so only .htm pages are rebuilt from v12.
+        const v = Number(version);
         expect(files.filter(file => current.fileNeedsUpdate(file, file)).map(file => path.basename(file)))
-            .toEqual([...(Number(version) < 11 ? ["index.HTML", "legacy.HTM", "style.CSS"] : []),
-                ...(Number(version) < 8 ? ["entry.JS", "common.CJS", "module.MJS"] : []), "resolver.rs"]);
+            .toEqual([...(v < 11 ? ["index.HTML"] : []), "legacy.HTM", ...(v < 11 ? ["style.CSS"] : []),
+                ...(v < 8 ? ["entry.JS", "common.CJS", "module.MJS"] : []), ...(v < 12 ? ["resolver.rs"] : [])]);
         expect(current.getChunksBySymbolExact("fn")[0].id).toBe(id);
         expect(current.getEmbeddings("model").get("cached")).toEqual(Int8Array.of(3, 4));
         expect(current.getEngramsForFile(html).get("hero")?.insight).toBe("remember");
@@ -181,7 +183,7 @@ describe("Parser schema version gate", () => {
         expect(fs.readFileSync(testDbPath).equals(before)).toBe(true);
 
         await current.initialize();
-        expect(current.getMetadata("parser_schema_version")).toBe("12");
+        expect(current.getMetadata("parser_schema_version")).toBe("13");
         expect(current.fileNeedsUpdate(file, content)).toBe(true);
         current.close();
     });

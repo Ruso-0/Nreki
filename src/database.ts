@@ -302,7 +302,7 @@ export class NrekiDB {
 
         // ─── Schema Version Gate ──────────────────────────────────────
         // Invalidate files whose parser output changed even if their source is unchanged.
-        const PARSER_SCHEMA_VERSION = 12;
+        const PARSER_SCHEMA_VERSION = 13;
         const storedSchema = parseInt(this.getMetadata("parser_schema_version") ?? "0", 10);
         if (storedSchema < PARSER_SCHEMA_VERSION) {
             this.db.run("BEGIN TRANSACTION");
@@ -310,9 +310,11 @@ export class NrekiDB {
                 if (storedSchema < 6) {
                     this.wipeAllIndexedData();
                 } else {
-                    // Rebuild only file types whose parser representation changed.
-                    const types = ["LOWER(path) LIKE '%.rs'"];
-                    if (storedSchema < 11) types.push("LOWER(path) LIKE '%.html'", "LOWER(path) LIKE '%.htm'", "LOWER(path) LIKE '%.css'");
+                    // Rebuild only file types whose parser representation changed. v13: .htm
+                    // pages are chunked as HTML (whole lines, bounded gaps), as .html always were.
+                    const types = ["LOWER(path) LIKE '%.htm'"];
+                    if (storedSchema < 12) types.push("LOWER(path) LIKE '%.rs'");
+                    if (storedSchema < 11) types.push("LOWER(path) LIKE '%.html'", "LOWER(path) LIKE '%.css'");
                     if (storedSchema < 8) types.push("LOWER(path) LIKE '%.js'", "LOWER(path) GLOB '*.[cm]js'");
                     this.db.run("UPDATE files SET hash = '', mtime_ms = 0 WHERE " + types.join(" OR "));
                 }
