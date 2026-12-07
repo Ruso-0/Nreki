@@ -38,7 +38,11 @@ const quarantineDir = (root: string) => path.join(root, ".nreki", "quarantine");
 function newest(dir: string, prefix: string): string | null {
     let entries: string[];
     try { entries = fs.readdirSync(dir); } catch { return null; }
-    const hits = entries.filter(e => e.startsWith(prefix)).sort();
+    // An alternate spelling can be the same file on this volume. Ask the directory itself,
+    // so a case-sensitive project continues to offer only the requested index's backups.
+    const hits = entries.filter(name => name.toLowerCase().startsWith(prefix))
+        .map(name => prefix + name.slice(prefix.length))
+        .filter(name => fs.existsSync(path.join(dir, name))).sort();
     return hits.length > 0 ? path.join(dir, hits[hits.length - 1]) : null;
 }
 

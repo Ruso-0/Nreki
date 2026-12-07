@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
-import { MemoryStore } from "../src/memory-store.js";
+import { MemoryStore, stateFileFor } from "../src/memory-store.js";
 import { adoptQuarantine, inspectQuarantine } from "../src/init/trust-db.js";
 import { resetTrustKeyCache } from "../src/utils/trust.js";
 import { legacyMemoryIn, writeLegacyImage } from "./legacy-image.js";
@@ -63,6 +63,31 @@ describe("memory in .nreki/memory.sqlite", () => {
         expect(fs.existsSync(memoryFile)).toBe(true);
         expect(db.getMemoryNote("nreki_scratchpad")).toBe("first note");
         db.close();
+    });
+
+    it("uses one memory file and index lock per index, including case variants before the first save", async () => {
+        const variant = path.join(root, ".NREKI.DB");
+        const aliases = fs.existsSync(path.join(root, "A.TS"));
+        const first = new NrekiDB(variant, root);
+        const second = new NrekiDB(dbPath, root);
+        await first.initialize();
+        await second.initialize();
+        try {
+            expect(first.writeMemory({ notes: [["nreki_scratchpad", "from variant"]] }).state).toBe("saved");
+            expect(second.getMemoryNote("nreki_scratchpad")).toBe(aliases ? "from variant" : null);
+            first.save();
+            expect(fs.existsSync(dbPath)).toBe(aliases);
+            expect(fs.existsSync(stateFileFor(dbPath, "index-lock"))).toBe(aliases);
+        } finally {
+            first.close();
+            second.close();
+        }
+
+        // trust-db opened under the usual name can review an alias's quarantined image.
+        const quarantine = path.join(root, ".nreki", "quarantine");
+        fs.mkdirSync(quarantine, { recursive: true });
+        fs.copyFileSync(variant, path.join(quarantine, ".NREKI.DB.2026-12-07T00-00-00-000Z"));
+        expect(Boolean((await inspectQuarantine(root)).db)).toBe(aliases);
     });
 
     it("keeps every change two processes make to one memory file", () => {

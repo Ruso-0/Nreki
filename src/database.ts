@@ -237,12 +237,6 @@ export class NrekiDB {
         }
         await this.initPromise;
         this.closed = false;
-        if (this.migrationUnsaved) {
-            // Saved now: a process that dies before closing must not leave an image whose memory
-            // a deleted memory file would import again.
-            this.migrationUnsaved = false;
-            this.saveSoon();
-        }
     }
 
     private async _init(): Promise<void> {
@@ -332,15 +326,17 @@ export class NrekiDB {
         // notes are what NREKI 13.5 and earlier wrote: imported once, read-only, kept as they are.
         // An image this session could not read or verify is no source: nothing is recorded as
         // imported, and a later session imports it.
-        const legacy: LegacySource | undefined = this.noSaveReason === null ? {
+        const owner = this.getMetadata("owner_db_id");
+        const legacy: LegacySource | undefined = this.noSaveReason === null && owner !== null ? {
+            id: owner,
             migrated: () => this.getMetadata(MEMORY_MIGRATED_KEY) !== null,
             read: () => this.legacyMemory(),
         } : undefined;
         this.memoryStore = new MemoryStore(MemoryStore.fileFor(this.dbPath), this.projectRoot, legacy);
         const imported = this.memoryStore.importLegacy();
         if ((imported === "imported" || imported === "present" || imported === "skipped") && this.getMetadata(MEMORY_MIGRATED_KEY) === null) {
+            // A hint for subsequent opens; the memory transaction itself records the import durably.
             this.setMetadata(MEMORY_MIGRATED_KEY, new Date().toISOString());
-            this.migrationUnsaved = true;
         }
         if (imported === "imported") {
             logger.info(`[NREKI] Memory moved to ${this.memoryStore.file}; ${this.dbPath} keeps its own copy for NREKI 13.5 and earlier.`);
@@ -440,12 +436,12 @@ export class NrekiDB {
         }
     }
 
-    private mergeMemoryFromDisk(): void {
-        if (!this.sqlModule) return;
+    private mergeMemoryFromDisk(): boolean {
+    if (!this.sqlModule) return false;
         const other = new this.sqlModule.Database(fs.readFileSync(this.dbPath));
         try {
             // Never import memory we cannot verify (e.g. a file planted while we ran).
-            if (!this.ownerVerified(other) || !this.memoryVerified(other)) return;
+            if (!this.ownerVerified(other) || !this.memoryVerified(other)) return false;
 
             const cols = "path, symbol_name, ast_hash, insight, created_at";
             const insert = `INSERT OR REPLACE INTO engrams (${cols}) VALUES (?, ?, ?, ?, ?)`;
@@ -496,6 +492,7 @@ export class NrekiDB {
                 throw err;
             }
             this.resignMemory();
+            return true;
         } finally {
             other.close();
         }
@@ -544,9 +541,15 @@ export class NrekiDB {
             lock = null;
         }
         try {
-            if (lock && this.stampOnDisk() !== examined) return { kind: "replaced" };
+            if (this.stampOnDisk() !== examined) {
+                this.stopSaving("the index changed before quarantine and must be verified on the next open");
+                return { kind: "replaced" };
+            }
             const target = quarantineFile(this.dbPath, lock === null);
-            if (!target) return { kind: "failed" };
+            if (!target) {
+                this.stopSaving("quarantine could not preserve the original index");
+                return { kind: "failed" };
+            }
             return lock ? { kind: "moved", target } : { kind: "copied", target };
         } finally {
             if (lock) NrekiDB.unlockIndex(lock);
@@ -558,7 +561,7 @@ export class NrekiDB {
             case "moved": return `Moved to ${outcome.target}. `;
             case "copied": return `Copied to ${outcome.target}; the file itself is replaced by this session's next save. `;
             case "replaced": return "Another process saved a new image there meanwhile; that one is kept. ";
-            case "failed": return "It could not be moved and will be overwritten. ";
+            case "failed": return "Quarantine failed. The original stays on disk and the next session will retry. ";
         }
     }
 
@@ -575,8 +578,6 @@ export class NrekiDB {
     /** Why this session does not save the image (null: it does). Saving would replace an image it
      *  could not read, or could not verify for want of the persistent trust key. */
     private noSaveReason: string | null = null;
-    /** The image's migration marker was set in this session and is not on disk yet. */
-    private migrationUnsaved = false;
 
     private stopSaving(reason: string): void {
         if (this.noSaveReason !== null) return;
@@ -1053,9 +1054,11 @@ export class NrekiDB {
         // once per debounce window (~1 s of inactivity), so the few
         // prepare/finalize cycles this introduces are negligible vs the
         // ~50 000/engine that the caching avoided.
+        if (this.noSaveReason !== null) return;
         const onDisk = this.stampOnDisk();
-        if (onDisk !== null && onDisk !== this.diskStamp) {
-            this.mergeMemoryFromDisk();
+        if (onDisk !== null && onDisk !== this.diskStamp && !this.mergeMemoryFromDisk()) {
+            this.stopSaving("the replacement index could not be verified and must be recovered on the next open");
+            return;
         }
         this.releaseCachedStatements();
         // Reclaim large dead-page runs (e.g. after v6 -> v7 HTML chunk compaction)

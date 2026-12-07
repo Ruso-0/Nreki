@@ -55,6 +55,8 @@ export interface LegacyMemory {
 export interface LegacySource {
     /** This image's memory was already imported into a memory file (which may since have been deleted). */
     migrated(): boolean;
+    /** The verified owner_db_id of the source image. */
+    id: string;
     read(): LegacyMemory;
 }
 
@@ -73,8 +75,18 @@ export type LegacyImport = "imported" | "present" | "skipped" | "none" | "unavai
 export function stateFileFor(dbPath: string, kind: "memory" | "index-lock"): string {
     const abs = path.resolve(dbPath);
     const name = path.basename(abs);
+    const dir = path.join(path.dirname(abs), ".nreki");
     const file = `${kind}.sqlite`;
-    return path.join(path.dirname(abs), ".nreki", name === ".nreki.db" ? file : `${name}.${file}`);
+    if (name === ".nreki.db") return path.join(dir, file);
+    if (name.toLowerCase() !== ".nreki.db") return path.join(dir, `${name}.${file}`);
+
+    // Mirror the seven letters' case onto the state filename. The filesystem then resolves
+    // aliases even before the index exists, and case-sensitive volumes keep distinct names.
+    const letters = name.replaceAll(".", "");
+    let position = 0;
+    const spelling = file.replace(/[a-z]/g, letter =>
+        /[A-Z]/.test(letters.charAt(position++)) ? letter.toUpperCase() : letter);
+    return path.join(dir, spelling);
 }
 
 const SCHEMA = `
@@ -112,7 +124,6 @@ function text(value: SQLOutputValue | undefined): string {
 const engramTag = (key: string, symbol: string, astHash: string, insight: string): string =>
     signState("memory-engram", JSON.stringify([key, symbol, astHash, insight]));
 const noteTag = (key: string, value: string): string => signState("memory-note", JSON.stringify([key, value]));
-const metaTag = (key: string, value: string): string => signState("memory-meta", JSON.stringify([key, value]));
 const engramSigned = (key: string, symbol: string, astHash: string, insight: string, tag: SQLOutputValue | undefined): boolean =>
     verifyState("memory-engram", JSON.stringify([key, symbol, astHash, insight]), tag);
 
@@ -264,18 +275,14 @@ export class MemoryStore {
     importLegacy(): LegacyImport {
         if (!this.legacy || this.closed) return "none";
         if (trustKeyProblem()) return "unavailable";
-        const legacy = this.legacy.migrated() ? null : this.legacy.read();
-        const create = legacy !== null && (legacy.engrams.length > 0 || legacy.notes.length > 0);
         try {
+            const legacy = this.legacyToImport();
+            const create = legacy !== null && (legacy.engrams.length > 0 || legacy.notes.length > 0);
             const db = this.connection(create);
             if (!db) return "none";
             if (this.unavailable !== null) return "unavailable";
-            if (this.validMeta(db, LEGACY_MARKER) !== null) {
-                this.legacyChecked = true;
-                return "present";
-            }
             db.exec(`PRAGMA busy_timeout = ${MemoryStore.WAIT_MS}`);
-            const outcome = inWriteTransaction(db, () => this.importLegacyRows(db));
+            const outcome = this.importLegacyRows(db, legacy);
             this.legacyChecked = true;
             return outcome;
         } catch (error) {
@@ -381,8 +388,39 @@ export class MemoryStore {
         this.unavailable = reason;
         const db = new DatabaseSync(":memory:");
         db.exec(SCHEMA);
-        if (this.legacy && !this.legacy.migrated()) this.copyLegacy(db, this.legacy.read());
+        try {
+            const legacy = this.legacyToImport();
+            if (legacy) this.copyLegacy(db, legacy);
+        } catch (error) {
+            logger.warn(`[NREKI] Cannot determine the old memory available for this session: ${messageOf(error)}`);
+        }
         return db;
+    }
+
+    /** Check a completed import read-only, including for the RAM fallback. The import
+     * transaction rechecks the receipt when two processes start from the same old image. */
+    private legacyToImport(): LegacyMemory | null {
+        if (!this.legacy || this.legacy.migrated()) return null;
+        const data = this.legacy.read();
+        if (!data.engrams.length && !data.notes.length) return data;
+
+        const folder = path.dirname(this.file);
+        if (!fs.lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return data;
+        const receipt = this.file + ".migration.sqlite";
+        const unsafe = unsafeWriteTarget(path.dirname(folder), receipt);
+        if (unsafe) throw new Error(`Cannot check the migration receipt: ${unsafe}`);
+        if (!fs.lstatSync(receipt, { throwIfNoEntry: false })) return data;
+        const reader = new DatabaseSync(receipt, { readOnly: true });
+        try {
+            reader.exec(`PRAGMA busy_timeout = ${MemoryStore.WAIT_MS}`);
+            const table = reader.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'imports'").get();
+            const row = table && reader.prepare("SELECT tag FROM imports WHERE source = ?").get(this.legacy.id);
+            if (!row) return data;
+            if (!verifyState("memory-import", this.legacy.id, row.tag)) throw new Error("Invalid memory migration receipt");
+            return null;
+        } finally {
+            reader.close();
+        }
     }
 
     private fileIdentity(): string | null {
@@ -434,11 +472,11 @@ export class MemoryStore {
         const conn = db;
         try {
             conn.exec(`PRAGMA busy_timeout = ${MemoryStore.WAIT_MS}`);
-            const value = inWriteTransaction(conn, () => {
-                if (!this.legacyChecked) this.importLegacyRows(conn);
-                return work(conn);
-            });
+            if (!this.legacyChecked && this.legacy) {
+                this.importLegacyRows(conn, this.legacyToImport());
+            }
             this.legacyChecked = true;
+            const value = inWriteTransaction(conn, () => work(conn));
             return { ok: true, value };
         } catch (error) {
             return { ok: false, reason: this.reason(error) };
@@ -478,25 +516,43 @@ export class MemoryStore {
     }
 
     /**
-     * Inside a write transaction: imports the old image's memory unless this file (or an earlier
-     * one) has. Without an image to import from (a test's store, or an image this process could
-     * not read or verify) nothing is recorded, so a later process with one still imports it.
+     * Commit the rows and a signed receipt outside memory.sqlite in the same SQLite transaction.
+     * The receipt survives an intentional deletion of memory.sqlite, including when the index
+     * cannot be published. ATTACH with disk-backed rollback journals makes the commit atomic
+     * across both files. Detach before ordinary note writes so those never lock the receipt.
      */
-    private importLegacyRows(db: DatabaseSync): "imported" | "present" | "skipped" | "none" {
+    private importLegacyRows(db: DatabaseSync, data: LegacyMemory | null): "imported" | "present" | "skipped" | "none" {
         if (!this.legacy) return "none";
-        if (this.validMeta(db, LEGACY_MARKER) !== null) return "present";
-        const at = new Date().toISOString();
-        let value = JSON.stringify({ at, imported: false });
-        let outcome: "imported" | "skipped" = "skipped";
-        if (!this.legacy.migrated()) {
-            const legacy = this.legacy.read();
-            if (legacy.engrams.length > 0 || legacy.notes.length > 0) {
-                value = JSON.stringify({ at, imported: true, engrams: this.copyLegacy(db, legacy), notes: legacy.notes.length });
-                outcome = "imported";
+        if (!data) return "skipped";
+        if (!data.engrams.length && !data.notes.length) return "none";
+        const source = this.legacy.id;
+        const receipt = this.file + ".migration.sqlite";
+        const root = path.dirname(path.dirname(this.file));
+        const unsafe = unsafeWriteTarget(root, receipt);
+        if (unsafe) throw new Error(`Cannot store the migration receipt at ${receipt}: ${unsafe}`);
+        db.prepare("ATTACH DATABASE ? AS migration").run(receipt);
+        try {
+            for (const schema of ["main", "migration"]) {
+                const mode = db.prepare(`PRAGMA ${schema}.journal_mode = DELETE`).get();
+                if (mode?.journal_mode !== "delete") throw new Error("Memory migration requires a disk rollback journal");
             }
+            db.exec("PRAGMA migration.synchronous = FULL");
+            return inWriteTransaction(db, () => {
+                db.exec("CREATE TABLE IF NOT EXISTS migration.imports (source TEXT PRIMARY KEY, tag TEXT NOT NULL)");
+                const prior = db.prepare("SELECT tag FROM migration.imports WHERE source = ?").get(source);
+                if (prior) {
+                    if (!verifyState("memory-import", source, prior.tag)) throw new Error("Invalid memory migration receipt");
+                    return "present";
+                }
+                // Older versions recorded completion only in the memory database or image.
+                const alreadyImported = this.validMeta(db, LEGACY_MARKER) !== null;
+                if (!alreadyImported) this.copyLegacy(db, data);
+                db.prepare("INSERT INTO migration.imports (source, tag) VALUES (?, ?)").run(source, signState("memory-import", source));
+                return alreadyImported ? "present" : "imported";
+            });
+        } finally {
+            db.exec("DETACH DATABASE migration");
         }
-        db.prepare("INSERT OR REPLACE INTO meta (key, value, tag) VALUES (?, ?, ?)").run(LEGACY_MARKER, value, metaTag(LEGACY_MARKER, value));
-        return outcome;
     }
 
     /** Old rows under the current key layout. Rows already in the file win; so does a row under

@@ -119,6 +119,38 @@ describe("memory recovery paths", () => {
         expect(fs.readFileSync(path.join(root, ".nreki", "quarantine", moved[0])).equals(garbage)).toBe(true);
     });
 
+    it.each(["damaged", "foreign"])("keeps the only %s image across saves and restarts until quarantine succeeds", async (kind) => {
+        if (kind === "foreign") {
+            useTrustDir(tmp("nreki-foreign-trust-"));
+            await writeLegacyImage(dbPath, root, [[file, "target", "h1", "recover me"]], {});
+            useTrustDir(trustDir);
+        } else {
+            fs.writeFileSync(dbPath, Buffer.from("damaged index image".repeat(100)));
+        }
+        const original = fs.readFileSync(dbPath);
+        const quarantine = path.join(root, ".nreki", "quarantine");
+        fs.mkdirSync(path.dirname(quarantine), { recursive: true });
+        fs.writeFileSync(quarantine, "a file blocks the quarantine directory");
+
+        for (let restart = 0; restart < 2; restart++) {
+            const db = await open();
+            try {
+                db.save();
+                await db.saveAsync();
+            } finally {
+                db.close();
+            }
+            expect(fs.readFileSync(dbPath)).toEqual(original);
+        }
+
+        fs.unlinkSync(quarantine);
+        const recovered = await open();
+        recovered.close();
+        const copies = quarantined().filter(name => name.startsWith(".nreki.db."));
+        expect(copies).toHaveLength(1);
+        expect(fs.readFileSync(path.join(quarantine, copies[0]))).toEqual(original);
+    });
+
     it("does not move a database that another process replaced after this one examined it", async () => {
         useTrustDir(tmp("nreki-foreign-trust-"));
         await writeLegacyImage(dbPath, root, [[file, "target", "h1", "theirs"]], {});
@@ -140,8 +172,37 @@ describe("memory recovery paths", () => {
         expect(swapped).toBe(true);
         expect(quarantined()).toEqual([]);
         db.close();
-        // The other process's image was kept, and this save merged it instead of discarding it.
+        // A fresh reader can still import the replacement that this session never examined.
         expect((await legacyMemoryIn(dbPath)).engrams).toEqual([[file, "target", "h2", "mine"]]);
+        const next = await open();
+        try {
+            expect(next.getEngramsForFile(file).get("target")?.insight).toBe("mine");
+        } finally {
+            next.close();
+        }
+    });
+
+    it("preserves a foreign image installed while an existing session is running", async () => {
+        const replacement = path.join(tmp("nreki-foreign-image-"), ".nreki.db");
+        useTrustDir(tmp("nreki-foreign-trust-"));
+        await writeLegacyImage(replacement, root, [[file, "target", "h1", "recover later"]], {});
+        useTrustDir(trustDir);
+        const expected = fs.readFileSync(replacement);
+        const live = await open();
+        try {
+            live.save();
+            fs.copyFileSync(replacement, dbPath + ".replacement");
+            fs.renameSync(dbPath + ".replacement", dbPath);
+            await live.saveAsync();
+        } finally {
+            live.close();
+        }
+        expect(fs.readFileSync(dbPath).equals(expected)).toBe(true);
+        const next = await open();
+        next.close();
+        const copies = quarantined().filter(name => name.startsWith(".nreki.db."));
+        expect(copies).toHaveLength(1);
+        expect(fs.readFileSync(path.join(root, ".nreki", "quarantine", copies[0])).equals(expected)).toBe(true);
     });
 
     it("refuses to save memory while the persistent trust key is unavailable, and moves nothing to quarantine", async () => {
