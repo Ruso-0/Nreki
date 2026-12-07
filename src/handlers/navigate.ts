@@ -34,6 +34,7 @@ import { declaredEntries, isConventionalEntry } from "../utils/entry-points.js";
 import { ensureKernelBooted } from "./code/kernel-bridge.js";
 import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
 import { boundedNavigation, type WarmingCoverage } from "./bounded-navigation.js";
+import { GROUP_BY_HIT_CAP } from "./fast-grep-caps.js";
 import { navigationStage } from "../utils/navigation-timing.js";
 import { findRegexMatchesInChunk, RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
 import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSelectorQuery } from "../utils/web-graph.js";
@@ -1365,18 +1366,27 @@ async function completeFastGrep(
     const query = params.query ?? "";
     const useRegex = params.regex === true;
     const explicitLimit = typeof params.limit === "number" ? Math.min(500, Math.max(1, params.limit)) : null;
-    // Full-index scan when aggregating counts/values so inventories (e.g. 309 colors across 27 files) are 100% complete.
-    const limit = groupBy ? 100_000 : (explicitLimit ?? 200);
+    // A grouped answer counts every hit up to GROUP_BY_HIT_CAP (inventories such as 309 colors
+    // across 27 files are whole). One hit more is asked for, so a search that reached the cap is
+    // told from one that ended there.
+    const limit = groupBy ? GROUP_BY_HIT_CAP + 1 : (explicitLimit ?? 200);
     let regexFailure: string | undefined;
-    // A regex search reads the files again; it reports those it could not read (examined -1: not reported).
+    let truncated = false;
+    // The files the searches read, and those they could not read again under the index's rules
+    // (examined -1: not reported). Every search reads the same files: the largest counts stand.
     const readCoverage = { examined: -1, skipped: 0 };
     const runGrep = async (q: string, ignoreCase: boolean) => {
         const pattern = useRegex ? new RegExp(q, ignoreCase ? "im" : "m") : undefined;
+        const coverage = { examined: -1, skipped: 0 };
         try {
-            return await navigationStage("searchMs", () => engine.fastGrep(q, limit, {
+            const hits = await navigationStage("searchMs", () => engine.fastGrep(q, limit, {
                 ignoreCase, scopePath, regex: useRegex, pattern, ...(warming ? { onlyFiles: warming.files } : {}),
-                coverage: readCoverage,
+                coverage,
             }));
+            readCoverage.examined = Math.max(readCoverage.examined, coverage.examined);
+            readCoverage.skipped = Math.max(readCoverage.skipped, coverage.skipped);
+            if (groupBy && hits.length > GROUP_BY_HIT_CAP) truncated = true;
+            return hits;
         } catch (error) {
             if (error instanceof RegexExecutionTimeout || error instanceof RegexMatchLimitExceeded) {
                 regexFailure = error.message;
@@ -1466,6 +1476,12 @@ async function completeFastGrep(
         }
     }
 
+    // A grouped answer that reached its cap counts the first GROUP_BY_HIT_CAP hits, and says so.
+    if (groupBy && chunks.length > GROUP_BY_HIT_CAP) {
+        truncated = true;
+        chunks = chunks.slice(0, GROUP_BY_HIT_CAP);
+    }
+
     const scopeSuffix = scopeRel ? ` in "${scopeRel}"` : "";
     if (chunks.length === 0) {
         // Nothing in the verified files proves nothing yet: the caller looks on disk instead.
@@ -1480,9 +1496,8 @@ async function completeFastGrep(
         const regexHint = !useRegex && /[|\\^$[\](){}?*+]/.test(query)
             ? "\nHint: fast_grep matches literal substrings, not regular expressions (pass regex:true for regular expressions, or use term1|term2 to search several literal terms at once)."
             : "";
-        // Only what was read, never "absent" (2026-12-07): literal mode reads the indexed
-        // declarations (not text beside one on its line), regex the indexed files' lines,
-        // minus the files it could not read again under the index's rules.
+        // Only what was read, never "absent" (2026-12-07): both modes read the indexed files'
+        // physical lines, minus the files they could not read again under the index's rules.
         const indexed = engine.countIndexedFiles?.(scopePath) ?? engine.getStats().filesIndexed;
         const files = readCoverage.examined >= 0 ? readCoverage.examined : indexed;
         const skipped = readCoverage.skipped > 0 ? `; ${readCoverage.skipped} skipped (${SKIP_WHY})` : "";
@@ -1551,6 +1566,9 @@ async function completeFastGrep(
     }
 
     const skippedFiles = readCoverage.skipped > 0 ? `${readCoverage.skipped} file(s) skipped: ${SKIP_WHY}` : "";
+    // A grouped total is partial while the index warms, past the hit cap, or over skipped files.
+    const capNote = truncated ? `stopped at ${GROUP_BY_HIT_CAP.toLocaleString("en-US")} hits: narrow the query or path` : "";
+    const partialWhy = [capNote, skippedFiles].filter(Boolean).join("; ");
     const lines = [`## Semantic Fast Grep: "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}${ignoreCase ? " (any case)" : ""}\n${caseNote}` +
         (skippedFiles ? `${skippedFiles}.\n` : "")];
     let matchCount = 0;
@@ -1686,6 +1704,7 @@ async function completeFastGrep(
         const header =
             `## Semantic Fast Grep (${groupBy}): "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}\n` +
             (warming ? `${partialOver} ${totals}.\n`
+                : capNote ? `Partial total: ${totals} (${partialWhy}).\n`
                 : skippedFiles ? `Total over the files read: ${totals} (${skippedFiles}).\n`
                 : `Exact total: ${totals} (complete).\n`);
         const fileLines = [...hitsByFile]
@@ -1710,6 +1729,7 @@ async function completeFastGrep(
         const outText =
             `## Semantic Fast Grep (grouped by match): "${query}"${useRegex ? " [regex]" : ""}${scopeSuffix}\n` +
             (warming ? `${partialOver} ${inventory}.\n`
+                : capNote ? `Partial inventory: ${inventory} (${partialWhy}).\n`
                 : skippedFiles ? `Inventory over the files read: ${inventory} (${skippedFiles}).\n`
                 : `Exact inventory: ${inventory} (complete).\n`) +
             rows.join("\n") + extra;

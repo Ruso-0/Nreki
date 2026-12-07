@@ -220,9 +220,36 @@ describe("regex fast_grep reads a file only under the rules that admitted it", (
         const counted = await grep(deps, "export const \\w+", { regex: true, group_by: "count" });
         expect(counted).not.toContain("(complete)");
         expect(counted).toContain("1 file(s) skipped");
-        // Nothing was skipped: the answer is the same as before.
+        // Literal mode reads the same files (its text of gone.ts was never kept): the same count.
         const literal = await grep(deps, "export const", { group_by: "count" });
-        expect(literal).toContain("(complete)");
+        expect(literal).not.toContain("(complete)");
+        expect(literal).toContain("Total over the files read: 1 occurrence(s)");
+        expect(literal).toContain("1 file(s) skipped");
+    });
+
+    // Literal mode answered a file it could not read from the file's indexed chunks: text the
+    // path no longer holds, under a grouped total still called complete.
+    it("literal mode does not answer from the indexed chunks of a file it cannot read now", async (ctx) => {
+        const root = project({ "src/a.ts": "export const a = \"INDEXED_ONLY_3131\";\n", "lib/b.ts": "export const b = 1;\n" });
+        const away = outside({ "a.ts": "export const a = \"OUTSIDE_SECRET_3132\";\n" });
+        const deps = depsFor(root);
+        // Indexes the project; a regex search keeps no text in RAM.
+        expect(await grep(deps, "INDEXED_ONLY_\\d+", { regex: true })).toContain("src/a.ts");
+        fs.renameSync(path.join(root, "src"), path.join(root, "src-old"));
+        try {
+            fs.symlinkSync(away, path.join(root, "src"), process.platform === "win32" ? "junction" : "dir");
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("cannot create a link here"); return; }
+            throw err;
+        }
+        cleanups.push(() => { try { fs.unlinkSync(path.join(root, "src")); } catch { fs.rmdirSync(path.join(root, "src")); } });
+        const old = await grep(deps, "INDEXED_ONLY_3131");
+        expect(old).toContain("No matches found");
+        expect(old).toContain("indexed code of 1 file; 1 skipped");
+        expect(await grep(deps, "OUTSIDE_SECRET_3132")).toContain("No matches found");
+        const counted = await grep(deps, "export const", { group_by: "count" });
+        expect(counted).toContain("Total over the files read: 1 occurrence(s) on 1 line(s) across 1 file(s)");
+        expect(counted).not.toContain("(complete)");
     });
 });
 
@@ -359,11 +386,12 @@ describe("literal fast_grep reads whole physical lines", () => {
         expect(sites).toContain("api.h");
     });
 
-    it("keeps serving the indexed text of a file it cannot read now", async () => {
+    it("keeps the text it read until the file's chunks change, as the index keeps them", async () => {
         const { deps, root } = await indexedDeps({ "src/kept.ts": "export const kept = 1; // KEPT_MARK\n", "src/b.ts": "export const b = 2;\n" });
         expect(await grep(deps, "export const")).toContain("src/kept.ts");
         fs.rmSync(path.join(root, "src", "kept.ts"));
-        // The watcher would drop it; until then literal mode answers from the index, as before.
+        // The watcher reindexes the deletion and the text goes with the chunks; until then
+        // literal mode answers from the text it read, as the index answers from its chunks.
         expect(await grep(deps, "kept = 1")).toContain("src/kept.ts");
     });
 });

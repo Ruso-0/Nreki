@@ -1034,7 +1034,7 @@ export class NrekiEngine {
         limit: number = 50,
         opts: {
             ignoreCase?: boolean; scopePath?: string; regex?: boolean; pattern?: RegExp; onlyFiles?: ReadonlySet<string>;
-            /** Filled by a regex search: files read, and files it could not read under the index's rules. */
+            /** Filled by both modes: files searched, and files they could not read again under the index's rules. */
             coverage?: { examined: number; skipped: number };
         } = {},
     ): Promise<FastGrepHit[]> {
@@ -1059,8 +1059,8 @@ export class NrekiEngine {
                 opts.coverage,
             );
         }
-        // Literal text too, since 14.1: the indexed chunks only name each line's symbol.
-        return this.fastGrepLiteralOnFiles(queryText, opts.ignoreCase === true, limit, inScope);
+        // Literal text too: the indexed chunks only name each line's symbol.
+        return this.fastGrepLiteralOnFiles(queryText, opts.ignoreCase === true, limit, inScope, opts.coverage);
     }
 
     /** Files in literal search order, for one cache version (see fastGrepLiteralOnFiles). */
@@ -1082,16 +1082,29 @@ export class NrekiEngine {
      * file whose text cannot be read now answers from its indexed chunks, as before. `limit`
      * counts hits: a chunk that holds matches whole, and one per file for the lines of the rest.
      */
+    /**
+     * Literal search over each indexed file's physical text, kept in RAM once read (under the rules
+     * that indexed it, utils/safe-read.ts) until the file's chunks change. Text beside a
+     * declaration on its line, or across two, used to be lost: the chunks were the text searched.
+     * Production files come first, then tests, scripts and docs (C-03), each in cache order. A
+     * file whose text cannot be read now is skipped and counted, as regex mode does: its chunks
+     * hold what the path no longer does. `limit` counts hits: a chunk that holds matches whole,
+     * and one per file for the lines of the rest.
+     */
     private async fastGrepLiteralOnFiles(
         query: string, ignoreCase: boolean, limit: number, inScope: (slot: number) => boolean,
+        coverage?: { examined: number; skipped: number },
     ): Promise<FastGrepHit[]> {
         const folded = ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
+        if (coverage) { coverage.examined = 0; coverage.skipped = 0; }
         const results: FastGrepHit[] = [];
         await this.eachIndexedText(this.literalFiles(inScope), new ReadChecks(), (file, kept) => {
-            const hits = kept
-                ? this.literalHitsOfText(file, kept, query, folded)
-                : this.literalHitsOfChunks(this.fgCache.slotsByFile().get(file) ?? [], query, folded);
-            results.push(...hits.slice(0, limit - results.length));
+            if (!kept) {
+                if (coverage) coverage.skipped++;
+                return false;
+            }
+            if (coverage) coverage.examined++;
+            results.push(...this.literalHitsOfText(file, kept, query, folded).slice(0, limit - results.length));
             return results.length >= limit;
         });
         return results;
@@ -1178,22 +1191,6 @@ export class NrekiEngine {
             for (let p = text.indexOf("\n"); p !== -1 && p < spanStart; p = text.indexOf("\n", p + 1)) line++;
             const raw = text.slice(spanStart, spanEnd).replace(/\r$/, "");
             hits.push({ path: file, raw_code: raw, start_line: line, symbol_name: "", start_index: spanStart, end_index: spanStart + raw.length, source: text });
-        }
-        return hits;
-    }
-
-    /** A file whose text cannot be read now: the indexed chunks that contain the query, as before 14.1. */
-    private literalHitsOfChunks(slots: readonly number[], query: string, folded: RegExp | null): FastGrepHit[] {
-        const cache = this.fgCache;
-        const test = folded ? new RegExp(folded.source, "i") : null;
-        const hits: FastGrepHit[] = [];
-        for (const i of slots) {
-            const raw = cache.rawCodes[i];
-            if (raw.length === 0 || !(test ? test.test(raw) : raw.includes(query))) continue;
-            hits.push({
-                path: cache.paths[i], raw_code: raw, start_line: cache.startLines[i], symbol_name: cache.symbols[i],
-                ...(cache.endIndexes[i] > cache.startIndexes[i] ? { start_index: cache.startIndexes[i], end_index: cache.endIndexes[i] } : {}),
-            });
         }
         return hits;
     }
