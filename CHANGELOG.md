@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Navigation
+
+- **Literal `fast_grep` reads whole physical lines.** It searched the code of the indexed declarations, so text beside one on its line was lost: a trailing comment after a one-line declaration (TypeScript, Rust, Go, CSS, Java, Kotlin, C, C++), text running across two declarations, and in C headers the macro before a function (`PyAPI_FUNC(int) Foo(`) or the name a `typedef` gives. On a Python, Go, Rust and C corpus, 16 of 400 random substring searches missed lines that ripgrep finds (155 lines in indexed files); now none does. Literal mode and `regex:true` read the same text and report the same lines; the indexed declarations only name each line's symbol. The index does not change and nothing is reindexed.
+- Each file's text is read once, under the rules that regex reads follow since 14.0, and kept until the file's chunks change; a read that an edit or reindex overtakes is dropped. Chunks keep their code as slices of that text, so memory grows little (about 3 MB on 1,416 files). A file that cannot be read answers from its indexed chunks, as before.
+- Searches got faster: on 1,416 files the median of 100 random searches went from 21 to 11.5 ms (P99 36 → 27 ms); on 597 files from 9.3 to 4.7 ms. The first literal search of a session reads the files: about 240 ms on 1,416.
+- **Previews show the match's whole physical line**, in both modes: a chunk that starts or ends mid-line cut a second declaration or a comment out of it. A match past 160 characters gets a window around it.
+- **`limit` counts hits exactly** (a chunk that holds matches whole, and one per file for the lines of the rest), so one file's many matches no longer crowd the others out.
+- A multi-line literal query matches across declarations and across the gaps split at 2,500 characters, as regex did; the database no longer joins JavaScript gaps for it.
+
 ## [14.0.0] - 2026-12-07
 
 **Upgrading.** Clients are registered with an exact package version. For a project installation, run `npx nreki@14.0.0 init --project` in the project. For a user installation, run `npx nreki@14.0.0 init --global`. Add `--no-prompt` to keep your Voyage settings. Then restart every editor that uses the registration. The installer also updates hook v10. Supported Node.js versions are 22.x from 22.13 and 24 or later.

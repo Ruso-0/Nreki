@@ -96,6 +96,8 @@ export interface FastGrepHit {
     start_index?: number;
     end_index?: number;
     regex_matches?: Array<{ at: number; len: number; value?: string }>;
+    /** The whole file text the hit was found in (with start_index): a match's physical line. */
+    source?: string;
 }
 
 export type FastGrepCacheRow = [
@@ -2288,42 +2290,6 @@ export class NrekiDB {
             return true;
         }
         return false;
-    }
-
-    /** Restore the original JS gap text for multiline fast_grep, without crossing AST coverage. */
-    coalesceJavaScriptGaps(): Map<number, string> {
-        const stmt = this.db.prepare(
-            "SELECT id, path, start_index, end_index, raw_code FROM chunks " +
-            "WHERE node_type = 'top_level' AND (LOWER(path) LIKE '%.js' OR LOWER(path) GLOB '*.[cm]js') " +
-            "ORDER BY path, start_index",
-        );
-        type Gap = [id: number, path: string, start: number, end: number, raw: string];
-        const joined = new Map<number, string>();
-        let previous: Gap | undefined;
-        let firstId = 0;
-        let parts: string[] = [];
-        try {
-            while (stmt.step()) {
-                const current = stmt.get() as Gap;
-                // Each chunk excludes its final LF, retaining the CR in CRLF.
-                if (previous && current[1] === previous[1] && current[2] === previous[3] + 1) {
-                    if (parts.length === 0) {
-                        firstId = previous[0];
-                        parts.push(previous[4]);
-                    }
-                    parts.push(current[4]);
-                    joined.set(current[0], "");
-                } else if (parts.length > 0) {
-                    joined.set(firstId, parts.join("\n"));
-                    parts = [];
-                }
-                previous = current;
-            }
-            if (parts.length > 0) joined.set(firstId, parts.join("\n"));
-        } finally {
-            stmt.free();
-        }
-        return joined;
     }
 
 

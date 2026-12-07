@@ -1022,15 +1022,7 @@ export class NrekiEngine {
         if (!opts.onlyFiles) await this.ensureIndexedForLookup();
         if (this.fgCache.size === 0) return [];
 
-        const regexMatcher = opts.pattern
-            ?? (opts.regex === true
-                ? new RegExp(queryText, opts.ignoreCase === true ? "im" : "m")
-                : opts.ignoreCase === true
-                    ? new RegExp(queryText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
-                    : null);
         const cache = this.fgCache;
-        const spansLines = opts.regex !== true && queryText.includes("\n");
-        const joinedGaps = spansLines ? this.db.coalesceJavaScriptGaps() : undefined;
         const inScope = (i: number): boolean => {
             if (opts.onlyFiles && !opts.onlyFiles.has(cache.paths[i])) return false;
             if (!opts.scopePath) return true;
@@ -1047,46 +1039,118 @@ export class NrekiEngine {
                 opts.coverage,
             );
         }
+        // Literal text too, since 14.1: the indexed chunks only name each line's symbol.
+        return this.fastGrepLiteralOnFiles(queryText, opts.ignoreCase === true, limit, inScope);
+    }
+
+    /** Files in literal search order, for one cache version (see fastGrepLiteralOnFiles). */
+    private literalOrder: { version: number; files: string[] } | null = null;
+
+    /**
+     * Literal search over each indexed file's physical text, kept in RAM once read (under the rules
+     * that indexed it, utils/safe-read.ts) until the file's chunks change. Text beside a
+     * declaration on its line, or across two, used to be lost: the chunks were the text searched.
+     * Production files come first, then tests, scripts and docs (C-03), each in cache order. A
+     * file whose text cannot be read now answers from its indexed chunks, as before. `limit`
+     * counts hits: a chunk that holds matches whole, and one per file for the lines of the rest.
+     */
+    private async fastGrepLiteralOnFiles(
+        query: string, ignoreCase: boolean, limit: number, inScope: (slot: number) => boolean,
+    ): Promise<FastGrepHit[]> {
+        const cache = this.fgCache;
+        const slots = cache.slotsByFile();
+        if (this.literalOrder?.version !== cache.version) {
+            const root = this.getProjectRoot();
+            const all = [...slots.keys()];
+            const secondary = new Set(all.filter(file => isSecondaryPath(path.relative(root, file))));
+            this.literalOrder = { version: cache.version, files: [...all.filter(file => !secondary.has(file)), ...secondary] };
+        }
+        const files = this.literalOrder.files.filter(file => inScope(slots.get(file)![0]));
+        const folded = ignoreCase ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi") : null;
+        const roots = this.config.watchPaths.map(r => path.resolve(r));
+        const rootOf = (file: string) => roots.find(r => file.startsWith(r + path.sep)) ?? roots.find(r => isInsidePath(r, file));
+        const folders: FolderChecks = new Map();
         const results: FastGrepHit[] = [];
-        const N = cache.size;
-        const root = this.getProjectRoot();
-        const secondary = new Map<string, boolean>();
-        const isSecondary = (p: string): boolean => {
-            let v = secondary.get(p);
-            if (v === undefined) {
-                v = isSecondaryPath(path.relative(root, p));
-                secondary.set(p, v);
-            }
-            return v;
-        };
-
-        // Production code first, then tests/scripts/docs (C-03): the limit used
-        // to be spent in cache order, and a re-indexed file is appended at the
-        // TAIL, so an edited src/ file could be cut off behind test noise.
-        for (const wantSecondary of [false, true]) {
-            for (let i = 0; i < N && results.length < limit; i++) {
-                const raw = joinedGaps?.get(cache.chunkIds[i]) ?? cache.rawCodes[i];
-                // Skip dead cache slots and JavaScript gap continuations already joined above.
-                if (raw.length === 0) continue;
-                if (isSecondary(cache.paths[i]) !== wantSecondary) continue;
-
-                // V8 SIMD memchr fast path for literal case-sensitive queries; RegExp otherwise.
-                if (regexMatcher ? regexMatcher.test(raw) : raw.indexOf(queryText) !== -1) {
-                    if (!inScope(i)) continue;
-                    results.push({
-                        path: cache.paths[i],
-                        raw_code: raw,
-                        start_line: cache.startLines[i],
-                        symbol_name: cache.symbols[i],
-                        ...(cache.endIndexes[i] > cache.startIndexes[i]
-                            ? { start_index: cache.startIndexes[i], end_index: cache.endIndexes[i] }
-                            : {}),
-                    });
-                }
+        for (let k = 0; k < files.length && results.length < limit; k += 64) {
+            const batch = files.slice(k, k + 64);
+            // The texts this batch lacks, read together. A read that an edit, reindex or reload
+            // overtakes is not kept (FastGrepRAMCache.keepText).
+            await Promise.all(batch.filter(file => !cache.textOf(file)).map(async file => {
+                const root = this.isUnreadable(file) ? undefined : rootOf(file);
+                if (root === undefined) return;
+                const ticket = cache.readTicket(file);
+                const read = await readAdmittedSource(root, file, folders);
+                if ("text" in read) cache.keepText(ticket, read.text);
+            }));
+            for (const file of batch) {
+                if (results.length >= limit) break;
+                const kept = cache.textOf(file);
+                const hits = kept
+                    ? this.literalHitsOfText(file, kept, query, folded)
+                    : this.literalHitsOfChunks(cache.slotsByFile().get(file) ?? [], query, folded);
+                results.push(...hits.slice(0, limit - results.length));
             }
         }
-
         return results;
+    }
+
+    /**
+     * A file's literal hits: each chunk that holds a match whole (the most specific, named first),
+     * and one hit spanning the lines of the matches no chunk holds whole. Every hit carries the
+     * file's text, so an answer can show a match's whole physical line.
+     */
+    private literalHitsOfText(
+        file: string, kept: { text: string; holders: readonly number[] }, query: string, folded: RegExp | null,
+    ): FastGrepHit[] {
+        const cache = this.fgCache;
+        const { text, holders } = kept;
+        const held = new Set<number>();
+        let spanStart = -1;
+        let spanEnd = -1;
+        const place = (at: number, len: number) => {
+            const holder = holders.find(i => cache.startIndexes[i] <= at && at + len <= cache.endIndexes[i]);
+            if (holder !== undefined) {
+                held.add(holder);
+                return;
+            }
+            const lineStart = text.lastIndexOf("\n", at - 1) + 1;
+            const nl = text.indexOf("\n", at + len);
+            if (spanStart === -1) spanStart = lineStart; // matches come in text order
+            spanEnd = Math.max(spanEnd, nl === -1 ? text.length : nl);
+        };
+        if (folded) {
+            folded.lastIndex = 0;
+            for (let m = folded.exec(text); m; m = folded.exec(text)) place(m.index, m[0].length);
+        } else {
+            for (let at = text.indexOf(query); at !== -1; at = text.indexOf(query, at + query.length)) place(at, query.length);
+        }
+        const hits: FastGrepHit[] = [...held].sort((a, b) => cache.startIndexes[a] - cache.startIndexes[b]).map(i => ({
+            path: file, raw_code: cache.rawCodes[i], start_line: cache.startLines[i], symbol_name: cache.symbols[i],
+            start_index: cache.startIndexes[i], end_index: cache.endIndexes[i], source: text,
+        }));
+        if (spanStart !== -1) {
+            let line = 1;
+            for (let p = text.indexOf("\n"); p !== -1 && p < spanStart; p = text.indexOf("\n", p + 1)) line++;
+            const raw = text.slice(spanStart, spanEnd).replace(/\r$/, "");
+            hits.push({ path: file, raw_code: raw, start_line: line, symbol_name: "", start_index: spanStart, end_index: spanStart + raw.length, source: text });
+        }
+        return hits;
+    }
+
+    /** A file whose text cannot be read now: the indexed chunks that contain the query, as before 14.1. */
+    private literalHitsOfChunks(slots: readonly number[], query: string, folded: RegExp | null): FastGrepHit[] {
+        const cache = this.fgCache;
+        const test = folded ? new RegExp(folded.source, "i") : null;
+        const hits: FastGrepHit[] = [];
+        for (const i of slots) {
+            const raw = cache.rawCodes[i];
+            if (raw.length === 0 || !(test ? test.test(raw) : raw.includes(query))) continue;
+            hits.push({
+                path: cache.paths[i], raw_code: raw, start_line: cache.startLines[i], symbol_name: cache.symbols[i],
+                ...(cache.endIndexes[i] > cache.startIndexes[i] ? { start_index: cache.startIndexes[i], end_index: cache.endIndexes[i] } : {}),
+            });
+        }
+        return hits;
     }
 
     /** A file's regex hits: under the most specific indexed chunk that holds each, else under its line. */
@@ -1118,7 +1182,7 @@ export class NrekiEngine {
         for (const [slot, matches] of byChunk) {
             hits.push({
                 path: file, raw_code: cache.rawCodes[slot], start_line: cache.startLines[slot], symbol_name: cache.symbols[slot],
-                start_index: cache.startIndexes[slot], end_index: cache.endIndexes[slot], regex_matches: matches,
+                start_index: cache.startIndexes[slot], end_index: cache.endIndexes[slot], regex_matches: matches, source: text,
             });
         }
         for (const [lineStart, matches] of byLine) {
@@ -1129,7 +1193,7 @@ export class NrekiEngine {
             const raw = text.slice(lineStart, lineEnd).replace(/\r$/, "");
             hits.push({
                 path: file, raw_code: raw, start_line: line, symbol_name: "",
-                start_index: lineStart, end_index: lineStart + raw.length, regex_matches: matches,
+                start_index: lineStart, end_index: lineStart + raw.length, regex_matches: matches, source: text,
             });
         }
         return hits;

@@ -17,9 +17,90 @@ export class FastGrepRAMCache {
     public symbols: string[] = [];
     public lineMaps: Uint32Array[] = [];
     public tombstoneCount: number = 0;
+    /** Bumped by every change of the slots: append, tombstone, compact, clear, populate. */
+    public version = 0;
+    /** Bumped when slot indexes move or every slot is replaced (compact, clear, populate). */
+    private generation = 0;
+    /** Bumped per file when its slots change; a read of its text across the change is dropped. */
+    private revisions = new Map<string, number>();
+    /**
+     * Literal fast_grep reads each file's physical text (14.1). A text is kept until its file's
+     * slots change, with the slots that still slice it out (`holders`, see keepText).
+     */
+    private texts = new Map<string, { text: string; holders: number[]; generation: number }>();
+    private slotIndex: { version: number; slots: Map<string, number[]> } | null = null;
 
     get size(): number {
         return this.rawCodes.length;
+    }
+
+    /** Live slots of each file, in cache order. */
+    slotsByFile(): Map<string, number[]> {
+        if (this.slotIndex?.version === this.version) return this.slotIndex.slots;
+        const slots = new Map<string, number[]>();
+        for (let i = 0; i < this.size; i++) {
+            if (this.rawCodes[i].length === 0) continue; // dead slot
+            const list = slots.get(this.paths[i]);
+            if (list) list.push(i);
+            else slots.set(this.paths[i], [i]);
+        }
+        this.slotIndex = { version: this.version, slots };
+        return slots;
+    }
+
+    /** The state a read of `file`'s text must still find to be kept (see keepText). */
+    readTicket(file: string): { file: string; revision: number; generation: number } {
+        return { file, revision: this.revisions.get(file) ?? 0, generation: this.generation };
+    }
+
+    /**
+     * Keeps a text read with `ticket` when the file's slots did not change since, and returns it
+     * with its holders: the slots whose recorded offsets still slice out their code, named before
+     * unnamed and smaller first (the order fast_grep names a line's symbol in). Each holder's raw
+     * code becomes a slice of the text, which shares its memory. Null when the read is stale: an
+     * edit, reindex or reload landed while it was in flight.
+     */
+    keepText(ticket: { file: string; revision: number; generation: number }, text: string): { text: string; holders: number[] } | null {
+        if (ticket.generation !== this.generation || ticket.revision !== (this.revisions.get(ticket.file) ?? 0)) return null;
+        const entry = { text, holders: this.holdersOf(ticket.file, text), generation: this.generation };
+        this.texts.set(ticket.file, entry);
+        return entry;
+    }
+
+    /** The text kept for `file`, if any; its holders are found again after slots moved (compact). */
+    textOf(file: string): { text: string; holders: number[] } | undefined {
+        const entry = this.texts.get(file);
+        if (entry && entry.generation !== this.generation) {
+            entry.holders = this.holdersOf(file, entry.text);
+            entry.generation = this.generation;
+        }
+        return entry;
+    }
+
+    private holdersOf(file: string, text: string): number[] {
+        const holders: number[] = [];
+        for (const i of this.slotsByFile().get(file) ?? []) {
+            if (this.endIndexes[i] <= this.startIndexes[i]) continue;
+            const slice = text.slice(this.startIndexes[i], this.endIndexes[i]);
+            if (slice !== this.rawCodes[i]) continue;
+            this.rawCodes[i] = slice;
+            holders.push(i);
+        }
+        return holders.sort((a, b) => Number(!this.symbols[a]) - Number(!this.symbols[b]) ||
+            (this.endIndexes[a] - this.startIndexes[a]) - (this.endIndexes[b] - this.startIndexes[b]));
+    }
+
+    /** `file`'s slots changed: its kept text no longer matches them. */
+    private touch(file: string): void {
+        this.revisions.set(file, (this.revisions.get(file) ?? 0) + 1);
+        this.texts.delete(file);
+    }
+
+    /** Every slot was replaced or moved. */
+    private replaced(dropTexts: boolean): void {
+        this.generation++;
+        this.version++;
+        if (dropTexts) this.texts.clear();
     }
 
     clear(): void {
@@ -32,6 +113,7 @@ export class FastGrepRAMCache {
         this.symbols = [];
         this.lineMaps = [];
         this.tombstoneCount = 0;
+        this.replaced(true);
     }
 
     /** `keep` leaves out rows that must not be served (paths this process can no longer read). */
@@ -61,6 +143,7 @@ export class FastGrepRAMCache {
             this.lineMaps.push(this.buildLineMap(row[4]));
         }
         this.tombstoneCount = 0;
+        this.replaced(true);
     }
 
     /**
@@ -115,6 +198,8 @@ export class FastGrepRAMCache {
         this.startLines = newStartLines;
         this.startIndexes = newStartIndexes;
         this.endIndexes = newEndIndexes;
+        for (const file of new Set(rows.map(row => row[1]))) this.touch(file);
+        this.version++;
     }
 
     /**
@@ -145,6 +230,8 @@ export class FastGrepRAMCache {
             }
         }
         this.tombstoneCount += matches;
+        this.touch(filePath);
+        this.version++;
     }
 
     tombstoneRatio(): number {
@@ -198,6 +285,7 @@ export class FastGrepRAMCache {
         this.rawCodes = newRawCodes;
         this.lineMaps = newLineMaps;
         this.tombstoneCount = 0;
+        this.replaced(false); // same texts, new slot indexes: holders are found again on use
     }
 
     private buildLineMap(rawCode: string): Uint32Array {

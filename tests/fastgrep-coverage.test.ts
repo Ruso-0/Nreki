@@ -7,7 +7,7 @@
  * used to say "0 matches means absent from indexed files" after listing all 27
  * extensions: false for text beside a declaration on its line, and ~100 tokens.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -40,6 +40,16 @@ function depsFor(root: string): RouterDependencies {
     return { engine } as unknown as RouterDependencies;
 }
 
+/** Indexed before the first query: a first query that indexes past the 2.35 s navigation
+ *  budget (eleven grammars on a busy machine) answers from partial disk evidence instead. */
+async function indexedDeps(files: Record<string, string>): Promise<{ deps: RouterDependencies; root: string; engine: NrekiEngine }> {
+    const root = project(files);
+    const deps = depsFor(root);
+    const engine = deps.engine as unknown as NrekiEngine;
+    await engine.ensureIndexed();
+    return { deps, root, engine };
+}
+
 const textOf = (res: { content: Array<{ text?: string }> }) => res.content.map(c => c.text ?? "").join("\n");
 
 async function grep(deps: RouterDependencies, query: string, extra: Partial<NavigateParams> = {}): Promise<string> {
@@ -59,10 +69,10 @@ describe("fast_grep with no hit says only what it searched", () => {
         const text = await grep(deps, "NOWHERE_TOKEN");
         expect(text).toContain('No matches found for substring: "NOWHERE_TOKEN"');
         expect(text).toContain("indexed code of 2 files");
-        // What literal mode does not read: text beside a declaration (regex reads whole lines)...
-        expect(text).toContain("beside a declaration");
-        expect(text).toContain("regex:true");
-        // ...and files NREKI does not index, which the agent's own grep can read.
+        // Literal mode reads whole lines since 14.1: only files NREKI does not index are left
+        // out, and the agent's own grep can read those.
+        expect(text).not.toContain("beside a declaration");
+        expect(text).not.toContain("regex:true");
         expect(text).toContain(".md");
         expect(text).toContain(".d.ts");
         expect(text).not.toMatch(/absent/i);
@@ -213,5 +223,130 @@ describe("regex fast_grep reads a file only under the rules that admitted it", (
         // Nothing was skipped: the answer is the same as before.
         const literal = await grep(deps, "export const", { group_by: "count" });
         expect(literal).toContain("(complete)");
+    });
+});
+
+// 14.1: literal fast_grep reads the files' physical text, as regex does, and uses the indexed
+// declarations only to name the symbol of each line. Text beside a declaration on its line (a
+// trailing comment, the name a C typedef gives, a macro before a function) used to be lost.
+describe("literal fast_grep reads whole physical lines", () => {
+    const LANGS: Record<string, string> = {
+        "src/a.ts": "export const MAX_WAIT = 2500; // [T-TS]\nconst AAAAA = 1; const BBBBB = 2; // END_MARKER\nexport function used(): number { return MAX_WAIT + AAAAA + BBBBB; }\n",
+        "src/b.tsx": "export const Button = () => <b>x</b>; // [T-TSX]\n",
+        "src/c.py": "def f(): return 1  # [T-PY]\n",
+        "src/d.rs": "pub const MAX_WAIT: u32 = 2500; // [T-RS]\n",
+        "src/e.go": "package main\n\nfunc f() int { return 1 } // [T-GO]\n",
+        "src/f.css": ".btn { color: red; } /* [T-CSS] */\n",
+        "src/g.json": "{ \"name\": \"x\", \"version\": \"1.0\" }\n",
+        "src/h.java": "class A { int x = 1; } // [T-JAVA]\n",
+        "src/i.kt": "fun f() = 1 // [T-KT]\n",
+        "src/j.c": "int f(void) { return 1; } // [T-C]\ntypedef struct _ts ThreadStateT; // [T-C-TYPEDEF]\n",
+        "src/k.cpp": "int g() { return 1; } // [T-CPP]\n",
+    };
+
+    it("finds a trailing comment after a one-line declaration in every indexed language, on its line", async () => {
+        const { deps } = await indexedDeps(LANGS);
+        const where: Record<string, string> = {
+            "[T-TS]": "src/a.ts", "[T-TSX]": "src/b.tsx", "[T-PY]": "src/c.py", "[T-RS]": "src/d.rs", "[T-GO]": "src/e.go",
+            "[T-CSS]": "src/f.css", "[T-JAVA]": "src/h.java", "[T-KT]": "src/i.kt", "[T-C]": "src/j.c", "[T-CPP]": "src/k.cpp",
+        };
+        const line: Record<string, number> = { "[T-GO]": 3 };
+        for (const [marker, file] of Object.entries(where)) {
+            const text = await grep(deps, marker);
+            expect(text, marker).toContain("Found 1 match(es)");
+            expect(text, marker).toMatch(new RegExp(`${file.replace(/[.]/g, "\\.")} :: \\S+ \\(L${line[marker] ?? 1}\\)`));
+        }
+        expect(await grep(deps, "[T-C-TYPEDEF]")).toMatch(/src\/j\.c :: \S+ \(L2\)/);
+        // JSON: text beside a key on its line.
+        expect(await grep(deps, "\"1.0\" }")).toMatch(/src\/g\.json :: \S+ \(L1\)/);
+    });
+
+    it("finds text running across two declarations, and still counts every line once", async () => {
+        const { deps } = await indexedDeps(LANGS);
+        expect(await grep(deps, "END_MARKER")).toContain("src/a.ts :: <top-level> (L2)");
+        expect(await grep(deps, "1; const BBBBB")).toContain("src/a.ts :: <top-level> (L2)");
+        const one = await grep(deps, "BBBBB");
+        expect(one).toContain("src/a.ts :: BBBBB (L2)");
+        expect(one).toContain("Found 2 match(es)"); // L2 and L3
+        expect(await grep(deps, "BBBBB", { group_by: "count" })).toContain("Exact total: 2 occurrence(s) on 2 line(s) across 1 file(s) (complete)");
+        expect(await grep(deps, "BBBBB", { group_by: "file" })).toContain("src/a.ts: 2 occurrence(s) (2 line(s))");
+    });
+
+    it("literal and regex modes report the same lines", async () => {
+        const { deps } = await indexedDeps(LANGS);
+        const lines = (t: string) => [...t.matchAll(/(\S+) :: \S+ \(L(\d+)\)/g)].map(m => `${m[1]}:${m[2]}`).sort();
+        for (const q of ["[T-", "BBBBB", "return 1", "MAX_WAIT", "1; const", "\"version\""]) {
+            const literal = lines(await grep(deps, q));
+            const regex = lines(await grep(deps, q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), { regex: true }));
+            expect(literal.length, q).toBeGreaterThan(0);
+            expect(literal, q).toEqual(regex);
+        }
+    });
+
+    it("previews the whole physical line under the symbol it names", async () => {
+        const { deps } = await indexedDeps({ "src/two.ts": "export const ALPHA = 1; export const BETA = 2; // NOTE_PREVIEW\n" });
+        // The line goes to the smallest named chunk with a match on it (the handler's rule since
+        // before 14.1); the preview is the physical line, no longer that chunk's part of it.
+        const text = await grep(deps, "export const");
+        expect(text).toMatch(/src\/two\.ts :: (ALPHA|BETA) \(L1\): export const ALPHA = 1; export const BETA = 2; \/\/ NOTE_PREVIEW/);
+        expect(text).toContain("Found 1 match(es)");
+        expect(await grep(deps, "export const", { group_by: "count" })).toContain("Exact total: 2 occurrence(s) on 1 line(s) across 1 file(s)");
+    });
+
+    it("applies limit to hits exactly, and one file's matches do not crowd out another file", async () => {
+        const many = Array.from({ length: 220 }, (_, i) => `export const v${i} = ${i}; // [LIMIT-NOTE]`).join("\n") + "\n";
+        const { deps, engine } = await indexedDeps({ "src/first.ts": many, "src/second.ts": "export const w = 1; // [LIMIT-NOTE]\n" });
+        expect(await engine.fastGrep("[LIMIT-NOTE]", 1)).toHaveLength(1);
+        const text = await grep(deps, "[LIMIT-NOTE]");
+        expect(text).toContain("src/second.ts");
+        expect(await grep(deps, "[LIMIT-NOTE]", { group_by: "count" })).toContain("Exact total: 221 occurrence(s) on 221 line(s) across 2 file(s) (complete)");
+    });
+
+    it("finds the new text and forgets the old after a file is edited and reindexed", async () => {
+        const { deps, root, engine } = await indexedDeps({ "src/note.ts": "export const note = 1; // OLD_NOTE\n", "src/other.ts": "export const other = 2;\n" });
+        expect(await grep(deps, "OLD_NOTE")).toContain("src/note.ts");
+        fs.writeFileSync(path.join(root, "src", "note.ts"), "export const note = 1; // NEW_NOTE\n");
+        await engine.indexFile(path.join(root, "src", "note.ts"));
+        expect(await grep(deps, "NEW_NOTE")).toContain("src/note.ts");
+        expect(await grep(deps, "OLD_NOTE")).toContain("No matches found");
+    });
+
+    it("drops a text read before an edit when the read ends after it", async () => {
+        const { deps, root, engine } = await indexedDeps({ "src/note.ts": "export const note = 1; // OLD_NOTE\n" });
+        const file = path.join(root, "src", "note.ts");
+        // note.ts is read (old text in hand) but its handle does not close until the file has
+        // been edited and reindexed: the read ends after the edit.
+        const open = fs.promises.open.bind(fs.promises);
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        let held = false;
+        const spy = vi.spyOn(fs.promises, "open").mockImplementation(async (...args: Parameters<typeof fs.promises.open>) => {
+            const handle = await open(...args);
+            if (!held && path.resolve(String(args[0])) === path.resolve(file)) {
+                const close = handle.close.bind(handle);
+                handle.close = async () => { held = true; await gate; return close(); };
+            }
+            return handle;
+        });
+        try {
+            const pending = grep(deps, "_NOTE");
+            await vi.waitFor(() => expect(held).toBe(true));
+            fs.writeFileSync(file, "export const note = 1; // NEW_NOTE\n");
+            await engine.indexFile(file);
+            release();
+            await pending;
+        } finally {
+            spy.mockRestore();
+        }
+        expect(await grep(deps, "NEW_NOTE")).toContain("src/note.ts");
+        expect(await grep(deps, "OLD_NOTE")).toContain("No matches found");
+    });
+
+    it("keeps serving the indexed text of a file it cannot read now", async () => {
+        const { deps, root } = await indexedDeps({ "src/kept.ts": "export const kept = 1; // KEPT_MARK\n", "src/b.ts": "export const b = 2;\n" });
+        expect(await grep(deps, "export const")).toContain("src/kept.ts");
+        fs.rmSync(path.join(root, "src", "kept.ts"));
+        // The watcher would drop it; until then literal mode answers from the index, as before.
+        expect(await grep(deps, "kept = 1")).toContain("src/kept.ts");
     });
 });

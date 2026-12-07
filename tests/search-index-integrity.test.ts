@@ -168,20 +168,19 @@ describe("JavaScript top-level gaps", () => {
             const deps = { engine } as RouterDependencies;
             const grep = async (query: string) =>
                 (await handleFastGrep({ action: "fast_grep", query }, deps)).content[0].text;
-            const join = vi.spyOn(NrekiDB.prototype, "coalesceJavaScriptGaps");
-            try {
-                expect(await grep("group3")).toContain("Found 4 match(es)");
-                expect(join).not.toHaveBeenCalled();
+            expect(await grep("group3")).toContain("Found 4 match(es)");
 
-                const matches = await grep(`🧭");\r\n${middle}\r\nregisterPlugin("finish`);
-                expect(matches).toContain("Found 4 match(es) within 4 AST symbol(s)");
-                for (const file of files) {
-                    expect(matches).toContain(`${path.basename(file)} :: <top-level> (L6) [match spans multiple lines]`);
-                }
-                expect(join).toHaveBeenCalledTimes(1);
-                expect(await grep('🧭");\r\nfunction keep()')).toContain("No matches found");
-            } finally {
-                join.mockRestore();
+            // Literal mode reads the physical text (14.1): a multi-line query crosses the gaps
+            // split at 2,500 characters, and a declaration, as regex:true always did.
+            const matches = await grep(`🧭");\r\n${middle}\r\nregisterPlugin("finish`);
+            expect(matches).toContain("Found 4 match(es) within 4 AST symbol(s)");
+            for (const file of files) {
+                expect(matches).toContain(`${path.basename(file)} :: <top-level> (L6) [match spans multiple lines]`);
+            }
+            const intoDeclaration = await grep('🧭");\r\nfunction keep()');
+            expect(intoDeclaration).toContain("Found 4 match(es)");
+            for (const file of files) {
+                expect(intoDeclaration).toContain(`${path.basename(file)} :: <top-level> (L4) [match spans multiple lines]`);
             }
             engine.shutdown();
 

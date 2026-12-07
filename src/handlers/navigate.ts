@@ -44,6 +44,21 @@ const WEAK_JS_REF_NOTE = "[JS?] = the name only appears as a word inside a JS st
 const FAST_GREP_MAX_LINES = 120;
 /** Why a regex search did not read an indexed file again (utils/safe-read.ts). */
 const SKIP_WHY = "gone, grown past 500 KB, unreadable or now a link since indexing";
+
+/**
+ * The physical line holding offset `at` of `source`, trimmed, at most 160 characters. A match
+ * past the first 160 gets a window around it (after "…"), so the preview still shows it.
+ */
+function physicalLinePreview(source: string, at: number, len: number): string {
+    const start = source.lastIndexOf("\n", at - 1) + 1;
+    const nl = source.indexOf("\n", at);
+    const raw = source.slice(start, nl === -1 ? source.length : nl).replace(/\r$/, "");
+    const line = raw.trim();
+    const col = at - start - (raw.length - raw.trimStart().length);
+    if (col + len <= 160) return line.slice(0, 160);
+    const from = Math.max(0, col - 60);
+    return "…" + line.slice(from, from + 159);
+}
 /** A line repeated this often is printed once, with every location. */
 const FAST_GREP_GROUP_MIN = 3;
 const FAST_GREP_GROUP_FILES = 40;
@@ -1474,7 +1489,6 @@ async function completeFastGrep(
         const coverage = indexed === 0 && scopeRel
             ? `Nothing searched: NREKI indexes no file in "${scopeRel}". Use your own grep there.`
             : `Searched the indexed code of ${files} file${files === 1 ? "" : "s"}${skipped}. Not searched: ` +
-              (useRegex ? "" : "text beside a declaration on its line (regex:true reads whole lines) and ") +
               "files NREKI does not index (.md, .yml, .toml, .d.ts, dot-folders, >500 KB): use your own grep for those.";
         const missText = `No matches found for ${useRegex ? "regex" : "substring"}: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}`;
         const missTok = estimateTokens(missText);
@@ -1640,7 +1654,11 @@ async function completeFastGrep(
                         });
                     } else {
                         const lineEnd = nextNl !== -1 ? nextNl : chunk.raw_code.length;
-                        const context = chunk.raw_code.substring(currentLineStart, lineEnd).trim().slice(0, 160);
+                        // The whole physical line when the hit carries its file's text: a chunk
+                        // that starts or ends mid-line used to cut a second declaration or a comment.
+                        const context = chunk.source !== undefined && typeof chunk.start_index === "number"
+                            ? physicalLinePreview(chunk.source, chunk.start_index + scanPos, match.len)
+                            : chunk.raw_code.substring(currentLineStart, lineEnd).trim().slice(0, 160);
                         fileHits.push({
                             relPath, line: exactLine, context,
                             text: `${relPath} :: ${symName} (L${exactLine}): ${context}`,
