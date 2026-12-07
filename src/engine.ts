@@ -17,7 +17,7 @@ import chokidar, { type FSWatcher } from "chokidar";
 import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, ProjectFilter } from "./utils/project-filter.js";
 
 import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
-import type { MemoryChange, MemoryKey, MemoryWrite } from "./memory-store.js";
+import type { EngramRevision, MemoryChange, MemoryKey, MemoryWrite, TidyResult } from "./memory-store.js";
 import type { StoredEngram } from "./utils/engram-identity.js";
 import { estimateTokens } from "./utils/token-estimator.js";
 import { ASTParser, type ParseResult } from "./parser.js";
@@ -749,11 +749,11 @@ export class NrekiEngine {
     /** Deletes the examined revisions of engrams whose code changed and re-keys bare-name ones, in one transaction. */
     tidyEngrams(
         filePath: string,
-        forget: ReadonlyArray<{ symbol: string; astHash: string }>,
-        rekey: ReadonlyArray<{ from: string; to: string; astHash: string }>,
-    ): MemoryWrite {
-        if (forget.length === 0 && rekey.length === 0) return { state: "saved" };
-        return this.writeMemory({ tidy: { file: filePath, forget, rekey } });
+        forget: ReadonlyArray<EngramRevision>,
+        rekey: ReadonlyArray<{ from: string; to: string; astHash: string; insight: string }>,
+    ): TidyResult {
+        if (!this.db.ready) return { state: "failed", reason: "the database is not open" };
+        return this.db.memory.tidy(filePath, forget, rekey);
     }
 
     /** A memorize note or the plan pointer, as saved by any NREKI process on this project. */

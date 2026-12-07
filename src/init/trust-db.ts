@@ -16,6 +16,7 @@ import readline from "readline";
 import initSqlJs from "sql.js";
 import { NrekiDB } from "../database.js";
 import { unsignedMemoryIn, type MemoryWrite } from "../memory-store.js";
+import { trustKeyProblem } from "../utils/trust.js";
 import { adoptPins, type PinnedRule } from "../pin-memory.js";
 import { safePath, unsafeWriteTarget } from "../utils/path-jail.js";
 import { ENGRAM_MAX_CHARS } from "../utils/engram-identity.js";
@@ -116,26 +117,40 @@ export function liveServers(projectRoot: string): number[] {
     });
 }
 
+/**
+ * What a restoration did. `rejected`: entries the normal tools would refuse, never restored.
+ * `failed`: entries whose write failed (a locked file, a full disk); their source stays in the
+ * quarantine, so the next run offers it again.
+ */
+export interface AdoptionResult { engrams: number; notes: boolean; plan: boolean; pins: number; rejected: string[]; failed: string[] }
+
 /** Copy the reviewed quarantined memory into the current signed state. Existing entries win. */
 export async function adoptQuarantine(
     projectRoot: string,
     report: QuarantineReport,
     dbPath: string = path.join(projectRoot, ".nreki.db"),
-): Promise<{ engrams: number; notes: boolean; plan: boolean; pins: number; rejected: string[] }> {
+): Promise<AdoptionResult> {
     const live = liveServers(projectRoot);
     if (live.length > 0) {
         throw new Error(`a NREKI server is running for this project (pid ${live.join(", ")}); close the agent session first`);
     }
-    const result = { engrams: 0, notes: false, plan: false, pins: 0, rejected: [] as string[] };
+    const keyProblem = trustKeyProblem();
+    if (keyProblem) throw new Error(`the trust key is unavailable (${keyProblem}): restored memory could not be verified later`);
+    const result: AdoptionResult = { engrams: 0, notes: false, plan: false, pins: 0, rejected: [], failed: [] };
 
     // Everything adopted must be something the normal tools would have accepted
     // (S-03): inside the project, within the same size limits, no control chars.
     const sources = [report.db, report.memory].filter((source): source is QuarantinedMemory => source !== undefined);
+    const restored: string[] = [];
     if (sources.length > 0) {
         const db = new NrekiDB(dbPath, projectRoot);
         await db.initialize();
         try {
-            for (const source of sources) adoptMemory(db, projectRoot, source, result);
+            for (const source of sources) {
+                const failures = result.failed.length;
+                adoptMemory(db, projectRoot, source, result);
+                if (result.failed.length === failures) restored.push(source.file);
+            }
         } finally {
             db.close();
         }
@@ -147,11 +162,12 @@ export async function adoptQuarantine(
         result.rejected.push(...r.rejected.map(reason => `pin: ${reason}`));
     }
 
-    // Adopted files leave the quarantine so they are not offered again (never through a link).
+    // Restored files leave the quarantine so they are not offered again (never through a link).
+    // A source with a failed write stays there, and the next run offers it again.
     const adopted = path.join(quarantineDir(projectRoot), "adopted");
     if (!unsafeWriteTarget(projectRoot, path.join(adopted, "x"))) {
         fs.mkdirSync(adopted, { recursive: true });
-        for (const f of [report.db?.file, report.memory?.file, report.pins?.file]) {
+        for (const f of [...restored, report.pins?.file]) {
             if (f) try { fs.renameSync(f, path.join(adopted, path.basename(f))); } catch { /* best effort */ }
         }
     }
@@ -166,11 +182,11 @@ function adoptMemory(
     db: NrekiDB,
     projectRoot: string,
     source: QuarantinedMemory,
-    result: { engrams: number; notes: boolean; plan: boolean; rejected: string[] },
+    result: AdoptionResult,
 ): void {
     const saved = (label: string, written: MemoryWrite): boolean => {
         if (written.state === "saved") return true;
-        result.rejected.push(`${label}: not saved (${written.reason})`);
+        result.failed.push(`${label}: not written (${written.reason})`);
         return false;
     };
     for (const e of source.engrams) {
@@ -257,6 +273,11 @@ export async function runTrustDbCli(projectRoot: string): Promise<number> {
         out(`Restored ${r.engrams} engram(s)${r.notes ? ", memorize notes" : ""}${r.plan ? ", plan pointer" : ""}` +
             `${report.pins ? `, ${r.pins} pin(s)` : ""}.`);
         for (const why of r.rejected) out(`  skipped — ${showUntrusted(why)}`);
+        for (const why of r.failed) out(`  NOT restored — ${showUntrusted(why)}`);
+        if (r.failed.length > 0) {
+            out("Some entries could not be written. They stay in .nreki/quarantine; run nreki trust-db again once that is fixed.");
+            return 1;
+        }
         return 0;
     } catch (err) {
         process.stderr.write(`nreki trust-db: ${(err as Error).message}\n`);

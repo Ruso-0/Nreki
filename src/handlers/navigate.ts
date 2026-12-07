@@ -550,11 +550,11 @@ export async function handleOutline(
         symbols.map(s => ({ qualified: s.qualifiedName ?? s.name, bare: s.name, body: s.body, startLine: s.startLine })),
         stored,
     );
-    // Each by the revision examined here: an engram another process re-anchored since stays.
-    const revision = (key: string): string => stored.get(key)?.astHash ?? "";
+    // Each by the revision examined here, code and text: an engram another session rewrote since stays.
+    const examined = (key: string) => ({ astHash: stored.get(key)?.astHash ?? "", insight: stored.get(key)?.insight ?? "" });
     const tidied = deps.engine.tidyEngrams(resolvedPath,
-        placement.invalidated.map(symbol => ({ symbol, astHash: revision(symbol) })),
-        placement.rekeyed.map(({ from, to }) => ({ from, to, astHash: revision(from) })));
+        placement.invalidated.map(symbol => ({ symbol, ...examined(symbol) })),
+        placement.rekeyed.map(({ from, to }) => ({ from, to, ...examined(from) })));
     const invalidatedCount = placement.invalidated.length;
 
     const lowRiskSymbols: string[] = [];
@@ -619,11 +619,15 @@ export async function handleOutline(
         if (engramLine) lines.push(engramLine);
     }
 
-    if (invalidatedCount > 0) {
-        lines.push(tidied.state === "saved"
-            ? `\nNote: ${invalidatedCount} obsolete engram(s) automatically deleted because their underlying code changed.`
-            : `\nNote: ${invalidatedCount} obsolete engram(s) hidden because their underlying code changed; ` +
-                `deleting them failed (${tidied.reason}), so the next outline tries again.`);
+    if (invalidatedCount > 0 && tidied.state === "failed") {
+        lines.push(`\nNote: ${invalidatedCount} obsolete engram(s) hidden because their underlying code changed; ` +
+            `deleting them failed (${tidied.reason}), so the next outline tries again.`);
+    } else if (invalidatedCount > 0 && tidied.state === "saved") {
+        if (tidied.forgotten > 0) {
+            lines.push(`\nNote: ${tidied.forgotten} obsolete engram(s) automatically deleted because their underlying code changed.`);
+        }
+        const kept = invalidatedCount - tidied.forgotten;
+        if (kept > 0) lines.push(`\nNote: ${kept} engram(s) were rewritten in another session after this outline read them, and were kept.`);
     }
 
     if (lowRiskSymbols.length > 0) {

@@ -304,9 +304,11 @@ describe("6. NREKI's own files stay out of the project's way", () => {
     it("a failed save of .nreki.db leaves no temporary behind", async () => {
         const root = mkTmp("nreki-save-");
         const dbPath = path.join(root, "index-dir");
-        fs.mkdirSync(dbPath); // a folder where the DB file goes: the rename over it fails
         const db = new NrekiDB(dbPath, root);
         await db.initialize();
+        // A folder where the DB file goes, made after it was opened (one there at the start is
+        // an unreadable image, which the session never saves over): the rename over it fails.
+        fs.mkdirSync(dbPath);
         expect(() => db.save()).toThrow();
         expect(fs.readdirSync(root).filter(n => n.endsWith(".tmp"))).toEqual([]);
         fs.rmSync(dbPath, { recursive: true, force: true });

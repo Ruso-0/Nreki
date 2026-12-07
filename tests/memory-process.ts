@@ -8,6 +8,8 @@
  *   hold-index <root> <dbPath> <marker>
  *       Saves the index and stops just before publishing it, after writing <marker>: it keeps
  *       whatever lock that save holds until the process is killed.
+ *   migrate-and-die <root> <dbPath>
+ *       Opens the database, importing a 13.5 image's memory, and exits without closing it.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -47,8 +49,18 @@ async function holdIndex(root: string, dbPath: string, marker: string): Promise<
     db.save();
 }
 
+/** Opens the database (which imports the old memory) and dies without closing it. */
+async function migrateAndDie(root: string, dbPath: string): Promise<void> {
+    const db = new NrekiDB(dbPath, root);
+    await db.initialize();
+    process.exit(0);
+}
+
 const [command, ...args] = process.argv.slice(2);
-if (command === "engram") {
+if (command === "migrate-and-die") {
+    const [root, dbPath] = args;
+    await migrateAndDie(root, dbPath);
+} else if (command === "engram") {
     const [root, dbPath, file, symbol, text, skew] = args;
     await engram(root, dbPath, file, symbol, text, Number(skew));
 } else if (command === "hold-index") {

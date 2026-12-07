@@ -118,8 +118,8 @@ describe("I-02: two servers change engrams key by key, without undoing each othe
 
         expect(b.writeMemory({ notes: [["nreki_scratchpad", "B's notes"]] }).state).toBe("saved");
         b.save(); // the index file changes under A
-        const forget = [{ symbol: "verify", astHash: "h1" }];
-        expect(a.writeMemory({ tidy: { file: path.join(dir, "auth.ts"), forget, rekey: [] } }).state).toBe("saved");
+        const forget = [{ symbol: "verify", astHash: "h1", insight: "v1" }];
+        expect(a.memory.tidy(path.join(dir, "auth.ts"), forget, [])).toEqual({ state: "saved", forgotten: 1, rekeyed: 0 });
         a.close();
         b.close();
 
@@ -138,7 +138,7 @@ describe("I-02: two servers change engrams key by key, without undoing each othe
         const b = await open(dbFile, dir);
 
         b.upsertEngram(path.join(dir, "auth.ts"), "verify", "h2", "v2");
-        b.writeMemory({ tidy: { file: path.join(dir, "auth.ts"), forget: [{ symbol: "sign", astHash: "h1" }], rekey: [] } });
+        b.memory.tidy(path.join(dir, "auth.ts"), [{ symbol: "sign", astHash: "h1", insight: "s1" }], []);
         a.upsertEngram(path.join(dir, "pay.ts"), "charge", "h1", "c1"); // A still holds v1 and sign
         a.close();
         b.close();

@@ -107,7 +107,7 @@ describe("S-02: memory is signed by content, not only by a random id", () => {
         await db.initialize();
         db.upsertEngram(path.join(dir, "a.ts"), "f", "h", "ASSERT mine");
         db.writeMemory({ notes: [["nreki_scratchpad", "notes"]] });
-        db.writeMemory({ tidy: { file: path.join(dir, "a.ts"), forget: [{ symbol: "f", astHash: "h" }], rekey: [] } });
+        db.memory.tidy(path.join(dir, "a.ts"), [{ symbol: "f", astHash: "h", insight: "ASSERT mine" }], []);
         db.upsertEngram(path.join(dir, "a.ts"), "g", "h", "ASSERT kept");
         db.close();
         const again = new NrekiDB(path.join(dir, ".nreki.db"), dir);

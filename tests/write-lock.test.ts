@@ -235,7 +235,8 @@ describe("the index lock shared by NREKI processes", () => {
         const writes = [
             db.upsertEngram(file, "noted", "h", "kept note"),
             db.upsertEngram(file, "dropped", "h", "deleted note"),
-            db.writeMemory({ tidy: { file, forget: [{ symbol: "dropped", astHash: "h" }], rekey: [{ from: "noted", to: "Noted.noted", astHash: "h" }] } }),
+            db.memory.tidy(file, [{ symbol: "dropped", astHash: "h", insight: "deleted note" }],
+                [{ from: "noted", to: "Noted.noted", astHash: "h", insight: "kept note" }]),
         ];
         expect(writes.map(w => w.state)).toEqual(["saved", "saved", "saved"]);
         expect(reader.getEngramsForFile(file)).toEqual(new Map([["Noted.noted", { astHash: "h", insight: "kept note" }]]));

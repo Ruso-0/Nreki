@@ -22,7 +22,8 @@ import { unsafeWriteTarget } from "./path-jail.js";
 const KEY_HEX = /^[0-9a-f]{64}$/;
 const TAG_HEX = /^[0-9a-f]{64}$/;
 
-let cached: { dir: string; key: Buffer } | null = null;
+/** `problem`: why the key is held in memory only (a later process cannot verify what it signs). */
+let cached: { dir: string; key: Buffer; problem: string | null } | null = null;
 
 /** Where the per-user key lives. NREKI_TRUST_DIR overrides it (tests, portable installs). */
 export function trustDir(): string {
@@ -34,6 +35,7 @@ function loadOrCreateKey(): Buffer {
     if (cached && cached.dir === dir) return cached.key;
     const file = path.join(dir, "trust.key");
     let key: Buffer;
+    let problem: string | null = null;
     try {
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
         try {
@@ -48,11 +50,22 @@ function loadOrCreateKey(): Buffer {
     } catch (err) {
         // Read-only home etc.: signatures still protect this process, but files
         // written now will not verify next run (they get quarantined, not trusted).
+        problem = `${path.join(dir, "trust.key")} could not be read or created: ${(err as Error).message}`;
         logger.warn(`[NREKI] No persistent trust key (${(err as Error).message}); using a temporary one.`);
         key = crypto.randomBytes(32);
     }
-    cached = { dir, key };
+    cached = { dir, key, problem };
     return key;
+}
+
+/**
+ * Why the trust key is a temporary one, or null when it is the persistent per-user key. What a
+ * temporary key signs no later process can verify, and what the persistent key signed cannot be
+ * verified with it: callers neither confirm new signed state nor treat old state as foreign.
+ */
+export function trustKeyProblem(): string | null {
+    loadOrCreateKey();
+    return cached?.problem ?? null;
 }
 
 /** HMAC-SHA256 of `payload`, domain-separated by `purpose` (e.g. "db", "pins"). */
@@ -81,8 +94,9 @@ export function quarantinePathFor(file: string): string {
 /**
  * Move an unverified state file aside (never deleted: a person may adopt it
  * with `nreki trust-db`). Returns the new path, or null if it could not move.
+ * With `keep`, it is copied instead and the original stays where it is.
  */
-export function quarantineFile(file: string): string | null {
+export function quarantineFile(file: string, keep = false): string | null {
     const target = quarantinePathFor(file);
     // <root>/.nreki/quarantine/<name>: never move or copy through a link (a
     // `.nreki` shipped as one; the copy fallback read a linked file's target).
@@ -94,7 +108,8 @@ export function quarantineFile(file: string): string | null {
         return null;
     }
     try {
-        fs.renameSync(file, target);
+        if (keep) fs.copyFileSync(file, target);
+        else fs.renameSync(file, target);
         return target;
     } catch {
         // Locked by another process (Windows): keep a copy; the caller stops reading the original.

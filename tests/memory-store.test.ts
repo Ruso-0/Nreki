@@ -138,11 +138,12 @@ describe("memory in .nreki/memory.sqlite", () => {
             const examined = stale.engramsForFile(file).get("target");
             expect(examined?.astHash).toBe("h1");
             fresh.write({ engram: { file, symbol: "target", astHash: "h2", insight: "new note" } });
-            expect(stale.write({ tidy: { file, forget: [{ symbol: "target", astHash: "h1" }], rekey: [] } }).state).toBe("saved");
+            expect(stale.tidy(file, [{ symbol: "target", astHash: "h1", insight: "old note" }], [])).toEqual({ state: "saved", forgotten: 0, rekeyed: 0 });
             expect(fresh.engramsForFile(file).get("target")).toEqual({ astHash: "h2", insight: "new note" });
 
             stale.write({ engram: { file, symbol: "run", astHash: "h3", insight: "saved under a bare name" } });
-            expect(stale.write({ tidy: { file, forget: [], rekey: [{ from: "run", to: "Beta.run", astHash: "h3" }] } }).state).toBe("saved");
+            expect(stale.tidy(file, [], [{ from: "run", to: "Beta.run", astHash: "h3", insight: "saved under a bare name" }]))
+                .toEqual({ state: "saved", forgotten: 0, rekeyed: 1 });
             expect(fresh.engramsForFile(file).get("Beta.run")).toEqual({ astHash: "h3", insight: "saved under a bare name" });
             expect(fresh.engramsForFile(file).has("run")).toBe(false);
         } finally {
@@ -244,11 +245,16 @@ describe("memory in .nreki/memory.sqlite", () => {
         reader.close();
     });
 
-    it("writes no memory through a .nreki that is a link, and still shows the old database's notes", async () => {
+    it("writes no memory through a .nreki that is a link, and still shows the old database's notes", async (ctx) => {
         await writeLegacyImage(dbPath, root, [], { nreki_scratchpad: "old notes" });
         const outside = tmp("nreki-memory-outside-");
         fs.rmSync(path.join(root, ".nreki"), { recursive: true, force: true });
-        fs.symlinkSync(outside, path.join(root, ".nreki"), "junction");
+        try {
+            fs.symlinkSync(outside, path.join(root, ".nreki"), process.platform === "win32" ? "junction" : "dir");
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("cannot create a junction or symlink here"); return; }
+            throw err;
+        }
         const db = new NrekiDB(dbPath, root);
         await db.initialize();
         try {

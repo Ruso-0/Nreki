@@ -21,9 +21,9 @@ import path from "path";
 import { logger } from "./utils/logger.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
-import { quarantineFile, signState, verifyState } from "./utils/trust.js";
+import { quarantineFile, signState, trustKeyProblem, verifyState } from "./utils/trust.js";
 import { unsafeWriteTarget } from "./utils/path-jail.js";
-import { MEMORY_KEYS, MemoryStore, type LegacyMemory, type MemoryChange, type MemoryKey, type MemoryWrite } from "./memory-store.js";
+import { MEMORY_KEYS, MemoryStore, stateFileFor, type LegacyMemory, type LegacySource, type MemoryChange, type MemoryKey, type MemoryWrite } from "./memory-store.js";
 import type { StoredEngram } from "./utils/engram-identity.js";
 
 // ─── Motores de Búsqueda (Segregación de Dominio) ───
@@ -40,6 +40,13 @@ const KEYWORD_SLICE_MS = 12;
 
 /** One process's saved row for a file, as the inventory merge compares it. */
 interface FileRevision { hash: string; mtime: number; size: number; statKey: string; indexedAt: string }
+
+/** What happened to an image this process could not use: moved, copied, replaced since, or left. */
+type QuarantineOutcome =
+    | { kind: "moved"; target: string }
+    | { kind: "copied"; target: string }
+    | { kind: "replaced" }
+    | { kind: "failed" };
 
 /** Image metadata: this image's own memory (NREKI 13.5 and earlier) was imported into a memory file. */
 const MEMORY_MIGRATED_KEY = "memory_file_migrated";
@@ -230,6 +237,12 @@ export class NrekiDB {
         }
         await this.initPromise;
         this.closed = false;
+        if (this.migrationUnsaved) {
+            // Saved now: a process that dies before closing must not leave an image whose memory
+            // a deleted memory file would import again.
+            this.migrationUnsaved = false;
+            this.saveSoon();
+        }
     }
 
     private async _init(): Promise<void> {
@@ -238,19 +251,30 @@ export class NrekiDB {
 
         // Load existing database if it exists
         let loadedFromDisk = false;
+        this.noSaveReason = null;
         this.diskStamp = this.stampOnDisk();
+        const examined = this.diskStamp;
+        let image: Buffer | null = null;
         if (fs.existsSync(this.dbPath)) {
             try {
-                const fileBuffer = fs.readFileSync(this.dbPath);
-                this.db = new SQL.Database(fileBuffer);
-                loadedFromDisk = true;
+                image = fs.readFileSync(this.dbPath);
             } catch (err) {
-                logger.error(`[NREKI] Database corrupted at ${this.dbPath}. Wiping to recover: ${err}`);
-                try { fs.unlinkSync(this.dbPath); } catch {}
-                this.db = new SQL.Database();
+                // Unreadable is not damaged (a held or failing disk): the file stays as it is, this
+                // session neither imports from it nor saves over it, and a later one reads it.
+                this.stopSaving(`${this.dbPath} could not be read (${err instanceof Error ? err.message : String(err)}); it is left as it is`);
             }
+        }
+        const loaded = image ? new SQL.Database(image) : null;
+        if (loaded && NrekiDB.readable(loaded)) {
+            this.db = loaded;
+            loadedFromDisk = true;
         } else {
+            loaded?.close();
             this.db = new SQL.Database();
+            if (loaded) {
+                const outcome = this.quarantineExamined(examined);
+                logger.error(`[NREKI] ${this.dbPath} is not a database NREKI can read. ${NrekiDB.describeQuarantine(outcome)}The index is rebuilt.`);
+            }
         }
 
         // Setup schema first (creates metadata table needed for dimension lookup)
@@ -261,9 +285,21 @@ export class NrekiDB {
         // and earlier) are imported as the agent's OWN memory. A DB this user
         // did not create on this machine (shipped with a cloned repo, copied,
         // or written by NREKI <= 12.0.0) is quarantined, never read. See
-        // utils/trust.ts.
+        // utils/trust.ts. Without the persistent trust key nothing can be
+        // verified: the file is neither trusted nor moved, and not saved over.
         if (!this.ownerVerified() || !this.memoryVerified()) {
-            if (loadedFromDisk) this.quarantineUntrusted(SQL);
+            const keyProblem = trustKeyProblem();
+            if (keyProblem) {
+                if (loadedFromDisk) {
+                    this.db.close();
+                    this.db = new SQL.Database();
+                    this.setupSchema();
+                    loadedFromDisk = false;
+                }
+                this.stopSaving(`the trust key is unavailable (${keyProblem}), so ${this.dbPath} cannot be verified`);
+            } else if (loadedFromDisk) {
+                this.quarantineUntrusted(SQL, examined);
+            }
             this.signOwner();
         }
 
@@ -294,13 +330,17 @@ export class NrekiDB {
 
         // Memory lives in .nreki/memory.sqlite (memory-store.ts). This image's own engrams and
         // notes are what NREKI 13.5 and earlier wrote: imported once, read-only, kept as they are.
-        this.memoryStore = new MemoryStore(MemoryStore.fileFor(this.dbPath), this.projectRoot, {
+        // An image this session could not read or verify is no source: nothing is recorded as
+        // imported, and a later session imports it.
+        const legacy: LegacySource | undefined = this.noSaveReason === null ? {
             migrated: () => this.getMetadata(MEMORY_MIGRATED_KEY) !== null,
             read: () => this.legacyMemory(),
-        });
+        } : undefined;
+        this.memoryStore = new MemoryStore(MemoryStore.fileFor(this.dbPath), this.projectRoot, legacy);
         const imported = this.memoryStore.importLegacy();
         if ((imported === "imported" || imported === "present" || imported === "skipped") && this.getMetadata(MEMORY_MIGRATED_KEY) === null) {
             this.setMetadata(MEMORY_MIGRATED_KEY, new Date().toISOString());
+            this.migrationUnsaved = true;
         }
         if (imported === "imported") {
             logger.info(`[NREKI] Memory moved to ${this.memoryStore.file}; ${this.dbPath} keeps its own copy for NREKI 13.5 and earlier.`);
@@ -466,7 +506,7 @@ export class NrekiDB {
         this.db.run("INSERT OR REPLACE INTO metadata (key, value) VALUES ('memory_tag', ?)", [signState("memory", this.memoryDigest())]);
     }
 
-    private quarantineUntrusted(SQL: Awaited<ReturnType<typeof initSqlJs>>): void {
+    private quarantineUntrusted(SQL: Awaited<ReturnType<typeof initSqlJs>>, examined: string | null): void {
         const count = (table: string) => {
             try {
                 const r = this.db.exec(`SELECT COUNT(*) FROM ${table}`);
@@ -476,17 +516,72 @@ export class NrekiDB {
         const engrams = count("engrams");
         const hasNotes = this.getMetadata("nreki_scratchpad") !== null;
         this.db.close();
-        const moved = quarantineFile(this.dbPath);
+        const outcome = this.quarantineExamined(examined);
         this.db = new SQL.Database();
         this.setupSchema();
         logger.warn(
             `[NREKI] ${this.dbPath} has no valid owner signature (written by NREKI <= 12.0.0, on another machine, ` +
-            `or shipped with the repository). ` +
-            (moved ? `Moved to ${moved}. ` : `It could not be moved and will be overwritten. `) +
+            `or shipped with the repository). ` + NrekiDB.describeQuarantine(outcome) +
             `Nothing from it is loaded (${engrams} engram(s)${hasNotes ? ", memorize notes" : ""}, plan, index); ` +
             `the index is rebuilt. If it is yours, restore its engrams and notes from an interactive terminal: ` +
             `npx nreki trust-db`,
         );
+    }
+
+    /** How long the image's quarantine waits for the index lock before keeping a copy instead. */
+    static QUARANTINE_LOCK_WAIT_MS = 2_000;
+
+    /**
+     * Moves aside the image this process examined and cannot use: under the index lock, and only
+     * while the file is still that image, since another process may have saved a new one in the
+     * meantime. Without the lock in time (or through a linked .nreki), a copy is kept instead.
+     */
+    private quarantineExamined(examined: string | null): QuarantineOutcome {
+        let lock: DatabaseSync | null = null;
+        try {
+            lock = this.lockIndex(NrekiDB.QUARANTINE_LOCK_WAIT_MS);
+        } catch {
+            lock = null;
+        }
+        try {
+            if (lock && this.stampOnDisk() !== examined) return { kind: "replaced" };
+            const target = quarantineFile(this.dbPath, lock === null);
+            if (!target) return { kind: "failed" };
+            return lock ? { kind: "moved", target } : { kind: "copied", target };
+        } finally {
+            if (lock) NrekiDB.unlockIndex(lock);
+        }
+    }
+
+    private static describeQuarantine(outcome: QuarantineOutcome): string {
+        switch (outcome.kind) {
+            case "moved": return `Moved to ${outcome.target}. `;
+            case "copied": return `Copied to ${outcome.target}; the file itself is replaced by this session's next save. `;
+            case "replaced": return "Another process saved a new image there meanwhile; that one is kept. ";
+            case "failed": return "It could not be moved and will be overwritten. ";
+        }
+    }
+
+    /** Whether sql.js can read `db`: it opens any bytes and fails only at the first query. */
+    private static readable(db: SqlJsDatabase): boolean {
+        try {
+            db.exec("SELECT COUNT(*) FROM sqlite_master");
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /** Why this session does not save the image (null: it does). Saving would replace an image it
+     *  could not read, or could not verify for want of the persistent trust key. */
+    private noSaveReason: string | null = null;
+    /** The image's migration marker was set in this session and is not on disk yet. */
+    private migrationUnsaved = false;
+
+    private stopSaving(reason: string): void {
+        if (this.noSaveReason !== null) return;
+        this.noSaveReason = reason;
+        logger.warn(`[NREKI] Not saving the index this session: ${reason}. It is served from memory.`);
     }
 
     setFastGrepCacheInvalidationHook(hook: ((filePath?: string) => void) | null, onPeerFile?: (file: string, imported: boolean, current: boolean) => void): void {
@@ -848,9 +943,9 @@ export class NrekiDB {
     /** Longest a background save waits for the index lock before it gives up (and is retried later). */
     static ASYNC_LOCK_WAIT_MS = 75_000;
 
-    /** `<folder of the index>/.nreki/index-lock.sqlite`: an empty file whose SQLite lock is the index lock. */
+    /** `<folder of the index>/.nreki/index-lock.sqlite` (see stateFileFor): an empty file whose SQLite lock is the index lock. */
     private indexLockFile(): string {
-        return path.join(path.dirname(path.resolve(this.dbPath)), ".nreki", "index-lock.sqlite");
+        return stateFileFor(this.dbPath, "index-lock");
     }
 
     /**
@@ -900,7 +995,7 @@ export class NrekiDB {
      * for it below. A failure is a rejection.
      */
     saveAsync(): Promise<void> {
-        if (!this.db || this.closed || this.closing || this.dbPath === ":memory:") return Promise.resolve();
+        if (!this.db || this.closed || this.closing || this.dbPath === ":memory:" || this.noSaveReason !== null) return Promise.resolve();
         try {
             fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
             const lock = this.lockIndex(0);
@@ -934,7 +1029,7 @@ export class NrekiDB {
 
     /** Persist database and vector index to disk, waiting up to LOCK_WAIT_MS for the index lock. */
     save(): void {
-        if (!this.db || this.dbPath === ":memory:") return;
+        if (!this.db || this.dbPath === ":memory:" || this.noSaveReason !== null) return;
         fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
         // sql.js exports a whole image: one process at a time stamps, merges, exports and
         // renames, including two first writers with no DB on disk yet.

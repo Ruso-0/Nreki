@@ -10,15 +10,17 @@
  *
  * Every row is signed (utils/trust.ts). Memory is shown to the agent as its own notes, so a
  * row signed elsewhere (a file shipped with a repository) is never read: it is copied to
- * .nreki/quarantine/ for `nreki trust-db` and removed.
+ * .nreki/quarantine/ for `nreki trust-db` and removed. While the persistent trust key cannot be
+ * read, nothing is written and nothing is moved: no later process could verify a new row, and
+ * this one cannot tell the user's rows from foreign ones.
  */
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { logger } from "./utils/logger.js";
 import { unsafeWriteTarget } from "./utils/path-jail.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
-import { quarantineFile, quarantinePathFor, signState, verifyState } from "./utils/trust.js";
+import { quarantineFile, quarantinePathFor, signState, trustKeyProblem, verifyState } from "./utils/trust.js";
 import type { StoredEngram } from "./utils/engram-identity.js";
 
 /** Notes the agent gets back as its own. The plan pointer is a path inside the project. */
@@ -28,20 +30,20 @@ export type MemoryKey = (typeof MEMORY_KEYS)[number];
 /** One engram as a tool anchors it; `file` is stored under its project-relative key. */
 export interface EngramWrite { file: string; symbol: string; astHash: string; insight: string }
 
-/** One transaction: notes written together, one engram, or an outline's cleanup of one file. */
+/** One transaction: notes written together, or one engram. */
 export type MemoryChange =
     | { notes: ReadonlyArray<readonly [MemoryKey, string]> }
-    | { engram: EngramWrite }
-    | { tidy: {
-        file: string;
-        /** Engrams whose code changed, each by the revision that was examined. */
-        forget: ReadonlyArray<{ symbol: string; astHash: string }>;
-        /** Engrams saved under a bare name, re-stored under their qualified name. */
-        rekey: ReadonlyArray<{ from: string; to: string; astHash: string }>;
-    } };
+    | { engram: EngramWrite };
 
 /** Whether a change is on disk. A failed change was applied nowhere, not even in this session. */
 export type MemoryWrite = { state: "saved" } | { state: "failed"; reason: string };
+
+/** An engram as a reader saw it. Its code (astHash) and its text both identify the revision. */
+export interface EngramRevision { symbol: string; astHash: string; insight: string }
+
+/** An outline's cleanup of one file: the engrams it deleted and re-keyed. A row another
+ *  process changed after it was read is left as it is, and not counted. */
+export type TidyResult = { state: "saved"; forgotten: number; rekeyed: number } | { state: "failed"; reason: string };
 
 /** The memory a NREKI 13.5 image holds. */
 export interface LegacyMemory {
@@ -58,10 +60,22 @@ export interface LegacySource {
 
 /**
  * imported: the old memory was copied in now. present / skipped: the file already had it, or
- * the image says an earlier file did. none: no file and nothing to import. unavailable: memory
- * cannot be written here. failed: the import could not run now (it is retried by the next write).
+ * there was none to copy. none: no file, or no image to import from. unavailable: memory cannot
+ * be written here now. failed: the import could not run now (the next write retries it).
  */
 export type LegacyImport = "imported" | "present" | "skipped" | "none" | "unavailable" | "failed";
+
+/**
+ * NREKI's own files for the index at `dbPath`, in the `.nreki` folder beside it. The usual
+ * `.nreki.db` keeps `memory.sqlite` and `index-lock.sqlite`; an index with another name gets a
+ * pair of its own (`<name>.memory.sqlite`), so two indexes in one folder never share memory.
+ */
+export function stateFileFor(dbPath: string, kind: "memory" | "index-lock"): string {
+    const abs = path.resolve(dbPath);
+    const name = path.basename(abs);
+    const file = `${kind}.sqlite`;
+    return path.join(path.dirname(abs), ".nreki", name === ".nreki.db" ? file : `${name}.${file}`);
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS engrams (
@@ -153,13 +167,16 @@ function inWriteTransaction<T>(db: DatabaseSync, work: () => T): T {
     }
 }
 
+/** A row whose signature failed, as it was found: removed only if it is still exactly that. */
+interface ForeignRow { remove: string; key: SQLInputValue[]; tag: SQLInputValue }
+
 export class MemoryStore {
     /** How long a write waits for another process's transaction, and a read for its commit. */
     static WAIT_MS = 2_500;
 
     /** `<folder of the index>/.nreki/memory.sqlite`; an index in memory keeps memory in memory. */
     static fileFor(dbPath: string): string {
-        return dbPath === ":memory:" ? ":memory:" : path.join(path.dirname(path.resolve(dbPath)), ".nreki", "memory.sqlite");
+        return dbPath === ":memory:" ? ":memory:" : stateFileFor(dbPath, "memory");
     }
 
     readonly file: string;
@@ -183,35 +200,39 @@ export class MemoryStore {
 
     /** The engrams stored for `filePath`, by symbol. Rows this user did not sign are left out. */
     engramsForFile(filePath: string): Map<string, StoredEngram> {
-        const result = new Map<string, StoredEngram>();
-        const db = this.connection(false);
-        if (!db) return result;
-        const key = this.engramKey(filePath);
-        const rows = db.prepare("SELECT symbol_name, ast_hash, insight, tag FROM engrams WHERE path = ? ORDER BY symbol_name").all(key);
-        for (const row of rows) {
-            const symbol = text(row.symbol_name);
-            const astHash = text(row.ast_hash);
-            const insight = text(row.insight);
-            if (!engramSigned(key, symbol, astHash, insight, row.tag)) {
-                this.warnForeign();
-                continue;
+        return this.reading(() => {
+            const result = new Map<string, StoredEngram>();
+            const db = this.connection(false);
+            if (!db) return result;
+            const key = this.engramKey(filePath);
+            const rows = db.prepare("SELECT symbol_name, ast_hash, insight, tag FROM engrams WHERE path = ? ORDER BY symbol_name").all(key);
+            for (const row of rows) {
+                const symbol = text(row.symbol_name);
+                const astHash = text(row.ast_hash);
+                const insight = text(row.insight);
+                if (!engramSigned(key, symbol, astHash, insight, row.tag)) {
+                    this.warnUnverified();
+                    continue;
+                }
+                result.set(symbol, { astHash, insight });
             }
-            result.set(symbol, { astHash, insight });
-        }
-        return result;
+            return result;
+        });
     }
 
     note(key: MemoryKey): string | null {
-        const db = this.connection(false);
-        if (!db) return null;
-        const row = db.prepare("SELECT value, tag FROM notes WHERE key = ?").get(key);
-        if (!row) return null;
-        const value = text(row.value);
-        if (!verifyState("memory-note", JSON.stringify([key, value]), row.tag)) {
-            this.warnForeign();
-            return null;
-        }
-        return value;
+        return this.reading(() => {
+            const db = this.connection(false);
+            if (!db) return null;
+            const row = db.prepare("SELECT value, tag FROM notes WHERE key = ?").get(key);
+            if (!row) return null;
+            const value = text(row.value);
+            if (!verifyState("memory-note", JSON.stringify([key, value]), row.tag)) {
+                this.warnUnverified();
+                return null;
+            }
+            return value;
+        });
     }
 
     /**
@@ -220,26 +241,20 @@ export class MemoryStore {
      * throws: a change that fails is reported with its reason and was not applied.
      */
     write(change: MemoryChange): MemoryWrite {
-        if (this.closed) return { state: "failed", reason: "the memory store is closed" };
-        let db: DatabaseSync | null;
-        try {
-            db = this.connection(true);
-        } catch (error) {
-            return { state: "failed", reason: this.reason(error) };
-        }
-        if (!db || this.unavailable !== null) return { state: "failed", reason: this.unavailable ?? "memory cannot be written here" };
-        const conn = db;
-        try {
-            conn.exec(`PRAGMA busy_timeout = ${MemoryStore.WAIT_MS}`);
-            inWriteTransaction(conn, () => {
-                if (!this.legacyChecked) this.importLegacyRows(conn);
-                this.apply(conn, change);
-            });
-            this.legacyChecked = true;
-            return { state: "saved" };
-        } catch (error) {
-            return { state: "failed", reason: this.reason(error) };
-        }
+        const done = this.transact(db => this.apply(db, change));
+        return done.ok ? { state: "saved" } : { state: "failed", reason: done.reason };
+    }
+
+    /**
+     * Deletes engrams whose code changed and re-stores bare-name ones under their qualified name,
+     * in one transaction. Each is matched by the revision examined (code and text): an engram
+     * another process rewrote in the meantime, even on the same code, is kept.
+     */
+    tidy(filePath: string, forget: ReadonlyArray<EngramRevision>,
+        rekey: ReadonlyArray<{ from: string; to: string; astHash: string; insight: string }>): TidyResult {
+        if (forget.length === 0 && rekey.length === 0) return { state: "saved", forgotten: 0, rekeyed: 0 };
+        const done = this.transact(db => this.tidyRows(db, filePath, forget, rekey));
+        return done.ok ? { state: "saved", ...done.value } : { state: "failed", reason: done.reason };
     }
 
     /**
@@ -248,6 +263,7 @@ export class MemoryStore {
      */
     importLegacy(): LegacyImport {
         if (!this.legacy || this.closed) return "none";
+        if (trustKeyProblem()) return "unavailable";
         const legacy = this.legacy.migrated() ? null : this.legacy.read();
         const create = legacy !== null && (legacy.engrams.length > 0 || legacy.notes.length > 0);
         try {
@@ -321,7 +337,8 @@ export class MemoryStore {
                 db.exec("PRAGMA synchronous = FULL");
                 this.createSchema(db);
                 this.identity = this.fileIdentity();
-                this.dropForeignRows(db);
+                // Without the persistent key the user's rows cannot be told from foreign ones.
+                if (!trustKeyProblem()) this.dropForeignRows(db);
                 return db;
             } catch (error) {
                 try { db?.close(); } catch { /* never opened */ }
@@ -387,7 +404,46 @@ export class MemoryStore {
             : messageOf(error);
     }
 
+    /** A read that another process's unfinished write holds up past WAIT_MS says so. */
+    private reading<T>(read: () => T): T {
+        try {
+            return read();
+        } catch (error) {
+            if (sqliteCode(error) !== SQLITE_BUSY) throw error;
+            throw new Error(`[NREKI] Memory is locked by another NREKI process: one of its writes to ${this.file} ` +
+                `has not finished after ${MemoryStore.WAIT_MS} ms. Try again.`);
+        }
+    }
+
     // ─── Writes ──────────────────────────────────────────────────
+
+    /** One write transaction, after importing the old image's memory if this process has not yet. */
+    private transact<T>(work: (db: DatabaseSync) => T): { ok: true; value: T } | { ok: false; reason: string } {
+        if (this.closed) return { ok: false, reason: "the memory store is closed" };
+        const keyProblem = trustKeyProblem();
+        if (keyProblem) {
+            return { ok: false, reason: `the trust key is unavailable (${keyProblem}), so no later session could verify this change` };
+        }
+        let db: DatabaseSync | null;
+        try {
+            db = this.connection(true);
+        } catch (error) {
+            return { ok: false, reason: this.reason(error) };
+        }
+        if (!db || this.unavailable !== null) return { ok: false, reason: this.unavailable ?? "memory cannot be written here" };
+        const conn = db;
+        try {
+            conn.exec(`PRAGMA busy_timeout = ${MemoryStore.WAIT_MS}`);
+            const value = inWriteTransaction(conn, () => {
+                if (!this.legacyChecked) this.importLegacyRows(conn);
+                return work(conn);
+            });
+            this.legacyChecked = true;
+            return { ok: true, value };
+        } catch (error) {
+            return { ok: false, reason: this.reason(error) };
+        }
+    }
 
     private apply(db: DatabaseSync, change: MemoryChange): void {
         if ("notes" in change) {
@@ -395,40 +451,49 @@ export class MemoryStore {
             for (const [key, value] of change.notes) put.run(key, value, noteTag(key, value));
             return;
         }
-        if ("engram" in change) {
-            const { file, symbol, astHash, insight } = change.engram;
-            const key = this.engramKey(file);
-            db.prepare("INSERT OR REPLACE INTO engrams (path, symbol_name, ast_hash, insight, tag) VALUES (?, ?, ?, ?, ?)")
-                .run(key, symbol, astHash, insight, engramTag(key, symbol, astHash, insight));
-            return;
-        }
-        const key = this.engramKey(change.tidy.file);
-        // Only the revision examined: another process may have anchored a new one since.
-        const forget = db.prepare("DELETE FROM engrams WHERE path = ? AND symbol_name = ? AND ast_hash = ?");
-        for (const { symbol, astHash } of change.tidy.forget) forget.run(key, symbol, astHash);
-        const read = db.prepare("SELECT insight, created_at, tag FROM engrams WHERE path = ? AND symbol_name = ? AND ast_hash = ?");
-        const add = db.prepare("INSERT OR IGNORE INTO engrams (path, symbol_name, ast_hash, insight, created_at, tag) VALUES (?, ?, ?, ?, ?, ?)");
-        for (const { from, to, astHash } of change.tidy.rekey) {
-            const row = read.get(key, from, astHash);
-            if (!row) continue;
-            const insight = text(row.insight);
-            if (!engramSigned(key, from, astHash, insight, row.tag)) continue;
-            // OR IGNORE: when the qualified name already has an engram, both are kept rather than one lost.
-            const moved = add.run(key, to, astHash, insight, text(row.created_at), engramTag(key, to, astHash, insight));
-            if (Number(moved.changes) > 0) forget.run(key, from, astHash);
-        }
+        const { file, symbol, astHash, insight } = change.engram;
+        const key = this.engramKey(file);
+        db.prepare("INSERT OR REPLACE INTO engrams (path, symbol_name, ast_hash, insight, tag) VALUES (?, ?, ?, ?, ?)")
+            .run(key, symbol, astHash, insight, engramTag(key, symbol, astHash, insight));
     }
 
-    /** Inside a write transaction: imports the old image's memory unless this file (or an earlier one) has. */
-    private importLegacyRows(db: DatabaseSync): "imported" | "present" | "skipped" {
+    private tidyRows(db: DatabaseSync, filePath: string, forget: ReadonlyArray<EngramRevision>,
+        rekey: ReadonlyArray<{ from: string; to: string; astHash: string; insight: string }>): { forgotten: number; rekeyed: number } {
+        const key = this.engramKey(filePath);
+        const drop = db.prepare("DELETE FROM engrams WHERE path = ? AND symbol_name = ? AND ast_hash = ? AND insight = ?");
+        let forgotten = 0;
+        for (const { symbol, astHash, insight } of forget) forgotten += Number(drop.run(key, symbol, astHash, insight).changes);
+        const read = db.prepare("SELECT created_at, tag FROM engrams WHERE path = ? AND symbol_name = ? AND ast_hash = ? AND insight = ?");
+        const add = db.prepare("INSERT OR IGNORE INTO engrams (path, symbol_name, ast_hash, insight, created_at, tag) VALUES (?, ?, ?, ?, ?, ?)");
+        let rekeyed = 0;
+        for (const { from, to, astHash, insight } of rekey) {
+            const row = read.get(key, from, astHash, insight);
+            if (!row || !engramSigned(key, from, astHash, insight, row.tag)) continue;
+            // OR IGNORE: when the qualified name already has an engram, both are kept rather than one lost.
+            if (Number(add.run(key, to, astHash, insight, text(row.created_at), engramTag(key, to, astHash, insight)).changes) === 0) continue;
+            drop.run(key, from, astHash, insight);
+            rekeyed++;
+        }
+        return { forgotten, rekeyed };
+    }
+
+    /**
+     * Inside a write transaction: imports the old image's memory unless this file (or an earlier
+     * one) has. Without an image to import from (a test's store, or an image this process could
+     * not read or verify) nothing is recorded, so a later process with one still imports it.
+     */
+    private importLegacyRows(db: DatabaseSync): "imported" | "present" | "skipped" | "none" {
+        if (!this.legacy) return "none";
         if (this.validMeta(db, LEGACY_MARKER) !== null) return "present";
         const at = new Date().toISOString();
         let value = JSON.stringify({ at, imported: false });
         let outcome: "imported" | "skipped" = "skipped";
-        if (this.legacy && !this.legacy.migrated()) {
+        if (!this.legacy.migrated()) {
             const legacy = this.legacy.read();
-            value = JSON.stringify({ at, imported: true, engrams: this.copyLegacy(db, legacy), notes: legacy.notes.length });
-            outcome = "imported";
+            if (legacy.engrams.length > 0 || legacy.notes.length > 0) {
+                value = JSON.stringify({ at, imported: true, engrams: this.copyLegacy(db, legacy), notes: legacy.notes.length });
+                outcome = "imported";
+            }
         }
         db.prepare("INSERT OR REPLACE INTO meta (key, value, tag) VALUES (?, ?, ?)").run(LEGACY_MARKER, value, metaTag(LEGACY_MARKER, value));
         return outcome;
@@ -461,10 +526,13 @@ export class MemoryStore {
 
     /**
      * Rows not signed with this user's key are copied aside with the whole file (VACUUM INTO, a
-     * consistent copy), then removed. A row that cannot be copied stays where it is, never read.
+     * consistent copy), then removed: only the rows found before the copy, and only while they
+     * are still what was found, so nothing that is not in the copy is lost. A row that cannot be
+     * copied stays where it is, never read.
      */
     private dropForeignRows(db: DatabaseSync): void {
-        if (this.foreignRows(db, false) === 0) return;
+        const foreign = this.foreignRows(db);
+        if (foreign.length === 0) return;
         const root = path.dirname(path.dirname(this.file));
         const target = quarantinePathFor(this.file);
         let copied: string | null = null;
@@ -479,7 +547,9 @@ export class MemoryStore {
         }
         if (copied) {
             try {
-                inWriteTransaction(db, () => this.foreignRows(db, true));
+                inWriteTransaction(db, () => {
+                    for (const row of foreign) db.prepare(row.remove).run(...row.key, row.tag);
+                });
             } catch (error) {
                 logger.warn(`[NREKI] Unsigned memory stays in ${this.file}, unread: ${messageOf(error)}`);
             }
@@ -492,28 +562,30 @@ export class MemoryStore {
         );
     }
 
-    /** Counts the rows whose signature fails and, with `remove`, deletes them. */
-    private foreignRows(db: DatabaseSync, remove: boolean): number {
-        let found = 0;
+    /** The rows whose signature fails, each with the statement that removes it only as found. */
+    private foreignRows(db: DatabaseSync): ForeignRow[] {
+        const found: ForeignRow[] = [];
         for (const row of db.prepare("SELECT path, symbol_name, ast_hash, insight, tag FROM engrams").all()) {
             if (engramSigned(text(row.path), text(row.symbol_name), text(row.ast_hash), text(row.insight), row.tag)) continue;
-            found++;
-            if (remove) db.prepare("DELETE FROM engrams WHERE path = ? AND symbol_name = ?").run(row.path, row.symbol_name);
+            found.push({ remove: "DELETE FROM engrams WHERE path = ? AND symbol_name = ? AND tag IS ?", key: [row.path, row.symbol_name], tag: row.tag });
         }
         for (const [table, purpose] of [["notes", "memory-note"], ["meta", "memory-meta"]] as const) {
             for (const row of db.prepare(`SELECT key, value, tag FROM ${table}`).all()) {
                 if (verifyState(purpose, JSON.stringify([text(row.key), text(row.value)]), row.tag)) continue;
-                found++;
-                if (remove) db.prepare(`DELETE FROM ${table} WHERE key = ?`).run(row.key);
+                found.push({ remove: `DELETE FROM ${table} WHERE key = ? AND tag IS ?`, key: [row.key], tag: row.tag });
             }
         }
         return found;
     }
 
-    private warnForeign(): void {
+    private warnUnverified(): void {
         if (this.warnedForeign) return;
         this.warnedForeign = true;
-        logger.warn(`[NREKI] Skipped memory in ${this.file} that is not signed on this machine (written there while this server ran).`);
+        const keyProblem = trustKeyProblem();
+        logger.warn(keyProblem
+            ? `[NREKI] Memory in ${this.file} cannot be verified while the trust key is unavailable (${keyProblem}). ` +
+                "It is kept as it is and read again once the key is back."
+            : `[NREKI] Skipped memory in ${this.file} that is not signed on this machine (written there while this server ran).`);
     }
 
     // ─── Keys ────────────────────────────────────────────────────
