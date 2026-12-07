@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+**Upgrading:** `nreki init` registers each client with an exact version (`npx -y nreki@13.5.0`), so restarting an editor starts that version again. Run `npx nreki@latest init` in the project (`npx nreki@latest init --global --no-prompt` for a user-scope installation), then restart every editor that runs NREKI on it. A 13.5.0 server still running on the same project writes `.nreki.db` without the write lock this version takes.
+
+- **Memory tools say what reached the disk.** `memorize`, `set_plan` and `engram` answer that a change is saved only once it is on disk, where another process reads it back at once. While another NREKI process holds the database's write lock for more than 2.5 s they answer *Pending*: the change applies in the session and is written when the lock frees. When the disk refuses it, or the database closes first, they answer *NOT Saved* as an error. **Behavior change:** they used to answer saved as soon as the save was scheduled. `set_plan` writes the plan and its drift in one save.
+- **An invalidated engram no longer takes a newer one with it.** When `outline` deletes an engram whose symbol changed, that deletion no longer removes an engram another process anchored on the same symbol in the meantime.
+
 ## [13.5.0] - 2026-12-05
 
 Hook v9 checks Claude Code’s native writes to Python stubs (`.pyi`) when the server runs with `NREKI_NATIVE_PREFLIGHT=1`. Run `npx nreki@13.5.0 init --global --no-prompt` to update a user-scope installation.
