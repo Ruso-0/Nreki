@@ -51,8 +51,11 @@ const DSN_PASSWORD = /\b(password|passwd|pwd|AccountKey|SharedAccessKey)=[^;&\s"
  * `JWT_SIGNING_KEY`, `hmacKey`, `ENCRYPTION_KEY`. `tokens = tokenize("…")`
  * (lexer or model tokens) is not one: its argument was blanked. Nor is any
  * other `…Key` (`primaryKey`, `cacheKey`).
+ * Anchored at the start of its run of name characters, where every match
+ * starts anyway: unanchored, a run holding no secret name ("x".repeat(40_000),
+ * a hex or base64url blob) was rescanned from each position, quadratically.
  */
-const SECRET_NAME = /[\w$-]*(?:passw(?:or)?d|pwd|secret|private.?key|api.?key|credential|master.?key|(?:service.?role|signing|hmac|encryption).?key|token(?!i[sz]|s(?![\w$])))[\w$-]*/gi;
+const SECRET_NAME = /(?<![\w$-])[\w$-]*(?:passw(?:or)?d|pwd|secret|private.?key|api.?key|credential|master.?key|(?:service.?role|signing|hmac|encryption).?key|token(?!i[sz]|s(?![\w$])))[\w$-]*/gi;
 /** How far the value of one secret name is read. */
 const VALUE_SCAN_LIMIT = 10_000;
 /** A line ending in one of these continues the expression on the next line... */
