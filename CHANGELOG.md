@@ -45,6 +45,7 @@
 - Signature validation tracks each resolved method separately when a batch edits two methods with the same name. A change with unchecked callers is reported against the method whose signature changed.
 - **Payload caps follow the mode:** 80 lines for a patch, 120 for a replace (a symbol may have up to 100), 160 for an insert. A replace of a 90-line function was refused by the patch cap. The line break that ends a payload's last line no longer counts as another line: an 80-line patch ending in one was refused as 81.
 - **`fast_grep`'s header** counts the symbols its lines belong to: one match in a method read "within 2 AST symbol(s)".
+- **`fast_grep` with no hit says only what it searched.** It answered "0 matches means absent from indexed files" after listing all 27 indexed extensions (about 120 tokens). That was false: literal mode reads the indexed declarations, not text beside one on its line (a trailing comment after a one-line declaration, text running across two declarations on one line), which `regex:true` reads; and with `path` it counted the whole index. The answer now gives the number of indexed files read under the path and names what was not read, those lines and the files NREKI does not index (`.md`, `.yml`, `.toml`, `.d.ts`, dot-folders, files over 500 KB), in about 80 tokens. A `path` that holds no indexed file says that nothing was searched there. The `search` fallback no longer says "0 = absent" either.
 
 ### Setup
 

@@ -130,7 +130,7 @@ async function completeSearch(params: NavigateParams, deps: RouterDependencies):
                     `Indexed ${engine.getStats().filesIndexed} files with ${engine.getStats().totalChunks} chunks.` +
                     (hints ? "\n\n" +
                     `Fallback options:\n` +
-                    `  - nreki_navigate action:"fast_grep" query:"<exact text>"  — exact substring/regex match (0 = absent).\n` +
+                    `  - nreki_navigate action:"fast_grep" query:"<exact text>"  — exact substring/regex match in indexed code.\n` +
                     `  - Broaden the query (drop adjectives, use base word) and retry.\n` +
                     `  - As a last resort: host agent's grep over the project root.` : ""),
             }],
@@ -1460,8 +1460,14 @@ async function completeFastGrep(
         const regexHint = !useRegex && /[|\\^$[\](){}?*+]/.test(query)
             ? "\nHint: fast_grep matches literal substrings, not regular expressions (pass regex:true for regular expressions, or use term1|term2 to search several literal terms at once)."
             : "";
-        const extensions = engine.getIndexedExtensions?.().join(", ");
-        const coverage = `Searched indexed source (${engine.getStats().filesIndexed} files${extensions ? `; extensions: ${extensions}` : ""}); 0 matches means absent from indexed files.`;
+        // Only what was read, never "absent" (2026-12-07): literal mode reads the indexed
+        // declarations (not text beside one on its line), regex the indexed files' lines.
+        const files = engine.countIndexedFiles?.(scopePath) ?? engine.getStats().filesIndexed;
+        const coverage = files === 0 && scopeRel
+            ? `Nothing searched: NREKI indexes no file in "${scopeRel}". Use your own grep there.`
+            : `Searched the indexed code of ${files} file${files === 1 ? "" : "s"}. Not searched: ` +
+              (useRegex ? "" : "text beside a declaration on its line (regex:true reads whole lines) and ") +
+              "files NREKI does not index (.md, .yml, .toml, .d.ts, dot-folders, >500 KB): use your own grep for those.";
         const missText = `No matches found for ${useRegex ? "regex" : "substring"}: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}`;
         const missTok = estimateTokens(missText);
         engine.logUsage?.("nreki_fast_grep", missTok, missTok, 0);

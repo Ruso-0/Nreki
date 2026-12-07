@@ -1395,8 +1395,18 @@ export class NrekiEngine {
         return this.db.hasIndexedFiles();
     }
 
-    getIndexedExtensions(): readonly string[] {
-        return this.config.extensions;
+    /** Files whose indexed code fast_grep reads; with `scopePath`, only those under it. */
+    countIndexedFiles(scopePath?: string): number {
+        const cache = this.fgCache;
+        const seen = new Set<string>();
+        let count = 0;
+        for (let i = 0; i < cache.size; i++) {
+            const file = cache.paths[i];
+            if (cache.rawCodes[i].length === 0 || seen.has(file)) continue; // dead slot, or counted
+            seen.add(file);
+            if (!scopePath || isInsidePath(scopePath, file)) count++;
+        }
+        return count;
     }
 
     /** Log token usage for a tool invocation. */
