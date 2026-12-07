@@ -35,9 +35,9 @@ export class FastGrepRAMCache {
     }
 
     /** `keep` leaves out rows that must not be served (paths this process can no longer read). */
-populateFromDatabase(db: NrekiDB, keep?: (path: string) => boolean): void {
-    const all = db.exportAllChunksForCache();
-    const rows = keep ? all.filter(row => keep(row[1])) : all;
+    populateFromDatabase(db: NrekiDB, keep?: (path: string) => boolean): void {
+        const all = db.exportAllChunksForCache();
+        const rows = keep ? all.filter(row => keep(row[1])) : all;
         const count = rows.length;
 
         this.chunkIds = new Uint32Array(count);

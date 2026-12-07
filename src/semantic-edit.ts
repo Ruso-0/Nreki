@@ -238,6 +238,16 @@ export interface SpliceTarget {
     language?: string;
     decoratedFunction?: ParsedChunk["decoratedFunction"];
     sharedCallable?: ParsedChunk["sharedCallable"];
+    /** Indentation before the symbol on its first line, when `rawCode` was detached from its file. */
+    leadingIndent?: string;
+}
+
+/** The indentation before `index` on its line, or "" when other text precedes it there. */
+function indentBefore(content: string, index: number): string {
+    let lineStart = index;
+    while (lineStart > 0 && content[lineStart - 1] !== "\n") lineStart--;
+    const lead = content.slice(lineStart, index);
+    return /^[ \t]*$/.test(lead) ? lead : "";
 }
 
 export interface SpliceResult {
@@ -430,7 +440,8 @@ export function applySemanticSplice(
 
     // ─── PHANTOM SCALPEL: Symbol-Scoped Patching (v9.0) ─────────
     if (mode === "patch") {
-        const { start, text, replacement } = matchPatch(rawCode, target.symbolName, searchText, replaceText, eol);
+        const leadingIndent = target.leadingIndent ?? indentBefore(content, startIdx);
+        const { start, text, replacement } = matchPatch(rawCode, target.symbolName, searchText, replaceText, eol, leadingIndent);
         if (sharedCallable && (start < sharedCallable.start || start + text.length > sharedCallable.end)) {
             throw new Error(`Patch for "${target.symbolName}" overlaps a shared binding. Target the function itself.`);
         }
@@ -859,6 +870,8 @@ export async function batchSemanticEdit(
 
             // Isolated string — the "Limbo". Each patch mutates this, not virtualCode.
             let currentRawCode = chunk.rawCode;
+            // The Limbo starts at the symbol's first character: its line's indentation stays in the file.
+            const leadingIndent = indentBefore(virtualCode, chunk.startIndex);
             // replace/insert (always the only edit of its symbol, see B.2) is spliced
             // in the FILE instead, exactly as a single `edit` does. Inside the
             // detached chunk string the indentation around the symbol is unknown, so
@@ -928,6 +941,7 @@ export async function batchSemanticEdit(
                             start: chunk.sharedCallable.start,
                             end: chunk.sharedCallable.end + currentRawCode.length - chunk.rawCode.length,
                         },
+                        leadingIndent,
                     };
 
                     const spliceRes = applySemanticSplice(

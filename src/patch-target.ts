@@ -3,9 +3,13 @@ import { detectEol } from "./utils/file-traits.js";
 
 export const TOP_LEVEL = "<top-level>";
 
-/** Locate a unique patch in original coordinates and preserve the file's indentation and EOL. */
+/**
+ * Locate a unique patch in original coordinates and preserve the file's indentation and EOL.
+ * `leadingIndent` is the indentation before the symbol on its first line in the file: a
+ * symbol's text starts at its first character, so that line's indentation is not in it.
+ */
 export function matchPatch(symbolContent: string, symbolName: string, searchText: string | undefined,
-    replaceText: string | undefined, eol: "\n" | "\r\n"): { start: number; text: string; replacement: string } {
+    replaceText: string | undefined, eol: "\n" | "\r\n", leadingIndent = ""): { start: number; text: string; replacement: string } {
     if (!searchText || searchText.length < 2) {
         throw new Error(
             `[NREKI] Patch mode requires 'search_text' of at least 2 characters.`
@@ -42,8 +46,12 @@ export function matchPatch(symbolContent: string, symbolName: string, searchText
             fuzzyRegex.lastIndex = firstMatch.index + /^[ \t]*/.exec(firstMatch[0])![0].length + 1;
             occurrences = fuzzyRegex.test(symbolContent) ? 2 : 1;
             finalSearchText = firstMatch[0];
+            // A match at the symbol's first character starts on its declaration line, whose
+            // indentation lies outside the symbol's text: measuring it there gave "", and every
+            // replacement line after the first moved left by the symbol's column.
+            const onFirstLine = firstMatch.index === 0 && leadingIndent !== "";
             const origIndentMatch = finalSearchText.match(/^[ \t]*/);
-            const origIndent = origIndentMatch ? origIndentMatch[0] : "";
+            const origIndent = onFirstLine ? leadingIndent : origIndentMatch ? origIndentMatch[0] : "";
             const searchIndentMatch = normSearchText.match(/^[ \t]*/);
             const searchIndent = searchIndentMatch ? searchIndentMatch[0] : "";
 
@@ -62,6 +70,8 @@ export function matchPatch(symbolContent: string, symbolName: string, searchText
                     }
                     return line;
                 }).join(isCRLF ? "\r\n" : "\n");
+                // The file keeps that indentation before the symbol: the first line must not repeat it.
+                if (onFirstLine && finalReplaceText.startsWith(origIndent)) finalReplaceText = finalReplaceText.slice(origIndent.length);
             }
         }
     }

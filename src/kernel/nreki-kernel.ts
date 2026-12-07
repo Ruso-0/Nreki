@@ -824,13 +824,13 @@ export class NrekiKernel {
         setTxId(txId);
         logger.info(`interceptAtomicBatch: ${edits.length} file(s)`);
         try {
-        const t0 = performance.now();
+            const t0 = performance.now();
 
-        const rollbackState = new Map<string, {
-            content: string | null | undefined;
-            time: Date | undefined;
-            wasInRoot: boolean;
-        }>();
+            const rollbackState = new Map<string, {
+                content: string | null | undefined;
+                time: Date | undefined;
+                wasInRoot: boolean;
+            }>();
 
             // B6: Save logicalTime for rollback
             const savedLogicalTime = this.logicalTime;
@@ -2455,22 +2455,22 @@ export class NrekiKernel {
      * diagnostics for .js files.
      */
     public getSemanticCoverage(
-    filePath: string,
-    options?: { treatAsExisting?: boolean },
-): { backend: "typescript" | "lsp" | null; languageId?: string; outsideProgram?: boolean; implicitJs?: boolean; unconfiguredTs?: boolean } {
-    const posixPath = this.resolvePosixPath(filePath);
-    // Not selected by the tsconfig (excluded, or a solution-style root config
-    // with "files": [] + references): the file was checked, its importers were
-    // not, so the banner must not claim a project-wide check (G-01).
-    const outsideProgram = () => !this.tsBackend.implicitJsMode
-        && !this.tsBackend.isInConfiguredProgram(posixPath, options?.treatAsExisting === true);
-    if (/\.(d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(posixPath)) {
-        return {
-            backend: "typescript",
-            outsideProgram: outsideProgram(),
-            ...(this.tsBackend.implicitJsMode ? { unconfiguredTs: true } : {}),
-        };
-    }
+        filePath: string,
+        options?: { treatAsExisting?: boolean },
+    ): { backend: "typescript" | "lsp" | null; languageId?: string; outsideProgram?: boolean; implicitJs?: boolean; unconfiguredTs?: boolean } {
+        const posixPath = this.resolvePosixPath(filePath);
+        // Not selected by the tsconfig (excluded, or a solution-style root config
+        // with "files": [] + references): the file was checked, its importers were
+        // not, so the banner must not claim a project-wide check (G-01).
+        const outsideProgram = () => !this.tsBackend.implicitJsMode
+            && !this.tsBackend.isInConfiguredProgram(posixPath, options?.treatAsExisting === true);
+        if (/\.(d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(posixPath)) {
+            return {
+                backend: "typescript",
+                outsideProgram: outsideProgram(),
+                ...(this.tsBackend.implicitJsMode ? { unconfiguredTs: true } : {}),
+            };
+        }
         if (/\.(jsx?|mjs|cjs)$/i.test(posixPath)) {
             return this.compilerOptions?.allowJs && this.compilerOptions?.checkJs
                 ? {
