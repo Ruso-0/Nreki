@@ -50,7 +50,7 @@ function errnoCode(error: unknown): string | undefined {
 }
 
 /** The fencing token in a write-lock record, or null when it has none: gone, written partially,
- *  or written by NREKI 13.5 and earlier (an empty file). */
+ *  or written empty, as the lock's first, never released version did. */
 function readLockToken(file: string): string | null {
     let record: unknown;
     try {
@@ -995,8 +995,8 @@ export class NrekiDB {
     /**
      * Takes the write lock when it is free or stale. Returns this save's fencing token, or null
      * while a live holder keeps it. The holder's record is a file named after its PID holding
-     * { pid, token, acquiredAt }: the layout NREKI 13.5 and earlier read, so that a process of
-     * theirs sharing the database still reclaims the lock of a holder that died.
+     * { pid, token, acquiredAt }. No released version reads this lock: NREKI 13.5.0 and earlier
+     * write .nreki.db without it, so a process of theirs on the same database is not excluded.
      */
     private tryAcquireWriteLock(lock: string): string | null {
         const token = crypto.randomBytes(16).toString("hex");

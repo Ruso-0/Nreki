@@ -45,7 +45,7 @@ describe("the .write-lock shared by NREKI processes", () => {
         fs.writeFileSync(record, content);
         if (ageMs) backdate(record, ageMs);
     };
-    /** A lock as NREKI 13.5 and earlier record it: an empty file named after the holder's PID. */
+    /** An empty record named after the holder's PID, as the lock's first, never released version wrote it. */
     const holdLegacy = (pid: number, ageMs = 0) => hold(pid, "", ageMs);
     /** A lock as this version records it: the same file, holding the save's fencing token. */
     const holdOwned = (pid: number, ageMs = 0, token = "another-writer") =>
@@ -96,7 +96,7 @@ describe("the .write-lock shared by NREKI processes", () => {
         fs.rmSync(root, { recursive: true, force: true });
     });
 
-    it("records its holder the way NREKI 13.5 reads it: one file named after its PID, with its token", async () => {
+    it("records its holder as one file named after its PID, holding its token", async () => {
         const db = await open();
         const realOpen = fs.openSync;
         const seen: string[][] = [];
@@ -116,7 +116,7 @@ describe("the .write-lock shared by NREKI processes", () => {
     });
 
     it.each([
-        ["an NREKI 13.5 marker", () => holdLegacy(LIVE_PID, OLD)],
+        ["an empty record", () => holdLegacy(LIVE_PID, OLD)],
         ["a record with a fencing token", () => holdOwned(LIVE_PID, OLD)],
         ["another user's process (EPERM)", () => holdOwned(PROTECTED_PID, OLD)],
     ])("reclaims a lock that a live PID has held longer than any save: %s", async (_label, hold) => {
@@ -138,7 +138,7 @@ describe("the .write-lock shared by NREKI processes", () => {
     });
 
     it.each([
-        ["an NREKI 13.5 marker", () => holdLegacy(LIVE_PID)],
+        ["an empty record", () => holdLegacy(LIVE_PID)],
         ["a record with a fencing token", () => holdOwned(LIVE_PID)],
         ["another user's process (EPERM)", () => holdOwned(PROTECTED_PID)],
         ["a holder that has not recorded itself yet", () => fs.mkdirSync(lock)],
