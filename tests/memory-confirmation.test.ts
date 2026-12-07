@@ -155,6 +155,41 @@ describe("memory tools confirm a change only once it is on disk", () => {
         expect(watch.count()).toBe(1);
     });
 
+    it("an invalidation deletes only the engram revision it examined, not one another process anchored since", async () => {
+        const file = path.join(root, "a.ts");
+        const base = new NrekiDB(dbPath, root);
+        await base.initialize();
+        base.upsertEngram(file, "target", "h1", "old note");
+        base.close();
+        const stale = new NrekiDB(dbPath, root);
+        await stale.initialize();
+        const fresh = new NrekiDB(dbPath, root);
+        await fresh.initialize();
+        const realRename = fs.renameSync;
+        let refused = false;
+        vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+            if (!refused && path.resolve(String(to)) === dbPath) {
+                refused = true; // the stale process's save fails, so its invalidation stays pending
+                throw Object.assign(new Error("EIO: simulated, rename"), { code: "EIO" });
+            }
+            realRename(from, to);
+        });
+        try {
+            stale.deleteEngram(file, "target");
+            fresh.upsertEngram(file, "target", "h2", "new note");
+            stale.save();
+            const saved = new sqlite.Database(fs.readFileSync(dbPath));
+            try {
+                expect(saved.exec("SELECT ast_hash, insight FROM engrams WHERE symbol_name = 'target'")[0]?.values).toEqual([["h2", "new note"]]);
+            } finally {
+                saved.close();
+            }
+        } finally {
+            stale.close();
+            fresh.close();
+        }
+    });
+
     it("an engram the disk refuses is not reported anchored", async () => {
         const { deps } = await open();
         watchPublishes("EIO");

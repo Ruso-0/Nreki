@@ -385,7 +385,7 @@ export class NrekiDB {
      * it resurrected engrams deleted here and overwrote another server's newer
      * update of keys this process never touched.
      */
-    private dirtyEngrams = new Map<string, { path: string; symbol: string; deleted: boolean }>();
+    private dirtyEngrams = new Map<string, { path: string; symbol: string; deleted: boolean; astHash?: string }>();
     private memoryKeysDirty = new Set<string>();
     /** Counts memory changes. A memory tool confirms its change once an image holding its
      *  revision is on disk: publishedMemoryRevision is the revision of the last one renamed there. */
@@ -395,9 +395,15 @@ export class NrekiDB {
     /** How long a memory tool waits for another process's write lock before it answers. */
     static MEMORY_WRITE_WAIT_MS = 2_500;
 
-    private markEngram(engramPath: string, symbol: string, deleted: boolean): void {
-        this.dirtyEngrams.set(`${engramPath}\u0000${symbol}`, { path: engramPath, symbol, deleted });
+    /** `astHash` of a deletion: the revision this process removed, the only one a merge removes. */
+    private markEngram(engramPath: string, symbol: string, deleted: boolean, astHash?: string): void {
+        this.dirtyEngrams.set(`${engramPath}\u0000${symbol}`, { path: engramPath, symbol, deleted, astHash });
         this.memoryRevision++;
+    }
+
+    private engramRevision(engramPath: string, symbol: string): string | null {
+        const hash = this.db.exec("SELECT ast_hash FROM engrams WHERE path = ? AND symbol_name = ?", [engramPath, symbol])[0]?.values[0]?.[0];
+        return hash === undefined || hash === null ? null : String(hash);
     }
 
     /**
@@ -440,8 +446,9 @@ export class NrekiDB {
                 // first): adopt it, then replay only the keys changed here.
                 this.db.run("DELETE FROM engrams");
                 for (const row of theirs) this.db.run(insert, row as Array<string | number | null>);
+                // Only the revision removed here: another process may have anchored a new one since.
                 for (const k of this.dirtyEngrams.values()) {
-                    if (k.deleted) this.db.run("DELETE FROM engrams WHERE path = ? AND symbol_name = ?", [k.path, k.symbol]);
+                    if (k.deleted) this.db.run("DELETE FROM engrams WHERE path = ? AND symbol_name = ? AND ast_hash = ?", [k.path, k.symbol, k.astHash ?? ""]);
                 }
                 for (const row of ours) this.db.run(insert, row);
                 for (const key of NrekiDB.MEMORY_META_KEYS) {
@@ -924,13 +931,14 @@ export class NrekiDB {
     /** Re-store an engram saved under a bare name ("run") under its qualified name ("Beta.run"). */
     renameEngram(filePath: string, fromSymbol: string, toSymbol: string): void {
         const key = this.engramKey(filePath);
+        const revision = this.engramRevision(key, fromSymbol);
         // OR IGNORE: if the qualified key already exists, keep both rows rather than lose one.
         this.db.run(
             "UPDATE OR IGNORE engrams SET symbol_name = ? WHERE path = ? AND symbol_name = ?",
             [toSymbol, key, fromSymbol],
         );
-        if (this.db.getRowsModified() > 0) {
-            this.markEngram(key, fromSymbol, true);
+        if (this.db.getRowsModified() > 0 && revision !== null) {
+            this.markEngram(key, fromSymbol, true, revision);
             this.markEngram(key, toSymbol, false);
         }
         this.resignMemory();
@@ -940,12 +948,15 @@ export class NrekiDB {
     deleteEngram(filePath: string, symbolName: string): void {
         const key = this.engramKey(filePath);
         const legacy = path.resolve(filePath);
+        // Recorded with the revision examined; a row this process never held is not deleted elsewhere.
+        for (const at of new Set([key, legacy])) {
+            const revision = this.engramRevision(at, symbolName);
+            if (revision !== null) this.markEngram(at, symbolName, true, revision);
+        }
         this.db.run(
             "DELETE FROM engrams WHERE (path = ? OR path = ?) AND symbol_name = ?",
             [key, legacy, symbolName],
         );
-        this.markEngram(key, symbolName, true);
-        if (legacy !== key) this.markEngram(legacy, symbolName, true);
         this.resignMemory();
         this.saveSoon();
     }
