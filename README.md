@@ -17,7 +17,7 @@
 - Saves of the index take a lock the operating system holds for its process. An unreadable `.nreki.db` is never deleted, and a damaged one no longer stops NREKI from starting.
 - Rust: tree-sitter-rust 0.23.3, Rust 2024 syntax, crate and module imports, hook v10.
 - `batch_edit`: a patch whose `search_text` is unique in the file needs no `symbol`, and a patch keeps its indentation when it starts on a declaration's line.
-- Run `npx nreki@latest init` in the project to update (Node.js 22.13 or later), then restart the editors that run NREKI.
+- To upgrade to 14.0.0, run `npx nreki@14.0.0 init --project` in a project installation or `npx nreki@14.0.0 init --global` for a user installation. Restart the editors that use it. Use Node.js 22.x from 22.13, or 24 or later.
 
 **v13.5 — Strict contracts and zero-`any` checks, warm workspaces and an optional Rust accelerator.**
 
@@ -77,7 +77,7 @@ npx nreki init --global --migrate-project --dry-run   # inside a project: previe
 npx nreki deinit --global # remove NREKI's global + local hooks, instructions and MCP registrations
 ```
 
-In a terminal, `init` first opens a card for your Voyage API key (optional) in your browser. Without a browser it falls back to a small window on Windows or a hidden prompt elsewhere. A typed key is checked with Voyage and saved in `~/.nreki/voyage.key`. "No Voyage" and `--no-voyage` keep the registration on local search, including after a restart. With a key already set, leave the field empty to use it. NREKI uses `NREKI_VOYAGE_API_KEY` first, then the saved file. An explicit opt-in can use `VOYAGE_API_KEY` when both are absent. `--no-prompt` skips the card.
+In an interactive terminal, `init` opens the optional Voyage setup screen on `127.0.0.1`. The screen supports English and Spanish and loads its artwork locally. If the browser is unavailable, NREKI opens a window on Windows or prompts privately in the terminal. When you submit a key, NREKI checks it with Voyage. The terminal reports whether it could verify the key and where it saved it. Choose the local-search option or pass `--no-voyage` to keep local search after a restart. With a key already set, leave the field empty to use it. NREKI uses `NREKI_VOYAGE_API_KEY` first, then `~/.nreki/voyage.key`. An explicit opt-in can use `VOYAGE_API_KEY` when both are absent. `--no-prompt` skips the screen.
 
 In a terminal `init` installs at user scope, as above. With `--project` (and when an agent runs `init`), it installs for every agent configured in the project. If there is none, it installs for the agents found on this computer (`~/.claude`, `~/.codex`, `~/.gemini/antigravity`, `~/.cursor`); if there is none either, it writes `AGENTS.md`. Then it prints what is left to do in each agent, such as approving the server in Claude Code or trusting the folder in Codex. Re-running it after an upgrade updates NREKI's own entries to the new version and keeps fields you added; an entry named `nreki` that NREKI did not write is left alone unless `--force`. `npm i nreki` alone does not change the version your agents start: they run the version pinned in these files, and `nreki_guard action:"status"` warns when a pin differs from the running server or from `node_modules/nreki`. A user-scope `init` run inside a project lists that project's Claude files instead of removing them; `--migrate-project` removes them.
 
@@ -234,7 +234,7 @@ The web audit (`nreki_guard action:"audit"`) opens a page in your local Chrome, 
 
 NREKI's memory lives in the project folder: engrams, `memorize` notes and the plan pointer (`.nreki/memory.sqlite`, one transaction per change, so agent sessions sharing a project never overwrite each other's notes), pinned rules (`.nreki/pins.json`), file history and the map cache (`.nreki/`). The agent reads parts of it as its own notes, and a repository could ship such files, so each one is signed with a key kept in your user folder (`~/.nreki/trust.key`, never in a project). A file without a valid signature is never loaded: it is moved to `.nreki/quarantine/` and the index is rebuilt. In `memory.sqlite` every row is signed: rows signed elsewhere are copied to the quarantine and left out.
 
-Upgrading from 13.5 or earlier moves engrams, notes and the plan pointer from `.nreki.db` to `.nreki/memory.sqlite` once; `.nreki.db` keeps its copy for older versions.
+Upgrading from 13.5 or earlier imports engrams, notes and the plan pointer from `.nreki.db` once. The old image keeps its copy for older versions. To reset the imported memory, close the project's NREKI processes and delete `.nreki/memory.sqlite`. Keep its sibling `memory.sqlite.migration.sqlite`. That signed receipt records the import even if the old index could not be saved.
 
 Upgrading from 12.0.0 or earlier quarantines your old memory once. To restore it, run `npx nreki trust-db` in a terminal with the agent session closed: it lists the engrams, notes and pins it found and restores them only after you type `yes`. Without an interactive terminal it refuses, so an agent cannot run it on its own.
 

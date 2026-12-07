@@ -131,7 +131,7 @@ The codebase follows a strict **Directed Acyclic Graph** — no circular imports
 | Module | Purpose |
 |--------|---------|
 | `database.ts` | SQLite (sql.js WASM): chunks, files, int8 vectors for the opt-in Voyage index; saved whole under the index lock (SQLite's write lock on `.nreki/index-lock.sqlite`, held by the OS for its process) |
-| `memory-store.ts` | The agent's memory (engrams, `memorize` notes, plan pointer) in `.nreki/memory.sqlite` through `node:sqlite`: one transaction per change, every row signed (see `utils/trust.ts`); imports a 13.5 image's memory once |
+| `memory-store.ts` | Stores signed engrams, notes and the plan pointer in `.nreki/memory.sqlite` with one SQLite transaction per change. When importing legacy rows, it attaches `memory.sqlite.migration.sqlite` and commits the rows and a signed receipt for that source image together. The receipt survives a reset of the memory file. Ordinary writes run with the receipt database detached. |
 | `parser-pool.ts` | Thread-safe parser pool with backpressure for web-tree-sitter |
 | `middleware/circuit-breaker.ts` | 3-level escalation middleware (Rewrite → Decompose → Hard Stop) |
 | `middleware/file-lock.ts` | Synchronous file mutex with immediate rejection (no queuing) |

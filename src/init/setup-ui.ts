@@ -18,6 +18,7 @@
 import { spawn } from "child_process";
 import crypto from "crypto";
 import http from "http";
+import { readFileSync } from "node:fs";
 import type { AddressInfo } from "net";
 import { checkVoyageKey, type VoyageKeyCheck } from "../utils/voyage-key.js";
 import { isSpanish, type DialogTexts, type VoyageChoice } from "./voyage-prompt.js";
@@ -65,48 +66,26 @@ function escapeHtml(s: string): string {
 function renderSetupHtml(texts: DialogTexts, token: string, es: boolean): string {
     const ui = es
         ? {
-            badge: "Instalación global sin aprobaciones manuales",
-            subtitle: "Quedará activo automáticamente en Claude Code, Antigravity, Cursor y Codex.",
-            keyLabel: "Voyage API Key (opcional — búsqueda semántica por conceptos)",
-            placeholder: texts.hasSavedKey
-                ? "Deja vacío para usar tu clave actual, o pega una nueva (pa-...)"
-                : "Pega tu clave aquí (ej. pa-...)",
-            getKey: "Obtener API Key gratis en Voyage AI ↗",
-            savedBadge: "✓ Ya tienes una API key guardada en ~/.nreki/voyage.key",
-            show: "Mostrar",
-            hide: "Ocultar",
-            checking: "Verificando clave con Voyage AI...",
-            doneTitle: "¡NREKI quedó configurado!",
-            doneBody: "Ya puedes cerrar esta pestaña y volver a tu terminal o editor.",
-            agentsNote: "Se registran las 3 herramientas (nreki_navigate, nreki_code, nreki_guard) a nivel usuario.",
+            heading: "Búsqueda semántica", clients: "Clientes compatibles", optional: "Opcional",
+            keyLink: "Obtener una clave", privacy: "Datos que se envían a Voyage",
+            saved: "Clave disponible", show: "Mostrar", hide: "Ocultar",
+            checking: "Verificando la clave con Voyage AI…", doneTitle: "Configuración recibida",
+            doneBody: "Ya puedes cerrar esta pestaña y volver a tu terminal.",
         }
         : {
-            badge: "Zero-approval global MCP setup",
-            subtitle: "Automatically active across Claude Code, Antigravity, Cursor, and Codex.",
-            keyLabel: "Voyage API Key (optional — concept semantic search)",
-            placeholder: texts.hasSavedKey
-                ? "Leave empty to keep your saved key, or paste a new one (pa-...)"
-                : "Paste your key here (e.g. pa-...)",
-            getKey: "Get a Voyage AI API key ↗",
-            savedBadge: "✓ Existing API key detected in ~/.nreki/voyage.key",
-            show: "Show",
-            hide: "Hide",
-            checking: "Verifying key with Voyage AI...",
-            doneTitle: "NREKI is ready!",
-            doneBody: "You can close this tab and return to your terminal or IDE.",
-            agentsNote: "Registers all 3 tools (nreki_navigate, nreki_code, nreki_guard) at user scope.",
+            heading: "Semantic search", clients: "Supported clients", optional: "Optional",
+            keyLink: "Get an API key", privacy: "Data sent to Voyage",
+            saved: "Key available", show: "Show", hide: "Hide",
+            checking: "Checking the key with Voyage AI…", doneTitle: "Setup received",
+            doneBody: "You can close this tab and return to your terminal.",
         };
-
+    const [instructions, ...privacy] = texts.message.split(/\r?\n\s*\r?\n/);
+    const style = readFileSync(new URL("../../templates/voyage-setup.css", import.meta.url), "utf8");
+    const logo = readFileSync(new URL("../../templates/nreki-logo.svg", import.meta.url), "base64");
+    const icon = readFileSync(new URL("../../templates/nreki-icono.svg", import.meta.url), "base64");
     const cfgJson = JSON.stringify({
-        token,
-        hasSavedKey: texts.hasSavedKey,
-        emptyField: texts.emptyField,
-        initialError: texts.error ?? "",
-        showText: ui.show,
-        hideText: ui.hide,
-        checkingText: ui.checking,
-        doneTitle: ui.doneTitle,
-        doneBody: ui.doneBody,
+        token, hasSavedKey: texts.hasSavedKey, emptyField: texts.emptyField, initialError: texts.error ?? "",
+        showText: ui.show, hideText: ui.hide, checkingText: ui.checking, doneBody: ui.doneBody,
     }).replace(/</g, "\\u003c");
 
     return `<!doctype html>
@@ -115,129 +94,51 @@ function renderSetupHtml(texts: DialogTexts, token: string, es: boolean): string
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(texts.title)}</title>
-<style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
-    background: radial-gradient(circle at top, #172554 0%, #090d16 62%);
-    color: #e2e8f0;
-  }
-  .card {
-    width: 100%; max-width: 540px; background: rgba(15, 23, 42, 0.94);
-    border: 1px solid rgba(56, 189, 248, 0.28); border-radius: 18px;
-    padding: 28px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-  }
-  .header { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
-  .logo {
-    width: 46px; height: 46px; flex: 0 0 46px; border-radius: 12px;
-    background: rgba(56, 189, 248, 0.12); display: grid; place-items: center;
-    border: 1px solid rgba(56, 189, 248, 0.35);
-  }
-  .badge {
-    display: inline-block; font-size: 12px; font-weight: 600; color: #38bdf8;
-    background: rgba(56, 189, 248, 0.12); padding: 4px 10px; border-radius: 999px;
-    margin-bottom: 6px;
-  }
-  h1 { margin: 0; font-size: 20px; font-weight: 700; color: #f8fafc; }
-  .sub { margin: 4px 0 18px; font-size: 13.5px; color: #94a3b8; line-height: 1.45; }
-  .agents {
-    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px;
-  }
-  .chip {
-    font-size: 12px; font-weight: 600; padding: 5px 11px; border-radius: 999px;
-    background: rgba(34, 197, 94, 0.12); color: #86efac;
-    border: 1px solid rgba(34, 197, 94, 0.3);
-  }
-  label { display: block; font-size: 13px; font-weight: 600; color: #cbd5e1; margin-bottom: 8px; }
-  .saved {
-    font-size: 12.5px; color: #86efac; background: rgba(34, 197, 94, 0.1);
-    border: 1px solid rgba(34, 197, 94, 0.25); padding: 8px 12px; border-radius: 10px;
-    margin-bottom: 10px;
-  }
-  .input-row { display: flex; gap: 8px; }
-  input[type="password"], input[type="text"] {
-    flex: 1; padding: 11px 13px; border-radius: 10px; font-size: 14px;
-    background: #090d16; color: #f8fafc; border: 1px solid #334155; outline: none;
-    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  }
-  input:focus { border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18); }
-  .toggle {
-    padding: 0 13px; border-radius: 10px; border: 1px solid #334155;
-    background: #1e293b; color: #cbd5e1; font-size: 12.5px; cursor: pointer;
-  }
-  .toggle:hover { background: #334155; }
-  .links {
-    display: flex; justify-content: space-between; align-items: center;
-    margin-top: 8px; font-size: 12.5px;
-  }
-  .links a { color: #38bdf8; text-decoration: none; }
-  .links a:hover { text-decoration: underline; }
-  .privacy { margin-top: 12px; font-size: 12px; color: #64748b; line-height: 1.45; }
-  .status {
-    min-height: 22px; margin-top: 12px; font-size: 13px; font-weight: 500; color: #f87171;
-  }
-  .status.info { color: #38bdf8; }
-  .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; }
-  button.primary, button.secondary {
-    padding: 11px 18px; border-radius: 10px; font-size: 14px; font-weight: 600;
-    cursor: pointer; border: none; transition: transform 0.05s ease, opacity 0.15s ease;
-  }
-  button:disabled { opacity: 0.55; cursor: wait; }
-  button.primary { background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; }
-  button.primary:hover:not(:disabled) { opacity: 0.94; }
-  button.secondary { background: transparent; color: #94a3b8; border: 1px solid #334155; }
-  button.secondary:hover:not(:disabled) { background: #1e293b; color: #e2e8f0; }
-  .done { text-align: center; padding: 18px 6px; display: none; }
-  .done h2 { margin: 12px 0 8px; color: #86efac; font-size: 21px; }
-  .done p { margin: 0; color: #cbd5e1; font-size: 14px; line-height: 1.5; }
-</style>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,${icon}">
+<style>${style}</style>
 </head>
 <body>
-  <div class="card">
+  <main class="card">
+    <header class="masthead">
+      <img class="wordmark" src="data:image/svg+xml;base64,${logo}" alt="NREKI" width="112" height="31">
+      <span class="host"><span aria-hidden="true"></span>127.0.0.1</span>
+    </header>
     <div id="formView">
-      <div class="badge">${escapeHtml(ui.badge)}</div>
-      <div class="header">
-        <div class="logo">
-          <svg viewBox="0 0 128 128" width="28" height="28" fill="none">
-            <path d="M64 16L22 34V62C22 88.5 39.9 109.8 64 116C88.1 109.8 106 88.5 106 62V34L64 16Z" stroke="#38BDF8" stroke-width="8" stroke-linejoin="round"/>
-            <path d="M46 65L58 77L84 50" stroke="#22C55E" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
+      <section class="settings" aria-labelledby="heading">
+        <h1 id="heading">${escapeHtml(ui.heading)}</h1>
+        <p class="intro" id="keyHelp">${escapeHtml(instructions)}</p>
+        <div class="label-row">
+          <label for="keyInput">Voyage API Key</label>
+          <span class="field-state">${escapeHtml(texts.hasSavedKey ? ui.saved : ui.optional)}</span>
         </div>
-        <div>
-          <h1>${escapeHtml(texts.title)}</h1>
+        <div class="input-row">
+          <input id="keyInput" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"
+            aria-describedby="keyHelp statusBox" placeholder="pa-…" autofocus>
+          <button id="toggleBtn" type="button" aria-controls="keyInput">${escapeHtml(ui.show)}</button>
         </div>
-      </div>
-      <p class="sub">${escapeHtml(ui.subtitle)}<br>${escapeHtml(ui.agentsNote)}</p>
-      <div class="agents">
-        <span class="chip">✓ Claude Code</span>
-        <span class="chip">✓ Antigravity</span>
-        <span class="chip">✓ Cursor</span>
-        <span class="chip">✓ Codex</span>
-      </div>
-      ${texts.hasSavedKey ? `<div class="saved">${escapeHtml(ui.savedBadge)}</div>` : ""}
-      <label for="keyInput">${escapeHtml(ui.keyLabel)}</label>
-      <div class="input-row">
-        <input id="keyInput" type="password" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(ui.placeholder)}" autofocus>
-        <button id="toggleBtn" class="toggle" type="button">${escapeHtml(ui.show)}</button>
-      </div>
-      <div class="links">
-        <a href="https://dashboard.voyageai.com/" target="_blank" rel="noopener noreferrer">${escapeHtml(ui.getKey)}</a>
-      </div>
-      <p class="privacy">${escapeHtml(texts.message)}</p>
-      <div id="statusBox" class="status"></div>
-      <div class="actions">
-        <button id="localBtn" class="secondary" type="button">${escapeHtml(texts.secondary)}</button>
-        <button id="saveBtn" class="primary" type="button">${escapeHtml(texts.primary)}</button>
-      </div>
+        <div id="statusBox" class="status" role="status" aria-live="polite"></div>
+        <a class="key-link" href="https://dashboard.voyageai.com/" target="_blank" rel="noopener noreferrer">${escapeHtml(ui.keyLink)}
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 12 12 4M4.5 4H12v7.5" stroke="currentColor" stroke-width="1.4"/></svg>
+        </a>
+        ${privacy.length ? `<aside class="privacy"><h2>${escapeHtml(ui.privacy)}</h2>${privacy.map(p => `<p>${escapeHtml(p)}</p>`).join("")}</aside>` : ""}
+        <div class="actions">
+          <button id="localBtn" class="secondary" type="button">${escapeHtml(texts.secondary)}</button>
+          <button id="saveBtn" class="primary" type="button">${escapeHtml(texts.primary)}</button>
+        </div>
+      </section>
+      <footer class="clients">
+        <h2>${escapeHtml(ui.clients)}</h2>
+        <ul><li>Claude Code</li><li>Antigravity</li><li>Cursor</li><li>Codex</li><li>VS Code</li></ul>
+      </footer>
     </div>
-    <div id="doneView" class="done">
-      <div style="font-size:40px">✅</div>
-      <h2 id="doneTitle"></h2>
+    <section id="doneView" class="done" aria-labelledby="doneTitle" hidden>
+      <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true" fill="none">
+        <circle cx="16" cy="16" r="14" stroke="currentColor"/><path d="m9.5 16.2 4.2 4.1 8.8-9" stroke="currentColor" stroke-width="1.8"/>
+      </svg>
+      <h1 id="doneTitle" tabindex="-1">${escapeHtml(ui.doneTitle)}</h1>
       <p id="doneBody"></p>
-    </div>
-  </div>
+    </section>
+  </main>
 <script>
   const CFG = ${cfgJson};
   const input = document.getElementById("keyInput");
@@ -263,6 +164,7 @@ function renderSetupHtml(texts: DialogTexts, token: string, es: boolean): string
   function setBusy(busy, infoText) {
     saveBtn.disabled = busy;
     localBtn.disabled = busy;
+    toggleBtn.disabled = busy;
     input.disabled = busy;
     if (infoText !== undefined) {
       statusBox.className = busy ? "status info" : "status";
@@ -284,10 +186,11 @@ function renderSetupHtml(texts: DialogTexts, token: string, es: boolean): string
         input.focus();
         return;
       }
-      document.getElementById("formView").style.display = "none";
-      document.getElementById("doneTitle").textContent = CFG.doneTitle;
+      input.value = "";
+      document.getElementById("formView").hidden = true;
       document.getElementById("doneBody").textContent = data.message || CFG.doneBody;
-      document.getElementById("doneView").style.display = "block";
+      document.getElementById("doneView").hidden = false;
+      document.getElementById("doneTitle").focus();
       setTimeout(() => { try { window.close(); } catch {} }, 1200);
     } catch (err) {
       setBusy(false, String(err));
@@ -470,6 +373,11 @@ export function createSetupUiController(opts: {
                                 }),
                             };
                         }
+                        const message = checkResult.status === "valid"
+                            ? (es ? "Voyage aceptó la clave. Continúa la configuración en la terminal."
+                                : "Voyage accepted the key. Continue setup in your terminal.")
+                            : (es ? "No se pudo verificar la clave con Voyage. Consulta el resultado en la terminal."
+                                : "The key could not be verified with Voyage. Check your terminal for the outcome.");
                         const outcome: SetupUiOutcome = { choice: { kind: "key", key }, verified: checkResult };
                         ctrl.outcome = outcome;
                         opts.onFinish?.(outcome);
@@ -478,9 +386,7 @@ export function createSetupUiController(opts: {
                             headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
                             body: JSON.stringify({
                                 ok: true,
-                                message: es
-                                    ? "API key de Voyage verificada y guardada. Configurando todos tus agentes..."
-                                    : "Voyage API key verified and saved. Configuring all your agents...",
+                                message,
                             }),
                         };
                     }

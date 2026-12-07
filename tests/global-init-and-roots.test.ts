@@ -320,6 +320,11 @@ describe("local browser Voyage API Key setup box", () => {
         const page = await ctrl.dispatch({ method: "GET", pathname: "/", queryToken: ctrl.token });
         expect(page.status).toBe(200);
         expect(page.body).toContain("Voyage API Key");
+        for (const name of ["nreki-logo.svg", "nreki-icono.svg"]) {
+            const svg = fs.readFileSync(path.join(repoRoot, "templates", name)).toString("base64");
+            expect(page.body).toContain(`data:image/svg+xml;base64,${svg}`);
+        }
+        expect(page.headers["Content-Security-Policy"]).toContain("img-src data:");
 
         // Ping opened
         const opened = await ctrl.dispatch({
@@ -354,6 +359,26 @@ describe("local browser Voyage API Key setup box", () => {
             choice: { kind: "key", key: "pa-valid_voyage_key_12345" },
             verified: { status: "valid" },
         });
+    });
+
+    it.each([
+        ["es-PE", "No se pudo verificar", "guardada"],
+        ["en-US", "could not be verified", "saved"],
+    ])("reports an unreachable Voyage service before the CLI saves the key (%s)", async (locale, pending, saved) => {
+        const controller = createSetupUiController({
+            texts: dialogTexts(false, undefined, locale),
+            locale,
+            check: async () => ({ status: "unreachable", reason: "HTTP 503" }),
+        });
+        const response = await controller.dispatch({
+            method: "POST", pathname: "/api/submit", headerToken: controller.token,
+            rawBody: JSON.stringify({ action: "key", key: "pa-fixture-only" }),
+        });
+        const result: { ok: boolean; message: string } = JSON.parse(response.body);
+        expect(result.ok).toBe(true);
+        expect(result.message).toContain(pending);
+        expect(result.message).not.toContain(saved);
+        expect(controller.outcome?.verified?.status).toBe("unreachable");
     });
 
     it("falls back cleanly (returns null) when no browser loads the page", async () => {

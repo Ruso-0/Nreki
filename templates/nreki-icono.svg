@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="es" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="nreki-icon-title">
+  <title id="nreki-icon-title">NREKI — símbolo</title>
+  <rect id="nreki-field" width="128" height="128" rx="26" fill="#142923"/>
+  <g id="nreki-symbol" transform="translate(15 23) scale(.875)">
+    <path id="nreki-fold" fill="#ECF5EF" d="M0 92 14 10H38.2C42 10 44.6 11.7 46.6 15L68.4 53.7 59.2 71.8 33.2 37.0 28.7 92Z"/>
+    <path id="nreki-check" fill="#57E3A6" d="M35.8 46.6 60.1 78.6 71.8 53.4 85.5 0H112L92.3 92H53.1L34.4 65.3Z"/>
+  </g>
+</svg>
