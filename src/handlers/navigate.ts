@@ -1530,6 +1530,9 @@ async function completeFastGrep(
     const overflow: Array<{ relPath: string; count: number }> = [];
     type GrepHit = { relPath: string; line: number; text: string; context?: string };
     const hitsByFile: Array<{ relPath: string; hits: GrepHit[]; occurrenceCount: number }> = [];
+    // The symbols the listed lines are attributed to. The candidate chunks around a match overlap
+    // (a class and its method), so counting them made "within M AST symbol(s)" exceed the matches.
+    const symbolsHit = new Set<string>();
     const valueGroups = new Map<string, { count: number; files: Set<string>; samples: string[] }>();
 
     const isMultiLine = query.includes("\n");
@@ -1612,6 +1615,7 @@ async function completeFastGrep(
                 if (!reportedLines.has(exactLine)) {
                     reportedLines.add(exactLine);
                     matchCount++;
+                    symbolsHit.add(`${relPath}\u0000${symName}`);
 
                     if (isMultiLine) {
                         fileHits.push({
@@ -1709,7 +1713,7 @@ async function completeFastGrep(
         if (hidden > 0) overflow.push({ relPath, count: hidden });
     }
 
-    lines.splice(1, 0, `Found ${matchCount} match(es) within ${chunks.length} AST symbol(s).\n`);
+    lines.splice(1, 0, `Found ${matchCount} match(es) within ${symbolsHit.size} AST symbol(s).\n`);
     if (overflow.length > 0) {
         const hidden = matchCount - coveredCount;
         const listed = overflow.slice(0, 40).map(o => `${o.relPath} (${o.count})`).join(", ");
