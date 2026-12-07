@@ -25,7 +25,8 @@ import { Compressor, type CompressionResult } from "./compressor.js";
 import { AdvancedCompressor, type CompressionLevel, type AdvancedCompressionResult } from "./compressor.js";
 import { shouldProcess, isSecondaryPath } from "./utils/file-filter.js";
 import { readSource } from "./utils/read-source.js";
-import { readAdmittedSource, type FolderChecks } from "./utils/safe-read.js";
+import { readAdmittedSource, ReadChecks } from "./utils/safe-read.js";
+import { escapeRegExp } from "./utils/imports.js";
 import { safePath } from "./utils/path-jail.js";
 import { caseInsensitiveFs, onDiskCase, onDiskCaseUnder } from "./utils/path-case.js";
 import {
@@ -973,6 +974,25 @@ export class NrekiEngine {
     }
 
     /**
+     * Indexed files whose physical text holds `word` with no word character joined to an edge of
+     * it that is one (the edges `\b` tests), read under the index's rules. references and
+     * prepare_refactor take their candidates from here: a substring search made every file that
+     * merely holds the letters of a short name (`x`, `id`) a candidate to read and parse, and its
+     * 100,000-hit cap could leave files out.
+     */
+    async filesWithWord(word: string): Promise<string[]> {
+        if (!word) return [];
+        await this.ensureIndexedForLookup();
+        const pattern = new RegExp((/^\w/.test(word) ? "(?<!\\w)" : "") + escapeRegExp(word) + (/\w$/.test(word) ? "(?!\\w)" : ""));
+        const found: string[] = [];
+        await this.eachIndexedText([...this.fgCache.slotsByFile().keys()], new ReadChecks(), (file, kept) => {
+            if (kept && pattern.test(kept.text)) found.push(file);
+            return false;
+        });
+        return found;
+    }
+
+    /**
      * Fast symbol lookup via SQLite. Used by ast-navigator findDefinition fast path.
      * Returns chunks matching symbol_name. If exact=false, COLLATE NOCASE fallback.
      */
@@ -1054,9 +1074,31 @@ export class NrekiEngine {
      * file whose text cannot be read now answers from its indexed chunks, as before. `limit`
      * counts hits: a chunk that holds matches whole, and one per file for the lines of the rest.
      */
+    /**
+     * Literal search over each indexed file's physical text, kept in RAM once read (under the rules
+     * that indexed it, utils/safe-read.ts) until the file's chunks change. Text beside a
+     * declaration on its line, or across two, used to be lost: the chunks were the text searched.
+     * Production files come first, then tests, scripts and docs (C-03), each in cache order. A
+     * file whose text cannot be read now answers from its indexed chunks, as before. `limit`
+     * counts hits: a chunk that holds matches whole, and one per file for the lines of the rest.
+     */
     private async fastGrepLiteralOnFiles(
         query: string, ignoreCase: boolean, limit: number, inScope: (slot: number) => boolean,
     ): Promise<FastGrepHit[]> {
+        const folded = ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
+        const results: FastGrepHit[] = [];
+        await this.eachIndexedText(this.literalFiles(inScope), new ReadChecks(), (file, kept) => {
+            const hits = kept
+                ? this.literalHitsOfText(file, kept, query, folded)
+                : this.literalHitsOfChunks(this.fgCache.slotsByFile().get(file) ?? [], query, folded);
+            results.push(...hits.slice(0, limit - results.length));
+            return results.length >= limit;
+        });
+        return results;
+    }
+
+    /** The indexed files `inScope` keeps, production first, then tests, scripts and docs (C-03), each in cache order. */
+    private literalFiles(inScope: (slot: number) => boolean): string[] {
         const cache = this.fgCache;
         const slots = cache.slotsByFile();
         if (this.literalOrder?.version !== cache.version) {
@@ -1065,33 +1107,36 @@ export class NrekiEngine {
             const secondary = new Set(all.filter(file => isSecondaryPath(path.relative(root, file))));
             this.literalOrder = { version: cache.version, files: [...all.filter(file => !secondary.has(file)), ...secondary] };
         }
-        const files = this.literalOrder.files.filter(file => inScope(slots.get(file)![0]));
-        const folded = ignoreCase ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi") : null;
+        return this.literalOrder.files.filter(file => inScope(slots.get(file)![0]));
+    }
+
+    /**
+     * Each of `files` with its physical text, read 64 at a time under the rules that indexed it
+     * (utils/safe-read.ts) and kept until its chunks change; null for a file that cannot be read
+     * now. A read that an edit, reindex or reload overtakes is not kept (FastGrepRAMCache.keepText)
+     * and is made once more. `visit` returns true to stop.
+     */
+    private async eachIndexedText(
+        files: readonly string[], checks: ReadChecks,
+        visit: (file: string, kept: { text: string; holders: readonly number[] } | null) => boolean,
+    ): Promise<void> {
+        const cache = this.fgCache;
         const roots = this.config.watchPaths.map(r => path.resolve(r));
         const rootOf = (file: string) => roots.find(r => file.startsWith(r + path.sep)) ?? roots.find(r => isInsidePath(r, file));
-        const folders: FolderChecks = new Map();
-        const results: FastGrepHit[] = [];
-        for (let k = 0; k < files.length && results.length < limit; k += 64) {
+        for (let k = 0; k < files.length; k += 64) {
             const batch = files.slice(k, k + 64);
-            // The texts this batch lacks, read together. A read that an edit, reindex or reload
-            // overtakes is not kept (FastGrepRAMCache.keepText).
             await Promise.all(batch.filter(file => !cache.textOf(file)).map(async file => {
                 const root = this.isUnreadable(file) ? undefined : rootOf(file);
                 if (root === undefined) return;
-                const ticket = cache.readTicket(file);
-                const read = await readAdmittedSource(root, file, folders);
-                if ("text" in read) cache.keepText(ticket, read.text);
+                for (let attempt = 0; attempt < 2 && !cache.textOf(file); attempt++) {
+                    const ticket = cache.readTicket(file);
+                    const read = await readAdmittedSource(root, file, checks);
+                    if (!("text" in read)) return;
+                    cache.keepText(ticket, read.text);
+                }
             }));
-            for (const file of batch) {
-                if (results.length >= limit) break;
-                const kept = cache.textOf(file);
-                const hits = kept
-                    ? this.literalHitsOfText(file, kept, query, folded)
-                    : this.literalHitsOfChunks(cache.slotsByFile().get(file) ?? [], query, folded);
-                results.push(...hits.slice(0, limit - results.length));
-            }
+            for (const file of batch) if (visit(file, cache.textOf(file) ?? null)) return;
         }
-        return results;
     }
 
     /**
@@ -1229,7 +1274,7 @@ export class NrekiEngine {
         // stops once `limit` hits are in, and the regex deadline applies per batch, not to
         // the whole project (audit 2026-12-04 M2).
         const roots = this.config.watchPaths.map(r => path.resolve(r));
-        const folders: FolderChecks = new Map();
+        const checks = new ReadChecks();
         if (coverage) { coverage.examined = 0; coverage.skipped = 0; }
         const results: FastGrepHit[] = [];
         let live: Array<{ file: string; text: string }> = [];
@@ -1253,7 +1298,7 @@ export class NrekiEngine {
             const texts = await Promise.all(batch.map(async file => {
                 const root = this.isUnreadable(file) ? undefined : rootOf(file);
                 if (root === undefined) return null;
-                const read = await readAdmittedSource(root, file, folders);
+                const read = await readAdmittedSource(root, file, checks);
                 return "text" in read ? read.text : null;
             }));
             live = batch.flatMap((file, k) => texts[k] === null ? [] : [{ file, text: texts[k]! }]);

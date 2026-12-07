@@ -13,6 +13,7 @@ import type { McpToolResponse, NavigateParams, RouterDependencies } from "../rou
 import { estimateTokens } from "../utils/token-estimator.js";
 import { safePath } from "../utils/path-jail.js";
 import { readSource } from "../utils/read-source.js";
+import { readAdmittedSource, ReadChecks } from "../utils/safe-read.js";
 import { validatePath } from "../utils/path-guard.js";
 import {
     findDefinition,
@@ -858,29 +859,31 @@ export async function handlePrepareRefactor(
 
     const parser = engine.getParser();
 
-    // Files whose declarations name the symbol, and those whose text holds it beside one (14.1).
-    const candidatePaths = await engine.searchFilesBySymbol(symbolName);
-    const inText = (await engine.fastGrep(symbolName, 100_000)).map(hit => hit.path);
-    const candidateFiles = new Set([...candidatePaths, ...inText]);
+    // Files whose declarations name the symbol, and those whose text holds it as a word beside one.
+    const candidateFiles = new Set([
+        ...await engine.searchFilesBySymbol(symbolName),
+        ...await engine.filesWithWord(symbolName),
+    ]);
 
     const highConfidence: Array<{ file: string; line: number; context: string }> = [];
     const reviewManually: Array<{ file: string; line: number; context: string; reason: string }> = [];
 
+    // Project-relative POSIX paths: absolute Windows paths were ~3× longer and
+    // doubled again by JSON escaping.
+    const projectRoot = deps.engine.getProjectRoot();
+    const rel = (file: string): string => path.relative(projectRoot, file).replace(/\\/g, "/") || file;
+
+    // Each candidate is read under the rules that indexed it (utils/safe-read.ts): never through
+    // a link, never past 500 KB, and a FIFO in a file's place does not block the read.
+    const checks = new ReadChecks();
     for (const filePath of candidateFiles) {
-        let fullPath: string;
-        try {
-            fullPath = safePath(deps.engine.getProjectRoot(), filePath);
-        } catch { continue; }
-
-        let content: string;
-        try {
-            content = readSource(fullPath);
-        } catch { continue; }
-
+        const read = await readAdmittedSource(path.resolve(projectRoot), filePath, checks);
+        if (!("text" in read)) continue;
+        const content = read.text;
         const contentLines = content.split("\n");
         const fp = filePath;
 
-        await parser.parseRaw(fullPath, content, (tree: Parser.Tree) => {
+        await parser.parseRaw(filePath, content, (tree: Parser.Tree) => {
             function visit(node: Parser.SyntaxNode) {
                 if (
                     (node.type === "identifier" || node.type === "type_identifier" ||
@@ -907,11 +910,6 @@ export async function handlePrepareRefactor(
             visit(tree.rootNode);
         });
     }
-
-    // Project-relative POSIX paths: absolute Windows paths were ~3× longer and
-    // doubled again by JSON escaping.
-    const projectRoot = deps.engine.getProjectRoot();
-    const rel = (file: string): string => path.relative(projectRoot, file).replace(/\\/g, "/") || file;
 
     // Cross-layer HTML ↔ CSS ↔ JS selector occurrences (classes, IDs, data-* attributes).
     if (looksLikeWebSelectorQuery(symbolName) || highConfidence.length === 0) {

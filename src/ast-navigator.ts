@@ -11,7 +11,7 @@ import path from "path";
 import { ASTParser, type ParsedChunk } from "./parser.js";
 import { shouldProcess } from "./utils/file-filter.js";
 import { readSource } from "./utils/read-source.js";
-import { readAdmittedSource, type FolderChecks } from "./utils/safe-read.js";
+import { readAdmittedSource, ReadChecks } from "./utils/safe-read.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { qualifiedNames } from "./utils/engram-identity.js";
 import { splitQualifiedName } from "./utils/qualified-name.js";
@@ -359,8 +359,8 @@ export async function findReferences(
         try {
             const relCandidates = await engine.searchFilesBySymbol(symbolName);
             // The identifier index covers the indexed declarations only; a use beside one on its
-            // line (a macro before C declarations) is in the files' physical text (14.1).
-            const inText = (await engine.fastGrep(symbolName, 100_000)).map(hit => hit.path);
+            // line (a macro before C declarations) is in the files' physical text.
+            const inText = await engine.filesWithWord(symbolName);
             const all = new Set([...relCandidates.map((rel) => path.resolve(projectRoot, rel)), ...inText]);
             if (all.size > 0) {
                 candidatePaths = [...all];
@@ -373,23 +373,15 @@ export async function findReferences(
         candidatePaths = await walkFiles(projectRoot);
     }
 
-    // Index candidates are read again under the rules that indexed them (utils/safe-read.ts):
-    // a folder or file swapped for a link since indexing is not followed. The walk applies them.
-    const folders: FolderChecks = new Map();
+    // Every candidate, from the index or the walk, is read under the rules that indexed it
+    // (utils/safe-read.ts): a folder or file swapped for a link since is not followed, a FIFO in
+    // a file's place does not block the read, and nothing past 500 KB is read.
+    const checks = new ReadChecks();
     const absRoot = path.resolve(projectRoot);
     for (const filePath of candidatePaths) {
-        let content: string;
-        if (usedFastPath) {
-            const read = await readAdmittedSource(absRoot, filePath, folders);
-            if (!("text" in read)) continue;
-            content = read.text;
-        } else {
-            try {
-                content = readSource(filePath);
-            } catch {
-                continue;
-            }
-        }
+        const read = await readAdmittedSource(absRoot, filePath, checks);
+        if (!("text" in read)) continue;
+        const content = read.text;
 
         // AST-light: zero out string/comment content (preserves line/column geometry)
         const cleanContent = stripCommentsAndStringsPreservingGeometry(content);
