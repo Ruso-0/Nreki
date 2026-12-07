@@ -179,15 +179,18 @@ describe("compact HTML indexing", () => {
         persisted.close();
 
         const engine = open(root);
-        const saves = vi.spyOn(NrekiDB.prototype, "save");
+        // Every save, whichever path took it, publishes its image by renaming a temporary over the database.
+        const dbPath = path.join(root, ".nreki.db");
+        const renames = vi.spyOn(fs, "renameSync");
+        const saves = () => renames.mock.calls.filter(([, to]) => path.resolve(String(to)) === dbPath).length;
         expect((await engine.indexDirectory(root)).indexed).toBe(0);
-        expect(saves).toHaveBeenCalledTimes(1);
+        expect(saves()).toBe(1);
         await engine.indexDirectory(root);
-        expect(saves).toHaveBeenCalledTimes(1);
+        expect(saves()).toBe(1);
         fs.writeFileSync(source, "export const changed = 2;");
         await engine.indexFile(source);
         await engine.indexDirectory(root);
-        expect(saves).toHaveBeenCalledTimes(2);
+        expect(saves()).toBe(2);
     });
 });
 
