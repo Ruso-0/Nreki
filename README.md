@@ -224,7 +224,9 @@ The web audit (`nreki_guard action:"audit"`) opens a page in your local Chrome, 
 
 ### Memory files are signed
 
-NREKI's memory lives in the project folder: engrams, `memorize` notes and the plan pointer (`.nreki.db`), pinned rules (`.nreki/pins.json`), file history and the map cache (`.nreki/`). The agent reads parts of it as its own notes, and a repository could ship such files, so each one is signed with a key kept in your user folder (`~/.nreki/trust.key`, never in a project). A file without a valid signature is never loaded: it is moved to `.nreki/quarantine/` and the index is rebuilt.
+NREKI's memory lives in the project folder: engrams, `memorize` notes and the plan pointer (`.nreki/memory.sqlite`, one transaction per change, so agent sessions sharing a project never overwrite each other's notes), pinned rules (`.nreki/pins.json`), file history and the map cache (`.nreki/`). The agent reads parts of it as its own notes, and a repository could ship such files, so each one is signed with a key kept in your user folder (`~/.nreki/trust.key`, never in a project). A file without a valid signature is never loaded: it is moved to `.nreki/quarantine/` and the index is rebuilt. In `memory.sqlite` every row is signed: rows signed elsewhere are copied to the quarantine and left out.
+
+Upgrading from 13.5 or earlier moves engrams, notes and the plan pointer from `.nreki.db` to `.nreki/memory.sqlite` once; `.nreki.db` keeps its copy for older versions.
 
 Upgrading from 12.0.0 or earlier quarantines your old memory once. To restore it, run `npx nreki trust-db` in a terminal with the agent session closed: it lists the engrams, notes and pins it found and restores them only after you type `yes`. Without an interactive terminal it refuses, so an agent cannot run it on its own.
 

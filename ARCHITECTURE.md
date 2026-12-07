@@ -130,7 +130,8 @@ The codebase follows a strict **Directed Acyclic Graph** — no circular imports
 ### Layer 6: Infrastructure
 | Module | Purpose |
 |--------|---------|
-| `database.ts` | SQLite (sql.js WASM): chunks, files, engrams, memory metadata (signed, see `utils/trust.ts`), int8 vectors for the opt-in Voyage index |
+| `database.ts` | SQLite (sql.js WASM): chunks, files, int8 vectors for the opt-in Voyage index; saved whole under the index lock (SQLite's write lock on `.nreki/index-lock.sqlite`, held by the OS for its process) |
+| `memory-store.ts` | The agent's memory (engrams, `memorize` notes, plan pointer) in `.nreki/memory.sqlite` through `node:sqlite`: one transaction per change, every row signed (see `utils/trust.ts`); imports a 13.5 image's memory once |
 | `parser-pool.ts` | Thread-safe parser pool with backpressure for web-tree-sitter |
 | `middleware/circuit-breaker.ts` | 3-level escalation middleware (Rewrite → Decompose → Hard Stop) |
 | `middleware/file-lock.ts` | Synchronous file mutex with immediate rejection (no queuing) |
