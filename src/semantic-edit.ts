@@ -251,7 +251,7 @@ export interface SpliceTarget {
 function reachOf(content: string, chunk: ParsedChunk): [number, number] {
     let from = content.lastIndexOf("\n", chunk.startIndex - 1) + 1;
     while (from > 0) {
-        const previous = content.lastIndexOf("\n", from - 2) + 1;
+        const previous = from === 1 ? 0 : content.lastIndexOf("\n", from - 2) + 1;
         const line = content.slice(previous, from).trim();
         if (line !== "" && !/^(\/\/|\/\*|\*|#|@)/.test(line)) break;
         from = previous;
@@ -623,6 +623,8 @@ export interface BatchEditOp {
     mode?: EditMode;
     search_text?: string;
     replace_text?: string;
+    /** Assigned during resolution; identifies this target's before/after snapshots within the batch. */
+    rawCodeKey?: string;
 }
 
 export interface BatchEditResult {
@@ -905,10 +907,15 @@ export async function batchSemanticEdit(
         for (const group of uniqueChunks) {
             const chunk = group.chunk;
             const symName = chunk.symbolName || extractName(chunk);
-            // Keyed by the name each edit used ("RecoveryCodes.redeem"), as the
-            // signature checks below and handleBatchEdit look them up. Keyed by the
-            // chunk's bare name, `A.m` and `B.m` of one file overwrote each other.
-            const keys = [...new Set(group.edits.map(e => `${filePath}::${e.symbol}`))];
+            // Keep name-based keys where unique. Two anchors can resolve the same requested
+            // name to different declarations; keep those snapshots distinct for every caller.
+            const keys = new Set<string>();
+            for (const edit of group.edits) {
+                const nameKey = `${filePath}::${edit.symbol}`;
+                const key = oldRawCodes.has(nameKey) ? `${nameKey}\0${chunk.startIndex}` : nameKey;
+                edit.rawCodeKey = key;
+                keys.add(key);
+            }
             for (const k of keys) oldRawCodes.set(k, chunk.rawCode);
 
             // Isolated string — the "Limbo". Each patch mutates this, not virtualCode.
@@ -1196,7 +1203,7 @@ export async function batchSemanticEdit(
     if (!topologyChanged) {
         for (const edit of edits) {
             if (edit.symbol === TOP_LEVEL || (edit.mode && edit.mode !== "replace" && edit.mode !== "patch")) continue;
-            const key = `${safePath(projectRoot, edit.path)}::${edit.symbol}`;
+            const key = edit.rawCodeKey ?? `${safePath(projectRoot, edit.path)}::${edit.symbol}`;
             const oldRaw = oldRawCodes.get(key);
             const newRaw = newRawCodes.get(key);
             if (oldRaw && (newRaw === "" || (newRaw && detectSignatureChange(oldRaw, newRaw)))) {

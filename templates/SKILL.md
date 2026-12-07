@@ -16,8 +16,8 @@ Every tool result stays in your context for the rest of the session, so ask for 
 
 ## Edit
 - Use native Edit for simple single-file changes, including HTML, CSS, JSON and Markdown.
-- Use `nreki_code action:"batch_edit"` for multi-file changes, signatures with callers and renames (`prepare_refactor` first). Include every affected caller. Outside named symbols, use `symbol:"<top-level>"` with a unique patch anchor.
-- In `batch_edit`, use `mode:"patch"` (search_text -> replace_text inside the symbol; indentation is matched loosely). Symbols over 100 lines require it (`NREKI_SYMBOL_LIMIT`). `mode:"replace"` with `new_code:""` deletes a symbol. Payloads over 80 lines are rejected: split them. Several patches to one symbol go in one batch, each matching the ORIGINAL source.
+- Use `nreki_code action:"batch_edit"` for multi-file changes, signatures with callers and renames (`prepare_refactor` first). Include every affected caller.
+- In `mode:"patch"`, omit `symbol` when `search_text` is unique in the file, or name the symbol to narrow the search. Match the original source for every patch. Use patch for symbols over 100 lines by default. Generated text limits per edit: patch 80 lines, replace 120, insert_before/insert_after 160. Set `NREKI_SYMBOL_LIMIT` to change the 100-line threshold. `mode:"replace"` with `new_code:""` deletes a symbol.
 - Do not weaken types to `any`/`unknown`. `batch_edit` rejects `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`, `# type: ignore`, `# pyright: ignore`, `# noqa` or a blanket `eslint-disable`. NREKI may add a missing import itself; keep it.
 
 ## Verify

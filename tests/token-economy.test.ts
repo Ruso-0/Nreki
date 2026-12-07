@@ -119,7 +119,7 @@ describe("fixed cost paid on every request", () => {
             const text = read(file);
             expect(tok(text.replace(/\r\n/g, "\n")), `${file} (LF)`).toBeLessThan(limit);
             expect(tok(text.replace(/\r?\n/g, "\r\n")), `${file} (CRLF)`).toBeLessThan(limit);
-            for (const rule of ['action:"context"', "batch_edit", 'mode:"patch"', "80 lines", "[Validated", "redundant", "any"]) {
+            for (const rule of ['action:"context"', "batch_edit", 'mode:"patch"', "patch 80 lines", "replace 120", "insert_before/insert_after 160", "[Validated", "redundant", "any"]) {
                 expect(text, `${file} lost "${rule}"`).toContain(rule);
             }
         }

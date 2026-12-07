@@ -83,8 +83,6 @@ describe("batch_edit hologram path normalization", () => {
     // NREKI-INT-06 regression: >50 importers outside the batch used to fall through
     // with ZERO dependents and commit; now it blocks like handleEdit does.
     it("blocks a hologram signature change with more than 50 importers outside the batch", async () => {
-        fs.writeFileSync(path.join(tmpDir, "src", "foo.ts"),
-            "export function foo(a: string): string {\n    return a;\n}\n", "utf-8");
         const callers = Array.from({ length: 60 }, (_, i) => `src/caller${i}.ts`);
         const interceptAtomicBatch = vi.fn(async () => ({ safe: true } as NrekiInterceptResult));
         const deps = {
@@ -95,6 +93,7 @@ describe("batch_edit hologram path normalization", () => {
                 expectInternalEdit: vi.fn(),
                 cancelInternalEdit: vi.fn(),
                 invalidateCachedGraph: vi.fn(),
+                logUsage: vi.fn(),
                 findDependents: vi.fn(async () => callers),
             },
             sandbox,
@@ -109,15 +108,35 @@ describe("batch_edit hologram path normalization", () => {
             nrekiMode: "hologram",
         } as unknown as RouterDependencies;
 
-        const response = await handleBatchEdit({
-            action: "batch_edit",
-            edits: [{ path: "src/foo.ts", symbol: "foo", new_code: "export function foo(a: number): number {\n    return a;\n}" }],
-        }, deps);
-
-        expect(response.isError).toBe(true);
-        expect(response.content[0].text).toContain("60 importer(s) outside this batch");
-        expect(interceptAtomicBatch).not.toHaveBeenCalled();
-        expect(fs.readFileSync(path.join(tmpDir, "src", "foo.ts"), "utf-8")).toContain("a: string");
+        const foo = path.join(tmpDir, "src", "foo.ts");
+        const methods = [
+            "export class A { run() { return 1; } }",
+            "export class B { run(label: string) { return label; } }",
+        ].join("\n");
+        const cases: Array<{ source: string; edits: NonNullable<CodeParams["edits"]> }> = [
+            { source: "export function foo(a: string): string {\n    return a;\n}\n", edits: [
+                { path: "src/foo.ts", symbol: "foo", new_code: "export function foo(a: number): number {\n    return a;\n}" },
+            ] },
+            { source: methods, edits: [
+                { path: "src/foo.ts", symbol: "run", mode: "patch", search_text: "return 1", replace_text: "return 2" },
+                { path: "src/foo.ts", symbol: "run", mode: "patch", search_text: "label: string", replace_text: "label: number" },
+            ] },
+        ];
+        for (const { source, edits } of cases) {
+            fs.writeFileSync(foo, source);
+            const response = await handleBatchEdit({ action: "batch_edit", edits }, deps);
+            expect(response.content[0].text).toContain("60 importer(s) outside this batch");
+            expect(response.isError).toBe(true);
+            expect(interceptAtomicBatch).not.toHaveBeenCalled();
+            expect(fs.readFileSync(foo, "utf8")).toBe(source);
+        }
+        // Editing both bodies with their distinct anchors remains valid under the same cap.
+        const bodies = await handleBatchEdit({ action: "batch_edit", edits: [
+            { path: "src/foo.ts", symbol: "run", mode: "patch", search_text: "return 1", replace_text: "return 2" },
+            { path: "src/foo.ts", symbol: "run", mode: "patch", search_text: "return label", replace_text: "return label.trim()" },
+        ] }, deps);
+        expect(bodies.isError).not.toBe(true);
+        expect(interceptAtomicBatch).toHaveBeenCalledTimes(1);
     });
 
     // NREKI-GAR-02 regression: batch_edit dropped errorText (auto-heal notice,

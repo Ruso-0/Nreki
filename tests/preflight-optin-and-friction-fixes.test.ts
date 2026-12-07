@@ -375,7 +375,7 @@ describe("Claude Code token-friction & preflight opt-in regressions", () => {
         for (const template of [agentsMd, claudeMd, skillMd]) {
             expect(template).not.toMatch(everyChangePattern);
             expect(template).toMatch(/native\s+`?Edit`?/i);
-            expect(template).toContain('symbol:"<top-level>"');
+            expect(template).toContain("omit `symbol` when `search_text` is unique in the file");
             expect(template).toContain("multi-file");
         }
 
@@ -410,6 +410,7 @@ describe("Claude Code token-friction & preflight opt-in regressions", () => {
             expect(instructions).not.toMatch(everyChangePattern);
             expect(instructions).toMatch(/native\s+Edit/i);
             expect(instructions).toContain('nreki_code action:"batch_edit"');
+            expect(instructions).toContain("omit symbol for search_text unique in the file");
         } finally {
             await client.close().catch(() => {});
             await transport.close().catch(() => {});

@@ -901,7 +901,7 @@ export async function handleBatchEdit(
                             if (edit.mode && edit.mode !== "replace" && edit.mode !== "patch") continue;
                             if (isLspFile(edit.path) || isWebMarkupOrStyleFile(edit.path)) continue; // the importer cap below is TypeScript's
                             if (edit.symbol === TOP_LEVEL) { sigChanged = true; break; }
-                            const key = `${safePath(engine.getProjectRoot(), edit.path)}::${edit.symbol}`;
+                            const key = edit.rawCodeKey ?? `${safePath(engine.getProjectRoot(), edit.path)}::${edit.symbol}`;
                             const oldRaw = result.oldRawCodes?.get(key);
                             const newRaw = result.newRawCodes?.get(key);
                             if (oldRaw && newRaw !== undefined) {
@@ -1035,7 +1035,7 @@ export async function handleBatchEdit(
                     if (edit.symbol === TOP_LEVEL || isWebMarkupOrStyleFile(edit.path)) continue;
                     if (edit.mode && edit.mode !== "replace" && edit.mode !== "patch") continue;
                     const absPath = safePath(engine.getProjectRoot(), edit.path);
-                    const key = `${absPath}::${edit.symbol}`;
+                    const key = edit.rawCodeKey ?? `${absPath}::${edit.symbol}`;
                     const oldRaw = result.oldRawCodes.get(key);
                     const newRaw = result.newRawCodes.get(key);
                     if (oldRaw && newRaw !== undefined) {

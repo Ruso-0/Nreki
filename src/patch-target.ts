@@ -115,18 +115,24 @@ export function locatePatch(file: ParseResult, content: string, search: string |
     if (!["html", "css", "json"].includes(file.language)) {
         const names = qualifiedNames(file.chunks);
         const declared = (i: number) => names[i] !== "" && file.chunks[i].nodeType !== "top_level" && file.chunks[i].nodeType !== "file";
+        // Indentation before a declaration belongs to its line but lies outside its AST range.
+        const start = match.start + match.text.search(/[^ \t]/);
+        const crossed = new Set<string>();
         let inner = -1;
         for (let i = 0; i < file.chunks.length; i++) {
             const c = file.chunks[i];
-            if (!declared(i) || c.startIndex > match.start || c.endIndex < end) continue;
-            if (inner < 0 || c.endIndex - c.startIndex < file.chunks[inner].endIndex - file.chunks[inner].startIndex) inner = i;
+            if (!declared(i) || c.startIndex >= end || start >= c.endIndex) continue;
+            if (c.startIndex > start || c.endIndex < end) {
+                crossed.add(names[i]);
+            } else if (inner < 0 || c.endIndex - c.startIndex < file.chunks[inner].endIndex - file.chunks[inner].startIndex) {
+                inner = i;
+            }
         }
-        if (inner >= 0) return { kind: "symbol", chunk: file.chunks[inner], name: names[inner] };
-        const crossed = [...new Set(file.chunks.flatMap((c, i) => declared(i) && c.startIndex < end && match.start < c.endIndex ? [names[i]] : []))];
-        if (crossed.length > 0) {
-            throw new Error(`search_text runs across ${crossed.map(name => `"${name}"`).join(" and ")}. ` +
+        if (crossed.size > 0) {
+            throw new Error(`search_text runs across ${[...crossed].map(name => `"${name}"`).join(" and ")}. ` +
                 "Patch each declaration on its own (name it as symbol), or narrow the text to one of them.");
         }
+        if (inner >= 0) return { kind: "symbol", chunk: file.chunks[inner], name: names[inner] };
     }
     const startLine = content.slice(0, match.start).split("\n").length;
     return { kind: "top-level", chunk: { symbolName: TOP_LEVEL, nodeType: "top_level", shorthand: "", rawCode: match.text,

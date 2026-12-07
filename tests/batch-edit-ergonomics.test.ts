@@ -6,6 +6,7 @@
  * declaration (with its signature checks) instead of being refused. A file-scope patch and a
  * named insert or replace far apart in one file go in one call. Payload caps follow the mode.
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -85,6 +86,26 @@ describe("batch_edit: the patch text decides the target", () => {
         expect(ops[0].symbol).toBe("<top-level>");
     });
 
+    it("attributes an indented method header to its method and keeps its indentation", async () => {
+        const file = write(CACHE);
+        const header = "    save(dir: string): string {";
+        const replacement = "    persist(dir: string): string {";
+        const ops: BatchEditOp[] = [{ path: file, symbol: "", mode: "patch", search_text: header, replace_text: replacement }];
+        const result = await run(ops);
+        expect(result.error).toBeUndefined();
+        expect(ops[0].symbol).toBe("Cache.save");
+        expect(fs.readFileSync(file, "utf8")).toBe(CACHE.replace(header, replacement));
+    });
+
+    it("rejects a patch crossing two methods even when the class contains the whole anchor", async () => {
+        const file = write(CACHE);
+        const anchor = 'return join(dir, "rows");\n    }\n\n    save(dir: string)';
+        const result = await run([{ path: file, symbol: "", mode: "patch", search_text: anchor, replace_text: anchor }]);
+        expect(result.error).toContain("Cache.load");
+        expect(result.error).toContain("Cache.save");
+        expect(fs.readFileSync(file, "utf8")).toBe(CACHE);
+    });
+
     it("turns a <top-level> patch inside a declaration into a patch of that declaration", async () => {
         const file = write(CACHE);
         const ops: BatchEditOp[] = [{ path: file, symbol: "<top-level>", mode: "patch", search_text: "return 2;", replace_text: "return 3;" }];
@@ -133,6 +154,32 @@ describe("batch_edit: the patch text decides the target", () => {
 });
 
 describe("batch_edit: a file-scope patch with a named insert or replace", () => {
+    it("terminates when a declaration's preceding blank lines start at the first LF", () => {
+        const source = "\n// first declaration\nexport function first() { return 1; }\n\n// footer\n";
+        const file = write(source);
+        // The regression blocked the event loop. A child timeout stays effective even then.
+        const program = `
+            import path from "node:path";
+            import { ASTParser } from "./src/parser.ts";
+            import { AstSandbox } from "./src/ast-sandbox.ts";
+            import { batchSemanticEdit } from "./src/semantic-edit.ts";
+            const file = process.argv[1];
+            const parser = new ASTParser();
+            const sandbox = new AstSandbox();
+            await parser.initialize();
+            await sandbox.initialize();
+            const result = await batchSemanticEdit([
+                { path: file, symbol: "first", mode: "replace", new_code: "export function first() { return 2; }" },
+                { path: file, symbol: "", mode: "patch", search_text: "// footer", replace_text: "// end" },
+            ], parser, sandbox, path.dirname(file));
+            if (!result.success) throw new Error(result.error);
+        `;
+        execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", program, file], {
+            cwd: new URL("../", import.meta.url), timeout: 20_000, windowsHide: true, stdio: "pipe",
+        });
+        expect(fs.readFileSync(file, "utf8")).toBe(source.replace("return 1", "return 2").replace("// footer", "// end"));
+    }, 25_000);
+
     it("applies both in one call when they are far apart", async () => {
         const file = write(CACHE);
         const result = await run([

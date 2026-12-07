@@ -927,7 +927,7 @@ const server = new McpServer({
     version: VERSION,
 }, {
     instructions: 'Start tasks with nreki_navigate action:"context" query:"<task>".\n'
-        + 'Use native Edit for simple single-file changes (HTML/CSS/JSON/Markdown included). Use nreki_code action:"batch_edit" for multi-file changes, signatures with callers, or renames (prepare_refactor first). Outside symbols, patch a unique anchor with symbol:"<top-level>".\n'
+        + 'Use native Edit for simple single-file changes (HTML/CSS/JSON/Markdown included). Use nreki_code action:"batch_edit" for multi-file changes, signatures with callers, or renames (prepare_refactor first). In patch mode, omit symbol for search_text unique in the file, or name the symbol to narrow the match.\n'
         + 'batch_edit rejects new errors before writing; follow its [Validated] footer and run required tests/checkers.',
 });
 
