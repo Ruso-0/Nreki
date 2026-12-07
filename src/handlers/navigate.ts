@@ -545,12 +545,16 @@ export async function handleOutline(
     const relPath = path.relative(root, resolvedPath).replace(/\\/g, "/");
     const lines = [`## Outline: ${relPath}`, `${symbols.length} symbol(s)`, ""];
 
+    const stored = deps.engine.getEngramsForFile(resolvedPath);
     const placement = placeEngrams(
         symbols.map(s => ({ qualified: s.qualifiedName ?? s.name, bare: s.name, body: s.body, startLine: s.startLine })),
-        deps.engine.getEngramsForFile(resolvedPath),
+        stored,
     );
-    for (const key of placement.invalidated) deps.engine.deleteEngram(resolvedPath, key);
-    for (const { from, to } of placement.rekeyed) deps.engine.renameEngram(resolvedPath, from, to);
+    // Each by the revision examined here: an engram another process re-anchored since stays.
+    const revision = (key: string): string => stored.get(key)?.astHash ?? "";
+    const tidied = deps.engine.tidyEngrams(resolvedPath,
+        placement.invalidated.map(symbol => ({ symbol, astHash: revision(symbol) })),
+        placement.rekeyed.map(({ from, to }) => ({ from, to, astHash: revision(from) })));
     const invalidatedCount = placement.invalidated.length;
 
     const lowRiskSymbols: string[] = [];
@@ -616,7 +620,10 @@ export async function handleOutline(
     }
 
     if (invalidatedCount > 0) {
-        lines.push(`\nNote: ${invalidatedCount} obsolete engram(s) automatically deleted because their underlying code changed.`);
+        lines.push(tidied.state === "saved"
+            ? `\nNote: ${invalidatedCount} obsolete engram(s) automatically deleted because their underlying code changed.`
+            : `\nNote: ${invalidatedCount} obsolete engram(s) hidden because their underlying code changed; ` +
+                `deleting them failed (${tidied.reason}), so the next outline tries again.`);
     }
 
     if (lowRiskSymbols.length > 0) {

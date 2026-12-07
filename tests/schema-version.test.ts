@@ -24,16 +24,17 @@ describe("Parser schema version gate", () => {
         return db;
     };
 
+    let testDir: string;
+
     beforeEach(() => {
-        testDbPath = path.join(
-            os.tmpdir(),
-            `nreki-schema-test-${Date.now()}-${Math.random().toString(36).slice(2)}.db`
-        );
+        // A folder per test: memory (.nreki/memory.sqlite) is kept beside the database.
+        testDir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-schema-test-"));
+        testDbPath = path.join(testDir, "schema.db");
     });
 
     afterEach(() => {
         for (const db of opened.splice(0)) db.close();
-        try { fs.unlinkSync(testDbPath); } catch { /* ignore */ }
+        fs.rmSync(testDir, { recursive: true, force: true });
     });
 
     it("Test 1: fresh DB sets schema version on first init", async () => {

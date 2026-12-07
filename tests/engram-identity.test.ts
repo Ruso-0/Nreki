@@ -11,6 +11,7 @@ import os from "os";
 import path from "path";
 import { NrekiEngine } from "../src/engine.js";
 import { NrekiDB } from "../src/database.js";
+import { writeLegacyImage } from "./legacy-image.js";
 import { handleOutline, handleSearch } from "../src/handlers/navigate.js";
 import { handleEngram } from "../src/handlers/guard.js";
 import { ASTParser } from "../src/parser.js";
@@ -210,11 +211,8 @@ describe("engram handlers end to end", () => {
         fs.mkdirSync(path.join(dir, "src"));
         fs.writeFileSync(path.join(dir, "src", "a.ts"), "export function f() { return 1; }\n");
         const dbPath = path.join(dir, "legacy.db");
-
-        const old = new NrekiDB(dbPath); // no project root: stores the absolute path, like <= 12.0.0
-        await old.initialize();
-        old.upsertEngram(path.join(dir, "src", "a.ts"), "f", "h", "ASSERT legacy note");
-        old.close();
+        // NREKI <= 12.0.0 kept the absolute path as typed, inside the index image.
+        await writeLegacyImage(dbPath, dir, [[path.join(dir, "src", "a.ts"), "f", "h", "ASSERT legacy note"]], {});
 
         const db = new NrekiDB(dbPath, dir);
         await db.initialize();

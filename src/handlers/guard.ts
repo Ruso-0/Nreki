@@ -8,7 +8,7 @@
 
 import path from "path";
 import type { McpToolResponse, GuardParams, RouterDependencies } from "../router.js";
-import type { MemoryWrite } from "../database.js";
+import type { MemoryWrite } from "../memory-store.js";
 import {
     ENGRAM_MAX_CHARS, engramHash, isImmortalEngram, qualifiedNames, resolveEngramTarget,
 } from "../utils/engram-identity.js";
@@ -436,23 +436,11 @@ export async function handleAudit(
 /** The reply for a memory change that is not on disk, or null once it is. */
 function unconfirmed(written: MemoryWrite, what: string): McpToolResponse | null {
     if (written.state === "saved") return null;
-    if (written.state === "waiting") {
-        return {
-            content: [{
-                type: "text" as const,
-                text:
-                    `## ${what} Pending\n\n` +
-                    `Another NREKI process holds the database's write lock, so this is not on disk yet. ` +
-                    `It applies in this session and is written once the lock frees, unless a later change ` +
-                    `to the same note replaces it first. Repeat the call to confirm it was written.`,
-            }],
-        };
-    }
     return {
         content: [{
             type: "text" as const,
-            text: `## ${what} NOT Saved\n\nWriting it to disk failed: ${written.reason}. ` +
-                `It is kept in this session only and is lost when this server stops.`,
+            text: `## ${what} NOT Saved\n\nIt was not written: ${written.reason}. Nothing changed, ` +
+                `in this session or on disk; repeat the call to try again.`,
         }],
         isError: true,
     };
@@ -528,16 +516,14 @@ export async function handleSetPlan(
         };
     }
 
-    const usage = deps.engine.getUsageStats();
-    // The plan and its drift are written together, in one save.
-    const written = await deps.engine.writeMemory({ metadata: [
+    const written = deps.engine.writeMemory({ notes: [
         ["nreki_master_plan", path.relative(deps.engine.getProjectRoot(), resolvedPath).replace(/\\/g, "/")],
-        // Same measure applyContextHeartbeat compares against (T-02): the sum
-        // was ~2x larger, so the next safe call reset it and fired at once.
-        ["nreki_plan_last_drift", String(usage.total_output)],
     ] });
     const notSaved = unconfirmed(written, "Master Plan");
     if (notSaved) return notSaved;
+    // Same measure applyContextHeartbeat compares against (T-02): the sum was ~2x larger, so
+    // the next safe call reset it and fired at once. Heartbeat state, kept with the index.
+    deps.engine.setMetadata("nreki_plan_last_drift", String(deps.engine.getUsageStats().total_output));
 
     return {
         content: [{
@@ -575,7 +561,7 @@ export async function handleMemorize(
         };
     }
 
-    const written = await deps.engine.writeMemory({ metadata: [["nreki_scratchpad", params.text]] });
+    const written = deps.engine.writeMemory({ notes: [["nreki_scratchpad", params.text]] });
     const notSaved = unconfirmed(written, "Memory");
     if (notSaved) return notSaved;
 
@@ -663,7 +649,7 @@ export async function handleEngram(
     }
 
     const anchor = target.symbol;
-    const written = await deps.engine.writeMemory({
+    const written = deps.engine.writeMemory({
         engram: { file: resolvedPath, symbol: anchor.qualified, astHash: engramHash(anchor.body), insight },
     });
     const notSaved = unconfirmed(written, "Engram");

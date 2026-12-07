@@ -211,7 +211,7 @@ export function applyContextHeartbeat(
         let includesPlan = false;
 
         // LAYER 1: Plan File
-        const rawPlanPath = deps.engine.getMetadata("nreki_master_plan");
+        const rawPlanPath = deps.engine.getMemoryNote("nreki_master_plan");
         // PATH JAIL: Validate plan path before reading.
         // Without this, a prompt injection can set the plan to /etc/shadow
         // and NREKI exfiltrates it into Claude's context every 15 calls.
@@ -245,7 +245,7 @@ export function applyContextHeartbeat(
         }
 
         // LAYER 2: Scratchpad
-        const scratchpad = deps.engine.getMetadata("nreki_scratchpad");
+        const scratchpad = deps.engine.getMemoryNote("nreki_scratchpad");
         if (scratchpad) {
             memoryPayload +=
                 `<nreki_scratchpad>\n${scratchpad}\n</nreki_scratchpad>\n\n`;

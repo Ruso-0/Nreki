@@ -16,7 +16,9 @@ import path from "path";
 import chokidar, { type FSWatcher } from "chokidar";
 import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, ProjectFilter } from "./utils/project-filter.js";
 
-import { NrekiDB, type ChunkRecord, type FastGrepHit, type MemoryChange, type MemoryWrite } from "./database.js";
+import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
+import type { MemoryChange, MemoryKey, MemoryWrite } from "./memory-store.js";
+import type { StoredEngram } from "./utils/engram-identity.js";
 import { estimateTokens } from "./utils/token-estimator.js";
 import { ASTParser, type ParseResult } from "./parser.js";
 import { Compressor, type CompressionResult } from "./compressor.js";
@@ -733,20 +735,37 @@ export class NrekiEngine {
         return this.db.resolveImportSignatures(deps);
     }
 
-    upsertEngram(filePath: string, symbolName: string, astHash: string, insight: string): void {
-        this.db.upsertEngram(filePath, symbolName, astHash, insight);
+    // ─── Memory (.nreki/memory.sqlite, memory-store.ts) ──────────────
+
+    upsertEngram(filePath: string, symbolName: string, astHash: string, insight: string): MemoryWrite {
+        return this.writeMemory({ engram: { file: filePath, symbol: symbolName, astHash, insight } });
     }
 
-    getEngramsForFile(filePath: string): Map<string, { astHash: string; insight: string }> {
+    getEngramsForFile(filePath: string): Map<string, StoredEngram> {
+        if (!this.db.ready) return new Map();
         return this.db.getEngramsForFile(filePath);
     }
 
-    renameEngram(filePath: string, fromSymbol: string, toSymbol: string): void {
-        this.db.renameEngram(filePath, fromSymbol, toSymbol);
+    /** Deletes the examined revisions of engrams whose code changed and re-keys bare-name ones, in one transaction. */
+    tidyEngrams(
+        filePath: string,
+        forget: ReadonlyArray<{ symbol: string; astHash: string }>,
+        rekey: ReadonlyArray<{ from: string; to: string; astHash: string }>,
+    ): MemoryWrite {
+        if (forget.length === 0 && rekey.length === 0) return { state: "saved" };
+        return this.writeMemory({ tidy: { file: filePath, forget, rekey } });
     }
 
-    deleteEngram(filePath: string, symbolName: string): void {
-        this.db.deleteEngram(filePath, symbolName);
+    /** A memorize note or the plan pointer, as saved by any NREKI process on this project. */
+    getMemoryNote(key: MemoryKey): string | null {
+        if (!this.db.ready) return null;
+        return this.db.getMemoryNote(key);
+    }
+
+    /** A memory tool's change, in one transaction: "saved" means it is on disk. */
+    writeMemory(change: MemoryChange): MemoryWrite {
+        if (!this.db.ready) return { state: "failed", reason: "the database is not open" };
+        return this.db.writeMemory(change);
     }
 
     // ─── Type Ledger facade (Phase 3 type_graph) ─────────────────
@@ -845,12 +864,6 @@ export class NrekiEngine {
         if (!this.db.ready) return;
         this.db.setMetadata(key, value);
         this.db.saveSoon(); // never waits on another process's write lock
-    }
-
-    /** A memory tool's change, confirmed only once it is on disk (see NrekiDB.writeMemory). */
-    writeMemory(change: MemoryChange): Promise<MemoryWrite> {
-        if (!this.db.ready) return Promise.resolve({ state: "failed", reason: "the database is not open" });
-        return this.db.writeMemory(change);
     }
 
     // ─── Repo Map ──────────────────────────────────────────────────

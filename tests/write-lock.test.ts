@@ -64,8 +64,6 @@ describe("the .write-lock shared by NREKI processes", () => {
     const rows = (db: Database, sql: string, params: string[] = []) => db.exec(sql, params)[0]?.values ?? [];
     const savedMeta = (key: string) => saved(db => rows(db, "SELECT value FROM metadata WHERE key = ?", [key])[0]?.[0], undefined);
     const savedSymbols = () => saved(db => rows(db, "SELECT symbol_name FROM chunks").map(([name]) => String(name)), []);
-    const savedEngrams = () => saved(db => rows(db, "SELECT symbol_name, insight FROM engrams ORDER BY symbol_name")
-        .map(([symbol, insight]) => `${String(symbol)}=${String(insight)}`), []);
     const elapsed = (work: () => void) => {
         const started = performance.now();
         work();
@@ -176,9 +174,10 @@ describe("the .write-lock shared by NREKI processes", () => {
     it("discards its image when another writer reclaimed the lock during the save (fencing)", async () => {
         const file = path.join(root, "a.ts");
         const peer = await open();
-        peer.upsertEngram(file, "first", "h1", "peer's first note");
+        peer.setMetadata("peer_state", "first");
+        peer.save();
         const own = await open();
-        own.setMetadata("nreki_scratchpad", "own notes");
+        own.setMetadata("own_state", "own");
         const realOpen = fs.openSync;
         let suspended = true;
         vi.spyOn(fs, "openSync").mockImplementation((target, flags, mode) => {
@@ -187,17 +186,20 @@ describe("the .write-lock shared by NREKI processes", () => {
                 // This writer was suspended past the stale limit: a peer reclaimed the lock and saved.
                 fs.renameSync(lock, `${lock}.reclaimed`);
                 fs.rmSync(`${lock}.reclaimed`, { recursive: true, force: true });
-                peer.upsertEngram(file, "second", "h2", "peer's later note");
+                peer.setMetadata("peer_state", "second");
+                peer.saveSoon();
+                // Memory is not in the image: the peer's note is on disk whatever happens to it.
+                expect(peer.upsertEngram(file, "noted", "h1", "peer's note").state).toBe("saved");
             }
             return realOpen(target, flags, mode);
         });
         expect(() => own.save()).toThrow(/write lock/);
-        expect(savedEngrams()).toEqual(["first=peer's first note", "second=peer's later note"]);
+        expect(savedMeta("peer_state")).toBe("second");
+        expect(savedMeta("own_state")).toBeUndefined();
         expect(fs.readdirSync(root).filter(name => name.endsWith(".tmp"))).toEqual([]);
-        // Nothing was published, so nothing is lost: the next save merges the peer's image first.
         own.save();
-        expect(savedEngrams()).toEqual(["first=peer's first note", "second=peer's later note"]);
-        expect(savedMeta("nreki_scratchpad")).toBe("own notes");
+        expect(savedMeta("own_state")).toBe("own");
+        expect(own.getEngramsForFile(file).get("noted")?.insight).toBe("peer's note");
     });
 
     it("saveAsync keeps the lock it waited for until its save is published", async () => {
@@ -313,23 +315,24 @@ describe("the .write-lock shared by NREKI processes", () => {
         expect(savedMeta("written_after_wait")).toBe("yes");
     });
 
-    it("returns from metadata and engram writes at once while another process holds the lock, then saves them", async () => {
+    it("returns from metadata writes at once while another process holds the lock and saves them later; engrams are saved at once", async () => {
         const file = path.join(root, "a.ts");
         fs.writeFileSync(file, "export function noted() { return 1; }\n");
         const engine = engineOn();
         await engine.ensureIndexed();
         const db = await open();
+        const reader = await open();
         holdLegacy(LIVE_PID);
-        expect(elapsed(() => engine.setMetadata("nreki_master_plan", "PLAN.md"))).toBeLessThan(1_000);
-        expect(elapsed(() => db.upsertEngram(file, "noted", "h", "kept note"))).toBeLessThan(1_000);
-        expect(elapsed(() => db.upsertEngram(file, "dropped", "h", "deleted note"))).toBeLessThan(1_000);
-        expect(elapsed(() => db.renameEngram(file, "noted", "Noted.noted"))).toBeLessThan(1_000);
-        expect(elapsed(() => db.deleteEngram(file, "dropped"))).toBeLessThan(1_000);
+        expect(elapsed(() => engine.setMetadata("nreki_plan_last_drift", "1234"))).toBeLessThan(1_000);
+        const writes = [
+            db.upsertEngram(file, "noted", "h", "kept note"),
+            db.upsertEngram(file, "dropped", "h", "deleted note"),
+            db.writeMemory({ tidy: { file, forget: [{ symbol: "dropped", astHash: "h" }], rekey: [{ from: "noted", to: "Noted.noted", astHash: "h" }] } }),
+        ];
+        expect(writes.map(w => w.state)).toEqual(["saved", "saved", "saved"]);
+        expect(reader.getEngramsForFile(file)).toEqual(new Map([["Noted.noted", { astHash: "h", insight: "kept note" }]]));
         release();
-        await vi.waitFor(() => {
-            expect(savedEngrams()).toEqual(["Noted.noted=kept note"]);
-            expect(savedMeta("nreki_master_plan")).toBe("PLAN.md");
-        }, { timeout: 5_000, interval: 50 });
+        await vi.waitFor(() => expect(savedMeta("nreki_plan_last_drift")).toBe("1234"), { timeout: 5_000, interval: 50 });
     });
 
     it("releases the database even when its final save cannot take the lock", async () => {

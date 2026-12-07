@@ -8,7 +8,8 @@ import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { NrekiEngine } from "../src/engine.js";
-import { NrekiDB, type MemoryChange, type MemoryWrite } from "../src/database.js";
+import { NrekiDB } from "../src/database.js";
+import type { MemoryChange, MemoryWrite } from "../src/memory-store.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
@@ -92,7 +93,7 @@ describe("I-01: no empty LSP overlay outlives a rollback", () => {
     });
 });
 
-describe("I-02: the engram merge between two servers works per key", () => {
+describe("I-02: two servers change engrams key by key, without undoing each other", () => {
     async function seeded(dir: string): Promise<string> {
         const dbFile = path.join(dir, ".nreki.db");
         const seed = new NrekiDB(dbFile, dir);
@@ -115,9 +116,10 @@ describe("I-02: the engram merge between two servers works per key", () => {
         const a = await open(dbFile, dir);
         const b = await open(dbFile, dir);
 
-        b.setMetadata("nreki_scratchpad", "B's notes");
-        b.save(); // the file changes under A
-        a.deleteEngram(path.join(dir, "auth.ts"), "verify");
+        expect(b.writeMemory({ notes: [["nreki_scratchpad", "B's notes"]] }).state).toBe("saved");
+        b.save(); // the index file changes under A
+        const forget = [{ symbol: "verify", astHash: "h1" }];
+        expect(a.writeMemory({ tidy: { file: path.join(dir, "auth.ts"), forget, rekey: [] } }).state).toBe("saved");
         a.close();
         b.close();
 
@@ -125,7 +127,7 @@ describe("I-02: the engram merge between two servers works per key", () => {
         const engrams = reader.getEngramsForFile(path.join(dir, "auth.ts"));
         expect(engrams.has("verify")).toBe(false);
         expect(engrams.get("sign")?.insight).toBe("s1");
-        expect(reader.getMetadata("nreki_scratchpad")).toBe("B's notes");
+        expect(reader.getMemoryNote("nreki_scratchpad")).toBe("B's notes");
         reader.close();
     });
 
@@ -136,7 +138,7 @@ describe("I-02: the engram merge between two servers works per key", () => {
         const b = await open(dbFile, dir);
 
         b.upsertEngram(path.join(dir, "auth.ts"), "verify", "h2", "v2");
-        b.deleteEngram(path.join(dir, "auth.ts"), "sign");
+        b.writeMemory({ tidy: { file: path.join(dir, "auth.ts"), forget: [{ symbol: "sign", astHash: "h1" }], rekey: [] } });
         a.upsertEngram(path.join(dir, "pay.ts"), "charge", "h1", "c1"); // A still holds v1 and sign
         a.close();
         b.close();
@@ -181,8 +183,9 @@ describe("T-02: set_plan stores the drift the heartbeat compares against", () =>
                 getProjectRoot: () => dir,
                 getMetadata: (k: string) => metadata[k] ?? null,
                 setMetadata: (k: string, v: string) => { metadata[k] = v; },
-                writeMemory: async (change: MemoryChange): Promise<MemoryWrite> => {
-                    if ("metadata" in change) for (const [k, v] of change.metadata) metadata[k] = v;
+                getMemoryNote: (k: string) => metadata[k] ?? null,
+                writeMemory: (change: MemoryChange): MemoryWrite => {
+                    if ("notes" in change) for (const [k, v] of change.notes) metadata[k] = v;
                     return { state: "saved" };
                 },
                 // Handlers log the same count as input and as output.

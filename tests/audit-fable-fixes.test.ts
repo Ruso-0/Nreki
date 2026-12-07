@@ -106,14 +106,14 @@ describe("S-02: memory is signed by content, not only by a random id", () => {
         const db = new NrekiDB(path.join(dir, ".nreki.db"), dir);
         await db.initialize();
         db.upsertEngram(path.join(dir, "a.ts"), "f", "h", "ASSERT mine");
-        db.setMetadata("nreki_scratchpad", "notes");
-        db.deleteEngram(path.join(dir, "a.ts"), "f");
+        db.writeMemory({ notes: [["nreki_scratchpad", "notes"]] });
+        db.writeMemory({ tidy: { file: path.join(dir, "a.ts"), forget: [{ symbol: "f", astHash: "h" }], rekey: [] } });
         db.upsertEngram(path.join(dir, "a.ts"), "g", "h", "ASSERT kept");
         db.close();
         const again = new NrekiDB(path.join(dir, ".nreki.db"), dir);
         await again.initialize();
-        expect(again.getEngramsForFile(path.join(dir, "a.ts")).get("g")?.insight).toBe("ASSERT kept");
-        expect(again.getMetadata("nreki_scratchpad")).toBe("notes");
+        expect(again.getEngramsForFile(path.join(dir, "a.ts"))).toEqual(new Map([["g", { astHash: "h", insight: "ASSERT kept" }]]));
+        expect(again.getMemoryNote("nreki_scratchpad")).toBe("notes");
         again.close();
     });
 });
@@ -266,7 +266,7 @@ describe("I-02: two NREKI servers on one project do not erase each other's memor
         await serverB.initialize();
 
         serverB.upsertEngram(path.join(dir, "auth.ts"), "verify", "h", "ASSERT audience is checked");
-        serverB.setMetadata("nreki_scratchpad", "B's notes");
+        serverB.writeMemory({ notes: [["nreki_scratchpad", "B's notes"]] });
         serverA.upsertEngram(path.join(dir, "pay.ts"), "charge", "h", "ASSERT idempotent");
         serverA.close();
         serverB.close();
@@ -275,7 +275,7 @@ describe("I-02: two NREKI servers on one project do not erase each other's memor
         await reader.initialize();
         expect(reader.getEngramsForFile(path.join(dir, "auth.ts")).get("verify")?.insight).toBe("ASSERT audience is checked");
         expect(reader.getEngramsForFile(path.join(dir, "pay.ts")).get("charge")?.insight).toBe("ASSERT idempotent");
-        expect(reader.getMetadata("nreki_scratchpad")).toBe("B's notes");
+        expect(reader.getMemoryNote("nreki_scratchpad")).toBe("B's notes");
         reader.close();
     });
 });

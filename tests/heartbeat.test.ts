@@ -49,6 +49,11 @@ function makeMockDeps(overrides: {
                 if (key === "nreki_scratchpad") return metadata[key] ?? "test context";
                 return metadata[key] ?? null;
             },
+            // Memory (scratchpad, plan pointer) is read from .nreki/memory.sqlite, not the index metadata.
+            getMemoryNote: (key: string) => {
+                if (key === "nreki_scratchpad") return metadata[key] ?? "test context";
+                return metadata[key] ?? null;
+            },
             setMetadata: (key: string, value: string) => { metadata[key] = value; },
             getStats: () => ({ filesIndexed: 0, totalChunks: 0, totalRawChars: 0, totalShorthandChars: 0, compressionRatio: 0, watchedPaths: [] }),
             hasIndexedFiles: () => false,

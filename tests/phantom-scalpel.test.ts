@@ -398,9 +398,9 @@ describe("Phantom Scalpel: Pressure Valve", () => {
                 getUsageStats: () => ({ total_input: 0, total_output: totalOutput, total_saved: 0, tool_calls: 10 }),
                 getMetadata: (key: string) => {
                     if (key === "nreki_plan_last_drift") return "0";
-                    if (key === "nreki_master_plan") return null;
                     return null;
                 },
+                getMemoryNote: () => null,
                 setMetadata: () => {},
             } as any,
             monitor: {} as any,
@@ -429,11 +429,7 @@ describe("Phantom Scalpel: Pressure Valve", () => {
         // Create a mock plan file
         const planPath = writeTmp("test-plan.md", "A".repeat(5000));
         const deps = makeMockDeps(0.75, 100000);
-        (deps.engine as any).getMetadata = (key: string) => {
-            if (key === "nreki_plan_last_drift") return "0";
-            if (key === "nreki_master_plan") return planPath;
-            return null;
-        };
+        Object.assign(deps.engine, { getMemoryNote: (key: string) => (key === "nreki_master_plan" ? planPath : null) });
         (deps.engine as any).getProjectRoot = () => tmpDir;
 
         const response: McpToolResponse = {

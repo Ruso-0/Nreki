@@ -3,10 +3,10 @@
  *
  * Unsigned state (written by NREKI <= 12.0.0, copied from another machine, or
  * shipped with a repository) is moved to .nreki/quarantine/ and never loaded
- * (utils/trust.ts). This command shows what a quarantined database / pins
- * file contains and, after "yes" typed in an interactive terminal, copies its
- * engrams, memorize notes and plan pointer into the current signed database
- * and re-signs its pins. Without a TTY it refuses: an agent's shell tool has
+ * (utils/trust.ts). This command shows what a quarantined database, memory
+ * file or pins file contains and, after "yes" typed in an interactive terminal,
+ * copies its engrams, memorize notes and plan pointer into the current memory
+ * (.nreki/memory.sqlite, signed per row) and re-signs its pins. Without a TTY it refuses: an agent's shell tool has
  * none, so a planted instruction cannot make the agent trust planted memory.
  */
 
@@ -15,14 +15,20 @@ import path from "path";
 import readline from "readline";
 import initSqlJs from "sql.js";
 import { NrekiDB } from "../database.js";
+import { unsignedMemoryIn, type MemoryWrite } from "../memory-store.js";
 import { adoptPins, type PinnedRule } from "../pin-memory.js";
 import { safePath, unsafeWriteTarget } from "../utils/path-jail.js";
 import { ENGRAM_MAX_CHARS } from "../utils/engram-identity.js";
 
 export interface QuarantinedEngram { path: string; symbol: string; astHash: string; insight: string }
 
+export interface QuarantinedMemory { file: string; engrams: QuarantinedEngram[]; scratchpad: string | null; plan: string | null }
+
 export interface QuarantineReport {
-    db?: { file: string; engrams: QuarantinedEngram[]; scratchpad: string | null; plan: string | null };
+    /** A .nreki.db whose owner or memory signature failed (its engrams and notes, NREKI 13.5 and earlier). */
+    db?: QuarantinedMemory;
+    /** A copy of .nreki/memory.sqlite, offering only the rows this user did not sign. */
+    memory?: QuarantinedMemory;
     pins?: { file: string; pins: PinnedRule[] };
 }
 
@@ -72,6 +78,17 @@ export async function inspectQuarantine(projectRoot: string): Promise<Quarantine
         }
     }
 
+    const memoryFile = newest(dir, "memory.sqlite.");
+    const unsigned = memoryFile ? unsignedMemoryIn(memoryFile) : null;
+    if (memoryFile && unsigned) {
+        report.memory = {
+            file: memoryFile,
+            engrams: unsigned.engrams,
+            scratchpad: unsigned.notes.get("nreki_scratchpad") ?? null,
+            plan: unsigned.notes.get("nreki_master_plan") ?? null,
+        };
+    }
+
     const pinsFile = newest(dir, "pins.json.");
     if (pinsFile) {
         try {
@@ -113,44 +130,12 @@ export async function adoptQuarantine(
 
     // Everything adopted must be something the normal tools would have accepted
     // (S-03): inside the project, within the same size limits, no control chars.
-    if (report.db) {
+    const sources = [report.db, report.memory].filter((source): source is QuarantinedMemory => source !== undefined);
+    if (sources.length > 0) {
         const db = new NrekiDB(dbPath, projectRoot);
         await db.initialize();
         try {
-            for (const e of report.db.engrams) {
-                const label = `engram ${e.path} :: ${e.symbol}`;
-                let abs: string;
-                try { abs = safePath(projectRoot, e.path); } catch { result.rejected.push(`${label}: outside the project`); continue; }
-                if (e.insight.length > ENGRAM_MAX_CHARS) { result.rejected.push(`${label}: longer than ${ENGRAM_MAX_CHARS} chars`); continue; }
-                if (CONTROL_EXCEPT_NEWLINE.test(e.insight) || CONTROL_EXCEPT_NEWLINE.test(e.symbol)) {
-                    result.rejected.push(`${label}: control characters`);
-                    continue;
-                }
-                if (db.getEngramsForFile(abs).has(e.symbol)) continue;
-                db.upsertEngram(abs, e.symbol, e.astHash, e.insight);
-                result.engrams++;
-            }
-            const notes = report.db.scratchpad;
-            if (notes !== null && db.getMetadata("nreki_scratchpad") === null) {
-                if (notes.length > SCRATCHPAD_MAX_CHARS || CONTROL_EXCEPT_NEWLINE.test(notes)) {
-                    result.rejected.push(`memorize notes: over ${SCRATCHPAD_MAX_CHARS} chars or control characters`);
-                } else {
-                    db.setMetadata("nreki_scratchpad", notes);
-                    result.notes = true;
-                }
-            }
-            const plan = report.db.plan;
-            if (plan !== null && db.getMetadata("nreki_master_plan") === null) {
-                let inside = false;
-                try { safePath(projectRoot, plan); inside = true; } catch { /* rejected below */ }
-                if (inside) {
-                    db.setMetadata("nreki_master_plan", plan);
-                    result.plan = true;
-                } else {
-                    result.rejected.push(`plan pointer ${plan}: outside the project or a sensitive file`);
-                }
-            }
-            db.save();
+            for (const source of sources) adoptMemory(db, projectRoot, source, result);
         } finally {
             db.close();
         }
@@ -166,7 +151,7 @@ export async function adoptQuarantine(
     const adopted = path.join(quarantineDir(projectRoot), "adopted");
     if (!unsafeWriteTarget(projectRoot, path.join(adopted, "x"))) {
         fs.mkdirSync(adopted, { recursive: true });
-        for (const f of [report.db?.file, report.pins?.file]) {
+        for (const f of [report.db?.file, report.memory?.file, report.pins?.file]) {
             if (f) try { fs.renameSync(f, path.join(adopted, path.basename(f))); } catch { /* best effort */ }
         }
     }
@@ -175,6 +160,50 @@ export async function adoptQuarantine(
 
 const CONTROL_EXCEPT_NEWLINE = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/;
 const SCRATCHPAD_MAX_CHARS = 5000;
+
+/** Copies one quarantined memory into the current one. Existing entries win; each write is checked. */
+function adoptMemory(
+    db: NrekiDB,
+    projectRoot: string,
+    source: QuarantinedMemory,
+    result: { engrams: number; notes: boolean; plan: boolean; rejected: string[] },
+): void {
+    const saved = (label: string, written: MemoryWrite): boolean => {
+        if (written.state === "saved") return true;
+        result.rejected.push(`${label}: not saved (${written.reason})`);
+        return false;
+    };
+    for (const e of source.engrams) {
+        const label = `engram ${e.path} :: ${e.symbol}`;
+        let abs: string;
+        try { abs = safePath(projectRoot, e.path); } catch { result.rejected.push(`${label}: outside the project`); continue; }
+        if (e.insight.length > ENGRAM_MAX_CHARS) { result.rejected.push(`${label}: longer than ${ENGRAM_MAX_CHARS} chars`); continue; }
+        if (CONTROL_EXCEPT_NEWLINE.test(e.insight) || CONTROL_EXCEPT_NEWLINE.test(e.symbol)) {
+            result.rejected.push(`${label}: control characters`);
+            continue;
+        }
+        if (db.getEngramsForFile(abs).has(e.symbol)) continue;
+        if (saved(label, db.upsertEngram(abs, e.symbol, e.astHash, e.insight))) result.engrams++;
+    }
+    const notes = source.scratchpad;
+    if (notes !== null && db.getMemoryNote("nreki_scratchpad") === null) {
+        if (notes.length > SCRATCHPAD_MAX_CHARS || CONTROL_EXCEPT_NEWLINE.test(notes)) {
+            result.rejected.push(`memorize notes: over ${SCRATCHPAD_MAX_CHARS} chars or control characters`);
+        } else if (saved("memorize notes", db.writeMemory({ notes: [["nreki_scratchpad", notes]] }))) {
+            result.notes = true;
+        }
+    }
+    const plan = source.plan;
+    if (plan !== null && db.getMemoryNote("nreki_master_plan") === null) {
+        let inside = false;
+        try { safePath(projectRoot, plan); inside = true; } catch { /* rejected below */ }
+        if (!inside) {
+            result.rejected.push(`plan pointer ${plan}: outside the project or a sensitive file`);
+        } else if (saved(`plan pointer ${plan}`, db.writeMemory({ notes: [["nreki_master_plan", plan]] }))) {
+            result.plan = true;
+        }
+    }
+}
 
 /**
  * Untrusted text for the terminal: nothing is truncated (the person approves
@@ -198,16 +227,17 @@ export async function runTrustDbCli(projectRoot: string): Promise<number> {
         return 2;
     }
     const report = await inspectQuarantine(projectRoot);
-    if (!report.db && !report.pins) {
+    if (!report.db && !report.memory && !report.pins) {
         out("Nothing in .nreki/quarantine to restore.");
         return 0;
     }
-    if (report.db) {
-        out(`Quarantined database: ${report.db.file}`);
-        out(`  ${report.db.engrams.length} engram(s):`);
-        for (const e of report.db.engrams) out(`    ${showUntrusted(e.path)} :: ${showUntrusted(e.symbol)} — ${showUntrusted(e.insight)}`);
-        if (report.db.scratchpad) out(`  memorize notes: ${showUntrusted(report.db.scratchpad)}`);
-        if (report.db.plan) out(`  plan file: ${showUntrusted(report.db.plan)}`);
+    for (const [label, source] of [["Quarantined database", report.db], ["Quarantined memory file", report.memory]] as const) {
+        if (!source) continue;
+        out(`${label}: ${source.file}`);
+        out(`  ${source.engrams.length} engram(s):`);
+        for (const e of source.engrams) out(`    ${showUntrusted(e.path)} :: ${showUntrusted(e.symbol)} — ${showUntrusted(e.insight)}`);
+        if (source.scratchpad) out(`  memorize notes: ${showUntrusted(source.scratchpad)}`);
+        if (source.plan) out(`  plan file: ${showUntrusted(source.plan)}`);
     }
     if (report.pins) {
         out(`Quarantined pins: ${report.pins.file}`);

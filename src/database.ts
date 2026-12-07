@@ -21,6 +21,8 @@ import { logger } from "./utils/logger.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
 import { quarantineFile, signState, verifyState } from "./utils/trust.js";
+import { MEMORY_KEYS, MemoryStore, type LegacyMemory, type MemoryChange, type MemoryKey, type MemoryWrite } from "./memory-store.js";
+import type { StoredEngram } from "./utils/engram-identity.js";
 
 // ─── Motores de Búsqueda (Segregación de Dominio) ───
 import { KeywordIndex } from "./search/keyword-index.js";
@@ -37,13 +39,8 @@ const KEYWORD_SLICE_MS = 12;
 /** One process's saved row for a file, as the inventory merge compares it. */
 interface FileRevision { hash: string; mtime: number; size: number; statKey: string; indexedAt: string }
 
-/** One change a memory tool confirms: metadata entries written together, or one engram. */
-export type MemoryChange =
-    | { metadata: ReadonlyArray<readonly [string, string]> }
-    | { engram: { file: string; symbol: string; astHash: string; insight: string } };
-
-/** How far a memory change got: on disk, still waiting for another process's lock, or failed. */
-export type MemoryWrite = { state: "saved" } | { state: "waiting" } | { state: "failed"; reason: string };
+/** Image metadata: this image's own memory (NREKI 13.5 and earlier) was imported into a memory file. */
+const MEMORY_MIGRATED_KEY = "memory_file_migrated";
 
 function errnoCode(error: unknown): string | undefined {
     return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
@@ -236,6 +233,8 @@ export class NrekiDB {
                 this.closed = true;
                 this.releaseCachedStatements();
                 this.db?.close();
+                this.memoryStore?.close();
+                this.memoryStore = null;
                 throw error;
             });
         }
@@ -268,10 +267,11 @@ export class NrekiDB {
         this.setupSchema();
 
         // ─── Trust gate (NREKI-SEC-06) ─────────────────────────────────
-        // Engrams, memorize notes and the plan pointer stored here are shown
-        // to the agent as its OWN memory. A DB this user did not create on
-        // this machine (shipped with a cloned repo, copied, or written by
-        // NREKI <= 12.0.0) is quarantined, never read. See utils/trust.ts.
+        // Engrams, memorize notes and the plan pointer stored here (NREKI 13.5
+        // and earlier) are imported as the agent's OWN memory. A DB this user
+        // did not create on this machine (shipped with a cloned repo, copied,
+        // or written by NREKI <= 12.0.0) is quarantined, never read. See
+        // utils/trust.ts.
         if (!this.ownerVerified() || !this.memoryVerified()) {
             if (loadedFromDisk) this.quarantineUntrusted(SQL);
             this.signOwner();
@@ -302,7 +302,19 @@ export class NrekiDB {
             if (storedSchema >= 6) this._chunkGeneration++;
         }
 
-        try { this.migrateEngramKeys(); } catch (err) { logger.warn(`[NREKI] Engram key migration skipped: ${err}`); }
+        // Memory lives in .nreki/memory.sqlite (memory-store.ts). This image's own engrams and
+        // notes are what NREKI 13.5 and earlier wrote: imported once, read-only, kept as they are.
+        this.memoryStore = new MemoryStore(MemoryStore.fileFor(this.dbPath), this.projectRoot, {
+            migrated: () => this.getMetadata(MEMORY_MIGRATED_KEY) !== null,
+            read: () => this.legacyMemory(),
+        });
+        const imported = this.memoryStore.importLegacy();
+        if ((imported === "imported" || imported === "present" || imported === "skipped") && this.getMetadata(MEMORY_MIGRATED_KEY) === null) {
+            this.setMetadata(MEMORY_MIGRATED_KEY, new Date().toISOString());
+        }
+        if (imported === "imported") {
+            logger.info(`[NREKI] Memory moved to ${this.memoryStore.file}; ${this.dbPath} keeps its own copy for NREKI 13.5 and earlier.`);
+        }
 
         // In-memory BM25 index: an empty DB is trivially "loaded" (inserts go
         // straight in); otherwise it is rebuilt on the first keyword search.
@@ -335,7 +347,8 @@ export class NrekiDB {
         this.resignMemory();
     }
 
-    /** Metadata values the agent receives as its own memory (plus every engram). */
+    /** Metadata values the agent received as its own memory (plus every engram) while memory lived
+     *  in this image, NREKI 13.5 and earlier. Part of the image's signed format: never changed. */
     private static readonly MEMORY_META_KEYS: ReadonlyArray<string> = ["nreki_scratchpad", "nreki_master_plan"];
 
     /**
@@ -364,8 +377,9 @@ export class NrekiDB {
     // ─── Two NREKI servers on one project (I-02) ───────────────────
     // sql.js keeps the whole DB in RAM and save() writes it back whole, so
     // with Cursor + Claude Code both running, the last writer used to erase
-    // the other's engrams, memorize notes and plan. save() now merges that
-    // memory from disk first whenever another process wrote the file.
+    // the other's work. save() merges what another process wrote from disk
+    // first. Memory no longer travels in the image: it has its own file
+    // (memory-store.ts), written one transaction at a time.
 
     private sqlModule: Awaited<ReturnType<typeof initSqlJs>> | null = null;
     /** Identity of the DB file as this process last read or wrote it (see stampOnDisk). */
@@ -379,32 +393,8 @@ export class NrekiDB {
     private deadVectorCandidates = new Map<string, Set<string>>();
     private closing = false;
     private asyncSaveChain: Promise<void> = Promise.resolve();
-    /**
-     * Engram keys this process changed since its last save, the last operation
-     * per key winning. A single "dirty" flag made the merge keep EVERY local row:
-     * it resurrected engrams deleted here and overwrote another server's newer
-     * update of keys this process never touched.
-     */
-    private dirtyEngrams = new Map<string, { path: string; symbol: string; deleted: boolean; astHash?: string }>();
-    private memoryKeysDirty = new Set<string>();
-    /** Counts memory changes. A memory tool confirms its change once an image holding its
-     *  revision is on disk: publishedMemoryRevision is the revision of the last one renamed there. */
-    private memoryRevision = 0;
-    private publishedMemoryRevision = 0;
-    private memoryWrites: Promise<unknown> = Promise.resolve();
-    /** How long a memory tool waits for another process's write lock before it answers. */
-    static MEMORY_WRITE_WAIT_MS = 2_500;
-
-    /** `astHash` of a deletion: the revision this process removed, the only one a merge removes. */
-    private markEngram(engramPath: string, symbol: string, deleted: boolean, astHash?: string): void {
-        this.dirtyEngrams.set(`${engramPath}\u0000${symbol}`, { path: engramPath, symbol, deleted, astHash });
-        this.memoryRevision++;
-    }
-
-    private engramRevision(engramPath: string, symbol: string): string | null {
-        const hash = this.db.exec("SELECT ast_hash FROM engrams WHERE path = ? AND symbol_name = ?", [engramPath, symbol])[0]?.values[0]?.[0];
-        return hash === undefined || hash === null ? null : String(hash);
-    }
+    /** The agent's memory: .nreki/memory.sqlite, written one transaction at a time (memory-store.ts). */
+    private memoryStore: MemoryStore | null = null;
 
     /**
      * Every save() renames a NEW temp file onto the DB path, so the file id
@@ -430,29 +420,15 @@ export class NrekiDB {
             const cols = "path, symbol_name, ast_hash, insight, created_at";
             const insert = `INSERT OR REPLACE INTO engrams (${cols}) VALUES (?, ?, ?, ?, ?)`;
             const theirs = other.exec(`SELECT ${cols} FROM engrams`)[0]?.values ?? [];
-            // Our version of each key upserted here, read before the table is replaced.
-            const ours: Array<Array<string | number | null>> = [];
-            for (const k of this.dirtyEngrams.values()) {
-                if (k.deleted) continue;
-                const row = this.db.exec(
-                    `SELECT ${cols} FROM engrams WHERE path = ? AND symbol_name = ?`, [k.path, k.symbol],
-                )[0]?.values[0];
-                if (row) ours.push(row as Array<string | number | null>);
-            }
             // A failed merge rolls back in RAM and aborts the save before publishing it.
             this.db.run("SAVEPOINT nreki_merge");
             try {
-                // The disk copy already holds every other save (each save merges
-                // first): adopt it, then replay only the keys changed here.
+                // This image's own memory is NREKI 13.5's: this version keeps memory in its own file
+                // and never changes the image's. The disk's copy is adopted as it is, so notes a 13.5
+                // process saves on this project are not lost to this save.
                 this.db.run("DELETE FROM engrams");
                 for (const row of theirs) this.db.run(insert, row as Array<string | number | null>);
-                // Only the revision removed here: another process may have anchored a new one since.
-                for (const k of this.dirtyEngrams.values()) {
-                    if (k.deleted) this.db.run("DELETE FROM engrams WHERE path = ? AND symbol_name = ? AND ast_hash = ?", [k.path, k.symbol, k.astHash ?? ""]);
-                }
-                for (const row of ours) this.db.run(insert, row);
                 for (const key of NrekiDB.MEMORY_META_KEYS) {
-                    if (this.memoryKeysDirty.has(key)) continue;
                     const v = other.exec("SELECT value FROM metadata WHERE key = ?", [key])[0]?.values[0]?.[0];
                     if (v === undefined) this.db.run("DELETE FROM metadata WHERE key = ?", [key]);
                     else this.db.run("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", [key, String(v)]);
@@ -774,45 +750,8 @@ export class NrekiDB {
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
             [key, value]
         );
-        if (NrekiDB.MEMORY_META_KEYS.includes(key)) {
-            this.memoryKeysDirty.add(key);
-            this.memoryRevision++;
-            this.resignMemory();
-        }
-    }
-
-    /**
-     * Applies one memory change and waits until an image holding it is on disk, or for at most
-     * MEMORY_WRITE_WAIT_MS while another process holds the write lock (the save goes on in the
-     * background). This process's memory writes run one at a time, so "saved" covers this change
-     * itself and not a later one to the same key that was written in its place.
-     */
-    writeMemory(change: MemoryChange): Promise<MemoryWrite> {
-        const write = this.memoryWrites.then(() => this.applyMemoryChange(change));
-        this.memoryWrites = write.catch(() => undefined);
-        return write;
-    }
-
-    private async applyMemoryChange(change: MemoryChange): Promise<MemoryWrite> {
-        if (!this.db || this.closed || this.closing) return { state: "failed", reason: "the database is closed" };
-        if ("metadata" in change) for (const [key, value] of change.metadata) this.setMetadata(key, value);
-        else this.putEngram(change.engram.file, change.engram.symbol, change.engram.astHash, change.engram.insight);
-        if (this.dbPath === ":memory:") return { state: "saved" }; // no disk behind this database
-        const revision = this.memoryRevision;
-        let failure: Error | undefined;
-        let timer: NodeJS.Timeout | undefined;
-        const settled = this.saveAsync().then(() => true, (error: unknown) => {
-            failure = error instanceof Error ? error : new Error(String(error));
-            logger.warn(`Saving a memory change failed: ${failure.message}`);
-            return true;
-        });
-        const waited = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), NrekiDB.MEMORY_WRITE_WAIT_MS); });
-        const done = await Promise.race([settled, waited]);
-        clearTimeout(timer);
-        if (this.publishedMemoryRevision >= revision) return { state: "saved" };
-        if (failure) return { state: "failed", reason: failure.message };
-        if (!done && !this.closed && !this.closing) return { state: "waiting" };
-        return { state: "failed", reason: "the database closed before the change was written" };
+        // One of this image's own memory keys: its signature stays valid.
+        if (NrekiDB.MEMORY_META_KEYS.includes(key)) this.resignMemory();
     }
 
     /**
@@ -852,113 +791,44 @@ export class NrekiDB {
 
     // ─── Persistence ─────────────────────────────────────────────
 
-    private canonicalRoot: string | null = null;
+    /** The agent's memory (engrams, memorize notes, the plan pointer), in .nreki/memory.sqlite. */
+    get memory(): MemoryStore {
+        if (!this.memoryStore) throw new Error("[NREKI] The database is not open.");
+        return this.memoryStore;
+    }
 
-    /**
-     * Engram rows are keyed by the project-relative CANONICAL path (on-disk
-     * case), so a file reached as D:\x\a.ts or d:\X\A.ts, or a project folder
-     * that moved, keeps its notes. Older versions stored the absolute path as
-     * typed; those rows are migrated in initialize() and still matched on read.
-     */
-    private engramKey(filePath: string): string {
-        const canon = (p: string) => {
-            try { return fs.realpathSync.native(p); } catch { return path.resolve(p); }
+    getEngramsForFile(filePath: string): Map<string, StoredEngram> {
+        return this.memory.engramsForFile(filePath);
+    }
+
+    upsertEngram(filePath: string, symbolName: string, astHash: string, insight: string): MemoryWrite {
+        return this.memory.write({ engram: { file: filePath, symbol: symbolName, astHash, insight } });
+    }
+
+    getMemoryNote(key: MemoryKey): string | null {
+        return this.memory.note(key);
+    }
+
+    /** Applies one memory change in one transaction; "saved" means it is on disk. */
+    writeMemory(change: MemoryChange): MemoryWrite {
+        return this.memory.write(change);
+    }
+
+    /** What this image held as memory while memory lived in it (NREKI 13.5 and earlier). Read only. */
+    private legacyMemory(): LegacyMemory {
+        const rows = this.db.exec("SELECT path, symbol_name, ast_hash, insight, created_at FROM engrams")[0]?.values ?? [];
+        const notes: Array<readonly [MemoryKey, string]> = [];
+        for (const key of MEMORY_KEYS) {
+            const value = this.getMetadata(key);
+            if (value !== null) notes.push([key, value]);
+        }
+        return {
+            engrams: rows.map(([file, symbol, astHash, insight, createdAt]) => ({
+                path: String(file), symbol: String(symbol), astHash: String(astHash), insight: String(insight),
+                createdAt: createdAt === null || createdAt === undefined ? null : String(createdAt),
+            })),
+            notes,
         };
-        if (!this.projectRoot) return path.resolve(filePath);
-        this.canonicalRoot ??= canon(this.projectRoot);
-        const abs = canon(filePath);
-        const rel = path.relative(this.canonicalRoot, abs);
-        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return abs;
-        return rel.split(path.sep).join("/");
-    }
-
-    private migrateEngramKeys(): void {
-        if (!this.projectRoot) return;
-        const rows = this.db.exec("SELECT path, symbol_name FROM engrams");
-        if (rows.length === 0) return;
-        let moved = 0;
-        for (const [p, sym] of rows[0].values as Array<[string, string]>) {
-            if (!path.isAbsolute(p)) continue;
-            const key = this.engramKey(p);
-            if (key === p) continue;
-            // OR IGNORE: if a row already exists under the new key, it wins.
-            this.db.run("UPDATE OR IGNORE engrams SET path = ? WHERE path = ? AND symbol_name = ?", [key, p, sym]);
-            this.db.run("DELETE FROM engrams WHERE path = ? AND symbol_name = ?", [p, sym]);
-            this.markEngram(p, sym, true);
-            this.markEngram(key, sym, false);
-            moved++;
-        }
-        if (moved > 0) {
-            this.resignMemory(); // NREKI's own rewrite of already-verified rows
-            logger.info(`[NREKI] Migrated ${moved} engram(s) to project-relative keys.`);
-        }
-    }
-
-    upsertEngram(filePath: string, symbolName: string, astHash: string, insight: string): void {
-        this.putEngram(filePath, symbolName, astHash, insight);
-        this.saveSoon();
-    }
-
-    private putEngram(filePath: string, symbolName: string, astHash: string, insight: string): void {
-        const key = this.engramKey(filePath);
-        this.db.run(
-            "INSERT OR REPLACE INTO engrams (path, symbol_name, ast_hash, insight) VALUES (?, ?, ?, ?)",
-            [key, symbolName, astHash, insight],
-        );
-        this.markEngram(key, symbolName, false);
-        this.resignMemory();
-    }
-
-    getEngramsForFile(filePath: string): Map<string, { astHash: string; insight: string }> {
-        const key = this.engramKey(filePath);
-        const legacy = path.resolve(filePath);
-        const stmt = this.db.prepare("SELECT path, symbol_name, ast_hash, insight FROM engrams WHERE path = ? OR path = ?");
-        const result = new Map<string, { astHash: string; insight: string }>();
-        try {
-            stmt.bind([key, legacy]);
-            while (stmt.step()) {
-                const row = stmt.getAsObject() as { path: string; symbol_name: string; ast_hash: string; insight: string };
-                // A row under the current key wins over a leftover legacy row.
-                if (row.path !== key && result.has(row.symbol_name)) continue;
-                result.set(row.symbol_name, { astHash: row.ast_hash, insight: row.insight });
-            }
-        } finally {
-            stmt.free();
-        }
-        return result;
-    }
-
-    /** Re-store an engram saved under a bare name ("run") under its qualified name ("Beta.run"). */
-    renameEngram(filePath: string, fromSymbol: string, toSymbol: string): void {
-        const key = this.engramKey(filePath);
-        const revision = this.engramRevision(key, fromSymbol);
-        // OR IGNORE: if the qualified key already exists, keep both rows rather than lose one.
-        this.db.run(
-            "UPDATE OR IGNORE engrams SET symbol_name = ? WHERE path = ? AND symbol_name = ?",
-            [toSymbol, key, fromSymbol],
-        );
-        if (this.db.getRowsModified() > 0 && revision !== null) {
-            this.markEngram(key, fromSymbol, true, revision);
-            this.markEngram(key, toSymbol, false);
-        }
-        this.resignMemory();
-        this.saveSoon();
-    }
-
-    deleteEngram(filePath: string, symbolName: string): void {
-        const key = this.engramKey(filePath);
-        const legacy = path.resolve(filePath);
-        // Recorded with the revision examined; a row this process never held is not deleted elsewhere.
-        for (const at of new Set([key, legacy])) {
-            const revision = this.engramRevision(at, symbolName);
-            if (revision !== null) this.markEngram(at, symbolName, true, revision);
-        }
-        this.db.run(
-            "DELETE FROM engrams WHERE (path = ? OR path = ?) AND symbol_name = ?",
-            [key, legacy, symbolName],
-        );
-        this.resignMemory();
-        this.saveSoon();
     }
 
     /** Directory reconciliation also flushes a pending incremental source edit. */
@@ -1204,16 +1074,12 @@ export class NrekiDB {
             throw new Error(`[NREKI] Another process took over the write lock (${lock}); this save was discarded and nothing was written.`);
         }
         renameOverOrDiscard(tmpDb, this.dbPath);
-        // Exported and renamed in one synchronous run: no memory change came in between.
-        this.publishedMemoryRevision = this.memoryRevision;
         this.diskStamp = this.stampOnDisk();
         this.diskPruneId = this.getMetadata("index_prune_id");
         this.removedSinceSave.clear();
         this.writtenSinceSave.clear();
         this.savedChunkGeneration = this._chunkGeneration;
         this.statsTouched = false;
-        this.dirtyEngrams.clear();
-        this.memoryKeysDirty.clear();
     }
 
     /**
@@ -2513,6 +2379,8 @@ export class NrekiDB {
             // covers anything re-prepared between save() and db.close().
             this.releaseCachedStatements();
             this.db.close();
+            this.memoryStore?.close();
+            this.memoryStore = null;
             this.closed = true;
             this._ready = false;
             this.initPromise = null;
