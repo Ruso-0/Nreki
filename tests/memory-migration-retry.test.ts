@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -45,6 +46,45 @@ describe("legacy memory migration during contention and I/O failures", () => {
         } finally {
             db.close();
         }
+    });
+
+    it("recovers a receipt that a killed process left mid-transaction, then imports and writes", async () => {
+        const receipt = memory + ".migration.sqlite";
+        fs.mkdirSync(path.dirname(receipt), { recursive: true });
+        // The writer dies inside a transaction whose pages already reached the receipt (a commit,
+        // or here a cache spill): its rollback journal stays "hot", and only a read-write
+        // connection can roll it back.
+        const writer = spawn(process.execPath, ["-e", [
+            "const { DatabaseSync } = require('node:sqlite');",
+            "const db = new DatabaseSync(process.argv[1]);",
+            "db.exec('PRAGMA journal_mode = DELETE');",
+            "db.exec('CREATE TABLE IF NOT EXISTS imports (source TEXT PRIMARY KEY, tag TEXT NOT NULL)');",
+            "db.exec('PRAGMA cache_size = 1');",
+            "db.exec('BEGIN IMMEDIATE');",
+            "const insert = db.prepare('INSERT INTO imports (source, tag) VALUES (?, ?)');",
+            "for (let i = 0; i < 400; i++) insert.run('another image ' + i, 'x'.repeat(1000));",
+            "process.stdout.write('ready\\n');",
+            "setInterval(() => {}, 1000);",
+        ].join("\n"), receipt], { stdio: ["ignore", "pipe", "ignore"] });
+        await new Promise<void>((resolve, reject) => {
+            writer.stdout.on("data", chunk => { if (String(chunk).includes("ready")) resolve(); });
+            writer.once("exit", code => reject(new Error(`the writer exited early (${code})`)));
+        });
+        const exited = new Promise(resolve => writer.once("exit", resolve));
+        writer.kill("SIGKILL");
+        await exited;
+        // A journal is hot once its header carries the magic number (written at its first sync).
+        expect(fs.readFileSync(receipt + "-journal")[0]).not.toBe(0);
+
+        const db = new NrekiDB(image, root);
+        try {
+            await db.initialize();
+            expect(db.getMemoryNote("nreki_scratchpad")).toBe("legacy");
+            expect(db.writeMemory({ notes: [["nreki_master_plan", "PLAN.md"]] })).toEqual({ state: "saved" });
+        } finally {
+            db.close();
+        }
+        expect(fs.existsSync(receipt + "-journal")).toBe(false);
     });
 
     it("can write a new note while another connection holds the already committed receipt", async () => {

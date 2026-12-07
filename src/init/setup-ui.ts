@@ -81,7 +81,10 @@ function renderSetupHtml(texts: DialogTexts, token: string, es: boolean): string
         };
     const [instructions, ...privacy] = texts.message.split(/\r?\n\s*\r?\n/);
     const style = readFileSync(new URL("../../templates/voyage-setup.css", import.meta.url), "utf8");
-    const logo = readFileSync(new URL("../../templates/nreki-logo.svg", import.meta.url), "base64");
+    // The card is always dark: keep the wordmark's dark-scheme colors on, whether or not the
+    // browser passes the page's color-scheme into an <img> (current Chromium and Firefox do).
+    const logo = Buffer.from(readFileSync(new URL("../../templates/nreki-logo.svg", import.meta.url), "utf8")
+        .replace("@media (prefers-color-scheme: dark)", "@media all"), "utf8").toString("base64");
     const icon = readFileSync(new URL("../../templates/nreki-icono.svg", import.meta.url), "base64");
     const cfgJson = JSON.stringify({
         token, hasSavedKey: texts.hasSavedKey, emptyField: texts.emptyField, initialError: texts.error ?? "",

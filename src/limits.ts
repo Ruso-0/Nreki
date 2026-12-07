@@ -59,3 +59,8 @@ export function payloadLineLimit(mode: string | undefined): number {
     if (mode === "insert_before" || mode === "insert_after") return INSERT_PAYLOAD_LINE_LIMIT;
     return REPLACE_PAYLOAD_LINE_LIMIT;
 }
+
+/** Lines of an edit payload as the caps count them: the break that ends the last line starts no other. */
+export function countPayloadLines(text: string): number {
+    return text === "" ? 0 : text.replace(/\r?\n$/, "").split("\n").length;
+}

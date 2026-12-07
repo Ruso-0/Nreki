@@ -29,7 +29,7 @@ import { checkGeneratedEdit } from "./utils/generated-guard.js";
 import { isTestFile } from "./utils/file-filter.js";
 import { saveBackup, getBackupPath, recordPostEdit } from "./undo.js";
 import { extractSignature, cleanSignature, extractImports, extractExports } from "./repo-map.js";
-import { payloadLineLimit, SYMBOL_REPLACE_LIMIT } from "./limits.js";
+import { countPayloadLines, payloadLineLimit, SYMBOL_REPLACE_LIMIT } from "./limits.js";
 import { findQualifiedChunk, findQualifiedChunks } from "./utils/qualified-name.js";
 import crypto from "crypto";
 
@@ -663,8 +663,8 @@ export async function batchSemanticEdit(
     // LEY 4.5 — Batch Global Guillotine: reject oversized payloads
     let totalPayloadLines = 0;
     for (const edit of edits) {
-        if (edit.new_code) totalPayloadLines += edit.new_code.split("\n").length;
-        if (edit.replace_text) totalPayloadLines += edit.replace_text.split("\n").length;
+        if (edit.new_code) totalPayloadLines += countPayloadLines(edit.new_code);
+        if (edit.replace_text) totalPayloadLines += countPayloadLines(edit.replace_text);
     }
     if (totalPayloadLines > 500) {
         return {
@@ -759,12 +759,16 @@ export async function batchSemanticEdit(
                         error: `${edit.path}: ${edit.symbol ? 'Use mode:"patch" for <top-level>.' : `Name the symbol: only mode:"patch" finds its target from search_text.`}` };
                 }
                 try {
-                    const located = locatePatch(parseResult, virtualCode, edit.search_text);
+                    const located = locatePatch(parseResult, virtualCode, edit.search_text, edit.replace_text);
                     if (located.kind === "top-level") {
                         edit.symbol = TOP_LEVEL;
                         filePatches.push({ chunk: located.chunk, edits: [edit] });
                     } else {
                         edit.symbol = located.name;
+                        if (located.search !== undefined && located.replace !== undefined) {
+                            edit.search_text = located.search;
+                            edit.replace_text = located.replace;
+                        }
                         const group = chunkGroups.get(located.chunk.startIndex) || { chunk: located.chunk, edits: [] };
                         group.edits.push(edit);
                         chunkGroups.set(located.chunk.startIndex, group);
@@ -932,7 +936,7 @@ export async function batchSemanticEdit(
             for (const edit of group.edits) {
                 // LEY 4 / guillotine (per-payload).
                 // FIX-2 (audit): batchOldLines uses chunk.rawCode (original), not currentRawCode.
-                const batchPayloadLines = (edit.new_code ?? edit.replace_text ?? "").split("\n").length;
+                const batchPayloadLines = countPayloadLines(edit.new_code ?? edit.replace_text ?? "");
                 const batchOldLines = chunk.rawCode.split("\n").length;
                 const batchMode = edit.mode || "replace";
                 const batchLimit = payloadLineLimit(batchMode);
@@ -1421,7 +1425,7 @@ export async function semanticEdit(
             : 0;
 
     // ─── LEY 4: GUILLOTINA DE OUTPUT (Doble Filo) ───
-    const payloadLines = (newCode ?? replaceText ?? "").split("\n").length;
+    const payloadLines = countPayloadLines(newCode ?? replaceText ?? "");
 
     // Filo 1: Bloquea payloads monstruosos
     const payloadLimit = payloadLineLimit(mode);

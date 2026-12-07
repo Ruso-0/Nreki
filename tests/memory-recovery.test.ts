@@ -182,6 +182,37 @@ describe("memory recovery paths", () => {
         }
     });
 
+    it("keeps saving its own index when another process moved the examined image away first", async () => {
+        useTrustDir(tmp("nreki-foreign-trust-"));
+        await writeLegacyImage(dbPath, root, [[file, "target", "h1", "theirs"]], {});
+        useTrustDir(trustDir);
+        const elsewhere = path.join(tmp("nreki-moved-image-"), ".nreki.db");
+        const realMkdir = fs.mkdirSync;
+        let moved = false;
+        // Just before this process takes the index lock, another process moves the same untrusted
+        // file into its own quarantine: nothing is left here to protect.
+        vi.spyOn(fs, "mkdirSync").mockImplementation((target, options) => {
+            if (!moved && path.resolve(String(target)) === path.join(root, ".nreki")) {
+                moved = true;
+                fs.renameSync(dbPath, elsewhere);
+            }
+            return realMkdir(target, options);
+        });
+        const db = await open();
+        expect(moved).toBe(true);
+        expect(quarantined()).toEqual([]);
+        db.setMetadata("audit_probe", "saved by this session");
+        db.save();
+        db.close();
+        expect(fs.existsSync(dbPath)).toBe(true);
+        const next = await open();
+        try {
+            expect(next.getMetadata("audit_probe")).toBe("saved by this session");
+        } finally {
+            next.close();
+        }
+    });
+
     it("preserves a foreign image installed while an existing session is running", async () => {
         const replacement = path.join(tmp("nreki-foreign-image-"), ".nreki.db");
         useTrustDir(tmp("nreki-foreign-trust-"));
@@ -203,6 +234,22 @@ describe("memory recovery paths", () => {
         const copies = quarantined().filter(name => name.startsWith(".nreki.db."));
         expect(copies).toHaveLength(1);
         expect(fs.readFileSync(path.join(root, ".nreki", "quarantine", copies[0])).equals(expected)).toBe(true);
+    });
+
+    it("stops saving quietly, like for a foreign image, when a damaged image replaces the index mid-session", async () => {
+        const garbage = Buffer.from("not an index image ".repeat(200));
+        const live = await open();
+        try {
+            live.save();
+            fs.writeFileSync(dbPath + ".replacement", garbage);
+            fs.renameSync(dbPath + ".replacement", dbPath);
+            live.setMetadata("audit_probe", "after the damage");
+            await expect(live.saveAsync()).resolves.toBeUndefined();
+            expect(() => live.save()).not.toThrow();
+        } finally {
+            expect(() => live.close()).not.toThrow();
+        }
+        expect(fs.readFileSync(dbPath).equals(garbage)).toBe(true);
     });
 
     it("refuses to save memory while the persistent trust key is unavailable, and moves nothing to quarantine", async () => {

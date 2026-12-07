@@ -397,8 +397,11 @@ export class MemoryStore {
         return db;
     }
 
-    /** Check a completed import read-only, including for the RAM fallback. The import
-     * transaction rechecks the receipt when two processes start from the same old image. */
+    /** Check for a completed import, including for the RAM fallback. The import transaction
+     * rechecks the receipt when two processes start from the same old image. The receipt is
+     * opened read-write: a process killed while committing the migration leaves a hot rollback
+     * journal, which a read-only connection cannot roll back ("attempt to write a readonly
+     * database"), so every later import and memory write would fail. */
     private legacyToImport(): LegacyMemory | null {
         if (!this.legacy || this.legacy.migrated()) return null;
         const data = this.legacy.read();
@@ -410,7 +413,7 @@ export class MemoryStore {
         const unsafe = unsafeWriteTarget(path.dirname(folder), receipt);
         if (unsafe) throw new Error(`Cannot check the migration receipt: ${unsafe}`);
         if (!fs.lstatSync(receipt, { throwIfNoEntry: false })) return data;
-        const reader = new DatabaseSync(receipt, { readOnly: true });
+        const reader = new DatabaseSync(receipt);
         try {
             reader.exec(`PRAGMA busy_timeout = ${MemoryStore.WAIT_MS}`);
             const table = reader.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'imports'").get();

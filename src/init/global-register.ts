@@ -91,12 +91,6 @@ const CODEX_ANY_MARKER = /^# nreki: added(?: globally)? by `nreki init`/;
 const CODEX_MANAGED = new Set(["command", "args", "cwd", "startup_timeout_sec", "tool_timeout_sec", "env_vars"]);
 const TABLE_HEADER = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/;
 
-const ANTIGRAVITY_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
-  <path d="M64 16L22 34V62C22 88.5 39.9 109.8 64 116C88.1 109.8 106 88.5 106 62V34L64 16Z" fill="#0F172A" stroke="#38BDF8" stroke-width="6" stroke-linejoin="round"/>
-  <path d="M46 65L58 77L84 50" stroke="#22C55E" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>
-`;
-
 function templatesDir(): string {
     const here = path.dirname(fileURLToPath(import.meta.url));
     return path.resolve(here, "..", "..", "templates");
@@ -711,8 +705,13 @@ function buildGlobalAgentsRule(): string {
     return `${base}\n- Global MCP: on your first \`nreki_navigate\`, \`nreki_code\`, or \`nreki_guard\` call and whenever switching project folders, include \`project_root:"<absolute workspace path>"\` so NREKI binds to the active workspace.\n`;
 }
 
+/** CLAUDE.md for Cursor and Cline: without the lines about Claude Code's own Read hook and ToolSearch. */
+export function rulesForOtherClients(): string {
+    return readTemplate("CLAUDE.md").split(/(?<=\n)/).filter(line => !/^(Hook|Deferred NREKI tools):/.test(line)).join("");
+}
+
 function buildGlobalCursorRule(): string {
-    const body = readTemplate("CLAUDE.md").replace(/\s+$/, "");
+    const body = rulesForOtherClients().replace(/\s+$/, "");
     return `---
 description: NREKI MCP — surgical AST-validated editing, semantic search, token-savings (auto-installed globally by \`nreki init\`)
 alwaysApply: true
@@ -769,7 +768,7 @@ export function registerGlobalAgent(agent: GlobalAgent, opts: GlobalRegisterOpti
             actions.push(upsertGlobalJsonMcp(home, path.join(pluginDir, "mcp_config.json"), "mcpServers", entry, opts));
             actions.push(writeOwnedFile(home, path.join(pluginDir, "rules", "AGENTS.md"), buildGlobalAgentsRule(), force, dryRun));
             actions.push(writeOwnedFile(home, path.join(pluginDir, "skills", "nreki-optimizer", "SKILL.md"), readTemplate("SKILL.md"), force, dryRun));
-            actions.push(writeOwnedFile(home, path.join(pluginDir, "assets", "logo.svg"), ANTIGRAVITY_LOGO_SVG, force, dryRun));
+            actions.push(writeOwnedFile(home, path.join(pluginDir, "assets", "logo.svg"), readTemplate("nreki-icono.svg"), force, dryRun));
             return actions;
         }
         case "cursor": {

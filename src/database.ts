@@ -46,6 +46,7 @@ type QuarantineOutcome =
     | { kind: "moved"; target: string }
     | { kind: "copied"; target: string }
     | { kind: "replaced" }
+    | { kind: "gone" }
     | { kind: "failed" };
 
 /** Image metadata: this image's own memory (NREKI 13.5 and earlier) was imported into a memory file. */
@@ -436,12 +437,22 @@ export class NrekiDB {
         }
     }
 
+    /** Only a missing file counts as gone: any other stat error keeps the image protected. */
+    private imageGone(): boolean {
+        try {
+            return fs.lstatSync(this.dbPath, { throwIfNoEntry: false }) === undefined;
+        } catch {
+            return false;
+        }
+    }
+
     private mergeMemoryFromDisk(): boolean {
-    if (!this.sqlModule) return false;
+        if (!this.sqlModule) return false;
         const other = new this.sqlModule.Database(fs.readFileSync(this.dbPath));
         try {
-            // Never import memory we cannot verify (e.g. a file planted while we ran).
-            if (!this.ownerVerified(other) || !this.memoryVerified(other)) return false;
+            // Never import memory we cannot verify (e.g. a file planted while we ran). Bytes sql.js
+            // cannot read are no image either: read errors (EBUSY, EIO) still throw and are retried.
+            if (!NrekiDB.readable(other) || !this.ownerVerified(other) || !this.memoryVerified(other)) return false;
 
             const cols = "path, symbol_name, ast_hash, insight, created_at";
             const insert = `INSERT OR REPLACE INTO engrams (${cols}) VALUES (?, ?, ?, ?, ?)`;
@@ -541,7 +552,11 @@ export class NrekiDB {
             lock = null;
         }
         try {
-            if (this.stampOnDisk() !== examined) {
+            const now = this.stampOnDisk();
+            if (now !== examined) {
+                // Moved away (e.g. into another process's quarantine): nothing is left here to
+                // protect, and an image saved here later is still verified before each save.
+                if (now === null && this.imageGone()) return { kind: "gone" };
                 this.stopSaving("the index changed before quarantine and must be verified on the next open");
                 return { kind: "replaced" };
             }
@@ -561,6 +576,7 @@ export class NrekiDB {
             case "moved": return `Moved to ${outcome.target}. `;
             case "copied": return `Copied to ${outcome.target}; the file itself is replaced by this session's next save. `;
             case "replaced": return "Another process saved a new image there meanwhile; that one is kept. ";
+            case "gone": return "Another process moved it away meanwhile. ";
             case "failed": return "Quarantine failed. The original stays on disk and the next session will retry. ";
         }
     }

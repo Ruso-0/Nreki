@@ -32,6 +32,7 @@ import {
     defaultGlobalAgents,
     isGlobalAgent,
     registerGlobalAgent,
+    rulesForOtherClients,
     sameText,
     sentinelBlockOf,
 } from "./global-register.js";
@@ -132,7 +133,7 @@ function readTemplate(rel: string): string {
  * so the rule pins to every prompt; users can lower this manually.
  */
 function buildCursorRule(): string {
-    const body = readTemplate("CLAUDE.md");
+    const body = rulesForOtherClients();
     return `---
 description: NREKI MCP — surgical AST-validated editing, semantic search, token-savings (auto-installed by \`nreki init\`)
 alwaysApply: true
@@ -192,7 +193,7 @@ function planForAgent(agent: DetectedAgent): FileAction[] {
             return [
                 {
                     targetRel: path.join(".clinerules", "nreki.md"),
-                    content: readTemplate("CLAUDE.md"),
+                    content: rulesForOtherClients(),
                     marker: "# NREKI ACTIVE",
                     mode: "write",
                 },

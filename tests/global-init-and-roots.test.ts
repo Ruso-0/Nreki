@@ -320,10 +320,12 @@ describe("local browser Voyage API Key setup box", () => {
         const page = await ctrl.dispatch({ method: "GET", pathname: "/", queryToken: ctrl.token });
         expect(page.status).toBe(200);
         expect(page.body).toContain("Voyage API Key");
-        for (const name of ["nreki-logo.svg", "nreki-icono.svg"]) {
-            const svg = fs.readFileSync(path.join(repoRoot, "templates", name)).toString("base64");
-            expect(page.body).toContain(`data:image/svg+xml;base64,${svg}`);
-        }
+        const icon = fs.readFileSync(path.join(repoRoot, "templates", "nreki-icono.svg")).toString("base64");
+        expect(page.body).toContain(`data:image/svg+xml;base64,${icon}`);
+        // The always-dark card pins the wordmark's dark-scheme palette (tests/audit-20261207.test.ts).
+        const wordmark = fs.readFileSync(path.join(repoRoot, "templates", "nreki-logo.svg"), "utf8")
+            .replace("@media (prefers-color-scheme: dark)", "@media all");
+        expect(page.body).toContain(`data:image/svg+xml;base64,${Buffer.from(wordmark, "utf8").toString("base64")}`);
         expect(page.headers["Content-Security-Policy"]).toContain("img-src data:");
 
         // Ping opened
