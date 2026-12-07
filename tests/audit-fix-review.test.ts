@@ -8,7 +8,7 @@ import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { NrekiEngine } from "../src/engine.js";
-import { NrekiDB } from "../src/database.js";
+import { NrekiDB, type MemoryChange, type MemoryWrite } from "../src/database.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
@@ -181,6 +181,10 @@ describe("T-02: set_plan stores the drift the heartbeat compares against", () =>
                 getProjectRoot: () => dir,
                 getMetadata: (k: string) => metadata[k] ?? null,
                 setMetadata: (k: string, v: string) => { metadata[k] = v; },
+                writeMemory: async (change: MemoryChange): Promise<MemoryWrite> => {
+                    if ("metadata" in change) for (const [k, v] of change.metadata) metadata[k] = v;
+                    return { state: "saved" };
+                },
                 // Handlers log the same count as input and as output.
                 getUsageStats: () => ({ total_input: 55_000, total_output: 55_000, total_saved: 0, tool_calls: 10 }),
             },

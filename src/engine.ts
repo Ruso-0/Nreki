@@ -16,7 +16,7 @@ import path from "path";
 import chokidar, { type FSWatcher } from "chokidar";
 import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, ProjectFilter } from "./utils/project-filter.js";
 
-import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
+import { NrekiDB, type ChunkRecord, type FastGrepHit, type MemoryChange, type MemoryWrite } from "./database.js";
 import { estimateTokens } from "./utils/token-estimator.js";
 import { ASTParser, type ParseResult } from "./parser.js";
 import { Compressor, type CompressionResult } from "./compressor.js";
@@ -845,6 +845,12 @@ export class NrekiEngine {
         if (!this.db.ready) return;
         this.db.setMetadata(key, value);
         this.db.saveSoon(); // never waits on another process's write lock
+    }
+
+    /** A memory tool's change, confirmed only once it is on disk (see NrekiDB.writeMemory). */
+    writeMemory(change: MemoryChange): Promise<MemoryWrite> {
+        if (!this.db.ready) return Promise.resolve({ state: "failed", reason: "the database is not open" });
+        return this.db.writeMemory(change);
     }
 
     // ─── Repo Map ──────────────────────────────────────────────────

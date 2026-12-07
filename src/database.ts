@@ -37,6 +37,14 @@ const KEYWORD_SLICE_MS = 12;
 /** One process's saved row for a file, as the inventory merge compares it. */
 interface FileRevision { hash: string; mtime: number; size: number; statKey: string; indexedAt: string }
 
+/** One change a memory tool confirms: metadata entries written together, or one engram. */
+export type MemoryChange =
+    | { metadata: ReadonlyArray<readonly [string, string]> }
+    | { engram: { file: string; symbol: string; astHash: string; insight: string } };
+
+/** How far a memory change got: on disk, still waiting for another process's lock, or failed. */
+export type MemoryWrite = { state: "saved" } | { state: "waiting" } | { state: "failed"; reason: string };
+
 function errnoCode(error: unknown): string | undefined {
     return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
 }
@@ -379,9 +387,17 @@ export class NrekiDB {
      */
     private dirtyEngrams = new Map<string, { path: string; symbol: string; deleted: boolean }>();
     private memoryKeysDirty = new Set<string>();
+    /** Counts memory changes. A memory tool confirms its change once an image holding its
+     *  revision is on disk: publishedMemoryRevision is the revision of the last one renamed there. */
+    private memoryRevision = 0;
+    private publishedMemoryRevision = 0;
+    private memoryWrites: Promise<unknown> = Promise.resolve();
+    /** How long a memory tool waits for another process's write lock before it answers. */
+    static MEMORY_WRITE_WAIT_MS = 2_500;
 
     private markEngram(engramPath: string, symbol: string, deleted: boolean): void {
         this.dirtyEngrams.set(`${engramPath}\u0000${symbol}`, { path: engramPath, symbol, deleted });
+        this.memoryRevision++;
     }
 
     /**
@@ -753,8 +769,43 @@ export class NrekiDB {
         );
         if (NrekiDB.MEMORY_META_KEYS.includes(key)) {
             this.memoryKeysDirty.add(key);
+            this.memoryRevision++;
             this.resignMemory();
         }
+    }
+
+    /**
+     * Applies one memory change and waits until an image holding it is on disk, or for at most
+     * MEMORY_WRITE_WAIT_MS while another process holds the write lock (the save goes on in the
+     * background). This process's memory writes run one at a time, so "saved" covers this change
+     * itself and not a later one to the same key that was written in its place.
+     */
+    writeMemory(change: MemoryChange): Promise<MemoryWrite> {
+        const write = this.memoryWrites.then(() => this.applyMemoryChange(change));
+        this.memoryWrites = write.catch(() => undefined);
+        return write;
+    }
+
+    private async applyMemoryChange(change: MemoryChange): Promise<MemoryWrite> {
+        if (!this.db || this.closed || this.closing) return { state: "failed", reason: "the database is closed" };
+        if ("metadata" in change) for (const [key, value] of change.metadata) this.setMetadata(key, value);
+        else this.putEngram(change.engram.file, change.engram.symbol, change.engram.astHash, change.engram.insight);
+        if (this.dbPath === ":memory:") return { state: "saved" }; // no disk behind this database
+        const revision = this.memoryRevision;
+        let failure: Error | undefined;
+        let timer: NodeJS.Timeout | undefined;
+        const settled = this.saveAsync().then(() => true, (error: unknown) => {
+            failure = error instanceof Error ? error : new Error(String(error));
+            logger.warn(`Saving a memory change failed: ${failure.message}`);
+            return true;
+        });
+        const waited = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), NrekiDB.MEMORY_WRITE_WAIT_MS); });
+        const done = await Promise.race([settled, waited]);
+        clearTimeout(timer);
+        if (this.publishedMemoryRevision >= revision) return { state: "saved" };
+        if (failure) return { state: "failed", reason: failure.message };
+        if (!done && !this.closed && !this.closing) return { state: "waiting" };
+        return { state: "failed", reason: "the database closed before the change was written" };
     }
 
     /**
@@ -837,6 +888,11 @@ export class NrekiDB {
     }
 
     upsertEngram(filePath: string, symbolName: string, astHash: string, insight: string): void {
+        this.putEngram(filePath, symbolName, astHash, insight);
+        this.saveSoon();
+    }
+
+    private putEngram(filePath: string, symbolName: string, astHash: string, insight: string): void {
         const key = this.engramKey(filePath);
         this.db.run(
             "INSERT OR REPLACE INTO engrams (path, symbol_name, ast_hash, insight) VALUES (?, ?, ?, ?)",
@@ -844,7 +900,6 @@ export class NrekiDB {
         );
         this.markEngram(key, symbolName, false);
         this.resignMemory();
-        this.saveSoon();
     }
 
     getEngramsForFile(filePath: string): Map<string, { astHash: string; insight: string }> {
@@ -1138,6 +1193,8 @@ export class NrekiDB {
             throw new Error(`[NREKI] Another process took over the write lock (${lock}); this save was discarded and nothing was written.`);
         }
         renameOverOrDiscard(tmpDb, this.dbPath);
+        // Exported and renamed in one synchronous run: no memory change came in between.
+        this.publishedMemoryRevision = this.memoryRevision;
         this.diskStamp = this.stampOnDisk();
         this.diskPruneId = this.getMetadata("index_prune_id");
         this.removedSinceSave.clear();
