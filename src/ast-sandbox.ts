@@ -75,6 +75,7 @@ const EXT_TO_LANGUAGE: Record<string, string> = {
     ".css": "css",
     ".json": "json",
     ".html": "html",
+    ".htm": "html",
     ".kt": "kotlin",
     ".kts": "kotlin",
     ".java": "java",

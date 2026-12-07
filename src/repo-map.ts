@@ -1125,7 +1125,7 @@ function extractFilePurpose(content: string, baseName: string): string | undefin
 const FULL_MAP_SIGNATURE_CAP = 15;
 const FULL_MAP_HIDDEN_NAME_CAP = 40;
 /** Data/markup files: their parser chunks are keys and selectors, not signatures. */
-const MAP_NO_SIGNATURES = new Set([".json", ".css", ".html"]);
+const MAP_NO_SIGNATURES = new Set([".json", ".css", ".html", ".htm"]);
 
 export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skeleton", pressure: number = 0): string {
     const lines: string[] = [];

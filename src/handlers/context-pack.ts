@@ -1114,7 +1114,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
         for (const c of enclosing.slice(0, 4)) {
             // Grep hits omit node_type. Recover it for selected HTML IDs so a
             // short opening tag cannot authorize replacing the whole element.
-            const indexed = /\.html$/i.test(c.path) ? (await engine.getChunksBySymbolExact(c.symbol_name, true))
+            const indexed = /\.html?$/i.test(c.path) ? (await engine.getChunksBySymbolExact(c.symbol_name, true))
                 .find(row => row.path === c.path && row.start_line === c.start_line && row.raw_code === c.raw_code) : undefined;
             take(indexed ?? c, "occurrence", 1);
         }

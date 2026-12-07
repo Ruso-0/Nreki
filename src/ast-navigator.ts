@@ -50,7 +50,7 @@ const SUPPORTED_EXTENSIONS = new Set([
     ".ts", ".tsx", ".mts", ".cts",
     ".js", ".jsx", ".mjs", ".cjs",
     ".py", ".pyi", ".go", ".rs",
-    ".css", ".json", ".html",
+    ".css", ".json", ".html", ".htm",
     ".kt", ".kts",
     ".java",
     ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx",

@@ -166,6 +166,7 @@ function detectLanguage(filePath: string): string | null {
         ".css": "css",
         ".json": "json",
         ".html": "html",
+        ".htm": "html",
         ".kt": "kotlin",
         ".kts": "kotlin",
         ".java": "java",

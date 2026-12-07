@@ -16,6 +16,10 @@
 
 - **`.htm` pages are indexed like `.html` ones.** The indexer kept whole-line coverage and the 2,000-character gap cutoff for `.html` only: an `.htm` page lost from its chunks the text beside an id element on its line, and its uncovered markup became one unbounded chunk. The index schema moves to 13; on upgrade only `.htm` files are reindexed.
 
+### Editing
+
+- **`.htm` files are edited, checked, compressed and mapped as HTML**, as the parser always read them: `edit` refused an `.htm` file ("Unsupported file type for syntax validation"), `batch_edit` and the native-edit hook wrote it with no syntax check, `compress` and `read` used the code paths instead of the HTML view, and `map` listed signatures for it.
+
 ## [14.0.0] - 2026-12-07
 
 **Upgrading.** Clients are registered with an exact package version. For a project installation, run `npx nreki@14.0.0 init --project` in the project. For a user installation, run `npx nreki@14.0.0 init --global`. Add `--no-prompt` to keep your Voyage settings. Then restart every editor that uses the registration. The installer also updates hook v10. Supported Node.js versions are 22.x from 22.13 and 24 or later.

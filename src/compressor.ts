@@ -395,7 +395,7 @@ export class AdvancedCompressor {
         content: string,
         level: CompressionLevel = "medium"
     ): Promise<AdvancedCompressionResult> {
-        if (/\.html$/i.test(filePath)) {
+        if (/\.html?$/i.test(filePath)) {
             const view = await compressHtml(filePath, content, this.parser, level !== "light");
             return { ...view, level, breakdown: {
                 preprocessingReduction: 0, tokenFilterReduction: 0, structuralReduction: content.length - view.compressedSize,
@@ -521,7 +521,7 @@ export class Compressor {
             focusQuery: _focusQuery, // v11.0.0: ranking removed with embeddings amputation
         } = options;
 
-        if (/\.html$/i.test(filePath)) {
+        if (/\.html?$/i.test(filePath)) {
             return { ...await compressHtml(filePath, content, this.parser, true), tier };
         }
         const parseResult = await this.parser.parse(filePath, content);

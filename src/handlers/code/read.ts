@@ -351,7 +351,7 @@ export async function handleCompress(
             }
 
             const ext = path.extname(resolvedPath).toLowerCase();
-            const isWeb = [".css", ".html", ".json"].includes(ext);
+            const isWeb = [".css", ".html", ".htm", ".json"].includes(ext);
 
             if (!isWeb && focus && /\s/.test(focus) && !focus.includes(",")) {
                 return {
