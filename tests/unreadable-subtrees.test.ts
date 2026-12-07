@@ -163,6 +163,49 @@ describe("subtrees and files the process cannot read", () => {
         expect((await engine.fastGrep("HIDDEN_BODY")).map(hit => path.basename(hit.path))).toEqual(["old.ts"]);
     });
 
+    /** Checks the index while a folder listed as unreadable stays so, then once `regain` runs. */
+    const staysFreshUntil = async (engine: NrekiEngine, regain: () => void) => {
+        await engine.ensureIndexed();
+        expect(engine.hasFreshIndex()).toBe(true);
+        const recheck = NrekiEngine.UNREADABLE_RECHECK_MS;
+        NrekiEngine.UNREADABLE_RECHECK_MS = 0; // every lookup re-probes, as one 5 s later would
+        try {
+            expect(engine.hasFreshIndex()).toBe(true);
+            expect(engine.hasFreshIndex()).toBe(true);
+            regain();
+            expect(engine.hasFreshIndex()).toBe(false);
+        } finally {
+            NrekiEngine.UNREADABLE_RECHECK_MS = recheck;
+        }
+        await engine.ensureIndexed();
+        expect(engine.hasFreshIndex()).toBe(true);
+    };
+
+    it.skipIf(!canDenyRead)("keeps the index fresh while a listable folder's .gitignore stays unreadable", async () => {
+        write("src/live.ts", "export function liveSymbol() { return 1; }\n");
+        write("rules/kept.ts", "export function ruledSymbol() { return 'RULED_BODY'; }\n");
+        write("rules/.gitignore", "*.tmp\n");
+        denyRead(path.join(root, "rules", ".gitignore"));
+        const engine = open();
+        await staysFreshUntil(engine, restoreRead);
+        expect((await engine.fastGrep("RULED_BODY")).map(hit => path.basename(hit.path))).toEqual(["kept.ts"]);
+    });
+
+    it("keeps the index fresh while a listable folder's .git cannot be probed (POSIX: no search permission)", async () => {
+        write("src/live.ts", "export function liveSymbol() { return 1; }\n");
+        write("locked/inner.ts", "export function lockedSymbol() { return 'LOCKED_BODY'; }\n");
+        const probe = path.join(root, "locked", ".git");
+        const realLstat = fs.lstatSync;
+        let searchable = false;
+        vi.spyOn(fs, "lstatSync").mockImplementation((p, options) => {
+            if (!searchable && path.resolve(String(p)) === probe) throw permissionError("EACCES", "lstat", probe);
+            return realLstat(p, options);
+        });
+        const engine = open();
+        await staysFreshUntil(engine, () => { searchable = true; });
+        expect((await engine.fastGrep("LOCKED_BODY")).map(hit => path.basename(hit.path))).toEqual(["inner.ts"]);
+    });
+
     it("merges a peer's image without throwing on, or purging, a path this process cannot stat", async () => {
         write("src/a.ts", "export function alphaSymbol() { return 1; }\n");
         write("locked/b.ts", "export function betaSymbol() { return 2; }\n");

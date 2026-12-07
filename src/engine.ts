@@ -416,8 +416,15 @@ export class NrekiEngine {
         this.unreadableCheckedAt = Date.now();
         for (const entry of [...unreadable].slice(0, 64)) {
             try {
-                if (fs.statSync(entry).isDirectory()) fs.readdirSync(entry);
-                else fs.closeSync(fs.openSync(entry, "r"));
+                if (fs.statSync(entry).isDirectory()) {
+                    // Recorded when it cannot be listed, and also when it lists but its .gitignore
+                    // cannot be read or (POSIX, no search permission) its .git cannot be probed:
+                    // the filter does all three before it admits what is inside.
+                    fs.readdirSync(entry);
+                    fs.lstatSync(path.join(entry, ".git"), { throwIfNoEntry: false });
+                    const rules = path.join(entry, ".gitignore");
+                    if (fs.lstatSync(rules, { throwIfNoEntry: false })?.isFile()) fs.closeSync(fs.openSync(rules, "r"));
+                } else fs.closeSync(fs.openSync(entry, "r"));
                 return true;
             } catch (error) {
                 if (!isPermissionError(error)) return true;
