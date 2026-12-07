@@ -904,17 +904,17 @@ export class NrekiDB {
 
     /** Reconciliation saves its changes now, or in the background while another process holds
      *  the write lock: the reconciled index is served from memory meanwhile. */
-    saveIndexChangesSoon(): void {
-        if (this.savedChunkGeneration !== this._chunkGeneration || this.statsTouched) this.saveSoon();
+    saveIndexChangesSoon(onFailure?: (error: Error) => void): void {
+        if (this.savedChunkGeneration !== this._chunkGeneration || this.statsTouched) this.saveSoon(onFailure);
     }
 
     /**
-     * Saves now when no process holds the write lock, throwing what fails. Otherwise the save
-     * waits for the lock in the background (reclaiming it once stale) instead of blocking the
-     * event loop, and a failure there is logged.
+     * Saves now when the write lock can be taken. Otherwise the save waits for the lock in the
+     * background (reclaiming it once stale) instead of blocking the event loop. Never throws: a
+     * failure, now or after that wait, goes to `onFailure`, which logs it by default.
      */
-    saveSoon(): void {
-        this.saveAsync().catch(err => logger.warn(`Deferred DB save failed: ${err instanceof Error ? err.message : String(err)}`));
+    saveSoon(onFailure: (error: Error) => void = error => logger.warn(`Deferred DB save failed: ${error.message}`)): void {
+        this.saveAsync().catch((error: unknown) => onFailure(error instanceof Error ? error : new Error(String(error))));
     }
 
     /** Longest a save blocks the event loop waiting for the write lock (close, CLI). */
@@ -1038,13 +1038,23 @@ export class NrekiDB {
         }
     }
 
-    /** Persist database and vector index to disk without blocking the Node.js event loop while waiting on another process. */
+    /**
+     * Persist database and vector index to disk without blocking the Node.js event loop while
+     * waiting on another process. Saved at once when the lock can be taken now; a holder, even
+     * one that took it an instant after a check, is waited for below. A failure is a rejection.
+     */
     saveAsync(): Promise<void> {
         if (!this.db || this.closed || this.closing || this.dbPath === ":memory:") return Promise.resolve();
         const lock = this.dbPath + ".write-lock";
-        if (!fs.lstatSync(lock, { throwIfNoEntry: false })) {
-            this.save();
-            return Promise.resolve();
+        try {
+            fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+            const token = this.tryAcquireWriteLock(lock);
+            if (token) {
+                this.finishLockedSave(lock, token);
+                return Promise.resolve();
+            }
+        } catch (error) {
+            return Promise.reject(error instanceof Error ? error : new Error(String(error)));
         }
         const next = this.asyncSaveChain.then(async () => {
             if (!this.db || this.closed || this.closing || this.dbPath === ":memory:") return;

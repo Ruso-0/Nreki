@@ -469,12 +469,10 @@ export class IndexPipeline {
         this.db.finishInventoryRemoval();
         // The reconciled index is served from memory from here on; the disk copy only spares the
         // next start a re-read, so a failed save is retried instead of failing reconciliation.
-        try {
-            this.db.saveIndexChangesSoon();
-        } catch (err) {
-            logger.warn(`Saving the reconciled index failed; it is served from memory and the save will be retried: ${err instanceof Error ? err.message : String(err)}`);
+        this.db.saveIndexChangesSoon(err => {
+            logger.warn(`Saving the reconciled index failed; it is served from memory and the save will be retried: ${err.message}`);
             this.retrySave();
-        }
+        });
         this.progress.filesIndexed = this.db.getFileCount();
         this.progress.reconcileMs = Math.round(performance.now() - started);
         logger.info(JSON.stringify({ event: "index.reconciled", ...this.progress, errors }));

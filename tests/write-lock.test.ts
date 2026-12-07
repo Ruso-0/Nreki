@@ -5,6 +5,7 @@ import initSqlJs, { type Database } from "sql.js";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
+import { logger } from "../src/utils/logger.js";
 
 /** Alive, and not a writer of these databases: what a dead holder's reused PID looks like. */
 const LIVE_PID = process.ppid;
@@ -253,6 +254,63 @@ describe("the .write-lock shared by NREKI processes", () => {
         expect(engine.hasFreshIndex()).toBe(true);
         expect((await engine.getChunksBySymbolExact("retriedTarget")).length).toBe(1);
         await vi.waitFor(() => expect(savedSymbols()).toContain("retriedTarget"), { timeout: 5_000, interval: 50 });
+    });
+
+    it("reports a failed save as a rejection, never as a throw out of saveAsync, saveSoon or setMetadata", async () => {
+        const engine = engineOn();
+        await engine.ensureIndexed();
+        const db = await open();
+        const realRename = fs.renameSync;
+        let failing = true;
+        vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+            if (failing && String(to) === dbPath) throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
+            realRename(from, to);
+        });
+        let pending: Promise<void> | undefined;
+        expect(() => { pending = db.saveAsync(); }).not.toThrow();
+        await expect(pending).rejects.toThrow(/EIO/);
+        expect(() => db.saveSoon()).not.toThrow();
+        expect(() => engine.setMetadata("nreki_master_plan", "PLAN.md")).not.toThrow();
+        failing = false;
+        engine.setMetadata("nreki_master_plan", "PLAN.md");
+        await vi.waitFor(() => expect(savedMeta("nreki_master_plan")).toBe("PLAN.md"), { timeout: 5_000, interval: 50 });
+    });
+
+    it("logs a debounced save that fails again instead of throwing out of its timer", async () => {
+        fs.writeFileSync(path.join(root, "a.ts"), "export function stillServed() { return 1; }\n");
+        const realRename = fs.renameSync;
+        let failures = 0;
+        vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+            if (failures < 2 && String(to) === dbPath) {
+                failures++;
+                throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
+            }
+            realRename(from, to);
+        });
+        const warn = vi.spyOn(logger, "warn");
+        const engine = engineOn();
+        await engine.ensureIndexed();
+        await vi.waitFor(() => expect(warn.mock.calls.some(([message]) => message.startsWith("Deferred DB save failed"))).toBe(true),
+            { timeout: 5_000, interval: 50 });
+        expect(failures).toBe(2);
+        expect(engine.hasFreshIndex()).toBe(true);
+        expect((await engine.getChunksBySymbolExact("stillServed")).length).toBe(1);
+    });
+
+    it("saveAsync never blocks the event loop on a lock another writer takes as it saves", async () => {
+        const db = await open();
+        holdOwned(LIVE_PID);
+        NrekiDB.LOCK_WAIT_MS = 2_000;
+        const realLstat = fs.lstatSync;
+        // The lock was free when this writer looked, and taken an instant later.
+        vi.spyOn(fs, "lstatSync").mockImplementation((target, options) =>
+            String(target) === lock && options?.throwIfNoEntry === false ? undefined : realLstat(target, options));
+        let pending: Promise<void> | undefined;
+        expect(elapsed(() => { pending = db.saveAsync(); })).toBeLessThan(1_000);
+        db.setMetadata("written_after_wait", "yes");
+        release();
+        await pending;
+        expect(savedMeta("written_after_wait")).toBe("yes");
     });
 
     it("returns from metadata and engram writes at once while another process holds the lock, then saves them", async () => {
