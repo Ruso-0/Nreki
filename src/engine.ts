@@ -35,6 +35,7 @@ import {
 } from "./repo-map.js";
 import { logger } from "./utils/logger.js";
 import { FastGrepRAMCache } from "./search/fastgrep-cache.js";
+import { ProjectTextFiles } from "./search/text-files.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
 import { runRegexOverBatches, type RegexMatch } from "./utils/regex-worker.js";
 import { nativeRegexScan } from "./native/accelerator.js";
@@ -141,6 +142,8 @@ class SessionTracker {
 
 export class NrekiEngine {
     public readonly fgCache = new FastGrepRAMCache();
+    /** The project's text files NREKI does not index, which fast_grep searches too (search/text-files.ts). */
+    private readonly textFiles: ProjectTextFiles;
     private lastNavigation?: NavigationMetrics;
 
     private db: NrekiDB;
@@ -241,6 +244,7 @@ export class NrekiEngine {
         this.parser = new ASTParser(this.config.wasmDir || undefined);
         this.compressor = new Compressor(this.parser);
         this.advancedCompressor = new AdvancedCompressor(this.parser);
+        this.textFiles = new ProjectTextFiles(this.config.watchPaths, this.config.ignorePaths, this.config.extensions);
         registerTestResource(this);
     }
 
@@ -1034,13 +1038,24 @@ export class NrekiEngine {
         limit: number = 50,
         opts: {
             ignoreCase?: boolean; scopePath?: string; regex?: boolean; pattern?: RegExp; onlyFiles?: ReadonlySet<string>;
-            /** Filled by both modes: files searched, and files they could not read again under the index's rules. */
-            coverage?: { examined: number; skipped: number };
+            /** Also the project's text files NREKI does not index, after the indexed code (fast_grep). */
+            text?: boolean;
+            /**
+             * Filled by both modes: indexed files searched (`examined`), text files searched (`text`),
+             * and files that could not be read again under the index's rules (`skipped`).
+             */
+            coverage?: { examined: number; skipped: number; text: number };
         } = {},
     ): Promise<FastGrepHit[]> {
         // `onlyFiles` (from verifiedFiles) searches a warming index as it stands, without waiting for it.
         if (!opts.onlyFiles) await this.ensureIndexedForLookup();
-        if (this.fgCache.size === 0) return [];
+        // A warming search covers the verified files alone; the text files come with a warm index.
+        const withText = opts.text === true && !opts.onlyFiles;
+        if (this.fgCache.size === 0 && !withText) return [];
+        const scope = opts.scopePath;
+        const textFiles = withText
+            ? (await this.textFiles.list()).filter(file => scope === undefined || isInsidePath(scope, file))
+            : [];
 
         const cache = this.fgCache;
         const inScope = (i: number): boolean => {
@@ -1057,10 +1072,11 @@ export class NrekiEngine {
                 limit,
                 inScope,
                 opts.coverage,
+                textFiles,
             );
         }
         // Literal text too: the indexed chunks only name each line's symbol.
-        return this.fastGrepLiteralOnFiles(queryText, opts.ignoreCase === true, limit, inScope, opts.coverage);
+        return this.fastGrepLiteralOnFiles(queryText, opts.ignoreCase === true, limit, inScope, opts.coverage, textFiles);
     }
 
     /** Files in literal search order, for one cache version (see fastGrepLiteralOnFiles). */
@@ -1088,23 +1104,37 @@ export class NrekiEngine {
      * declaration on its line, or across two, used to be lost: the chunks were the text searched.
      * Production files come first, then tests, scripts and docs (C-03), each in cache order. A
      * file whose text cannot be read now is skipped and counted, as regex mode does: its chunks
-     * hold what the path no longer does. `limit` counts hits: a chunk that holds matches whole,
-     * and one per file for the lines of the rest.
+     * hold what the path no longer does. The project's text files NREKI does not index come last.
+     * `limit` counts hits: a chunk that holds matches whole, and one per file for the lines of the
+     * rest (all the lines of a text file).
      */
     private async fastGrepLiteralOnFiles(
         query: string, ignoreCase: boolean, limit: number, inScope: (slot: number) => boolean,
-        coverage?: { examined: number; skipped: number },
+        coverage?: { examined: number; skipped: number; text: number }, textFiles: readonly string[] = [],
     ): Promise<FastGrepHit[]> {
         const folded = ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
-        if (coverage) { coverage.examined = 0; coverage.skipped = 0; }
+        if (coverage) { coverage.examined = 0; coverage.skipped = 0; coverage.text = 0; }
         const results: FastGrepHit[] = [];
-        await this.eachIndexedText(this.literalFiles(inScope), new ReadChecks(), (file, kept) => {
+        const checks = new ReadChecks();
+        await this.eachIndexedText(this.literalFiles(inScope), checks, (file, kept) => {
             if (!kept) {
                 if (coverage) coverage.skipped++;
                 return false;
             }
             if (coverage) coverage.examined++;
             results.push(...this.literalHitsOfText(file, kept, query, folded).slice(0, limit - results.length));
+            return results.length >= limit;
+        });
+        if (results.length >= limit) return results;
+        await this.textFiles.eachText(textFiles, checks, (file, text) => {
+            if (text === null) {
+                if (coverage) coverage.skipped++;
+                return false;
+            }
+            if (coverage) coverage.text++;
+            for (const hit of this.literalHitsOfText(file, { text, holders: [] }, query, folded)) {
+                if (results.length < limit) results.push({ ...hit, text_file: true });
+            }
             return results.length >= limit;
         });
         return results;
@@ -1195,8 +1225,13 @@ export class NrekiEngine {
         return hits;
     }
 
-    /** A file's regex hits: under the most specific indexed chunk that holds each, else under its line. */
-    private regexHitsOfFile(file: string, text: string, found: readonly RegexMatch[], slots: readonly number[]): FastGrepHit[] {
+    /**
+     * A file's regex hits: under the most specific indexed chunk that holds each, else under its
+     * line. A text file NREKI does not index (`textFile`) has no chunk: every hit is a line of it.
+     */
+    private regexHitsOfFile(
+        file: string, text: string, found: readonly RegexMatch[], slots: readonly number[], textFile = false,
+    ): FastGrepHit[] {
         const cache = this.fgCache;
         const hits: FastGrepHit[] = [];
         // Chunks whose recorded offsets still slice the same text out of the file.
@@ -1236,6 +1271,7 @@ export class NrekiEngine {
             hits.push({
                 path: file, raw_code: raw, start_line: line, symbol_name: "",
                 start_index: lineStart, end_index: lineStart + raw.length, regex_matches: matches, source: text,
+                ...(textFile ? { text_file: true } : {}),
             });
         }
         return hits;
@@ -1247,10 +1283,11 @@ export class NrekiEngine {
      * blank lines between symbols (never indexed) were invisible to `^$`. Each
      * hit is then filed under the most specific chunk that holds it, when that
      * chunk still matches the file on disk; otherwise under a top-level line.
+     * The project's text files NREKI does not index come after the indexed code.
      */
     private async fastGrepRegexOnFiles(
         source: string, flags: string, limit: number, inScope: (slot: number) => boolean,
-        coverage?: { examined: number; skipped: number },
+        coverage?: { examined: number; skipped: number; text: number }, textFiles: readonly string[] = [],
     ): Promise<FastGrepHit[]> {
         const cache = this.fgCache;
         const slotsByFile = new Map<string, number[]>();
@@ -1264,7 +1301,8 @@ export class NrekiEngine {
         const files = [...slotsByFile.keys()]
             .map((file, order) => ({ file, order, secondary: isSecondaryPath(path.relative(root, file)) }))
             .sort((a, b) => Number(a.secondary) - Number(b.secondary) || a.order - b.order)
-            .map(f => f.file);
+            .map(f => ({ file: f.file, textFile: false }))
+            .concat(textFiles.map(file => ({ file, textFile: true })));
         // Files go to the worker a batch at a time, read just before under the rules that
         // admitted them (utils/safe-read.ts): a file gone, grown past the limit or reached
         // through a link since indexing is skipped and counted, never followed. The scan
@@ -1272,9 +1310,9 @@ export class NrekiEngine {
         // the whole project (audit 2026-12-04 M2).
         const roots = this.config.watchPaths.map(r => path.resolve(r));
         const checks = new ReadChecks();
-        if (coverage) { coverage.examined = 0; coverage.skipped = 0; }
+        if (coverage) { coverage.examined = 0; coverage.skipped = 0; coverage.text = 0; }
         const results: FastGrepHit[] = [];
-        let live: Array<{ file: string; text: string }> = [];
+        let live: Array<{ file: string; textFile: boolean; text: string }> = [];
         let next = 0;
         // The native accelerator scans the texts it reads exactly as the worker
         // does; the worker gets the rest of each batch (src/native/accelerator.ts).
@@ -1283,7 +1321,9 @@ export class NrekiEngine {
         let forWorker: number[] = [];
         const collect = (found: ReadonlyArray<readonly RegexMatch[]>): boolean => {
             for (let k = 0; k < live.length && results.length < limit; k++) {
-                if (found[k].length > 0) results.push(...this.regexHitsOfFile(live[k].file, live[k].text, found[k], slotsByFile.get(live[k].file)!));
+                if (found[k].length === 0) continue;
+                const { file, textFile, text } = live[k];
+                results.push(...this.regexHitsOfFile(file, text, found[k], textFile ? [] : slotsByFile.get(file)!, textFile));
             }
             return results.length >= limit;
         };
@@ -1292,16 +1332,27 @@ export class NrekiEngine {
             const batch = files.slice(next, next + 64);
             next += batch.length;
             const rootOf = (file: string) => roots.find(r => file.startsWith(r + path.sep)) ?? roots.find(r => isInsidePath(r, file));
-            const texts = await Promise.all(batch.map(async file => {
+            // A text, null for a file that could not be read now, undefined for a text file left
+            // out (binary, over 500 KB). A regex reads every file again, the text files included.
+            const texts = await Promise.all(batch.map(async ({ file, textFile }): Promise<string | null | undefined> => {
+                if (textFile) {
+                    const read = await this.textFiles.read(file, checks, true);
+                    return "text" in read ? read.text : "excluded" in read ? undefined : null;
+                }
                 const root = this.isUnreadable(file) ? undefined : rootOf(file);
                 if (root === undefined) return null;
                 const read = await readAdmittedSource(root, file, checks);
                 return "text" in read ? read.text : null;
             }));
-            live = batch.flatMap((file, k) => texts[k] === null ? [] : [{ file, text: texts[k]! }]);
+            live = batch.flatMap((entry, k) => {
+                const text = texts[k];
+                return typeof text === "string" ? [{ ...entry, text }] : [];
+            });
             if (coverage) {
-                coverage.examined += live.length;
-                coverage.skipped += batch.length - live.length;
+                batch.forEach((entry, k) => {
+                    if (texts[k] === null) coverage.skipped++;
+                    else if (texts[k] !== undefined) coverage[entry.textFile ? "text" : "examined"]++;
+                });
             }
             const liveTexts = live.map(f => f.text);
             if (!native) return liveTexts;
@@ -1345,10 +1396,14 @@ export class NrekiEngine {
         const admitted = (file: string, directory?: boolean) => filters.some(filter => filter.allowsPath(file, directory, initialScan));
         const shouldWatchFile = (file: string) => this.config.extensions.includes(path.extname(file).toLowerCase()) &&
             admitted(file, false);
+        // The text files fast_grep reads are watched too, `.d.ts` files and the project's
+        // dot-folders among them, which the index does not walk (search/text-files.ts).
+        const watched = (file: string, directory?: boolean) =>
+            admitted(file, directory) || this.textFiles.admits(file, directory, initialScan);
         // Rules are input to the walker. Observe rule changes even when no source file changed.
         const ignoredMatcher = (file: string, stat?: fs.Stats): boolean => {
-            if (path.basename(file) === ".gitignore") return !admitted(path.dirname(file), true);
-            return !admitted(file, stat?.isDirectory());
+            if (path.basename(file) === ".gitignore") return !watched(path.dirname(file), true);
+            return !watched(file, stat?.isDirectory());
         };
         const onPolicyChange = (file: string) => {
             const name = path.basename(file);
@@ -1381,13 +1436,18 @@ export class NrekiEngine {
             this.watcher!.once("ready", () => {
                 initialScan = false;
                 for (const filter of filters) filter.finishInitialScan();
+                // From here the watcher's events keep the text files current: they are kept.
+                this.textFiles.setLive(true);
                 resolve();
             });
             this.watcher!.once("error", reject);
         });
 
         this.watcher
-            .on("all", (_event, file) => onPolicyChange(file))
+            .on("all", (event, file) => {
+                onPolicyChange(file);
+                this.textFiles.onEvent(event, file);
+            })
             .on("add", (fp: string) => { if (shouldWatchFile(fp)) this.queueIndexing(fp); })
             .on("change", (fp: string) => { if (shouldWatchFile(fp)) this.queueIndexing(fp); })
             .on("unlink", (fp: string) => {
@@ -1494,6 +1554,8 @@ export class NrekiEngine {
             this.watcher = null;
             this.watcherReady = null;
         }
+        // No events from here: the text files are walked and read again for each search.
+        this.textFiles.setLive(false);
     }
 
     // ─── DB Delegation Wrappers (Stats & Tracking) ─────────────────

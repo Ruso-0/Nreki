@@ -98,6 +98,8 @@ export interface FastGrepHit {
     regex_matches?: Array<{ at: number; len: number; value?: string }>;
     /** The whole file text the hit was found in (with start_index): a match's physical line. */
     source?: string;
+    /** From a project text file NREKI does not index (search/text-files.ts): no symbol names its lines. */
+    text_file?: boolean;
 }
 
 export type FastGrepCacheRow = [

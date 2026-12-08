@@ -1,9 +1,9 @@
 /**
  * fast_grep against the text a plain grep sees (2026-12-07).
  *
- * Literal mode reads the code of the declarations NREKI indexed; regex mode reads
- * the physical lines of the indexed files. Neither reads files NREKI does not
- * index (.md, .yml, .d.ts, dot-folders, files over 500 KB). An answer with no hit
+ * Both modes read the physical lines of the indexed files and of the project's text
+ * files (search/text-files.ts, tested in fastgrep-text-files.test.ts). Literal mode
+ * used to read only the code of the indexed declarations. An answer with no hit
  * used to say "0 matches means absent from indexed files" after listing all 27
  * extensions: false for text beside a declaration on its line, and ~100 tokens.
  */
@@ -61,20 +61,19 @@ const FILES = {
     "lib/b.py": "def b():\n    return 2\n",
     "README.md": "SHARED_TOKEN is documented here.\n",
     "docs/guide.md": "# Guide\n",
+    "assets/logo.png": "PNG",
 };
 
 describe("fast_grep with no hit says only what it searched", () => {
-    it("literal: the indexed files it read, what it did not read, no extension list, and no claim of absence", async () => {
+    it("literal: the indexed and text files it read, what it did not read, no extension list, and no claim of absence", async () => {
         const deps = depsFor(project(FILES));
         const text = await grep(deps, "NOWHERE_TOKEN");
         expect(text).toContain('No matches found for substring: "NOWHERE_TOKEN"');
-        expect(text).toContain("indexed code of 2 files");
-        // Literal mode reads whole lines since 14.1: only files NREKI does not index are left
-        // out, and the agent's own grep can read those.
+        expect(text).toContain("Searched 2 indexed code files and 2 text files.");
+        // Literal mode reads whole lines: it does not send the agent to regex:true.
         expect(text).not.toContain("beside a declaration");
         expect(text).not.toContain("regex:true");
-        expect(text).toContain(".md");
-        expect(text).toContain(".d.ts");
+        expect(text).toContain("Not searched: other file types");
         expect(text).not.toMatch(/absent/i);
         expect(text).not.toContain(".kts"); // the 27 indexed extensions are no longer printed
         expect(estimateTokens(text)).toBeLessThan(85);
@@ -84,29 +83,28 @@ describe("fast_grep with no hit says only what it searched", () => {
         const deps = depsFor(project(FILES));
         const text = await grep(deps, "NOWHERE_\\d+", { regex: true });
         expect(text).toContain('No matches found for regex: "NOWHERE_\\d+"');
-        expect(text).toContain("indexed code of 2 files");
+        expect(text).toContain("Searched 2 indexed code files and 2 text files.");
         expect(text).not.toContain("beside a declaration");
         expect(text).not.toContain("regex:true");
-        expect(text).toContain(".md");
         expect(text).not.toMatch(/absent/i);
     });
 
-    it("a path counts the indexed files under it, not the whole index", async () => {
+    it("a path counts the files under it, not the whole project", async () => {
         const deps = depsFor(project(FILES));
         const text = await grep(deps, "NOWHERE_TOKEN", { path: "src" });
         expect(text).toContain('in "src"');
-        expect(text).toContain("indexed code of 1 file.");
+        expect(text).toContain("Searched 1 indexed code file and 0 text files.");
     });
 
-    it("a path with no indexed file says nothing was searched there", async () => {
+    it("a path with no indexed file is searched as text, and one with nothing fast_grep reads says so", async () => {
         const deps = depsFor(project(FILES));
-        for (const scope of ["README.md", "docs"]) {
-            const text = await grep(deps, "SHARED_TOKEN", { path: scope });
-            expect(text).toContain(`in "${scope}"`);
-            expect(text).toContain(`NREKI indexes no file in "${scope}"`);
-            expect(text).not.toContain("indexed code of");
-            expect(text).not.toMatch(/absent/i);
-        }
+        expect(await grep(deps, "SHARED_TOKEN", { path: "README.md" })).toContain("README.md :: <text> (L1)");
+        const docs = await grep(deps, "SHARED_TOKEN", { path: "docs" });
+        expect(docs).toContain('in "docs"');
+        expect(docs).toContain("Searched 0 indexed code files and 1 text file.");
+        const assets = await grep(deps, "SHARED_TOKEN", { path: "assets" });
+        expect(assets).toContain('Nothing searched in "assets"');
+        expect(assets).not.toMatch(/absent/i);
     });
 
     it("the search fallback no longer promises that 0 fast_grep hits means absent", async () => {
@@ -146,8 +144,7 @@ describe("regex fast_grep reads a file only under the rules that admitted it", (
         const text = await grep(deps, "OUTSIDE_SECRET_\\d+", { regex: true });
         expect(text).not.toContain("OUTSIDE_SECRET_7781");
         expect(text).toContain("No matches found");
-        expect(text).toContain("indexed code of 1 file");
-        expect(text).toContain("1 skipped");
+        expect(text).toContain("Searched 1 indexed code file and 0 text files; 1 skipped");
     });
 
     // references read its index candidates the same way, with readSource and no check.
@@ -245,7 +242,7 @@ describe("regex fast_grep reads a file only under the rules that admitted it", (
         cleanups.push(() => { try { fs.unlinkSync(path.join(root, "src")); } catch { fs.rmdirSync(path.join(root, "src")); } });
         const old = await grep(deps, "INDEXED_ONLY_3131");
         expect(old).toContain("No matches found");
-        expect(old).toContain("indexed code of 1 file; 1 skipped");
+        expect(old).toContain("Searched 1 indexed code file and 0 text files; 1 skipped");
         expect(await grep(deps, "OUTSIDE_SECRET_3132")).toContain("No matches found");
         const counted = await grep(deps, "export const", { group_by: "count" });
         expect(counted).toContain("Total over the files read: 1 occurrence(s) on 1 line(s) across 1 file(s)");

@@ -55,11 +55,14 @@ export class ProjectFilter {
      * admitted, and callers must not take their absence from a walk as a deletion. */
     readonly unreadable = new Set<string>();
     private readonly custom;
+    /** Dot-folders admitted like any other folder (lowercase); every other dot-folder stays out. */
+    private readonly dotFolders: ReadonlySet<string>;
     private readonly ruleCache = new Map<string, IgnoreRule[] | null>();
     private directoryCache = new Map<string, boolean>();
-    constructor(root: string, ignorePaths: string[] = DEFAULT_IGNORE) {
+    constructor(root: string, ignorePaths: string[] = DEFAULT_IGNORE, options: { dotFolders?: ReadonlySet<string> } = {}) {
         this.root = path.resolve(root);
         this.custom = picomatch(ignorePaths);
+        this.dotFolders = options.dotFolders ?? new Set();
     }
 
     /** The rules in force for entries of `dir`, or null when an ignore file on the way cannot be read. */
@@ -98,7 +101,7 @@ export class ProjectFilter {
     private allowsChild(file: string, directory: boolean): boolean {
         const base = path.basename(file);
         const relative = slash(path.relative(this.root, file));
-        if (directory && (base.startsWith(".") || BUILD_DIRS.has(base.toLowerCase()))) return false;
+        if (directory && ((base.startsWith(".") && !this.dotFolders.has(base.toLowerCase())) || BUILD_DIRS.has(base.toLowerCase()))) return false;
         if (!directory && (isSensitivePath(file) || (base.toLowerCase().endsWith(".json") &&
             relative.split("/").slice(0, -1).some(p => DATA_DIRS.has(p.toLowerCase()))))) return false;
         if (this.custom(base) || this.custom(relative) || (directory && this.custom(relative + "/"))) return false;

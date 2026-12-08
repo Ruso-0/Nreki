@@ -44,8 +44,8 @@ const WEAK_JS_REF_NOTE = "[JS?] = the name only appears as a word inside a JS st
 
 /** Default cap on fast_grep output lines (~4k tokens); `limit` can raise it. */
 const FAST_GREP_MAX_LINES = 120;
-/** Why a regex search did not read an indexed file again (utils/safe-read.ts). */
-const SKIP_WHY = "gone, grown past 500 KB, unreadable or now a link since indexing";
+/** Why fast_grep did not read a file it lists, indexed or text (utils/safe-read.ts). */
+const SKIP_WHY = "gone, grown past 500 KB, unreadable or now a link since NREKI listed it";
 
 /**
  * The physical line holding offset `at` of `source`, trimmed, at most 160 characters. A match
@@ -1372,19 +1372,22 @@ async function completeFastGrep(
     const limit = groupBy ? GROUP_BY_HIT_CAP + 1 : (explicitLimit ?? 200);
     let regexFailure: string | undefined;
     let truncated = false;
-    // The files the searches read, and those they could not read again under the index's rules
-    // (examined -1: not reported). Every search reads the same files: the largest counts stand.
-    const readCoverage = { examined: -1, skipped: 0 };
+    // The indexed and text files the searches read, and those they could not read again under the
+    // index's rules (examined -1: not reported). Every search reads the same files: the largest
+    // counts stand.
+    const readCoverage = { examined: -1, skipped: 0, text: 0 };
     const runGrep = async (q: string, ignoreCase: boolean) => {
         const pattern = useRegex ? new RegExp(q, ignoreCase ? "im" : "m") : undefined;
-        const coverage = { examined: -1, skipped: 0 };
+        const coverage = { examined: -1, skipped: 0, text: 0 };
         try {
+            // The project's text files NREKI does not index are searched too, after the code.
             const hits = await navigationStage("searchMs", () => engine.fastGrep(q, limit, {
                 ignoreCase, scopePath, regex: useRegex, pattern, ...(warming ? { onlyFiles: warming.files } : {}),
-                coverage,
+                text: true, coverage,
             }));
             readCoverage.examined = Math.max(readCoverage.examined, coverage.examined);
             readCoverage.skipped = Math.max(readCoverage.skipped, coverage.skipped);
+            readCoverage.text = Math.max(readCoverage.text, coverage.text);
             if (groupBy && hits.length > GROUP_BY_HIT_CAP) truncated = true;
             return hits;
         } catch (error) {
@@ -1496,15 +1499,18 @@ async function completeFastGrep(
         const regexHint = !useRegex && /[|\\^$[\](){}?*+]/.test(query)
             ? "\nHint: fast_grep matches literal substrings, not regular expressions (pass regex:true for regular expressions, or use term1|term2 to search several literal terms at once)."
             : "";
-        // Only what was read, never "absent" (2026-12-07): both modes read the indexed files'
-        // physical lines, minus the files they could not read again under the index's rules.
-        const indexed = engine.countIndexedFiles?.(scopePath) ?? engine.getStats().filesIndexed;
-        const files = readCoverage.examined >= 0 ? readCoverage.examined : indexed;
+        // Only what was read, never "absent" (2026-12-07): both modes read the physical lines of
+        // the indexed files and of the project's text files, minus the files they could not read
+        // again under the index's rules. What the rules leave out is named, not counted.
+        const files = readCoverage.examined >= 0
+            ? readCoverage.examined
+            : engine.countIndexedFiles?.(scopePath) ?? engine.getStats().filesIndexed;
+        const texts = readCoverage.text;
         const skipped = readCoverage.skipped > 0 ? `; ${readCoverage.skipped} skipped (${SKIP_WHY})` : "";
-        const coverage = indexed === 0 && scopeRel
-            ? `Nothing searched: NREKI indexes no file in "${scopeRel}". Use your own grep there.`
-            : `Searched the indexed code of ${files} file${files === 1 ? "" : "s"}${skipped}. Not searched: ` +
-              "files NREKI does not index (.md, .yml, .toml, .d.ts, dot-folders, >500 KB): use your own grep for those.";
+        const coverage = files === 0 && texts === 0 && readCoverage.skipped === 0 && scopeRel
+            ? `Nothing searched in "${scopeRel}": no indexed code or text file fast_grep reads is there. Use your own grep there.`
+            : `Searched ${files} indexed code file${files === 1 ? "" : "s"} and ${texts} text file${texts === 1 ? "" : "s"}${skipped}. ` +
+              "Not searched: other file types, ignored or generated files, lockfiles, binary or sensitive files, files over 500 KB.";
         const missText = `No matches found for ${useRegex ? "regex" : "substring"}: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}`;
         const missTok = estimateTokens(missText);
         engine.logUsage?.("nreki_fast_grep", missTok, missTok, 0);
@@ -1581,6 +1587,8 @@ async function completeFastGrep(
     // The symbols the listed lines are attributed to. The candidate chunks around a match overlap
     // (a class and its method), so counting them made "within M AST symbol(s)" exceed the matches.
     const symbolsHit = new Set<string>();
+    // Lines of the project's text files have no symbol: those files are counted apart.
+    const textFilesHit = new Set<string>();
     const valueGroups = new Map<string, { count: number; files: Set<string>; samples: string[] }>();
 
     const isMultiLine = query.includes("\n");
@@ -1591,10 +1599,14 @@ async function completeFastGrep(
         multiLineSnippet = preview.length > 80 ? preview.substring(0, 80) + "..." : preview + "...";
     }
 
-    // Production code first, then tests/scripts/docs; alphabetical inside each group.
+    // Production code first, then tests/scripts/docs, then the project's text files NREKI does not
+    // index; alphabetical inside each group.
     const orderedFiles = [...byFile.entries()]
-        .map(([file, fileChunks]) => ({ fileChunks, relPath: path.relative(root, file).replace(/\\/g, "/") }))
+        .map(([file, fileChunks]) => ({
+            fileChunks, relPath: path.relative(root, file).replace(/\\/g, "/"), textFile: fileChunks[0].text_file === true,
+        }))
         .sort((a, b) =>
+            Number(a.textFile) - Number(b.textFile) ||
             Number(isSecondaryPath(a.relPath)) - Number(isSecondaryPath(b.relPath)) ||
             a.relPath.localeCompare(b.relPath));
 
@@ -1616,7 +1628,7 @@ async function completeFastGrep(
         const fileHits: GrepHit[] = [];
 
         for (const chunk of sortedChunks) {
-            const symName = chunk.symbol_name || "<top-level>";
+            const symName = chunk.text_file ? "<text>" : chunk.symbol_name || "<top-level>";
             let match = nextMatch(chunk.raw_code, 0, chunk.regex_matches, chunk);
             let scanPos = match.at;
             if (scanPos === -1) continue;
@@ -1663,7 +1675,8 @@ async function completeFastGrep(
                 if (!reportedLines.has(exactLine)) {
                     reportedLines.add(exactLine);
                     matchCount++;
-                    symbolsHit.add(`${relPath}\u0000${symName}`);
+                    if (chunk.text_file) textFilesHit.add(relPath);
+                    else symbolsHit.add(`${relPath}\u0000${symName}`);
 
                     if (isMultiLine) {
                         fileHits.push({
@@ -1771,7 +1784,8 @@ async function completeFastGrep(
         if (hidden > 0) overflow.push({ relPath, count: hidden });
     }
 
-    lines.splice(1, 0, `Found ${matchCount} match(es) within ${symbolsHit.size} AST symbol(s).\n`);
+    const inTextFiles = textFilesHit.size > 0 ? ` and ${textFilesHit.size} text file(s)` : "";
+    lines.splice(1, 0, `Found ${matchCount} match(es) within ${symbolsHit.size} AST symbol(s)${inTextFiles}.\n`);
     if (overflow.length > 0) {
         const hidden = matchCount - coveredCount;
         const listed = overflow.slice(0, 40).map(o => `${o.relPath} (${o.count})`).join(", ");
