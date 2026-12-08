@@ -1508,7 +1508,7 @@ async function completeFastGrep(
         const texts = readCoverage.text;
         const skipped = readCoverage.skipped > 0 ? `; ${readCoverage.skipped} skipped (${SKIP_WHY})` : "";
         const coverage = files === 0 && texts === 0 && readCoverage.skipped === 0 && scopeRel
-            ? `Nothing searched in "${scopeRel}": no indexed code or text file fast_grep reads is there. Use your own grep there.`
+            ? `Nothing searched in "${scopeRel}": fast_grep reads no indexed code or text file there; use your own grep.`
             : `Searched ${files} indexed code file${files === 1 ? "" : "s"} and ${texts} text file${texts === 1 ? "" : "s"}${skipped}. ` +
               "Not searched: other file types, ignored or generated files, lockfiles, binary or sensitive files, files over 500 KB.";
         const missText = `No matches found for ${useRegex ? "regex" : "substring"}: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}`;

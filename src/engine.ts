@@ -1079,7 +1079,7 @@ export class NrekiEngine {
         return this.fastGrepLiteralOnFiles(queryText, opts.ignoreCase === true, limit, inScope, opts.coverage, textFiles);
     }
 
-    /** Files in literal search order, for one cache version (see fastGrepLiteralOnFiles). */
+    /** Files in literal search order, for one cache version (see literalFiles). */
     private literalOrder: { version: number; files: string[] } | null = null;
 
     /**

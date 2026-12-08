@@ -1118,7 +1118,7 @@ server.registerTool(
     "nreki_navigate",
     {
         description:
-            "context: task -> code, mentions, importers (token_budget). fast_grep: exact text or regex -> file:line [symbol]; group_by match/file/count. " +
+            "context: task -> code, mentions, importers (token_budget). fast_grep: exact text or regex in code, docs and configs -> file:line [symbol]; group_by match/file/count. " +
             "search: concept. definition/references: by symbol. outline: symbols of path. type_shape: resolved TS type. " +
             "prepare_refactor: rename sites. map: overview. orphan_oracle: unreachable files. type_graph: uses of type_name.",
         inputSchema: z.object({

@@ -105,7 +105,9 @@ The codebase follows a strict **Directed Acyclic Graph** — no circular imports
 | `ast-sandbox.ts` | Pre-write syntax validation — rejects broken code before it reaches disk | ~334 |
 | `pin-memory.ts` | Persistent pinned rules that survive context compaction | ~203 |
 | `search/keyword-index.ts` | In-memory BM25 index (built lazily on the first search) | ~240 |
-| `search/fastgrep-cache.ts` | RAM-resident chunk cache behind `fast_grep` | — |
+| `search/fastgrep-cache.ts` | RAM-resident chunk cache behind `fast_grep`, with each indexed file's physical text once read | — |
+| `search/text-files.ts` | The project's text files NREKI does not index (`.md`, `.yml`, `.toml`, `.d.ts`, scripts, `.github/`…), searched by `fast_grep` after the code: never parsed, stored or sent to Voyage | ~230 |
+| `utils/safe-read.ts` | The one gate for files read again at query time (`fast_grep`, `references`, `prepare_refactor`): no link on the way, not sensitive, a regular file within 500 KB, and after the open the very file the checked path leads to | ~150 |
 | `search/vector-index.ts`, `search/voyage.ts` | Opt-in Voyage semantic index (BYOK; off unless `NREKI_SEMANTIC=voyage`) | ~330 |
 | `undo.ts` | One-shot backup/restore for rollback support | ~86 |
 | `workspace-pool.ts` | Workspaces kept warm after a switch: LRU (`NREKI_MAX_WORKSPACES`), 10-minute idle close | ~100 |
