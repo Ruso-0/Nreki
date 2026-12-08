@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { withAuditTarget } from "../src/utils/audit-target.js";
-import { auditBrowserArgs, findAuditBrowser, findAuditPage, waitForDevToolsPort } from "../src/utils/audit-browser.js";
+import {
+    AUDIT_STARTUP_MS, auditBrowserArgs, auditStartupMs, findAuditBrowser, findAuditPage, waitForDevToolsPort, withAuditBrowser,
+} from "../src/utils/audit-browser.js";
 import { isAuditRequestAllowed } from "../src/web-audit.js";
 
 let root: string;
@@ -49,13 +51,51 @@ it("says the browser did not answer when its DevTools port stays silent past the
     try {
         writeFileSync(path.join(root, "DevToolsActivePort"), `${(silent.address() as AddressInfo).port}\n/devtools/browser/b1`);
         await expect(findAuditPage(root, AbortSignal.timeout(300), 300))
-            .rejects.toThrow(/did not answer on its local DevTools port within 0\.3 s.*CHROME_BIN/);
+            .rejects.toThrow(/did not answer on its local DevTools port within 0\.3 s \(stage: asking \/json\/list for a page, \d+ ms after start\).*CHROME_BIN/);
     } finally {
         for (const socket of held) socket.destroy();
         await new Promise<void>(resolve => silent.close(() => resolve()));
     }
     // A browser that exited keeps its own reason.
     await expect(findAuditPage(root, AbortSignal.abort(new Error("Browser exited (1).")))).rejects.toThrow(/^Browser exited/);
+});
+
+// CI showed only "did not answer within 30 s" three times: the port file never written, /json/list
+// silent or the WebSocket never open read the same, and the browser's own output was thrown away.
+it("says at which stage a browser start stopped, after how long, and what the browser printed", async () => {
+    await expect(findAuditPage(root, AbortSignal.timeout(200), 200))
+        .rejects.toThrow(/within 0\.2 s \(stage: waiting for DevToolsActivePort, \d+ ms after start\)/);
+    // A "browser" that exits at once and says why on stderr: Node itself, refusing Chrome's flags.
+    const failure = withAuditBrowser(process.execPath, () => undefined, async () => "never");
+    await expect(failure).rejects.toThrow(/^Browser exited \(9\) while waiting for DevToolsActivePort, \d+ ms after start\. Check CHROME_BIN/);
+    await expect(failure).rejects.toThrow(/Browser stderr \(last 4 KB\):[^]*bad option/);
+});
+
+it("asks /json/list again while it lists no page yet, and then connects to the page", async () => {
+    let asked = 0;
+    const devtools = http.createServer((req, res) => {
+        asked++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(asked < 3 ? [] : [{ id: "b1", type: "browser" }, { id: "p1", type: "page" }]));
+    });
+    await new Promise<void>(resolve => devtools.listen(0, "127.0.0.1", () => resolve()));
+    try {
+        const port = String((devtools.address() as AddressInfo).port);
+        writeFileSync(path.join(root, "DevToolsActivePort"), `${port}\n/devtools/browser/b1`);
+        await expect(findAuditPage(root, AbortSignal.timeout(5_000))).resolves.toEqual({ port, pageId: "p1" });
+        expect(asked).toBe(3);
+    } finally {
+        devtools.closeAllConnections();
+        await new Promise<void>(resolve => devtools.close(() => resolve()));
+    }
+});
+
+it("takes the startup time from NREKI_AUDIT_STARTUP_MS, within 1 to 600 s", () => {
+    expect(auditStartupMs({})).toBe(AUDIT_STARTUP_MS);
+    expect(auditStartupMs({ NREKI_AUDIT_STARTUP_MS: "60000" })).toBe(60_000);
+    for (const wrong of ["", "abc", "999", "600001", "1.5e4", "-30000"]) {
+        expect(auditStartupMs({ NREKI_AUDIT_STARTUP_MS: wrong }), wrong).toBe(AUDIT_STARTUP_MS);
+    }
 });
 
 it("finds the page target on the browser's DevTools port", async () => {
@@ -130,13 +170,23 @@ it("keeps path-backed browser navigation and subresources on the temporary origi
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const browser = findAuditBrowser(repo);
-it.skipIf(!browser || (process.platform === "linux" && process.getuid?.() === 0))(
+// CI sets NREKI_REQUIRE_AUDIT_BROWSER=1 where Chrome or Edge is installed: there this test must
+// run, and a missing browser fails it instead of skipping it.
+const required = process.env.NREKI_REQUIRE_AUDIT_BROWSER === "1";
+const linuxRoot = process.platform === "linux" && process.getuid?.() === 0;
+it.skipIf(!required && (!browser || linuxRoot))(
     "returns browser findings through the MCP audit action for HTML paths and URLs", async () => {
+        if (!browser) throw new Error("NREKI_REQUIRE_AUDIT_BROWSER=1, but no Chrome or Edge was found: set CHROME_BIN.");
+        if (linuxRoot) throw new Error("NREKI_REQUIRE_AUDIT_BROWSER=1, but Linux runs as root: Chrome's sandbox refuses root.");
+        const startup = process.env.NREKI_AUDIT_STARTUP_MS;
         const client = new Client({ name: "web-audit-test", version: "1" });
         const transport = new StdioClientTransport({
             command: process.execPath, cwd: root, stderr: "pipe",
             args: [path.join(repo, "node_modules/tsx/dist/cli.mjs"), path.join(repo, "src/index.ts")],
-            env: { VITEST: "true", CHROME_BIN: browser!, NREKI_TRUST_DIR: path.join(root, ".nreki-trust") },
+            env: {
+                VITEST: "true", CHROME_BIN: browser, NREKI_TRUST_DIR: path.join(root, ".nreki-trust"),
+                ...(startup ? { NREKI_AUDIT_STARTUP_MS: startup } : {}),
+            },
         });
         try {
             await client.connect(transport);
@@ -155,5 +205,5 @@ it.skipIf(!browser || (process.platform === "linux" && process.getuid?.() === 0)
         } finally {
             await client.close();
         }
-    }, 90_000,
+    }, 120_000,
 );

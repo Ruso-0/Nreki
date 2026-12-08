@@ -43,10 +43,16 @@ async function serve(host: string, handler: http.RequestListener): Promise<numbe
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const browser = findAuditBrowser(repo);
+// CI sets NREKI_REQUIRE_AUDIT_BROWSER=1 where Chrome or Edge is installed and 127.0.0.2 can be
+// served (Linux, Windows): there F4 must run, and what would skip it fails it instead.
+const required = process.env.NREKI_REQUIRE_AUDIT_BROWSER === "1";
+const linuxRoot = process.platform === "linux" && process.getuid?.() === 0;
 
 describe("F4: the audit browser connects only where the policy allows", () => {
-    it.skipIf(!browser || (process.platform === "linux" && process.getuid?.() === 0))(
+    it.skipIf(!required && (!browser || linuxRoot))(
         "a remote page reaches no loopback service: not by subresource, redirect, fetch or a name resolving there", async (ctx) => {
+            if (!browser) throw new Error("NREKI_REQUIRE_AUDIT_BROWSER=1, but no Chrome or Edge was found: set CHROME_BIN.");
+            if (linuxRoot) throw new Error("NREKI_REQUIRE_AUDIT_BROWSER=1, but Linux runs as root: Chrome's sandbox refuses root.");
             const hits: string[] = [];
             const probePort = await serve("127.0.0.1", (req, res) => { hits.push(req.url ?? ""); res.end("probe"); });
             const page = `<!doctype html><title>remote</title><p>remote page</p>
@@ -63,7 +69,8 @@ describe("F4: the audit browser connects only where the policy allows", () => {
                     else if (req.url === "/") res.writeHead(200, { "Content-Type": "text/html" }).end(page);
                     else res.writeHead(404).end();
                 });
-            } catch {
+            } catch (err) {
+                if (required) throw new Error(`NREKI_REQUIRE_AUDIT_BROWSER=1, but 127.0.0.2 cannot be served: ${(err as Error).message}`);
                 ctx.skip(); // 127.0.0.2 is not configured on this machine (macOS)
                 return;
             }
@@ -76,7 +83,7 @@ describe("F4: the audit browser connects only where the policy allows", () => {
             expect(report).toContain("Web audit");
             expect(hits).toEqual([]);
             expect(report).toMatch(/Blocked by the audit's network policy/);
-        }, 90_000,
+        }, 120_000,
     );
 });
 

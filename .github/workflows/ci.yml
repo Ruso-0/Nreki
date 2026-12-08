@@ -40,11 +40,23 @@ jobs:
           import { nativeBackend } from './dist/native/accelerator.js';
           assert.equal(nativeBackend(), process.env.EXPECTED_BACKEND)"
       - name: Tests
-        run: npx vitest run --reporter=default --reporter=json --outputFile.json=test-results.json
+        id: tests
+        run: npx vitest run --exclude tests/audit-20261203-egress.test.ts --exclude tests/web-audit.test.ts --reporter=default --reporter=json --outputFile.json=test-results.json
+      # The two suites that start a real browser run on their own, one file at a
+      # time, whether the other tests passed or not: F4 ran out of its 30 s startup
+      # while two test workers kept the CPU busy. Where Chrome or Edge is installed
+      # and 127.0.0.2 can be served (Linux, Windows), a missing browser fails F4
+      # instead of skipping it.
+      - name: Browser tests
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        env:
+          NREKI_AUDIT_STARTUP_MS: "60000"
+          NREKI_REQUIRE_AUDIT_BROWSER: ${{ matrix.os != 'macos-latest' && '1' || '' }}
+        run: npx vitest run --no-file-parallelism tests/audit-20261203-egress.test.ts tests/web-audit.test.ts --reporter=default --reporter=json --outputFile.json=browser-results.json
       # Failed tests become annotations, readable from the run page and the
       # check-runs API without signing in (job logs need admin rights).
       - name: Report failed tests
         if: always()
-        run: node scripts/ci-test-report.mjs test-results.json
+        run: node scripts/ci-test-report.mjs test-results.json browser-results.json
       - run: npm audit --audit-level=low
       - run: npm pack --dry-run
