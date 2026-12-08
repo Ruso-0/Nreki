@@ -69,6 +69,8 @@ export interface ParseResult {
     filePath: string;
     /** Extracted AST chunks. */
     chunks: ParsedChunk[];
+    /** More query results may exist beyond the retained chunks. */
+    truncated?: boolean;
     /** Total lines in the source file. */
     totalLines: number;
     /** Language that was detected. */
@@ -650,9 +652,11 @@ export class ASTParser {
             };
         }
 
+        let truncated = false;
         // Use safeParse to ensure tree.delete() is always called (FIX 2: WASM memory)
         const chunks = safeParse(this.parser, ext === ".rs" ? normalizeRust2024(content) : content, (tree) => {
             const matches = query.matches(tree.rootNode);
+            truncated = query.didExceedMatchLimit();
             const result: ParsedChunk[] = [];
             const seen = new Set<string>(); // Deduplicate overlapping captures
             const rustTraitQualifiers = new Map<ParsedChunk, string>();
@@ -843,6 +847,7 @@ export class ASTParser {
 
                 // OOM Parachute (D2): truncate on files with pathological symbol counts
                 if (result.length >= 2000) {
+                    truncated = true;
                     logger.warn(`Max chunks (2000) reached for ${filePath}. Truncating to prevent OOM.`);
                     break;
                 }
@@ -1005,6 +1010,7 @@ export class ASTParser {
         return {
             filePath,
             chunks,
+            truncated,
             totalLines: content.split("\n").length,
             language: ext.slice(1),
         };

@@ -232,8 +232,9 @@ describe("F2: Cursor and Cline rules carry no lines that only hold for Claude Co
             expect(text).toContain("# NREKI ACTIVE");
             expect(claudeOnly(text), rel).toEqual([]);
         }
-        // Claude Code itself keeps them.
-        expect(claudeOnly(template("CLAUDE.md"))).toHaveLength(2);
+        // Claude Code itself keeps the hook line. The ToolSearch line went away with alwaysLoad:
+        // with the tools already loaded, Haiku still followed it and spent a request (A/B v4 smoke).
+        expect(claudeOnly(template("CLAUDE.md"))).toHaveLength(1);
     });
 
     it("leaves them out of the global Cursor rule", () => {

@@ -18,7 +18,7 @@ import { validatePath } from "../utils/path-guard.js";
 import {
     findDefinition,
     findReferences,
-    getFileSymbols,
+    getFileOutline,
     type SymbolKind,
     type ReferenceResult,
 } from "../ast-navigator.js";
@@ -548,72 +548,110 @@ export async function handleOutline(
     }
 
     const parser = engine.getParser();
-    const symbols = await getFileSymbols(resolvedPath, parser, root);
-
-    if (symbols.length === 0) {
-        return {
-            content: [{
-                type: "text" as const,
-                text:
-                    `No symbols found in: ${file}\n` +
-                    `(File may be empty, unsupported, or contain no declarations.)`,
-            }],
-        };
-    }
+    const { symbols, truncated, source, revision } = await getFileOutline(resolvedPath, parser, root);
 
     const relPath = path.relative(root, resolvedPath).replace(/\\/g, "/");
-    const lines = [`## Outline: ${relPath}`, `${symbols.length} symbol(s)`, ""];
+    const fovealOff = process.env.FOVEAL_OFF === "1";
+    const query = params.query?.trim().toLowerCase();
+    const inventory = params.include_raw === false;
+    const explicitBudget = params.token_budget === undefined ? undefined
+        : Math.max(128, Math.min(8_000, Math.floor(params.token_budget)));
+    const budget = explicitBudget ?? (fovealOff ? Infinity : query ? 2_000 : 4_000);
+    const matches = Array.from(symbols.keys()).filter(i => {
+        if (!query) return true;
+        const sym = symbols[i];
+        return [sym.name, sym.qualifiedName, ...(sym.aliases ?? [])].some(s => s?.toLowerCase().includes(query));
+    });
+    const restart = (params.offset ?? 0) > 0 && params.revision !== undefined && params.revision !== revision;
+    const offset = restart ? 0 : Math.max(0, Math.floor(params.offset ?? 0));
+    const limit = Math.max(1, Math.floor(params.limit ?? matches.length));
+    const page = matches.slice(offset, offset + limit);
+    const count = truncated ? `${symbols.length} parsed (parser limit; total unknown)` : `${symbols.length} symbol(s)`;
+    const matchCount = query ? `; ${matches.length} matches among parsed symbols` : "";
+    const title = `## Outline: ${relPath}`;
+    const lines = [estimateTokens(title) <= budget / 4 ? title : "## Outline", count + matchCount];
+    if (restart) lines.push("Source changed: discard previous pages. Restarted at offset 0.");
+    if (inventory) lines.push(params.signatures ? "Inventory: names, line ranges and signatures." : "Inventory: names and line ranges.");
+    // Reserve the continuation and omitted-body notices so both always survive a full page.
+    const continuation = (next: number) => `Next: offset:${next} revision:"${revision}" (same query)`;
+    const omittedNotice = "[BUDGET LIMIT REACHED] Read omitted bodies with compress focus.";
+    const footerRoom = explicitBudget === undefined ? 36 :
+        Math.max(36, estimateTokens(`\n${omittedNotice}\n${continuation(matches.length)}`) + 2);
+    let used = estimateTokens(lines.join("\n"));
+    const append = (block: string): boolean => {
+        if (Number.isFinite(budget)) {
+            const cost = 1 + estimateTokens(block);
+            if (used + cost > budget - footerRoom) return false;
+            used += cost;
+        }
+        lines.push(block);
+        return true;
+    };
+    if (!page.length) {
+        if (matches.length > 0) lines.push("End of matches at this offset.");
+        else if (truncated && query) lines.push("Search the file directly with rg to check beyond the parser limit.");
+        else if (!symbols.length && !truncated) lines.push("No symbols found. File may be empty, unsupported, or contain no declarations.");
+        const tokens = estimateTokens(lines.join("\n"));
+        engine.logUsage("nreki_outline", tokens, tokens, 0);
+        return { content: [{ type: "text", text: lines.join("\n") }] };
+    }
 
-    const stored = deps.engine.getEngramsForFile(resolvedPath);
-    const placement = placeEngrams(
-        symbols.map(s => ({ qualified: s.qualifiedName ?? s.name, bare: s.name, body: s.body, startLine: s.startLine })),
+    const stored = inventory ? undefined : deps.engine.getEngramsForFile(resolvedPath);
+    const placement = stored && placeEngrams(
+        (stored.size ? symbols : []).map(s => ({ qualified: s.qualifiedName ?? s.name, bare: s.name, body: s.body, startLine: s.startLine })),
         stored,
     );
     // Each by the revision examined here, code and text: an engram another session rewrote since stays.
-    const examined = (key: string) => ({ astHash: stored.get(key)?.astHash ?? "", insight: stored.get(key)?.insight ?? "" });
-    const tidied = deps.engine.tidyEngrams(resolvedPath,
+    const examined = (key: string) => ({ astHash: stored?.get(key)?.astHash ?? "", insight: stored?.get(key)?.insight ?? "" });
+    const tidied = truncated || !placement ? undefined : deps.engine.tidyEngrams(resolvedPath,
         placement.invalidated.map(symbol => ({ symbol, ...examined(symbol) })),
         placement.rekeyed.map(({ from, to }) => ({ from, to, ...examined(from) })));
-    const invalidatedCount = placement.invalidated.length;
+    const invalidatedCount = placement?.invalidated.length ?? 0;
 
-    const lowRiskSymbols: string[] = [];
-    const highRiskSymbols: typeof symbols = [];
-
-    // v10.7.0 (NREKI Way): Ghost Oracle pre-fetch. Entry files are exempt —
-    // they're referenced by the runtime/test-runner, not by the import graph,
-    // so a 0-ref result would be a false positive on them.
+    const candidates: Array<{ row: number; sym: (typeof symbols)[number]; name: string }> = [];
+    // Entry files can be referenced by the runtime or test runner outside the import graph.
     const isEntryFile = /^(index|main|app|setup|server|cli|vite-env)\./i.test(path.basename(resolvedPath)) ||
                         /^(.*\.)?config\./i.test(path.basename(resolvedPath)) ||
                         /\.(test|spec)\./i.test(resolvedPath);
 
     const ghostCache = new Map<string, boolean>();
-    const symbolsToGhostCheck = Array.from(new Set(
-        symbols
-            .filter(s => s.exportedAs && s.kind !== "type" && s.kind !== "interface" && !s.name.startsWith("_") && !isEntryFile)
-            .map(s => s.name)
-    ));
-    await Promise.all(symbolsToGhostCheck.map(async (name) => {
-        const candidateFiles = await deps.engine.searchFilesBySymbol(name);
-        const hasExt = candidateFiles.some((f: string) => path.relative(root, f).replace(/\\/g, "/") !== relPath);
-        ghostCache.set(name, hasExt);
-    }));
-
-    for (const [symIndex, sym] of symbols.entries()) {
+    let shown = 0;
+    const addRow = (row: string, name: string, range: string): boolean => {
+        if (!append(row)) {
+            if (shown) return false;
+            // A single oversized declaration must not make the cursor stall.
+            const shortName = name.length <= 24 ? name : name.slice(0, 24) + "…";
+            if (!append(`${range} ${shortName} (details exceed budget)`)) lines.push(range);
+        }
+        shown++;
+        return true;
+    };
+    for (const symIndex of page) {
+        const sym = symbols[symIndex];
+        const name = sym.qualifiedName || sym.name;
+        const range = `L${sym.startLine}-L${sym.endLine}`;
+        if (inventory) {
+            const signature = params.signatures ? `\n  \`${sym.signature}\`` : "";
+            if (!addRow(`${name} ${range}${signature}`, name, range)) break;
+            continue;
+        }
+        if (!isEntryFile && sym.exportedAs && sym.kind !== "type" && sym.kind !== "interface" && !sym.name.startsWith("_") && !ghostCache.has(sym.name)) {
+            const files = await deps.engine.searchFilesBySymbol(sym.name);
+            ghostCache.set(sym.name, files.some(f => path.relative(root, f).replace(/\\/g, "/") !== relPath));
+        }
         const exported = sym.exportedAs ? ` [${sym.exportedAs}]` : "";
         const aliasNames = sym.aliases?.filter(alias => alias.includes(".") || alias.includes("[")) ?? [];
         const aliases = aliasNames.length ? ` [aliases: ${aliasNames.join(", ")}]` : "";
         const linesCount = sym.endLine - sym.startLine + 1;
         const stripped = stripForRadar(sym.body);
         const riskTag = computeTriageRisk(sym.name, stripped, linesCount);
-        if (riskTag.startsWith("[HIGH")) highRiskSymbols.push(sym);
 
         // Engrams are matched by qualified name + body hash (utils/engram-identity);
         // "ASSERT…" engrams survive body changes (v10.7.0).
-        const insights = placement.shown.get(symIndex);
-        const hasValidEngram = insights !== undefined;
-        const engramLine: string | null = hasValidEngram
+        const insights = placement?.shown.get(symIndex);
+        const engramLine: string | null = insights
             ? insights.map(text => `  [Engram]: ${text}`).join("\n")
-            : placement.invalidatedAt.has(symIndex)
+            : !truncated && placement?.invalidatedAt.has(symIndex)
                 ? `  [Engram invalidated: code mutated since memory was saved]`
                 : null;
 
@@ -626,107 +664,68 @@ export async function handleOutline(
             ? " 👻 [0 ext refs]"
             : "";
 
-        if (riskTag === "[LOW]" && !hasValidEngram && !params.signatures && defects.length === 0 && !ghostTag && !aliases) {
-            lowRiskSymbols.push(sym.qualifiedName || sym.name);
-            continue;
+        const compact = riskTag === "[LOW]" && !engramLine && !params.signatures && !defectTag && !ghostTag && !aliases;
+        const row = compact ? (query ? `${name} ${range}` : name)
+            : [`- **${sym.kind}** \`${name}\`${aliases}${exported} ${riskTag}${defectTag}${ghostTag} - ${range}`,
+                `  \`${sym.signature}\``, ...(engramLine ? [engramLine] : [])].join("\n");
+        if (!addRow(row, name, range)) break;
+        if (!query && offset === 0 && (fovealOff || (riskTag.startsWith("[HIGH") && linesCount <= 150))) {
+            candidates.push({ row: shown, sym, name });
         }
-
-        lines.push(
-            `- **${sym.kind}** \`${sym.qualifiedName || sym.name}\`${aliases}${exported} ${riskTag}${defectTag}${ghostTag} - L${sym.startLine}-L${sym.endLine}`,
-        );
-        lines.push(`  \`${sym.signature}\``);
-        if (engramLine) lines.push(engramLine);
     }
 
-    if (invalidatedCount > 0 && tidied.state === "failed") {
-        lines.push(`\nNote: ${invalidatedCount} obsolete engram(s) hidden because their underlying code changed; ` +
-            `deleting them failed (${tidied.reason}), so the next outline tries again.`);
-    } else if (invalidatedCount > 0 && tidied.state === "saved") {
-        if (tidied.forgotten > 0) {
-            lines.push(`\nNote: ${tidied.forgotten} obsolete engram(s) automatically deleted because their underlying code changed.`);
+    // Measure the assembled listing once. Independent block estimates can differ at boundaries.
+    used = estimateTokens(lines.join("\n"));
+    while (shown > 1 && used > budget - footerRoom) {
+        lines.pop();
+        shown--;
+        used = estimateTokens(lines.join("\n"));
+    }
+    if (invalidatedCount > 0 && tidied?.state === "failed") {
+        if (!append(`Note: ${invalidatedCount} obsolete engram(s) hidden because their underlying code changed; deleting them failed (${tidied.reason}), so the next outline tries again.`)) {
+            append("Obsolete engrams hidden. Cleanup failed.");
         }
+    } else if (invalidatedCount > 0 && tidied?.state === "saved") {
+        if (tidied.forgotten > 0) append(`Note: ${tidied.forgotten} obsolete engram(s) automatically deleted because their underlying code changed.`);
         const kept = invalidatedCount - tidied.forgotten;
-        if (kept > 0) lines.push(`\nNote: ${kept} engram(s) were rewritten in another session after this outline read them, and were kept.`);
+        if (kept > 0) append(`Note: ${kept} engram(s) were rewritten in another session after this outline read them, and were kept.`);
     }
 
-    if (lowRiskSymbols.length > 0) {
-        lines.push("");
-        lines.push(`--- ${lowRiskSymbols.length} LOW-risk symbols (trivial, not shown — pass signatures:true to expand) ---`);
-        lines.push(lowRiskSymbols.join(", "));
+    const heading = "--- AUTO-EXPANDED HIGH-RISK CODE ---";
+    // Defaults allow extra room for bodies. An explicit ceiling covers the whole response.
+    const bodyCap = Math.min(fovealOff ? Infinity : 2_000, explicitBudget === undefined
+        ? Infinity : Math.max(0, explicitBudget - estimateTokens(lines.join("\n")) - footerRoom));
+    let bodyUsed = estimateTokens(heading) + 2;
+    let omitted = 0;
+    const bodies: Array<{ startLine: number; name: string; text: string }> = [];
+    for (const { row, sym, name } of candidates.sort((a, b) =>
+        (b.sym.endLine - b.sym.startLine) - (a.sym.endLine - a.sym.startLine))) {
+        if (row > shown) continue;
+        const text = `### ${sym.name} (L${sym.startLine}-L${sym.endLine})\n\`\`\`\n${sym.body}\n\`\`\``;
+        const cost = estimateTokens(text) + 2;
+        if (bodyUsed + cost <= bodyCap) {
+            bodies.push({ startLine: sym.startLine, name, text });
+            bodyUsed += cost;
+        } else omitted++;
     }
-
-    if (symbols.length > 3) {
-        lines.push("");
-        lines.push(`*Tip: Read multiple high-risk symbols in one call: nreki_code action:"compress" focus:"func1, func2, func3"*`);
+    if (bodies.length) {
+        bodies.sort((a, b) => a.startLine - b.startLine);
+        lines.push(heading, ...bodies.map(b => b.text));
+        const expanded = bodies.map(b => b.name);
+        deps.enforcer?.registerFocusedSymbols(resolvedPath, expanded);
+        deps.chronos?.markReadUncompressed(resolvedPath, expanded);
     }
-
-    // ─── DYNAMIC RISK EXPANSION (v10.x) ───
-    // Sprint 8.0 control arm (eval-only): FOVEAL_OFF=1 lifts the triage-risk
-    // filter and the token budget so outline returns the body of every method
-    // with no [BUDGET LIMIT REACHED] truncation (vanilla full dump). When
-    // FOVEAL_OFF is unset or != "1", MAX_EXPAND_TOKENS and `expandable` are
-    // byte-identical to pre-Sprint-8.0. See scripts/eval-phase8/prereg-erratum-01.md.
-    const fovealOff = process.env.FOVEAL_OFF === "1";
-    // 2,000: an outline is asked for symbols; up to 6,000 tokens of bodies came
-    // with it, unasked, and were re-sent on every later turn.
-    const MAX_EXPAND_TOKENS = fovealOff ? Number.POSITIVE_INFINITY : 2000;
-
-    const expandable = (fovealOff
-        ? symbols
-        : highRiskSymbols.filter((sym) => (sym.endLine - sym.startLine + 1) <= 150))
-        .sort((a, b) => (b.endLine - b.startLine) - (a.endLine - a.startLine));
-
-    const autoExpanded: typeof expandable = [];
-    const omittedHighRisk: string[] = [];
-    let expandedTokens = 0;
-
-    for (const sym of expandable) {
-        const symTokens = estimateTokens(sym.body);
-        if (expandedTokens + symTokens > MAX_EXPAND_TOKENS) {
-            omittedHighRisk.push(sym.name);
-            continue;
-        }
-        autoExpanded.push(sym);
-        expandedTokens += symTokens;
+    if (omitted > 0) {
+        lines.push(omittedNotice);
     }
-
-    if (autoExpanded.length > 0) {
-        lines.push("");
-        lines.push(`--- AUTO-EXPANDED HIGH-RISK CODE (${autoExpanded.length} symbols, ~${expandedTokens.toLocaleString()} tokens) ---`);
-
-        autoExpanded.sort((a, b) => a.startLine - b.startLine);
-
-        for (const sym of autoExpanded) {
-            lines.push("");
-            lines.push(`### ${sym.name} (L${sym.startLine}-L${sym.endLine})`);
-            lines.push("```typescript");
-            lines.push(sym.body);
-            lines.push("```");
-        }
-        // Their full bodies are now in the agent's context: editing them is not
-        // blind, so neither the enforcer nor Chronos may demand a second read.
-        deps.enforcer?.registerFocusedSymbols(resolvedPath, autoExpanded.map(s => s.name));
-        deps.chronos?.markReadUncompressed(resolvedPath, autoExpanded.map(s => s.name));
-    }
-
-    if (omittedHighRisk.length > 0) {
-        lines.push("");
-        lines.push(`[BUDGET LIMIT REACHED] ${omittedHighRisk.length} HIGH-risk symbols were not expanded to save context.`);
-        lines.push(`To read them: nreki_code action:"compress" focus:"${omittedHighRisk.slice(0, 8).join(", ")}"`);
-    }
+    if (offset + shown < matches.length) lines.push(continuation(offset + shown));
 
     const outlineTokens = estimateTokens(lines.join("\n"));
 
-    try {
-        const fullContent = readSource(resolvedPath);
-        const fullTokens = estimateTokens(fullContent);
-        const saved = Math.max(0, fullTokens - outlineTokens);
-
-        engine.logUsage("nreki_outline", outlineTokens, outlineTokens, saved);
-
-    } catch {
-        engine.logUsage("nreki_outline", outlineTokens, outlineTokens, 0);
-    }
+    // A filtered or partial listing has no known full-file baseline.
+    const complete = !inventory && !query && !truncated && offset === 0 && shown === symbols.length;
+    const saved = complete ? Math.max(0, estimateTokens(source) - outlineTokens) : 0;
+    engine.logUsage("nreki_outline", outlineTokens, outlineTokens, saved);
 
     return {
         content: [{ type: "text" as const, text: lines.join("\n") }],

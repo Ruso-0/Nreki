@@ -843,6 +843,12 @@ export class NrekiEngine {
         return this.config.watchPaths[0] || process.cwd();
     }
 
+    /** An explicitly named source must still honor project excludes and nested ignore files. */
+    allowsNamedSource(file: string): boolean {
+        return this.config.extensions.includes(path.extname(file).toLowerCase()) &&
+            new ProjectFilter(this.getProjectRoot(), this.config.ignorePaths).allowsPath(file, false);
+    }
+
     /**
      * Returns true if Markov Blanket Foveal cross-file injection
      * (Phase 4 Type Ledger parafovea) is enabled for this engine

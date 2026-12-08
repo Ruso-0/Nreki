@@ -82,19 +82,20 @@ export class ReadChecks {
 /**
  * The bytes of `file`, or why they were not read. `file` must lie inside `root` with no link
  * between them, itself included; it must not be sensitive, and it must be a regular file within
- * the index size limit. Its folders are checked before it is opened (nothing is opened through a
+ * the supplied byte limit (index size limit by default). Its folders are checked before it is opened (nothing is opened through a
  * link, not even a slow network share), each check shared across one search; the file opened must
  * then be the one they lead to (see openedElsewhere).
  */
 export async function readAdmittedBytes(
     root: string, file: string, checks: ReadChecks = new ReadChecks(),
+    maxBytes = MAX_FILE_SIZE,
 ): Promise<{ bytes: Buffer } | { skipped: SkipReason }> {
     const where = locate(root, file);
     if (where === null) return { skipped: "outside" };
     if (isSensitivePath(where.rel)) return { skipped: "sensitive" };
     for (const why of await Promise.all(where.folders.map(dir => checks.folder(dir)))) if (why) return { skipped: why };
     const realRoot = await checks.realRoot(root);
-    return realRoot === null ? { skipped: "unreadable" } : readRegularFile(file, realRoot);
+    return realRoot === null ? { skipped: "unreadable" } : readRegularFile(file, realRoot, maxBytes);
 }
 
 /** The text of `file` read by readAdmittedBytes, as UTF-8 with its BOM stripped (as readSource). */
@@ -109,7 +110,7 @@ export async function readAdmittedSource(
 
 /** The file the path names, if it is a regular file within the size limit (never through a final link). */
 /** The file the path names, if it is a regular file within the size limit (never through a final link). */
-async function readRegularFile(file: string, realRoot: string): Promise<{ bytes: Buffer } | { skipped: SkipReason }> {
+async function readRegularFile(file: string, realRoot: string, maxBytes: number): Promise<{ bytes: Buffer } | { skipped: SkipReason }> {
     let handle: fs.promises.FileHandle;
     try {
         handle = await fs.promises.open(file, fs.constants.O_RDONLY | NO_FOLLOW | NO_BLOCK);
@@ -122,7 +123,7 @@ async function readRegularFile(file: string, realRoot: string): Promise<{ bytes:
         const elsewhere = await openedElsewhere(handle, file, opened, realRoot);
         if (elsewhere) return { skipped: elsewhere };
         if (!opened.isFile()) return { skipped: "not a file" };
-        if (opened.size > BigInt(MAX_FILE_SIZE)) return { skipped: "too large" };
+        if (opened.size > BigInt(maxBytes)) return { skipped: "too large" };
         // The size just checked bounds the read (readFile would stat the file again).
         const buffer = Buffer.allocUnsafe(Number(opened.size));
         let length = 0;

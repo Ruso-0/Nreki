@@ -3,7 +3,7 @@ NREKI checks edits (syntax + types, in RAM) before writing them. Every tool resu
 
 - Start: `nreki_navigate action:"context" query:"<the task, as given>"` returns the code the task names (symbols verbatim with line ranges, other mentions, importers) in one call. Often that is all you need to read before editing.
 - Find: `nreki_navigate action:"fast_grep"` (exact text, gives file:line + symbol) or `action:"search"` (concept). `map` is an overview, not a way to find code.
-- Read: `nreki_code action:"compress" focus:"a,b,c"` returns only those symbols, several per call. Small files: `nreki_code action:"read"` or a native line-range read.
+- Reuse the source in `context`. For missing symbols, `nreki_code action:"compress" focus:"a,b,c"` reads several in one call. Add `search_text` for lines inside a large function. For an inventory, use `outline` with `include_raw:false`. Use native Read for short ranges.
 - Use native Edit for simple single-file changes, including HTML, CSS, JSON and Markdown. Use `nreki_code action:"batch_edit"` for multi-file changes, signature changes with callers and renames.
 - In `mode:"patch"`, omit `symbol` when `search_text` is unique in the file, or name the symbol to narrow the search. Match the original source for every patch. Use patch for symbols over 100 lines by default. Generated text limits per edit: patch 80 lines, replace 120, insert_before/insert_after 160. Run the checker after the batch.
 - Changing a signature: update its callers in the same batch. Do not weaken types to `any`/`unknown`. Edits that add `@ts-ignore`, `# type: ignore`, `# noqa` or a blanket `eslint-disable` are rejected. Rename: `nreki_navigate action:"prepare_refactor"` first.

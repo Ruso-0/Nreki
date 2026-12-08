@@ -152,7 +152,7 @@ describe("F14 (v8): a native Read is credited to the session that made it, and t
 
         expect(upgradeEnforcerHook(root, () => upstream)).toBe("upgraded");
         const installed = fs.readFileSync(hookFile, "utf8");
-        expect(installed).toContain("nreki-enforcer:v10");
+        expect(installed).toContain("nreki-enforcer:v11");
         expect(installed).toContain("function onPostToolUse");
         expect(installed).not.toContain("receiptOwners");
         expect(upgradeEnforcerHook(root, () => upstream)).toBe("current");

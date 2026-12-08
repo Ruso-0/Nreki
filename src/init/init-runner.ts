@@ -175,7 +175,8 @@ function planForAgent(agent: DetectedAgent): FileAction[] {
                     // each MCP call to its session (PreToolUse on NREKI's tools).
                     // v9 previews native writes to Python stubs (.pyi) too.
                     // v10 previews native Rust (.rs) edits and outlines large .rs Reads.
-                    marker: "nreki-enforcer:v10",
+                    // v11 shows local C/C++ declaration anchors on large reads.
+                    marker: "nreki-enforcer:v11",
                     mode: "write",
                     executable: true,
                 },

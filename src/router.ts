@@ -78,6 +78,10 @@ export interface NavigateParams {
     include_raw?: boolean;
     kind?: string;
     signatures?: boolean;
+    /** outline: number of matching symbols to skip. */
+    offset?: number;
+    /** Content revision returned with an outline continuation. */
+    revision?: string;
     refresh?: boolean;
     auto_context?: boolean;
     depth?: string;

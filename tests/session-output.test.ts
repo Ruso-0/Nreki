@@ -86,9 +86,9 @@ describe("session output", () => {
             const read = (since?: string) => call("code", { action: "read", path: "consumer.ts", ...(since ? { since } : {}) });
             const first = await context();
             expect(first).toContain(body);
-            expect(first).toContain("run the project's checker");
+            expect(first).toContain("follow [Validated] and run the outstanding checks and tests");
             expect(first).not.toContain("same cell");
-            expect(await context()).not.toContain("run the project's checker");
+            expect(await context()).not.toContain("follow [Validated]");
             const receipt = /Read receipt: (\S+)/.exec(first)?.[1];
             expect(receipt).toBeTruthy();
             const partial = await read(receipt);

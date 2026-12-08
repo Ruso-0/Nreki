@@ -21,11 +21,12 @@
  */
 
 import path from "path";
-import crypto from "crypto";
+import { parseNavigationSource } from "./utils/navigation-parse-cache.js";
+import { focusExcerpts } from "./focus-excerpts.js";
 import { type ParsedChunk, type ParseResult, normalizeWebSymbol } from "./parser.js";
 import { extractDependencies, cleanSignature } from "./utils/imports.js";
 import { estimateTokens } from "./utils/token-estimator.js";
-import { findQualifiedChunk, splitQualifiedName } from "./utils/qualified-name.js";
+import { findQualifiedChunks, splitQualifiedName } from "./utils/qualified-name.js";
 import { qualifiedNames } from "./utils/engram-identity.js";
 import type { NrekiEngine } from "./engine.js";
 import {
@@ -60,12 +61,6 @@ function splitCssFoci(input: string): string[] {
     return [...pieces, input.slice(start)];
 }
 
-// 🔥 TFC v2: TRUE LRU AST CACHE 🔥
-// Prevents re-parsing Tree-sitter when content hasn't mutated.
-// Map's insertion order + delete+set on hit = true LRU in O(1).
-const tfcParseCache = new Map<string, { hash: string; result: ParseResult }>();
-const MAX_CACHE_ENTRIES = 10;
-
 export interface TfcResult {
     /** Source ranges included verbatim, for a later read with this response's receipt. */
     delivered: Array<{ start: number; body: string }>;
@@ -91,7 +86,8 @@ export interface TfcResult {
 export type TfcResultPayload =
     | { kind: "success"; data: TfcResult; missing?: string[] }
     /** `available`: the file's symbol names, so the caller can answer "did you mean" without another call. */
-    | { kind: "not_found"; available?: string[] }
+    | { kind: "not_found"; available?: string[]; truncated?: boolean }
+    | ({ kind: "excerpts"; symbols: string[]; missing: string[]; truncated?: boolean } & ReturnType<typeof focusExcerpts>)
     | { kind: "shield_tripped"; missing?: string[]; ratio: number; originalSize: number; compressedSize: number };
 
 const NOISE_WORDS = new Set([
@@ -119,6 +115,8 @@ export interface TfcCrossFileOptions {
     walkDepth?: number;
     /** Phase 4: hard cap on UNIQUE cross-file chunks. Default 10. */
     maxCrossFile?: number;
+    /** Show source windows around this literal within the exact focus. */
+    searchText?: string;
 }
 
 export async function tfcCompress(
@@ -136,7 +134,8 @@ export async function tfcCompress(
     // `fovealOff` is false and the condition below is byte-identical to the
     // pre-Sprint-8.0 behaviour (prereg foveal_on arm frozen). See
     // scripts/eval-phase8/prereg-erratum-01.md.
-    const fovealOff = process.env.FOVEAL_OFF === "1";
+    const literal = crossFileOpts?.searchText;
+    const fovealOff = process.env.FOVEAL_OFF === "1" && literal === undefined;
 
     // No small-file bypass any more: a focus on a 17-line file returned all 17
     // lines (133 tokens for a 4-line `clamp` in the 2026-11-13 A/B). The header
@@ -168,32 +167,12 @@ export async function tfcCompress(
         };
     }
 
-    // O(1) parse cache by content hash
-    const contentHash = crypto.createHash("sha256").update(content).digest("hex");
     let parseResult: ParseResult;
+    try {
+        parseResult = await parseNavigationSource(engine.getParser(), filePath, content);
+    } catch { return { kind: "not_found" }; }
 
-    const cached = tfcParseCache.get(filePath);
-    if (cached && cached.hash === contentHash) {
-        // TRUE LRU: delete + re-set promotes entry to MRU position
-        tfcParseCache.delete(filePath);
-        tfcParseCache.set(filePath, cached);
-        parseResult = cached.result;
-    } else {
-        const parser = engine.getParser();
-        try {
-            parseResult = await parser.parse(filePath, content);
-            if (parseResult.chunks.length > 0) {
-                // Evict oldest (first key by insertion order)
-                if (tfcParseCache.size >= MAX_CACHE_ENTRIES) {
-                    const oldestKey = tfcParseCache.keys().next().value;
-                    if (oldestKey !== undefined) tfcParseCache.delete(oldestKey);
-                }
-                tfcParseCache.set(filePath, { hash: contentHash, result: parseResult });
-            }
-        } catch { return { kind: "not_found" }; }
-    }
-
-    if (parseResult.chunks.length === 0) return { kind: "not_found" };
+    if (parseResult.chunks.length === 0) return { kind: "not_found", truncated: parseResult.truncated };
 
     // 1. MULTI-FOCAL TARGETS + OVERLOAD FIX
     // v10.18.1: shared normalizeWebSymbol covers CSS+HTML+JSON uniformly.
@@ -217,7 +196,7 @@ export async function tfcCompress(
             if (!matches.length) missing.add(raw);
             continue;
         }
-        if (isPlainJs || ext === ".rs") {
+        if (isPlainJs || ext === ".rs" || literal !== undefined) {
             const direct = parseResult.chunks.filter(c => c.symbolName === raw || c.aliases?.includes(raw));
             if (direct.length > 0) {
                 for (const chunk of direct) foveas.add(chunk);
@@ -231,11 +210,15 @@ export async function tfcCompress(
                 missing.add(raw);
                 continue;
             }
-            const hit = findQualifiedChunk(parseResult.chunks, raw, c => c.symbolName);
-            if (hit.chunk) {
-                foveas.add(hit.chunk);
+            const members = findQualifiedChunks(parseResult.chunks, raw, c => c.symbolName);
+            if (members.length === 1 || (literal !== undefined && members.length > 0)) {
+                for (const member of members) foveas.add(member);
                 continue;
             }
+        }
+        if (literal !== undefined) {
+            missing.add(raw);
+            continue;
         }
         if (isPlainJs && (
             (qualified && qualified.container !== path.basename(filePath, ext)) || raw.includes("[")
@@ -253,7 +236,14 @@ export async function tfcCompress(
     }
     if (foveas.size === 0) {
         const available = [...new Set(parseResult.chunks.map(c => c.symbolName).filter(Boolean))];
-        return { kind: "not_found", available };
+        return { kind: "not_found", available, truncated: parseResult.truncated };
+    }
+
+    if (literal !== undefined) {
+        const names = qualifiedNames(parseResult.chunks);
+        const symbols = names.filter((_, index) => foveas.has(parseResult.chunks[index]));
+        return { kind: "excerpts", ...focusExcerpts(foveas, literal, ext), symbols,
+            missing: [...missing], truncated: parseResult.truncated };
     }
 
     // 2. CAUSAL RAYTRACING

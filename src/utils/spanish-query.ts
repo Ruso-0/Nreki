@@ -128,6 +128,10 @@ const SPANISH_SEARCH_TERMS = new Map<string, string[]>([
     ["boton botones", "button buttons"],
     ["formulario formularios", "form forms"],
     ["verificar", "verify check"],
+    ["fecha fechas", "date"],
+    ["formato formatos formatear", "format"],
+    ["importar importacion importaciones", "import"],
+    ["predeterminado predeterminada predeterminados predeterminadas", "default"],
 ].flatMap(([forms, english]) => forms.split(" ").map(form => [form, english.split(" ")] as const)));
 
 /** Preserve the task and its exact names; append at most 16 distinct lexical hints. */

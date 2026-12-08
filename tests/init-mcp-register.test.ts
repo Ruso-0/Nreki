@@ -163,8 +163,29 @@ describe("registerMcp — JSON hosts", () => {
         const r = registerMcp("claude", { cwd: project, ...base });
         expect(r).toMatchObject({ path: ".mcp.json", op: "created" });
         expect(readJson(".mcp.json")).toEqual({
-            mcpServers: { nreki: { type: "stdio", command: "npx", args: ["-y", "nreki@12.3.0"] } },
+            mcpServers: { nreki: { type: "stdio", command: "npx", args: ["-y", "nreki@12.3.0"], alwaysLoad: true } },
         });
+    });
+
+    // Claude Code 2.1.339, measured 2026-12-08: without alwaysLoad the session's first NREKI call
+    // waits for a ToolSearch request (3 requests instead of 2 for one fast_grep and an answer).
+    it("claude: loads NREKI's tools with the first request, updates an older entry and keeps a user's choice", () => {
+        write(".mcp.json", JSON.stringify({ mcpServers: { nreki: { type: "stdio", command: "npx", args: ["-y", "nreki@12.3.0"] } } }, null, 2));
+        expect(registerMcp("claude", { cwd: project, ...base })).toMatchObject({ op: "rewritten" });
+        expect(readJson(".mcp.json").mcpServers.nreki.alwaysLoad).toBe(true);
+
+        const doc = readJson(".mcp.json");
+        doc.mcpServers.nreki.alwaysLoad = false;
+        write(".mcp.json", JSON.stringify(doc, null, 2));
+        expect(registerMcp("claude", { cwd: project, ...base, version: "12.4.0" })).toMatchObject({ op: "rewritten" });
+        expect(readJson(".mcp.json").mcpServers.nreki).toMatchObject({ args: ["-y", "nreki@12.4.0"], alwaysLoad: false });
+
+        // Other hosts do not know the field.
+        registerMcp("cursor", { cwd: project, ...base });
+        registerMcp("copilot", { cwd: project, ...base });
+        expect(readJson(MCP_CONFIG_PATH.cursor).mcpServers.nreki).not.toHaveProperty("alwaysLoad");
+        expect(readJson(MCP_CONFIG_PATH.cursor).mcpServers.nreki.type).toBe("stdio");
+        expect(readJson(MCP_CONFIG_PATH.copilot).servers.nreki).not.toHaveProperty("alwaysLoad");
     });
 
     it("claude: merges next to the user's servers and keeps CRLF line endings", () => {

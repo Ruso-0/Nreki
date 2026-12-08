@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// nreki-enforcer:v10 — Claude Code PreToolUse/PostToolUse hook installed by `nreki init`.
+// nreki-enforcer:v11 — Claude Code PreToolUse/PostToolUse hook installed by `nreki init`.
+// v11: large C/C++ reads show declaration anchors near the requested lines.
 // v10: Rust (.rs) files enter native-edit preview and large-Read outlining.
 // v9: a native write to a Python stub (.pyi) is previewed by the server like a
 //     .py one (a new `Any` is refused). v8 let it through unchecked; a .pyi
@@ -48,7 +49,7 @@ import os from "os";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 
-const HOOK_VERSION = 10;
+const HOOK_VERSION = 11;
 
 const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
@@ -82,8 +83,8 @@ const NREKI_MCP_TOOL = /^mcp__.*nreki/i;
 const SESSION_ID = /^[A-Za-z0-9_-]{8,128}$/;
 const TOOL_USE_ID = /^[A-Za-z0-9_-]{1,200}$/;
 const JS_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
-const CODE_EXTS = new Set([...JS_EXTS, ".py", ".go", ".rs", ".java", ".kt", ".kts",
-    ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
+const C_EXTS = new Set([".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
+const CODE_EXTS = new Set([...JS_EXTS, ...C_EXTS, ".py", ".go", ".rs", ".java", ".kt", ".kts"]);
 
 const allow = () => process.exit(0);
 const deny = (msg) => {
@@ -856,23 +857,58 @@ function outlineOf(lines, ext) {
 
 const fmtTokens = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
-function readBlockMessage(rel, est, start, end, total, outline) {
+function symbolHints(lines, ext, start, end, rel) {
+    const find = `Find a symbol: nreki_navigate action:"outline" path:${JSON.stringify(rel)} query:"name".`;
+    if (C_EXTS.has(ext)) {
+        // The hook runs without tree-sitter. Show nearby candidate lines only:
+        // inferring a function's end from the next regex match can include unrelated code.
+        const anchors = [];
+        const last = Math.min(end, start + 511);
+        let i = start - 1;
+        for (; i < last && anchors.length < 12; i++) {
+            const line = lines[i].slice(0, 512);
+            const tag = /^\s*(?:typedef\s+)?(?:struct|class|union|enum(?:\s+(?:class|struct))?)\s+([A-Za-z_]\w{0,63})\s*(?:\{|;|:|$)/.exec(line);
+            if (tag) {
+                anchors.push(`  L${i + 1} ${tag[1]}`);
+                continue;
+            }
+            const paren = line.indexOf("(");
+            if (paren < 1) continue;
+            const head = line.slice(0, paren).trim();
+            if (/^(?:return|throw|new|delete|else|case)\b/.test(head)) continue;
+            if (/^(?:[A-Za-z_]\w*::)+~?[A-Za-z_]\w*$/.test(head)) {
+                const parts = head.split("::");
+                if (parts.at(-1).replace(/^~/, "") === parts.at(-2)) {
+                    anchors.push(`  L${i + 1} ${head.length <= 64 ? head : head.slice(0, 63) + "…"}()`);
+                }
+                continue;
+            }
+            const name = /[\s*&]([A-Za-z_~][\w:~]*)$/.exec(head);
+            if (!name || !/^[\w\s:<>,*&]+$/.test(head.slice(0, name.index + 1))) continue;
+            anchors.push(`  L${i + 1} ${name[1].length <= 64 ? name[1] : name[1].slice(0, 63) + "…"}()`);
+        }
+        const coverage = `Candidate declarations (scanned L${start}-L${i} of L${start}-L${end}):`;
+        return [coverage, ...anchors, find];
+    }
+    const outline = outlineOf(lines, ext);
+    if (!outline.length) return [find];
+    const hints = ["Symbols:"];
+    for (const o of outline.slice(0, OUTLINE_MAX)) hints.push(`  L${o.start}-${o.end} ${o.depth ? "  " : ""}${o.label}`);
+    if (outline.length > OUTLINE_MAX) hints.push(`  … +${outline.length - OUTLINE_MAX} more here. ${find}`);
+    return hints;
+}
+
+function readBlockMessage(rel, est, start, end, total, hints) {
     const out = [
         `NREKI: Read blocked to save context — lines ${start}-${end} of ${rel} (${total} lines) ≈ ${fmtTokens(est)} tokens, limit ${fmtTokens(READ_MAX_TOKENS)}.`,
     ];
-    if (outline.length > 0) {
-        out.push("Read only what you need (offset/limit). Symbols:");
-        for (const o of outline.slice(0, OUTLINE_MAX)) out.push(`  L${o.start}-${o.end} ${o.depth ? "  " : ""}${o.label}`);
-        if (outline.length > OUTLINE_MAX) out.push(`  … +${outline.length - OUTLINE_MAX} more (nreki_navigate action:"outline" lists all)`);
-    } else {
-        out.push(`Read only what you need (offset/limit); nreki_navigate action:"outline" lists the symbols.`);
-    }
+    out.push("Read only what you need (offset/limit).", ...hints);
     out.push(`Several symbols in one call: nreki_code action:"compress" path:"${rel}" focus:"name1, name2".`);
     out.push("Need the whole file anyway? Repeat the same Read: it will be allowed.");
     return out.join("\n");
 }
 
-function shellBlockMessage(tool, verb, rel, est, start, end, total, outline) {
+function shellBlockMessage(tool, verb, rel, est, start, end, total, hints) {
     const range = tool === "PowerShell"
         ? "Get-Content <file> | Select-Object -Skip <start-1> -First <n>"
         : "sed -n '<start>,<end>p' <file>";
@@ -880,11 +916,7 @@ function shellBlockMessage(tool, verb, rel, est, start, end, total, outline) {
         `NREKI: \`${verb}\` of ${rel} blocked to save context — lines ${start}-${end} of ${total} ≈ ${fmtTokens(est)} tokens, limit ${fmtTokens(READ_MAX_TOKENS)}.`,
         `Print only what you need: Read with offset/limit, or ${range}.`,
     ];
-    if (outline.length > 0) {
-        out.push("Symbols:");
-        for (const o of outline.slice(0, OUTLINE_MAX)) out.push(`  L${o.start}-${o.end} ${o.depth ? "  " : ""}${o.label}`);
-        if (outline.length > OUTLINE_MAX) out.push(`  … +${outline.length - OUTLINE_MAX} more (nreki_navigate action:"outline" lists all)`);
-    }
+    out.push(...hints);
     out.push(`Several symbols in one call: nreki_code action:"compress" path:"${rel}" focus:"name1, name2".`);
     out.push("Need the whole file anyway? Run the same command again: it will be allowed.");
     return out.join("\n");
@@ -989,10 +1021,10 @@ async function onPreToolUse(payload, tool) {
     const est = Math.ceil(chars / CHARS_PER_TOKEN);
     if (est < READ_MAX_TOKENS) allow();
 
-    const outline = outlineOf(lines, ext);
+    const hints = symbolHints(lines, ext, start, end, rel);
     const message = kind === "shell"
-        ? shellBlockMessage(tool, String(input.command).trim().split(/\s+/)[0], rel, est, start, end, lines.length, outline)
-        : readBlockMessage(rel, est, start, end, lines.length, outline);
+        ? shellBlockMessage(tool, String(input.command).trim().split(/\s+/)[0], rel, est, start, end, lines.length, hints)
+        : readBlockMessage(rel, est, start, end, lines.length, hints);
 
     // Second identical request within the window: the agent needs it, let it through.
     const key = norm(realish(absPath));

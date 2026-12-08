@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="588" height="224" viewBox="0 0 588 224" role="img" aria-labelledby="title">
+  <title id="title">NREKI</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .shield { stroke: #456582; stroke-width: 2; }
+      .wordmark { fill: #EEF5FC; }
+    }
+  </style>
+
+  <path class="shield" fill="#11263F" d="M65 32h108l25 25v52c0 38-27 64-79 85-52-21-79-47-79-85V57Z"/>
+  <path fill="#EEF5FC" d="M81 142V76h13l49 49v-17l14-14v48h-13L95 93v49Z"/>
+  <path fill="#52DCC3" d="M143 102V76h14v12Z"/>
+
+  <g class="wordmark" fill="#11263F">
+    <path d="M247 145V79h12l30 45V79h12v66h-12l-30-45v45Z"/>
+    <path fill-rule="evenodd" d="M321 145V79h30c15 0 24 8 24 21 0 10-5 17-14 20l16 25h-14l-15-23h-15v23Zm12-55v21h17c8 0 13-4 13-11s-5-10-13-10Z"/>
+    <path d="M395 79h46v11h-34v16h29v11h-29v17h35v11h-47Z"/>
+    <path d="M462 79h12v29l27-29h15l-28 30 30 36h-15l-23-28-6 6v22h-12Z"/>
+    <path d="M536 79h12v66h-12Z"/>
+  </g>
+</svg>

@@ -70,7 +70,7 @@ export async function handleRead(
     // read + focus asks for symbols, not the file. focus used to be ignored:
     // four reads returned four whole files (4,764 tokens) in the 2026-11-13
     // Codex A/B, where the four symbols were ~300 tokens.
-    if (typeof params.focus === "string" && params.focus.trim() !== "" && params.compress !== true && !params.level) {
+    if (params.search_text !== undefined || (typeof params.focus === "string" && params.focus.trim() !== "" && params.compress !== true && !params.level)) {
         return handleCompress(params, deps);
     }
 
@@ -298,6 +298,10 @@ export async function handleCompress(
 
         const focus = typeof params.focus === "string" ? params.focus : undefined;
 
+        const literal = params.search_text;
+        if (literal !== undefined && (!focus?.trim() || !literal.trim() || literal.length > 200 || /[\r\n]/.test(literal))) {
+            return { content: [{ type: "text", text: "Source excerpts require focus and a single-line search_text of 1 to 200 characters." }], isError: true };
+        }
         const engramBlock = (content: string, focused?: ReadonlySet<string>) => readNotes(deps, resolvedPath, content, focused);
         const readReceipt = (ranges: Array<{ start: number; body: string }>): string => deps.sessionOutput
             ? `\nRead receipt: ${deps.sessionOutput.remember(ranges.map(range => ({ ...range, file: resolvedPath })))}` : "";
@@ -335,7 +339,7 @@ export async function handleCompress(
             // or != "1" this branch is never taken and the path below is
             // byte-identical to pre-Sprint-8.0 behaviour. See
             // scripts/eval-phase8/prereg-erratum-01.md.
-            if (process.env.FOVEAL_OFF === "1") {
+            if (process.env.FOVEAL_OFF === "1" && literal === undefined) {
                 const rawForControl = readSource(resolvedPath);
                 engine.markFileRead(resolvedPath);
                 deps.enforcer?.registerRawRead(resolvedPath);
@@ -368,10 +372,20 @@ export async function handleCompress(
             const tfcPayload = await tfcCompress(resolvedPath, content, focus, engine, {
                 walkDepth: params.walk_depth,
                 maxCrossFile: params.max_cross_file,
+                searchText: literal,
             });
 
             const missing = tfcPayload.kind !== "not_found" && tfcPayload.missing?.length
                 ? `\nFocus not found: ${tfcPayload.missing.join(", ")}.` : "";
+            if (tfcPayload.kind === "excerpts") {
+                const notes = await engramBlock(content, new Set(tfcPayload.symbols));
+                const receipt = tfcPayload.delivered.length ? readReceipt(tfcPayload.delivered) : "";
+                const cap = tfcPayload.truncated ? "\nParser limit reached; additional definitions may exist." : "";
+                const text = `${path.basename(resolvedPath)} (source excerpts)${missing}${cap}${notes}\n${tfcPayload.text}${receipt}`;
+                const count = estimateTokens(text);
+                engine.logUsage("nreki_compress_excerpt", count, count, 0);
+                return { content: [{ type: "text", text }] };
+            }
             if (tfcPayload.kind === "success") {
                 const tfcResult = tfcPayload.data;
                 engine.markFileRead(resolvedPath);
@@ -446,6 +460,7 @@ export async function handleCompress(
                     content: [{
                         type: "text" as const,
                         text: `Symbol "${focus}" not found in ${path.basename(resolvedPath)}.` +
+                            (tfcPayload.truncated ? " Parser limit reached; additional definitions may exist." : "") +
                             (available.length > 0 ? ` Symbols: ${shown}${more}` : ""),
                     }],
                     isError: true,

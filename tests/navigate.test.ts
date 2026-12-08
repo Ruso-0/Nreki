@@ -14,13 +14,15 @@
  *   temp project + real NrekiEngine, no heavy mocking. The deps object only
  *   needs `engine` because handleOutline uses nothing else.
  */
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { NrekiEngine } from "../src/engine.js";
 import { handleOutline } from "../src/handlers/navigate.js";
+import { handleContext } from "../src/handlers/context-pack.js";
 import type { RouterDependencies } from "../src/router.js";
+import { estimateTokens } from "../src/utils/token-estimator.js";
 
 function createTempProject(files: Record<string, string>): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-outline-"));
@@ -93,6 +95,141 @@ describe("handleOutline — v10.7.0 Ghost Oracle + Immortal Engrams", () => {
         expect(text).toContain("usedHelper");
         const helperLine = text.split("\n").find(l => l.includes("usedHelper")) ?? "";
         expect(helperLine).not.toContain("👻");
+    });
+
+    it("connects an explicit large C source to local excerpts when it is missing from the index", async () => {
+        const pad = "/* " + "x".repeat(501_000) + " */\n";
+        dir = createTempProject({ "quotes.c": pad + "int invoice_fee(int region) {\n  if (region == 23)\n    return 1789;\n  return 0;\n}\n" });
+        engine = await bootEngine(dir);
+        const params = { action: "context", query: "Inspect quotes.c. What does invoice_fee return for region 23?", token_budget: 300 };
+        const text = extractText(await handleContext(params, makeDeps(engine)));
+        expect(text).toContain("return 1789;");
+        expect(text).toContain("invoice_fee L2-L5");
+        expect(estimateTokens(text)).toBeLessThanOrEqual(300);
+        const ambiguous = extractText(await handleContext({ ...params, query: "List the declarations in quotes.c" }, makeDeps(engine)));
+        expect(ambiguous).toContain('action:"outline"');
+        const forbidden = extractText(await handleContext({ ...params, query: params.query + " Do not read quotes.c." }, makeDeps(engine)));
+        expect(forbidden).not.toContain("return 1789;");
+        const distractors = Array.from({ length: 12 }, (_, i) => `  if (region == 23${i}) return 0; // 23`).join("\n");
+        fs.writeFileSync(path.join(dir, "quotes.c"), pad + `int invoice_fee(int region) {\n${distractors}\n  if (region == 23)\n    return 1789;\n  return 0;\n}`);
+        const tokenMatch = extractText(await handleContext(params, makeDeps(engine)));
+        expect(tokenMatch).toContain("if (region == 23)\n    return 1789;");
+        fs.writeFileSync(path.join(dir, ".gitignore"), "quotes.c\n");
+        const ignored = extractText(await handleContext(params, makeDeps(engine)));
+        expect(ignored).not.toContain("return 1789;");
+    });
+
+    it("pages matching C names exactly once within the requested token budget", async () => {
+        const names = Array.from({ length: 220 }, (_, i) => `probe_${String(i).padStart(3, "0")}`);
+        dir = createTempProject({
+            "many.c": [...names, "unrelated"].map(name => `int ${name}(void) { return 1; }`).join("\n"),
+        });
+        engine = await bootEngine(dir);
+        let offset = 0;
+        const found: string[] = [];
+        do {
+            const text = extractText(await handleOutline({
+                action: "outline", path: "many.c", query: "PROBE_", token_budget: 180, offset, limit: 20,
+            }, makeDeps(engine)));
+            expect(estimateTokens(text)).toBeLessThanOrEqual(180);
+            expect(text).not.toContain("unrelated");
+            const pageNames = text.match(/probe_\d{3}/g) ?? [];
+            expect(pageNames.length).toBeGreaterThan(0);
+            expect(pageNames.length).toBeLessThanOrEqual(20);
+            found.push(...pageNames);
+            const next = /Next: offset:(\d+)/.exec(text);
+            if (!next) break;
+            expect(Number(next[1])).toBe(offset + pageNames.length);
+            offset = Number(next[1]);
+        } while (offset < names.length);
+        expect(found).toEqual(names);
+    });
+
+    it("detects an edited export between pages even with identical size and timestamp", async () => {
+        const original = ["aaaa", "bbbb", "cccc"].map(name => `int ${name}(void) { return 1; }`).join("\n");
+        dir = createTempProject({ "prices.c": original });
+        engine = await bootEngine(dir);
+        const file = path.join(dir, "prices.c");
+        const stat = fs.statSync(file);
+        const params = { action: "outline", path: "prices.c", include_raw: false, limit: 1 };
+        const first = extractText(await handleOutline(params, makeDeps(engine)));
+        const next = /Next: offset:1 revision:"([0-9a-f]+)"/.exec(first);
+        expect(next).toBeTruthy();
+        const continuation = { ...params, offset: 1, revision: next![1] };
+        const second = extractText(await handleOutline(continuation, makeDeps(engine)));
+        expect(second).toContain("bbbb L2-L2");
+        fs.writeFileSync(file, original.replace("aaaa", "zzzz"));
+        fs.utimesSync(file, stat.atime, stat.mtime);
+        const changed = extractText(await handleOutline(continuation, makeDeps(engine)));
+        expect(changed).toContain("discard previous pages");
+        expect(changed).toContain("zzzz L1-L1");
+        expect(changed).not.toContain("bbbb L2-L2");
+        expect(changed).not.toContain(next![1]);
+    });
+
+    it("keeps a normal file's complete listing ahead of optional bodies", async () => {
+        const functions = Array.from({ length: 512 }, (_, i) => `adjust_${String(i).padStart(4, "0")}`);
+        const body = Array.from({ length: 10 }, (_, i) => `  if (x == ${i}) x += ${i};`).join("\n");
+        dir = createTempProject({ "prices.c": [
+            `int calculatePrice(int x) {\n${body}\n  return x;\n}`,
+            ...functions.map(name => `int ${name}(void) { return 1; }`),
+        ].join("\n") });
+        engine = await bootEngine(dir);
+        const text = extractText(await handleOutline({ action: "outline", path: "prices.c" }, makeDeps(engine)));
+        expect(text.match(/adjust_\d{4}/g)).toEqual(functions);
+        expect(text).not.toContain("Next: offset:");
+        expect(text).toContain("if (x == 9)");
+    });
+
+    it("shows bodies only on the first unfiltered page and honors a smaller explicit total", async () => {
+        const body = Array.from({ length: 14 }, (_, i) => `  if (x == ${i}) x += ${i};`).join("\n");
+        dir = createTempProject({ "prices.c": ["calculatePrice", "computePrice"].map(name =>
+            `int ${name}(int x) {\n${body}\n  return x;\n}`).join("\n") });
+        engine = await bootEngine(dir);
+        const params = { action: "outline", path: "prices.c" };
+        for (const selection of [{ query: "Price" }, { offset: 1 }]) {
+            const text = extractText(await handleOutline({ ...params, ...selection }, makeDeps(engine)));
+            expect(text).toContain("computePrice");
+            expect(text).not.toContain("if (x == 13)");
+        }
+        const limited = extractText(await handleOutline({ ...params, token_budget: 128 }, makeDeps(engine)));
+        expect(estimateTokens(limited)).toBeLessThanOrEqual(128);
+        expect(limited).toContain("BUDGET LIMIT");
+    });
+
+    it("lists qualified names and ranges without computing triage or reconciling notes for an inventory", async () => {
+        dir = createTempProject({ "rates.ts": [
+            "export class Rates {", "    calculatePrice(x: number) {",
+            "        for (let i = 0; i < 10; i++) x += i * 3;", "        return x;", "    }", "}",
+            "export class Other {", "    calculatePrice(y: string) { return y; }", "}",
+        ].join("\n") });
+        engine = await bootEngine(dir);
+        const absolute = path.resolve(dir, "rates.ts");
+        engine.upsertEngram(absolute, "Rates.calculatePrice", "deadbeef".repeat(8), "A previous revision.");
+        const ghostLookup = vi.spyOn(engine, "searchFilesBySymbol");
+        const params = { action: "outline", path: "rates.ts", include_raw: false };
+        const text = extractText(await handleOutline(params, makeDeps(engine)));
+        expect(text).toMatch(/^Rates\.calculatePrice L2-L5$/m);
+        expect(text).toMatch(/^Other\.calculatePrice L8-L8$/m);
+        expect(text).not.toMatch(/return |calculatePrice\(|Engram|ext refs/);
+        expect(ghostLookup).not.toHaveBeenCalled();
+        expect(engine.getEngramsForFile(absolute).has("Rates.calculatePrice")).toBe(true);
+        const signatures = extractText(await handleOutline({ ...params, signatures: true }, makeDeps(engine)));
+        expect(signatures).toContain("calculatePrice(x: number)");
+        expect(signatures).not.toContain("return x;");
+    });
+
+    it("reports unknown totals and incomplete search results when the parser cuts off", async () => {
+        dir = createTempProject({
+            "capped.c": Array.from({ length: 2001 }, (_, i) => `int probe_${i}(void) { return 1; }`).join("\n"),
+        });
+        engine = await bootEngine(dir);
+        const text = extractText(await handleOutline({
+            action: "outline", path: "capped.c", query: "probe_2000",
+        }, makeDeps(engine)));
+        expect(text).toMatch(/2000.*parser limit.*total unknown/i);
+        expect(text).toMatch(/0 matches among parsed symbols/i);
+        expect(text).not.toContain("Next:");
     });
 
     it("ghost tag does NOT appear on exports in entry files (index / config / test)", async () => {

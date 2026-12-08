@@ -277,6 +277,27 @@ export interface SpliceResult {
     newRawCode: string;
 }
 
+function spliceEol(rawCode: string, fileEol?: "\n" | "\r\n", content?: string): "\n" | "\r\n" {
+    return rawCode.includes("\r\n") ? "\r\n" : rawCode.includes("\n") ? "\n"
+        : fileEol ?? (content?.includes("\r\n") ? "\r\n" : "\n");
+}
+
+function symbolPatch(target: SpliceTarget, search: string | undefined, replace: string | undefined,
+    eol: "\n" | "\r\n", leadingIndent: string) {
+    const { rawCode, sharedCallable } = target;
+    const match = matchPatch(rawCode, target.symbolName, search, replace, eol, leadingIndent);
+    const end = match.start + match.text.length;
+    if (sharedCallable && (match.start < sharedCallable.start || end > sharedCallable.end)) {
+        throw new Error(`Patch for "${target.symbolName}" overlaps a shared binding. Target the function itself.`);
+    }
+    if (target.decoratedFunction && !match.replacement.trim() && end === rawCode.length) {
+        // Deleting just the def must not attach its decorators to the next statement.
+        const remaining = (rawCode.slice(0, match.start) + match.replacement).split(/\r?\n/);
+        if (pythonHeaderLine(remaining) === remaining.length) return { start: 0, end, replacement: "" };
+    }
+    return { start: match.start, end, replacement: match.replacement };
+}
+
 /**
  * Find a chunk by symbol name. Prefers AST symbolName, falls back to regex extraction.
  * Exact (case-sensitive) only: a silent case-insensitive fallback let batch_edit
@@ -417,9 +438,7 @@ export function applySemanticSplice(
     }
     // EOL to emit: the symbol's own line ending if it spans lines, else the file's.
     // NREKI-INT-07: replace/insert used to force "\n" into CRLF files.
-    const eol: "\n" | "\r\n" = rawCode.includes("\r\n") ? "\r\n"
-        : rawCode.includes("\n") ? "\n"
-        : (fileEol ?? (content.includes("\r\n") ? "\r\n" : "\n"));
+    const eol = spliceEol(rawCode, fileEol, content);
 
     // Verify tree-sitter byte position against actual content
     let startIdx = startIndex;
@@ -463,16 +482,8 @@ export function applySemanticSplice(
     // ─── PHANTOM SCALPEL: Symbol-Scoped Patching (v9.0) ─────────
     if (mode === "patch") {
         const leadingIndent = target.leadingIndent ?? indentBefore(content, startIdx);
-        const { start, text, replacement } = matchPatch(rawCode, target.symbolName, searchText, replaceText, eol, leadingIndent);
-        if (sharedCallable && (start < sharedCallable.start || start + text.length > sharedCallable.end)) {
-            throw new Error(`Patch for "${target.symbolName}" overlaps a shared binding. Target the function itself.`);
-        }
-        let patchedRawCode = rawCode.slice(0, start) + replacement + rawCode.slice(start + text.length);
-        if (target.decoratedFunction && !replacement.trim() && start + text.length === rawCode.length) {
-            // Deleting just the def must not attach its decorators to the next statement.
-            const remaining = patchedRawCode.split(/\r?\n/);
-            if (pythonHeaderLine(remaining) === remaining.length) patchedRawCode = "";
-        }
+        const { start, end, replacement } = symbolPatch(target, searchText, replaceText, eol, leadingIndent);
+        const patchedRawCode = rawCode.slice(0, start) + replacement + rawCode.slice(end);
         return {
             newContent: content.slice(0, startIdx) + patchedRawCode + content.slice(endIdx),
             newRawCode: patchedRawCode,
@@ -641,6 +652,76 @@ export interface BatchEditResult {
     /** Disk content (BOM-stripped) each file's edit was computed from (TOCTOU guard). */
     baseContents?: Map<string, string>;
     topologyChanged?: boolean;
+}
+
+type BatchChunk = { chunk: ParsedChunk; edits: BatchEditOp[] };
+
+/** Apply disjoint original-source patches and an optional insertion before their outer declaration. */
+function spliceAnchoredBatch(content: string, groups: BatchChunk[], fileEol: "\n" | "\r\n", language: string | undefined,
+    saveSnapshot: (group: BatchChunk, newCode: string) => void): string {
+    const root = groups[0].chunk;
+    if (content.slice(root.startIndex, root.endIndex) !== root.rawCode) {
+        throw new Error(`An adjacent edit moved or changed "${root.symbolName}". Send the edits in separate batches.`);
+    }
+    const changes: Array<{ start: number; end: number; replacement: string; name: string }> = [];
+    let insertBefore: BatchEditOp | undefined;
+    for (const { chunk, edits } of groups) {
+        if (chunk.endIndex > root.endIndex || chunk.symbolName === TOP_LEVEL || root.symbolName === TOP_LEVEL) {
+            throw new Error("Overlapping edit ranges cross a declaration boundary.");
+        }
+        const eol = spliceEol(chunk.rawCode, fileEol);
+        const indent = indentBefore(content, chunk.startIndex);
+        for (const edit of edits) {
+            if (edit.mode === "insert_before" && chunk === root && !insertBefore) {
+                insertBefore = edit;
+                continue;
+            }
+            if (edit.mode !== "patch") {
+                throw new Error(`Overlapping edits on "${root.symbolName}" and "${edit.symbol}". Use disjoint patches or one insert_before the outer declaration.`);
+            }
+            const patch = symbolPatch(chunk, edit.search_text, edit.replace_text, eol, indent);
+            changes.push({ start: chunk.startIndex + patch.start, end: chunk.startIndex + patch.end,
+                replacement: patch.replacement, name: edit.symbol });
+        }
+    }
+    changes.sort((a, b) => b.start - a.start);
+    for (let i = 1; i < changes.length; i++) {
+        if (changes[i].end > changes[i - 1].start) {
+            throw new Error(`Overlapping patch anchors for "${changes[i].name}" and "${changes[i - 1].name}" in the original source.`);
+        }
+    }
+    let rootCode = root.rawCode;
+    for (const group of groups) {
+        const { chunk } = group;
+        let code = chunk.rawCode;
+        for (const change of changes) {
+            if (change.end <= chunk.startIndex || change.start >= chunk.endIndex) continue;
+            if (change.start < chunk.startIndex || change.end > chunk.endIndex) {
+                throw new Error(`Overlapping patch for "${change.name}" crosses the boundary of "${chunk.symbolName}".`);
+            }
+            if (chunk.sharedCallable && (change.start < chunk.startIndex + chunk.sharedCallable.start ||
+                change.end > chunk.startIndex + chunk.sharedCallable.end)) {
+                throw new Error(`Patch for "${change.name}" overlaps a shared binding in "${chunk.symbolName}".`);
+            }
+            code = code.slice(0, change.start - chunk.startIndex) + change.replacement + code.slice(change.end - chunk.startIndex);
+        }
+        saveSnapshot(group, code);
+        if (chunk === root) rootCode = code;
+    }
+    // Insert into the unmodified file first to retain its line indentation, decorators,
+    // shared-binding restrictions and file EOL. The original root shifts by that delta.
+    let offset = 0;
+    if (insertBefore) {
+        const lineStart = content.lastIndexOf("\n", root.startIndex - 1) + 1;
+        if (content.slice(lineStart, root.startIndex).trim() !== "") {
+            throw new Error(`The insertion before "${root.symbolName}" shares a line with other code. Send it separately.`);
+        }
+        const inserted = applySemanticSplice(content, { ...root, language }, insertBefore.new_code,
+            "insert_before", insertBefore.search_text, undefined, fileEol);
+        offset = inserted.newContent.length - content.length;
+        content = inserted.newContent;
+    }
+    return content.slice(0, root.startIndex + offset) + rootCode + content.slice(root.endIndex + offset);
 }
 
 /**
@@ -838,31 +919,38 @@ export async function batchSemanticEdit(
 
         // ─── PHASE B: Structural & ACID validation ───
 
-        // B.1 — Inter-chunk overlap (parent/child nesting): reject.
-        for (let i = 0; i < uniqueChunks.length; i++) {
-            for (let j = i + 1; j < uniqueChunks.length; j++) {
-                const a = uniqueChunks[i].chunk;
-                const b = uniqueChunks[j].chunk;
-                if (a.startIndex < b.endIndex && b.startIndex < a.endIndex) {
-                    return {
-                        success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                        error: `Overlapping edits: "${a.symbolName || extractName(a)}" and "${b.symbolName || extractName(b)}" ` +
-                            `overlap structurally in ${path.relative(projectRoot, filePath)}. Separate them into two calls.`,
-                    };
-                }
-            }
+        // Keep each outer declaration and its nested targets together. Unrelated declarations
+        // retain their existing ordered same-symbol patch semantics.
+        uniqueChunks.sort((a, b) => a.chunk.startIndex - b.chunk.startIndex || b.chunk.endIndex - a.chunk.endIndex);
+        const clusters: BatchChunk[][] = [];
+        for (const group of uniqueChunks) {
+            const previous = clusters[clusters.length - 1];
+            if (previous && group.chunk.startIndex < previous[0].chunk.endIndex) previous.push(group);
+            else clusters.push([group]);
         }
+        const anchored = new Set(clusters.filter(([first, ...children]) => children.length > 0 ||
+            (first.edits.length > 1 && first.edits.some(e => e.mode === "insert_before") &&
+                first.edits.every(e => e.mode === "insert_before" || e.mode === "patch"))).flat());
 
-        // B.2 — Intra-chunk rules: mixed modes rejected + ACID pre-check.
+        // Check payloads for every edit, including independent anchors inside nested declarations.
         for (const group of uniqueChunks) {
             const symName = group.chunk.symbolName || extractName(group.chunk);
-            if (group.edits.length > 1) {
+            for (const edit of group.edits) {
+                const mode = edit.mode || "replace";
+                const lines = countPayloadLines(edit.new_code ?? edit.replace_text ?? "");
+                const limit = payloadLineLimit(mode);
+                if (lines > limit) {
+                    return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                        error: `Blocked: Payload for "${symName}" is ${lines}L (limit: ${limit}L for mode "${mode}"). Decompose into smaller functions.` };
+                }
+            }
+            if (group.edits.length > 1 && !anchored.has(group)) {
                 const hasNonPatch = group.edits.some(e => (e.mode || "replace") !== "patch");
                 if (hasNonPatch) {
                     return {
                         success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
                         error: `Multiple edits to symbol "${symName}" detected. ` +
-                               `ALL edits to the same symbol must use mode:"patch". Cannot mix replace/insert.`,
+                               `Use patches with at most one insert_before. Send replace or insert_after on its own.`,
                     };
                 }
 
@@ -903,17 +991,9 @@ export async function batchSemanticEdit(
             }
         }
 
-        // Reverse splice: sort chunks by startIndex DESCENDING (bottom-up).
-        // Safe because each chunk's final content is spliced in one atomic step;
-        // indices of unprocessed (earlier) chunks don't shift.
-        uniqueChunks.sort((a, b) => b.chunk.startIndex - a.chunk.startIndex);
-
-        // ─── PHASE C: Micro-transactions in RAM (per chunk) ───
-        for (const group of uniqueChunks) {
-            const chunk = group.chunk;
-            const symName = chunk.symbolName || extractName(chunk);
-            // Keep name-based keys where unique. Two anchors can resolve the same requested
-            // name to different declarations; keep those snapshots distinct for every caller.
+        // A name can resolve to several declarations via distinct anchors.
+        const saveSnapshot = (group: BatchChunk, code: string) => {
+            const { chunk } = group;
             const keys = new Set<string>();
             for (const edit of group.edits) {
                 const nameKey = `${filePath}::${edit.symbol}`;
@@ -921,7 +1001,26 @@ export async function batchSemanticEdit(
                 edit.rawCodeKey = key;
                 keys.add(key);
             }
-            for (const k of keys) oldRawCodes.set(k, chunk.rawCode);
+            for (const key of keys) {
+                oldRawCodes.set(key, chunk.rawCode);
+                newRawCodes.set(key, code);
+            }
+        };
+
+        // Bottom-up across independent clusters so earlier original offsets remain valid.
+        for (const cluster of clusters.reverse()) {
+            if (anchored.has(cluster[0])) {
+                try {
+                    virtualCode = spliceAnchoredBatch(virtualCode, cluster, fileEol, fileLanguage, saveSnapshot);
+                } catch (err) {
+                    return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                        error: `${path.relative(projectRoot, filePath)}: ${(err as Error).message}` };
+                }
+                continue;
+            }
+            const group = cluster[0];
+            const chunk = group.chunk;
+            const symName = chunk.symbolName || extractName(chunk);
 
             // Isolated string — the "Limbo". Each patch mutates this, not virtualCode.
             let currentRawCode = chunk.rawCode;
@@ -935,20 +1034,8 @@ export async function batchSemanticEdit(
             let splicedInFile: string | null = null;
 
             for (const edit of group.edits) {
-                // LEY 4 / guillotine (per-payload).
-                // FIX-2 (audit): batchOldLines uses chunk.rawCode (original), not currentRawCode.
-                const batchPayloadLines = countPayloadLines(edit.new_code ?? edit.replace_text ?? "");
-                const batchOldLines = chunk.rawCode.split("\n").length;
                 const batchMode = edit.mode || "replace";
-                const batchLimit = payloadLineLimit(batchMode);
-
-                if (batchPayloadLines > batchLimit) {
-                    return {
-                        success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                        error: `Blocked: Payload for "${symName}" is ${batchPayloadLines}L (limit: ${batchLimit}L for mode "${batchMode}"). Decompose into smaller functions.`,
-                    };
-                }
-
+                const batchOldLines = chunk.rawCode.split("\n").length;
                 if (batchMode === "replace" && edit.new_code !== "" && batchOldLines > SYMBOL_REPLACE_LIMIT) {
                     return {
                         success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
@@ -1022,13 +1109,13 @@ export async function batchSemanticEdit(
             }
 
             if (splicedInFile !== null) {
-                for (const k of keys) newRawCodes.set(k, splicedInFile);
+                saveSnapshot(group, splicedInFile);
                 continue;
             }
 
             // ─── PHASE D: Macro-splice — inject the final mutated chunk into virtualCode ───
             virtualCode = virtualCode.slice(0, chunk.startIndex) + currentRawCode + virtualCode.slice(chunk.endIndex);
-            for (const k of keys) newRawCodes.set(k, currentRawCode);
+            saveSnapshot(group, currentRawCode);
         }
 
         vfs.set(filePath, virtualCode);

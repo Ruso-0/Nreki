@@ -147,9 +147,12 @@ function rootKeyOf(host: JsonHost): "mcpServers" | "servers" {
 /** The entry NREKI writes for a JSON host, before merging with an existing one. */
 function freshJsonEntry(host: JsonHost, opts: McpRegisterOptions): Record<string, unknown> {
     const { command, args } = launchCommand(opts.version, opts.platform);
-    const entry: Record<string, unknown> = host === "claude" || host === "copilot"
-        ? { type: "stdio", command, args }
-        : { command, args };
+    const entry: Record<string, unknown> = host === "antigravity"
+        ? { command, args }
+        : { type: "stdio", command, args };
+    // Claude Code defers MCP tools behind ToolSearch by default, which costs every session one
+    // request before its first NREKI call. alwaysLoad sends the three tools with the first request.
+    if (host === "claude") entry.alwaysLoad = true;
     const env: Record<string, string> = {};
     if (host === "cursor") env.NREKI_PROJECT_ROOT = path.resolve(opts.cwd);
     if (host === "copilot") env.NREKI_PROJECT_ROOT = "${workspaceFolder}";
@@ -161,6 +164,8 @@ function freshJsonEntry(host: JsonHost, opts: McpRegisterOptions): Record<string
 /** Overlay NREKI's fields on an entry it wrote before, keeping the user's additions. */
 function mergeJsonEntry(existing: Record<string, unknown>, fresh: Record<string, unknown>): Record<string, unknown> {
     const merged: Record<string, unknown> = { ...existing, ...fresh };
+    // A user who set alwaysLoad (false defers NREKI's tools again) keeps that choice.
+    if (typeof existing.alwaysLoad === "boolean") merged.alwaysLoad = existing.alwaysLoad;
     const env: Record<string, unknown> = {
         ...(isPlainObject(existing.env) ? existing.env : {}),
         ...(isPlainObject(fresh.env) ? fresh.env : {}),

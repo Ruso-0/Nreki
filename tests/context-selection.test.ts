@@ -87,6 +87,32 @@ describe("context: which code it picks", () => {
         ]);
     });
 
+    it("searches every topic of a terse one-line issue list, including two-word topics", async () => {
+        const topics = ["shelf labeling", "barcode import serial/unit", "loan renewal default in member form"];
+        const query = topics.join(", ");
+        expect(splitTaskIssues(query)).toEqual(topics);
+        expect(splitTaskIssues(topics.join("; "))).toEqual(topics);
+        expect(splitTaskIssues("Temas: etiquetas dañadas, devolución anticipada")).toEqual(["etiquetas dañadas", "devolución anticipada"]);
+        const search = vi.spyOn(engine, "search").mockResolvedValue([]);
+        try {
+            await handleContext({ action: "context", query }, deps);
+            expect(search.mock.calls.map(([phrase]) => phrase)).toEqual(topics);
+        } finally { search.mockRestore(); }
+    });
+
+    it("keeps a single query for comma-separated arguments, fields and dependent prose", () => {
+        for (const query of [
+            "copy(from shelf, new section, selected item)",
+            'match "front desk, stock room, loading bay"',
+            "street address, shipping address, billing address",
+            "storage key, tenant id, scope",
+            "compare borrowed items, damaged items, and written records",
+            "when shelves fill, deliveries stop, workers wait",
+            "copy the shelf labels, original invoices, customer records",
+            "reservation cost, late penalties",
+        ]) expect(splitTaskIssues(query), query).toEqual([]);
+    });
+
     it("a capitalized word is looked up but is not a code name; backticks, camelCase and Class.method are", () => {
         const ids = extractTaskIdentifiers("Patient bills: fix `Visit` and DayCalendar.isFree, then Station.load() and Reminders");
         expect(ids.capitalized).toEqual(expect.arrayContaining(["Patient", "Reminders"]));
@@ -122,6 +148,13 @@ describe("context: which code it picks", () => {
         expect(hints).toHaveLength(16);
         expect(hints).toContain("tls");
         expect(hints).not.toContain("invoice");
+    });
+
+    it("bridges Spanish date and import terms in prose without expanding source identifiers", () => {
+        const query = "Formato de fecha predeterminado al importar citas";
+        expect(expandSpanishContextQuery(query)).toBe(query + " format date default import appointment slot");
+        const exact = "Inspect `fecha` in src/formato.ts and config.predeterminado";
+        expect(expandSpanishContextQuery(exact)).toBe(exact);
     });
 
     it("finds English-only invoice rounding from Spanish using local BM25", async () => {

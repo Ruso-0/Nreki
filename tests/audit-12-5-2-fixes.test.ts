@@ -307,9 +307,12 @@ describe("F7. literal mentions: only text to change, within token_budget", () =>
         for (let i = 0; i < 30; i++) {
             write(root, `src/page${i}.ts`, `export function page${i}() { return ['Inicio', 'Limpieza']; }\nexport const title${i} = 'Limpieza ${i}';\n`);
         }
+        const engine = open(root);
+        // The assertion requires all 30 files. Index warm-up has its own partial-response tests.
+        await engine.ensureIndexed();
         const text = textOf(await handleContext(
             { action: "context", query: "cambiar Limpieza en toda la página", token_budget: 300 },
-            { engine: open(root) } as unknown as RouterDependencies,
+            { engine } as unknown as RouterDependencies,
         ));
         expect(text).toContain('"Limpieza" (any case): 60 line(s) in 30 file(s)');
         expect(text).toContain('fast_grep query:"Limpieza" ignore_case:true lists them');
@@ -373,10 +376,10 @@ describe("F10. smaller holes", () => {
     it("an older init never downgrades a newer hook", () => {
         const project = mkTmp("nreki-f10-down-");
         write(project, "package.json", "{}");
-        const hook = write(project, ".claude/hooks/nreki-enforcer.mjs", "#!/usr/bin/env node\n// nreki-enforcer:v11 — from a newer NREKI\n");
+        const hook = write(project, ".claude/hooks/nreki-enforcer.mjs", "#!/usr/bin/env node\n// nreki-enforcer:v99 — from a newer NREKI\n");
         const result = runInit({ cwd: project, home: mkTmp("nreki-f10-home-"), agent: "claude", mcp: false });
         expect(result.actions.find(a => a.path.endsWith("nreki-enforcer.mjs"))?.note).toContain("newer NREKI hook");
-        expect(fs.readFileSync(hook, "utf8")).toContain("v11");
+        expect(fs.readFileSync(hook, "utf8")).toContain("v99");
     });
 
     it("a file in a merge conflict (three index stages) is named once", () => {

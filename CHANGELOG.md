@@ -1,5 +1,52 @@
 # Changelog
 
+## [14.1.0] - 2026-12-08
+
+**Upgrading.** For a project installation, run `npx nreki@14.1.0 init --project` in the project. For a user installation, run `npx nreki@14.1.0 init --global`. Restart the editors that use it.
+
+**Measured.** Two A/B runs on a real project (Force Peru), Claude Code with Sonnet 5.5, five paired rounds each. Cost is the CLI's `costUSD`; in our readings the 5-hour quota followed cost, not total tokens.
+
+| Task | Rounds NREKI won | Cost with NREKI | 95 % CI |
+|---|---|---|---|
+| Three issues spread over several files, exploratory | 5/5 | −27.0 % | −37 % to −16 % |
+| Three small issues, each naming its own screen | 2/5 | +12.0 % | −13 % to +44 % |
+
+NREKI pays off when a task needs exploration. On a small, well-located task its fixed cost can outweigh what it saves. Both tasks were solved 10/10 in both arms.
+
+### Context
+
+- **A freshly opened project gets a real answer.** `context` answered from a generic disk match while the index was about to finish. On the first task's queries, its first answer held 0 of the 40 lines the sessions later edited. It now waits within its existing cold-start limit (1.65 s) when the index's measured progress says it will finish in time, and returns the same answer as with a ready index (32.6 of 40).
+- **A brief task written as a list of topics is split into issues.** Agents often pass a list like "date formatting, Excel import date parsing, issue date default". Each topic is searched on its own, within one issue's budget.
+- **Functions related to a named one come along.** In a small module, sibling functions whose names share the named function's words fill the room left in the answer, up to 360 tokens. Functions that look like they hold secrets are skipped.
+- **Very large functions show up to three separate excerpts** instead of one window.
+- **Large type declarations no longer crowd out the functions that implement a behavior,** unless the task asks about types or fields.
+- **Large named functions show excerpts** around the one term of the task found inside them.
+- **Repeated occurrences of a task's term show one source line per file,** within the token cost of the plain list.
+- **The header says "partial coverage" when it showed fragments,** instead of "current and complete code".
+- **The footer follows `[Validated]`** instead of always asking for the checker.
+- **A large C/C++ file the task names gets an answer.** If the file is beyond the index size limit, `context` reads it once (up to 2 MiB, through the same read gate) for excerpts, or points to `outline` and `compress`.
+
+### Outline and compress
+
+- **Compact inventory:** `outline` with `include_raw:false` lists names and line ranges.
+- **Paging:** `offset`, `limit` and `token_budget` page the list. The continuation carries a content revision, and the listing restarts at offset 0 if the file changed.
+- **Excerpts:** `compress` with `search_text` returns windows around the matching lines. C/C++ matching tolerates different token spacing.
+- **Parse cache:** parsed sources are cached by content hash for `outline`, `compress` and engrams.
+
+### Editing
+
+- **`batch_edit` accepts nested edits.** It applies disjoint patches to a function and to functions nested in it in one transaction. It also accepts one `insert_before` together with patches on the same declaration.
+- Anchors that overlap or cross a nested boundary still reject the whole batch, and nothing is written.
+
+### Installation
+
+- **Claude Code project entries (`.mcp.json`) get `"alwaysLoad": true`.** NREKI's tools arrive with the first request instead of after a ToolSearch request. A user's own `alwaysLoad` value is kept, and user-scope entries are left as they were.
+- **Cursor entries get `"type": "stdio"`.**
+- **The Antigravity plugin rule is two lines,** so a project `AGENTS.md` is not injected twice.
+- **The CLAUDE.md block is shorter:** 268 tokens (o200k), down from 532. It drops the ToolSearch line, which agents followed even with the tools already loaded, and notes that a native Edit needs a Read of only the lines it changes.
+- **Hook v11** adds C/C++ anchors and shows the line range it scanned.
+- **Spanish task words** for dates, formats, imports and defaults map to their English code terms.
+
 ## [14.0.0] - 2026-12-07
 
 **Upgrading.** Clients are registered with an exact package version. For a project installation, run `npx nreki@14.0.0 init --project` in the project. For a user installation, run `npx nreki@14.0.0 init --global`. Add `--no-prompt` to keep your Voyage settings. Then restart every editor that uses the registration. The installer also updates hook v10. Supported Node.js versions are 22.x from 22.13 and 24 or later.

@@ -383,6 +383,8 @@ function upsertGlobalJsonMcp(
         if (ours) {
             const existingObj = existing as Record<string, unknown>;
             const merged: Record<string, unknown> = { ...existingObj, ...freshEntry };
+            // A user who set alwaysLoad (false defers NREKI's tools again) keeps that choice.
+            if (typeof existingObj.alwaysLoad === "boolean") merged.alwaysLoad = existingObj.alwaysLoad;
             const env: Record<string, unknown> = {
                 ...(isPlainObject(existingObj.env) ? existingObj.env : {}),
                 ...(isPlainObject(freshEntry.env) ? freshEntry.env : {}),
@@ -701,8 +703,8 @@ function unregisterGlobalCodexToml(home: string, dryRun: boolean): McpAction | n
 // ─── Per-agent global installers ────────────────────────────────────────────
 
 function buildGlobalAgentsRule(): string {
-    const base = readTemplate("AGENTS.md").replace(/\s+$/, "");
-    return `${base}\n- Global MCP: on your first \`nreki_navigate\`, \`nreki_code\`, or \`nreki_guard\` call and whenever switching project folders, include \`project_root:"<absolute workspace path>"\` so NREKI binds to the active workspace.\n`;
+    return "# NREKI\nStart with nreki_navigate context. Include project_root on the first call and when switching projects. " +
+        "Use the nreki-optimizer skill for focused reads and checked edits.\n";
 }
 
 /** CLAUDE.md for Cursor and Cline: without the lines about Claude Code's own Read hook and ToolSearch. */
@@ -732,6 +734,7 @@ export function registerGlobalAgent(agent: GlobalAgent, opts: GlobalRegisterOpti
 
     switch (agent) {
         case "claude": {
+            // Project registrations opt into eager loading. An existing user preference is preserved.
             const entry: Record<string, unknown> = { type: "stdio", command, args };
             if (opts.voyage !== undefined) entry.env = semanticEnv;
             actions.push(upsertGlobalJsonMcp(home, path.join(home, ".claude.json"), "mcpServers", entry, opts));
@@ -772,7 +775,7 @@ export function registerGlobalAgent(agent: GlobalAgent, opts: GlobalRegisterOpti
             return actions;
         }
         case "cursor": {
-            const entry: Record<string, unknown> = { command, args };
+            const entry: Record<string, unknown> = { type: "stdio", command, args };
             if (opts.voyage !== undefined) entry.env = semanticEnv;
             actions.push(upsertGlobalJsonMcp(home, path.join(home, ".cursor", "mcp.json"), "mcpServers", entry, opts));
             actions.push(writeOwnedFile(home, path.join(home, ".cursor", "rules", "nreki.mdc"), buildGlobalCursorRule(), force, dryRun));

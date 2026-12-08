@@ -55,6 +55,32 @@ const FILES = {
     "src/checkout.ts": "import { applyDiscount } from \"./pricing\";\nexport function checkout(total: number): number {\n    return applyDiscount(total, 0.1);\n}\n",
 };
 
+it("returns the indexed context in one call when a nearly finished index races generic disk matches", async () => {
+    const engine = engineOn(project({
+        "a.ts": "export function temperatureProbe() { return 1; }",
+        "b.ts": "export function pressureProbe() { return 2; }",
+        "c.ts": "export function alignSensor() { return 17; }",
+    }));
+    let resume!: () => void;
+    const pause = new Promise<void>(resolve => { resume = resolve; });
+    const parse = ASTParser.prototype.parse;
+    vi.spyOn(ASTParser.prototype, "parse").mockImplementation(async function (this: ASTParser, file, source, purpose = "symbols") {
+        if (purpose === "index" && path.basename(file) === "c.ts") await pause;
+        return parse.call(this, file, source, purpose);
+    });
+    const scan = engine.scanPartialNavigation.bind(engine);
+    vi.spyOn(engine, "scanPartialNavigation").mockImplementation(async (...args) => {
+        const matches = await scan(...args);
+        setTimeout(resume, 20);
+        return matches;
+    });
+    cleanups.push(async () => { resume(); await engine.ensureIndexed(); });
+    const { value, ms } = await timed(handleContext({ action: "context", query: "alignSensor" }, { engine } as RouterDependencies));
+    expect(value.content[0].text).toContain("return 17");
+    expect(value.content[0].text).not.toMatch(/Index warming|Index pending/);
+    expect(ms).toBeLessThan(2_500);
+});
+
 it("with a fresh index and a stalled graph, context gives the whole symbol and leaves out only its importers", async () => {
     const engine = engineOn(project(FILES));
     await engine.ensureIndexed();

@@ -9,7 +9,7 @@
  * - Performance: symbol lookup in many files
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -263,6 +263,24 @@ describe("findReferences", () => {
 // ─── getFileSymbols Tests ───────────────────────────────────────────
 
 describe("getFileSymbols", () => {
+    it("reuses the symbol parse across outline pages and invalidates same-size rewrites", async () => {
+        const file = path.join(testDir, "reexport.c");
+        const stamp = new Date("2020-01-02T03:04:05Z");
+        const parse = vi.spyOn(parser, "parse");
+        try {
+            fs.writeFileSync(file, "int east(void) { return 1; }\n");
+            fs.utimesSync(file, stamp, stamp);
+            expect((await getFileSymbols(file, parser))[0].name).toBe("east");
+            expect((await getFileSymbols(file, parser))[0].name).toBe("east");
+            expect(parse).toHaveBeenCalledTimes(1);
+            fs.writeFileSync(file, "int west(void) { return 2; }\n");
+            fs.utimesSync(file, stamp, stamp);
+            expect((await getFileSymbols(file, parser))[0].name).toBe("west");
+            expect(parse).toHaveBeenCalledTimes(2);
+        } finally {
+            parse.mockRestore();
+        }
+    });
     it("should list all symbols in a file", async () => {
         const filePath = path.join(testDir, "src/auth.ts");
         const symbols = await getFileSymbols(filePath, parser, testDir);

@@ -185,6 +185,7 @@ describe("global user-scope registration (zero per-project approval)", () => {
         const claudeJson = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf-8"));
         expect(claudeJson.numStartups).toBe(7);
         expect(claudeJson.mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(claudeJson.mcpServers.nreki).not.toHaveProperty("alwaysLoad");
         expect(fs.existsSync(path.join(home, ".claude", "CLAUDE.md"))).toBe(true);
         expect(fs.existsSync(path.join(home, ".claude", "skills", "nreki-optimizer", "SKILL.md"))).toBe(true);
         expect(fs.existsSync(path.join(home, ".claude", "hooks", "nreki-enforcer.mjs"))).toBe(true);
@@ -207,13 +208,19 @@ describe("global user-scope registration (zero per-project approval)", () => {
         expect(pluginManifest.name).toBe("nreki");
         const agyMcp = JSON.parse(fs.readFileSync(path.join(agyDir, "mcp_config.json"), "utf-8"));
         expect(agyMcp.mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(agyMcp.mcpServers.nreki).not.toHaveProperty("alwaysLoad"); // a Claude Code field
+        // Lazy on purpose: agy called call_mcp_tool at its first step; eager cost +1,195 tokens per request.
+        expect(agyMcp.mcpServers.nreki).not.toHaveProperty("tools");
         expect(fs.readFileSync(path.join(agyDir, "rules", "AGENTS.md"), "utf-8")).toContain("project_root");
+        expect(fs.readFileSync(path.join(agyDir, "rules", "AGENTS.md"), "utf-8")).not.toContain("patch 80 lines");
         expect(fs.existsSync(path.join(agyDir, "skills", "nreki-optimizer", "SKILL.md"))).toBe(true);
         expect(fs.existsSync(path.join(agyDir, "assets", "logo.svg"))).toBe(true);
 
         // 3. Cursor: ~/.cursor/mcp.json + ~/.cursor/rules/nreki.mdc
         const cursorMcp = JSON.parse(fs.readFileSync(path.join(home, ".cursor", "mcp.json"), "utf-8"));
         expect(cursorMcp.mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(cursorMcp.mcpServers.nreki).not.toHaveProperty("alwaysLoad");
+        expect(cursorMcp.mcpServers.nreki.type).toBe("stdio");
         expect(fs.existsSync(path.join(home, ".cursor", "rules", "nreki.mdc"))).toBe(true);
 
         // 4. Codex: ~/.codex/config.toml (no hardcoded cwd) + ~/.codex/AGENTS.md
@@ -258,6 +265,19 @@ describe("global user-scope registration (zero per-project approval)", () => {
             fs.rmSync(path.join(home, ".cursor"), { recursive: true, force: true });
             fs.rmSync(outside, { recursive: true, force: true });
         }
+    });
+
+    it.each([true, false])("Claude Code user scope preserves an explicit alwaysLoad:%s on update", (preference) => {
+        const file = path.join(home, ".claude.json");
+        registerGlobalAgent("claude", { home, version: "12.5.0" });
+        const doc = JSON.parse(fs.readFileSync(file, "utf-8"));
+        expect(doc.mcpServers.nreki).not.toHaveProperty("alwaysLoad");
+        doc.mcpServers.nreki.alwaysLoad = preference;
+        fs.writeFileSync(file, JSON.stringify(doc, null, 2));
+        registerGlobalAgent("claude", { home, version: "12.5.1" });
+        const entry = JSON.parse(fs.readFileSync(file, "utf-8")).mcpServers.nreki;
+        expect(entry.alwaysLoad).toBe(preference);
+        expect(JSON.stringify(entry.args)).toContain("nreki@12.5.1");
     });
 
     // 12.5.0 dropped the whole matcher entry, and with it the user's own hook.

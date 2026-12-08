@@ -11,8 +11,8 @@ Every tool result stays in your context for the rest of the session, so ask for 
 ## Find and read
 - Start: `nreki_navigate action:"context" query:"<the task, as given>"` returns the code the task names (symbols verbatim with line ranges, other mentions, importers) in one call. Often that is all you need to read before editing.
 - `nreki_navigate action:"fast_grep"`: exact text, gives file:line + symbol. `action:"search"`: concept search. `map` is an overview, not a way to find code.
-- `nreki_code action:"compress" focus:"a,b,c"`: only those symbols, several per call. Small files and line ranges: native Read.
-- `outline` lists a file's symbols. If it says `[BUDGET LIMIT REACHED]`, read the omitted symbols with `compress focus` before editing them.
+- Reuse code already returned. For missing symbols, `nreki_code action:"compress" focus:"a,b,c"` reads several per call. Add `search_text` for matching lines inside a large symbol. Use native Read for short ranges.
+- For names and line ranges, call `outline` with `include_raw:false`. Use `compress focus` when you need an omitted body.
 
 ## Edit
 - Use native Edit for simple single-file changes, including HTML, CSS, JSON and Markdown.

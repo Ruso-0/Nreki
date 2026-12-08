@@ -11,6 +11,7 @@
 
 import crypto from "crypto";
 import type { ParsedChunk } from "../parser.js";
+import { parseNavigationSource } from "./navigation-parse-cache.js";
 import type { NrekiEngine } from "../engine.js";
 
 export interface VisibleEngram {
@@ -32,7 +33,7 @@ export async function visibleEngramsForFile(
 ): Promise<VisibleEngram[]> {
     const stored = engine.getEngramsForFile?.(filePath);
     if (!content || !stored?.size) return [];
-    const { chunks } = await engine.getParser().parse(filePath, content);
+    const { chunks } = await parseNavigationSource(engine.getParser(), filePath, content);
     const names = qualifiedNames(chunks);
     const symbols = chunks.map((c, i) => ({
         qualified: names[i], bare: c.symbolName, body: c.rawCode, startLine: c.startLine,

@@ -374,6 +374,29 @@ describe("7a. hook v6: a whole-file dump through the shell gets the Read budget"
     const bash = (command: string) => ({ tool_name: "Bash", tool_input: { command } });
     const ps = (command: string) => ({ tool_name: "PowerShell", tool_input: { command } });
 
+    it.each([".c", ".hpp"])("shows bounded declaration anchors within a blocked %s range", (ext) => {
+        const { root } = liveProject("nreki-c-outline-");
+        const rel = "src/library" + ext;
+        const declarations = Array.from({ length: 300 }, (_, i) =>
+            `static const char *lookup_${i}(int id) { return lookup(id); }`);
+        declarations[100] = ext === ".hpp" ? "int Store::lookup(int id) const {" : "int sqlite3_lookup(int id) {";
+        declarations[101] = "    return call_in_body(id);";
+        declarations[102] = "}";
+        declarations[103] = `int ${"z".repeat(200)}(void);`;
+        declarations[105] = ext === ".hpp" ? "enum class State : unsigned {" : "typedef struct State {";
+        const file = write(root, rel, declarations.join("\n"));
+        const payload = ext === ".hpp" ? bash(`sed -n '101,200p' ${rel}`) :
+            { tool_name: "Read", tool_input: { file_path: file, offset: 101, limit: 100 } };
+        const result = runHook(HOOK_TEMPLATE, root, payload, { NREKI_READ_MAX_TOKENS: "500" });
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain(ext === ".hpp" ? "L101 Store::lookup" : "L101 sqlite3_lookup");
+        expect(result.stderr).toContain("lookup_104");
+        expect(result.stderr).toContain("L106 State");
+        expect(result.stderr).not.toMatch(/call_in_body|lookup_0\b|lookup_199\b|z{100}|lists all/);
+        expect(result.stderr).toContain(`action:"outline" path:"${rel}" query:`);
+        expect(result.stderr.length).toBeLessThan(2000);
+    });
+
     it("blocks `cat` of a big code file once, with the symbol list; the same command again passes", () => {
         const { root } = liveProject("nreki-shell-");
         const first = runHook(HOOK_TEMPLATE, root, { ...bash("cat src/big.ts"), cwd: root });
@@ -381,6 +404,23 @@ describe("7a. hook v6: a whole-file dump through the shell gets the Read budget"
         expect(first.stderr).toContain("blocked to save context");
         expect(first.stderr).toContain("handler0");
         expect(runHook(HOOK_TEMPLATE, root, { ...bash("cat src/big.ts"), cwd: root }).status).toBe(0);
+    });
+
+    it("reports actual C++ scan coverage and recognizes qualified special members", () => {
+        const { root } = liveProject("nreki-cpp-anchors-");
+        const source = Array.from({ length: 700 }, () => "// ordinary source line");
+        source[2] = "ns::Store::Store(int capacity) {";
+        source[4] = "Store::~Store() {";
+        source[6] = "ns::Store::reset();";
+        source[530] = "int outside_preview() {";
+        const file = write(root, "src/store.cpp", source.join("\n"));
+        const result = runHook(HOOK_TEMPLATE, root, { tool_name: "Read", tool_input: { file_path: file } },
+            { NREKI_READ_MAX_TOKENS: "500" });
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain("L3 ns::Store::Store()");
+        expect(result.stderr).toContain("L5 Store::~Store()");
+        expect(result.stderr).toContain("scanned L1-L512");
+        expect(result.stderr).not.toMatch(/outside_preview|Store::reset/);
     });
 
     it("measures the printed range and leaves every other command alone", () => {
@@ -441,15 +481,15 @@ describe("7b. hook v6: the project's copy steps aside for the user-level copy", 
 });
 
 describe("7c. installs", () => {
-    it("the server upgrades a v5 project hook to v10 and never downgrades a newer one", () => {
+    it("the server upgrades a v5 project hook and never downgrades a newer one", () => {
         const root = mkTmp("nreki-upgrade-");
         const hook = write(root, ".claude/hooks/nreki-enforcer.mjs", "#!/usr/bin/env node\n// nreki-enforcer:v5 — older build\n");
         const template = fs.readFileSync(HOOK_TEMPLATE, "utf8");
         expect(upgradeEnforcerHook(root, () => template)).toBe("upgraded");
-        expect(fs.readFileSync(hook, "utf8")).toContain("nreki-enforcer:v10");
-        fs.writeFileSync(hook, "// nreki-enforcer:v11 — from a newer init\n");
+        expect(fs.readFileSync(hook, "utf8")).toContain("nreki-enforcer:v11");
+        fs.writeFileSync(hook, "// nreki-enforcer:v99 — from a newer init\n");
         expect(upgradeEnforcerHook(root, () => template)).toBe("current");
-        expect(fs.readFileSync(hook, "utf8")).toContain("v11");
+        expect(fs.readFileSync(hook, "utf8")).toContain("v99");
     });
 
     it("the user-scope install takes over this folder's Claude install, keeping the user's own hooks and text", () => {
@@ -500,7 +540,7 @@ describe("7c. installs", () => {
         expect(result.actions.find(a => a.path === "CLAUDE.md")?.op).toBe("rewritten");
         const md = fs.readFileSync(path.join(project, "CLAUDE.md"), "utf8");
         expect(md).not.toContain("old instructions");
-        expect(md).toContain("ToolSearch");
+        expect(md).toContain("include_raw:false");
         expect(md).toContain("Keep this.");
         expect(md).toContain("Also this.");
         expect(runInit({ cwd: project, home, agent: "claude", mcp: false }).actions.find(a => a.path === "CLAUDE.md")?.op).toBe("skipped");

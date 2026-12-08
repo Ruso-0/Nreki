@@ -31,19 +31,23 @@ import type { ChunkRecord } from "../database.js";
 import type { SearchProvenance, SearchResult } from "../engine-types.js";
 import type { NrekiEngine } from "../engine.js";
 import { estimateTokens } from "../utils/token-estimator.js";
+import { focusExcerpts } from "../focus-excerpts.js";
 import { isSecondaryPath } from "../utils/file-filter.js";
 import { readSource } from "../utils/read-source.js";
 import { isSensitivePath, safePath } from "../utils/path-jail.js";
-import { escapeRegExp, extractDependencies, isSensitiveSignature } from "../utils/imports.js";
+import { escapeRegExp, extractDependencies, isSensitiveSignature, redactSecrets } from "../utils/imports.js";
+import { codeTokenize } from "../utils/code-tokenizer.js";
+import { parseNavigationSource } from "../utils/navigation-parse-cache.js";
 import { goPackageHolds, jsDeclarationSite, jsImportBindings, pythonModuleHolds } from "../utils/import-origin.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 import { resolveVoyageConfig } from "../search/voyage.js";
 import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
 import { indexedCssRules, linkedStylesheetRules, resolveWebSelectorDefs, webMentions } from "./context-web.js";
 import { findWebSelectorReferences, formatWebHitLocation } from "../utils/web-graph.js";
-import { visibleEngramsForFile, type VisibleEngram } from "../utils/engram-identity.js";
+import { qualifiedNames, visibleEngramsForFile, type VisibleEngram } from "../utils/engram-identity.js";
 import type { DeliveredCode } from "../session-output.js";
 import { boundedNavigation } from "./bounded-navigation.js";
+import { namedExportContext } from "./context-export.js";
 
 export { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
@@ -92,8 +96,13 @@ const UBIQUITOUS_HELPER_IMPORTERS = 10;
 /** Largest search/occurrence symbol whose guard runs are folded to fit VERBATIM_MAX_LINES. */
 const FOLD_MAX_SOURCE_LINES = 240;
 
+const schemaIntent = /\b(?:schemas?|types?|interfaces?|contracts?|columns?|fields?|properties|esquemas?|tipos?|contratos?|columnas?|campos?|propiedades)\b/i;
+function bulkyType(kind: string, lines: number): boolean {
+    return (kind === "type" || kind === "interface") && lines > VERBATIM_MAX_LINES;
+}
+
 export const CONTEXT_EDIT_HINT =
-    "When using batch_edit, send one call; in code mode, run your tests/checker right after it, in the same cell (a rejected batch writes nothing).";
+    "After batch_edit, follow [Validated]. In code mode, run outstanding checks and tests in the same cell. A rejected batch writes nothing.";
 
 /** Words that say what to do with code, not which code: no search signal in them. */
 const TASK_WORDS = new Set([
@@ -132,6 +141,7 @@ const GENERIC_WORDS = new Set([
 
 interface Picked {
     chunk: ChunkRecord;
+    issue?: string;
     /** Why it is in the package (the identifier it matched, or "search"). */
     via: string;
     /** Higher = more relevant: identifiers the task wrote like code beat plain words. */
@@ -197,11 +207,26 @@ export function splitTaskIssues(task: string): string[] {
         .filter(p => contentWords(p) >= 3 && !NEGATIVE_IMPERATIVE.test(p));
     const lines = task.split(/\r?\n/);
     const items = lines.filter(l => /^\s*(?:\d+[.)]|[-*•])\s+/.test(l));
-    for (const parts of [items, lines, task.split(/(?<=[.!?])\s+/), task.split(";")]) {
+    for (const parts of [items, lines, task.split(/(?<=[.!?])\s+/)]) {
         const issues = keep(parts);
         if (issues.length >= 2) return issues.slice(0, ISSUES_MAX);
     }
-    return [];
+    // A delimited list of short topics can include two-word fragments. Preserve the
+    // existing semicolon split for longer prose or lists containing negative instructions.
+    const prose = task.trim().replace(/[.]$/, "");
+    const label = /^(?:issues|bugs|topics|incidencias|problemas|temas)\s*:\s*/iu.exec(prose);
+    const delimiter = prose.includes(";") ? ";" : ",";
+    const topics = prose.slice(label?.[0].length ?? 0).split(delimiter).map(p => p.trim());
+    const clauses = delimiter === ";" ? keep(topics) : [];
+    const fallback = clauses.length >= 2 ? clauses.slice(0, ISSUES_MAX) : [];
+    if (topics.length < (label || delimiter === ";" ? 2 : 3) || topics.length > ISSUES_MAX) return fallback;
+    const proseStart = /^(?:if|when|then|while|because|unless|although|after|before|including|and|or|copy|compare|list|show|use|the|si|cuando|entonces|porque|mientras|incluyendo|compara|copia|usa|y|o)\b/iu;
+    const isTopic = (p: string): boolean => /^[\p{L}\p{N}_$ /-]+$/u.test(p) && p.split(/\s+/).length <= 14 && contentWords(p) <= 8
+        && contentWords(p) >= 2 && !proseStart.test(p) && !NEGATIVE_IMPERATIVE.test(p);
+    if (!topics.every(isTopic)) return fallback;
+    // Variants of one field ("home address, billing address, shipping address") stay together.
+    const heads = new Set(topics.map(p => p.split(/\s+/).at(-1)?.toLowerCase()));
+    return label || heads.size > 1 ? topics : fallback;
 }
 
 /**
@@ -214,7 +239,7 @@ async function searchTask(
     engine: NrekiEngine, root: string, issues: string[], scope: Scope, allowRerank: boolean, modes: Set<string>,
     fullTask?: string,
 ): Promise<{
-    hits: ChunkRecord[];
+    hits: Array<ChunkRecord & { issue?: string }>;
     files: Set<string>;
     empty: string[];
     primary: Set<string>;
@@ -242,7 +267,14 @@ async function searchTask(
                 ...(unrerankedReason && !perIssueRerank ? { unrerankedReason } : {}),
             });
         retrievals.push(engine.getLastSearchProvenance?.(found) ?? { mode: "bm25" });
-        return (scope ? found.filter(r => scope(r.path)) : found).slice(0, k);
+        const hits = (scope ? found.filter(r => scope(r.path)) : found).slice(0, k);
+        // Keep the provider's order within each group. A large structural declaration
+        // often shares the words of a behavior issue without implementing that behavior.
+        if (!schemaIntent.test(query) && hits.some(r => r.nodeType === "func" || r.nodeType === "method")) {
+            const structural = (r: SearchResult) => Number(bulkyType(r.nodeType, r.endLine - r.startLine + 1));
+            hits.sort((a, b) => structural(a) - structural(b));
+        }
+        return hits;
     };
     const primary = new Set<string>();
     const epicenters = new Set<string>();
@@ -290,9 +322,11 @@ async function searchTask(
         for (const e of ref.epicenterRels) epicenters.add(e);
         refinedLists.push(ref);
     }
-    const hits: ChunkRecord[] = [];
+    const hits: Array<ChunkRecord & { issue?: string }> = [];
     for (let rank = 0; rank < HITS_PER_ISSUE; rank++) {
-        for (const ref of refinedLists) if (ref.kept[rank]) hits.push(fromSearch(ref.kept[rank]));
+        for (const [i, ref] of refinedLists.entries()) {
+            if (ref.kept[rank]) hits.push({ ...fromSearch(ref.kept[rank]), issue: issues[i] });
+        }
     }
     for (const ref of refinedLists) {
         if (ref.meeting) {
@@ -351,7 +385,8 @@ function focusedLargeSymbolWindow(
     startLine: number,
     name: string,
     queryTerms: ReadonlySet<string>,
-): { body: string; matchedSlice: string | null } {
+    spread: boolean,
+): { body: string; matchedSlice: string | null; ranges?: Array<{ start: number; body: string }> } {
     const lines = rawCode.replace(/\r\n/g, "\n").split("\n");
     const fallback = `${lines[0]}\n// … ${lines.length} lines: compress focus:"${name}"`;
     if (lines.length <= 2 || queryTerms.size === 0) return { body: fallback, matchedSlice: null };
@@ -369,6 +404,37 @@ function focusedLargeSymbolWindow(
         if (score > 0) anyMatch = true;
     }
     if (!anyMatch) return { body: fallback, matchedSlice: null };
+
+    // A dense cluster in a large function can hide a second, distant operation.
+    // Reserve at most 33 source lines for disjoint matches, favoring distinguishing terms.
+    if (spread && lines.length > FOLD_MAX_SOURCE_LINES && terms.length > 1 && terms.length <= 32) {
+        const frequencies = terms.map(() => 0);
+        const candidates: Array<{ row: number; matched: number[]; score: number }> = [];
+        for (let row = 1; row < lines.length; row++) {
+            if (!lineScores[row]) continue;
+            const lower = lines[row].toLowerCase();
+            const matched = terms.flatMap((term, i) => lower.includes(term) ? [i] : []);
+            for (const i of matched) frequencies[i]++;
+            candidates.push({ row, matched, score: 0 });
+        }
+        const weights = frequencies.map(n => Math.log1p(lines.length / Math.max(1, n)));
+        for (const hit of candidates) hit.score = hit.matched.reduce((sum, i) => sum + weights[i], 0);
+        candidates.sort((a, b) => b.score - a.score || a.row - b.row);
+        const peaks: number[] = [];
+        for (const { row } of candidates) {
+            if (peaks.every(p => Math.abs(p - row) > 10)) peaks.push(row);
+            if (peaks.length === 3) break;
+        }
+        if (peaks.length >= 2 && Math.max(...peaks) - Math.min(...peaks) >= LARGE_WINDOW_LINES) {
+            const ranges = peaks.sort((a, b) => a - b).map(row => {
+                const first = Math.max(1, row - 5), last = Math.min(lines.length - 1, row + 5);
+                return { start: startLine + first, end: startLine + last, body: lines.slice(first, last + 1).join("\n") };
+            });
+            const excerpts = ranges.map(r => `${name} L${r.start}-L${r.end}\n${r.body}`).join("\n");
+            return { body: `${lines[0]}\n// source excerpts; full body: compress focus:"${name}"\n${excerpts}`,
+                matchedSlice: ranges.map(r => r.body).join("\n"), ranges };
+        }
+    }
 
     const winLen = Math.min(LARGE_WINDOW_LINES, lines.length - 1);
     let clusterStart = 1;
@@ -402,8 +468,35 @@ function focusedLargeSymbolWindow(
     const fileEnd = startLine + winEnd;
     return {
         body: `${lines[0]}\n// … L${fileStart}-L${fileEnd} (matched window of ${lines.length}L; mode:"patch" works directly on visible lines, or full body: compress focus:"${name}")\n${slice}`,
-        matchedSlice: slice,
+        matchedSlice: slice, ranges: [{ start: fileStart, body: slice }],
     };
+}
+
+/** Repeated paths can pay for a source line from each file a named definition missed. */
+function occurrenceLocations(word: string, hits: Array<{ file: string; line: number; source: string }>, showSource: boolean): string {
+    const suffix = hits.length >= OCCURRENCES_PER_NAME ? ", …" : "";
+    const format = (locations: string) => `${word} at: ${locations}${suffix}`;
+    const plain = format(hits.map(h => `${h.file}:L${h.line}`).join(", "));
+    if (!showSource || hits.length < 2) return plain;
+
+    const files = new Map<string, typeof hits>();
+    for (const hit of hits) {
+        const group = files.get(hit.file);
+        if (group) group.push(hit);
+        else files.set(hit.file, [hit]);
+    }
+    if (files.size === hits.length) return plain;
+    const groups = [...files.values()];
+    const rows = groups.map(group => `${group[0].file}:${group.map(h => `L${h.line}`).join(",")}`);
+    const budget = estimateTokens(plain);
+    for (const [i, group] of groups.entries()) {
+        const { line, source } = group[0];
+        if (source.length > 160) continue;
+        const location = rows[i];
+        rows[i] += ` (L${line}: ${source})`;
+        if (estimateTokens(format(rows.join("; "))) > budget) rows[i] = location;
+    }
+    return format(rows.join("; "));
 }
 
 /** A call that only validates: requireX(…), assertX(…), invariant(…), ensureX(…), checkX(…). */
@@ -924,11 +1017,11 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     const picked: Picked[] = [];
     const seen = new Set<string>();
     const keyOf = (c: ChunkRecord) => `${c.path}\u0000${c.start_line}\u0000${c.end_line}`;
-    const take = (c: ChunkRecord, via: string, rank: number): void => {
+    const take = (c: ChunkRecord, via: string, rank: number, issue?: string): void => {
         const k = keyOf(c);
         if (seen.has(k)) return;
         seen.add(k);
-        picked.push({ chunk: c, via, rank, orderIdx: picked.length });
+        picked.push({ chunk: c, via, rank, issue, orderIdx: picked.length });
     };
 
     // 1. Symbols the task names. A code-shaped name, or a plain word defined
@@ -1048,7 +1141,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
         picked.length = 0;
         seen.clear();
         for (const p of kept) take(p.chunk, p.via, p.rank);
-        for (const r of hits) take(r, "search", primarySearch.has(relOf(root, r.path)) ? 0.5 : 0);
+        for (const r of hits) take(r, "search", primarySearch.has(relOf(root, r.path)) ? 0.5 : 0, r.issue);
     } else if (picked.some(p => p.rank >= 2) && picked.some(p => p.rank < 2)) {
         // Every issue already named an explicit symbol: prune unhinted lowercase weak words,
         // while keeping PascalCase types/classes (e.g. `interface Invoice`) named by the task.
@@ -1079,7 +1172,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             if (staleHit) hits = await engine.fastGrep(word, 60);
         }
         const whole = new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`);
-        const at: string[] = [];
+        const at: Array<{ file: string; line: number; source: string }> = [];
         const lines = new Set<string>();
         for (const h of hits) {
             if (!inScope(h.path)) continue;
@@ -1092,7 +1185,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 const loc = `${rel}:L${h.start_line + i}`;
                 if (lines.has(loc)) continue;
                 lines.add(loc);
-                at.push(loc);
+                at.push({ file: rel, line: h.start_line + i, source: rows[i].trim() });
             }
             if (inChunk && h.symbol_name) {
                 enclosing.push({
@@ -1102,7 +1195,10 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 });
             }
         }
-        if (at.length > 0) occurrences.push(`${word} at: ${at.join(", ")}${lines.size >= OCCURRENCES_PER_NAME ? ", …" : ""}`);
+        if (at.length > 0) {
+            const uncovered = picked.length > 0 && !picked.some(p => p.chunk.raw_code.includes(word));
+            occurrences.push(occurrenceLocations(word, at, uncovered));
+        }
     }
 
     // 3. No symbol named, but fields/properties are: the code that holds them.
@@ -1129,7 +1225,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
         for (const f of primary) primarySearch.add(f);
         for (const e of epicenters) epicenterSearch.add(e);
         unfound = empty;
-        for (const r of hits) take(r, "search", primarySearch.has(relOf(root, r.path)) ? 0.5 : 0);
+        for (const r of hits) take(r, "search", primarySearch.has(relOf(root, r.path)) ? 0.5 : 0, r.issue);
     }
 
     // 4b. When search landed on HTML/CSS files, pull in coupled base CSS rules
@@ -1145,7 +1241,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 isLinked(p.chunk.path) || (issueCount > 1 && p.rank > 0));
             picked.length = 0;
             seen.clear();
-            for (const p of kept) take(p.chunk, p.via, p.rank);
+            for (const p of kept) take(p.chunk, p.via, p.rank, p.issue);
         }
         for (const rule of rules) take(rule, "css-coupled", 0.55);
     }
@@ -1158,8 +1254,10 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
 
     // 5. Render: most relevant first, then by file. Over budget → one-line pointers.
     // The default grows with the issues of the task (up to 3): one issue's worth each.
+    // A terse list needs one search per topic, within the same response budget as its unsplit form.
+    const briefTopics = issueCount > 1 && task.length <= 200 && !task.includes("\n") && /[,;]/.test(task);
     const budget = Math.min(CONTEXT_MAX_BUDGET, Math.max(300, Math.floor(
-        params.token_budget ?? CONTEXT_DEFAULT_BUDGET * Math.min(3, searched.length > 0 ? issueCount : 1))));
+        params.token_budget ?? CONTEXT_DEFAULT_BUDGET * Math.min(3, searched.length > 0 && !briefTopics ? issueCount : 1))));
     kept.sort((a, b) => b.rank - a.rank || (a.via === "search" && b.via === "search" ? a.orderIdx - b.orderIdx : order(a.chunk, b.chunk)));
     const byFile = new Map<string, Picked[]>();
     for (const p of kept) {
@@ -1175,19 +1273,29 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     const pointers: string[] = [];
     // The response header, fences and edit hint are part of an explicit caller budget.
     const editHint = deps.sessionOutput && !/codex/i.test(deps.clientInfo?.name ?? "")
-        ? "After batch_edit, run the project's checker and tests."
+        ? "After batch_edit, follow [Validated] and run the outstanding checks and tests."
         : CONTEXT_EDIT_HINT;
     const delivered: DeliveredCode[] = [];
     let used = params.token_budget === undefined ? 0 : estimateTokens(editHint) + (deps.sessionOutput ? 54 : 30);
     const shownByFile = new Map<string, string[]>();
     const wholeShown = new Set<string>();
-    const shownCode: Array<{ file: string; text: string; code: string }> = [];
+    const shownCode: Array<{ file: string; text: string; code: string; family?: { name: string; notes: VisibleEngram[] } }> = [];
+    // Multiple code identifiers can describe a workflow; a single exact lookup should stay small.
+    const asksForFamily = /\b(?:siblings?|variants?|variantes?|herman[ao]s|overloads)\b/i.test(task)
+        || notSymbols.some(word => strong.includes(word) && !isCapitalized.has(word));
     // Page furniture copied into many files (a site footer) is shown once.
     const shownBodies = new Map<string, string>();
-    const windowQueryTerms = new Set(
-        (expandSpanishContextQuery(task).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().match(/[a-z_$][a-z0-9_$]*/g) ?? [])
+    let hasPartialBlocks = false;
+    const literalTerms = extractLiteralTerms(task);
+    const preferImplementation = !schemaIntent.test(task) &&
+        kept.some(p => p.chunk.node_type === "func" || p.chunk.node_type === "method");
+    const excerptTerms = [...new Set([...literalTerms, ...strong.filter(term => !capitalized.includes(term))])];
+    const termsForWindow = (query: string) => new Set(
+        ((query.length <= 200 ? expandSpanishContextQuery(query) : query)
+            .normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().match(/[a-z_$][a-z0-9_$]*/g) ?? [])
             .filter(w => w.length >= 3 && !GENERIC_WORDS.has(w) && !TASK_WORDS.has(w)),
     );
+    const windowQueryTerms = termsForWindow(task);
     const engramComments = (notes: VisibleEngram[]) =>
         notes.map(note => `\n// [Engram ${note.qualified}]: ${note.insight}`).join("");
 
@@ -1227,9 +1335,10 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             }
         } catch { /* graph unavailable: no importer line */ }
         const fileText = source?.replace(/\r\n/g, "\n") ?? null;
+        const fileTokens = fileText === null ? 0 : estimateTokens(fileText);
         if (fileText !== null && !countedRawFiles.has(file)) {
             countedRawFiles.add(file);
-            rawFilesTokens += estimateTokens(fileText);
+            rawFilesTokens += fileTokens;
         }
         const notes = source ? await visibleEngramsForFile(engine, absWhole, source) : [];
         // Epicenters up to 135L whole; upstream helpers up to 80L whole; secondary tail up to 24L whole.
@@ -1268,28 +1377,52 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             const fallbackPointer = `${c.raw_code.split("\n")[0]}\n// … ${lineCount} lines: compress focus:"${name}"`;
             let body: string;
             let codeForImports: string | null = null;
+            let excerptRanges: Array<{ start: number; body: string }> = [];
             if (c.node_type === "html_anchor") {
                 body = `${c.raw_code}\n// full body: compress focus:"${name}"`;
+            } else if (p.via === "search" && preferImplementation && bulkyType(c.node_type, lineCount)) {
+                body = fallbackPointer;
             } else if (lineCount <= VERBATIM_MAX_LINES) {
                 body = c.raw_code;
                 codeForImports = c.raw_code;
-            } else if (p.via === "search" || p.via === "occurrence") {
+            } else {
+                const inferred = p.via === "search" || p.via === "occurrence";
                 // Preconditions folded first: the whole algorithm, top to bottom, in one call.
-                const foldedBody = lineCount <= FOLD_MAX_SOURCE_LINES ? foldGuardStatements(c.raw_code, c.start_line, name) : null;
+                const foldedBody = inferred && lineCount <= FOLD_MAX_SOURCE_LINES ? foldGuardStatements(c.raw_code, c.start_line, name) : null;
                 const foldCost = foldedBody !== null ? estimateTokens(header) + estimateTokens(foldedBody) + 2 : Infinity;
-                const win = foldedBody === null ? focusedLargeSymbolWindow(c.raw_code, c.start_line, name, windowQueryTerms) : null;
-                const winCost = win ? estimateTokens(header) + estimateTokens(win.body) + 2 : Infinity;
                 if (foldedBody !== null && (used + foldCost <= budget || blocks.length === 0)) {
                     body = foldedBody;
                     codeForImports = foldedBody;
-                } else if (win && win.matchedSlice !== null && (used + winCost <= budget || blocks.length === 0)) {
-                    body = win.body;
-                    codeForImports = win.body;
                 } else {
                     body = fallbackPointer;
+                    // An explicit, unambiguous interior term can occur in several distant branches.
+                    // Use the same bounded source windows as compress(search_text) in this response.
+                    const terms = excerptTerms.length <= 12 ? excerptTerms.filter(term =>
+                        !name.split(/\.|::/).includes(term) && c.raw_code.includes(term)) : [];
+                    if (terms.length === 1) {
+                        const literal = terms[0];
+                        const excerpt = focusExcerpts(new Set([{ rawCode: c.raw_code, symbolName: name,
+                            startLine: c.start_line, startIndex: c.start_index, endIndex: c.end_index,
+                        }]), literal, path.extname(file));
+                        const howToRead = /\.html?$/i.test(file) ? ` (${lineCount} lines: compress focus:"${name}")` : "";
+                        const snippet = `// excerpts for ${JSON.stringify(literal)}${howToRead}\n${excerpt.text}`;
+                        if (excerpt.delivered.length && used + estimateTokens(header) + estimateTokens(snippet) + 2 <= budget) {
+                            body = snippet;
+                            codeForImports = excerpt.delivered.map(r => r.body).join("\n");
+                            excerptRanges = excerpt.delivered;
+                        }
+                    }
+                    if (inferred && body === fallbackPointer && foldedBody === null) {
+                        const terms = p.issue ? termsForWindow(p.issue) : windowQueryTerms;
+                        const win = focusedLargeSymbolWindow(c.raw_code, c.start_line, name, terms, task.length <= 200);
+                        if (win.matchedSlice !== null && (used + estimateTokens(header) + estimateTokens(win.body) + 2 <= budget || blocks.length === 0)) {
+                            body = win.body;
+                            // The first source line is also visible and can reference imported types.
+                            codeForImports = c.raw_code.split("\n", 1)[0] + "\n" + win.matchedSlice;
+                            excerptRanges = win.ranges ?? [];
+                        }
+                    }
                 }
-            } else {
-                body = fallbackPointer;
             }
             const location = `${rel}:L${c.start_line}-L${c.end_line}`;
             const bodyKey = body.replace(/\s+/g, " ").trim();
@@ -1301,6 +1434,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 if (used + pointerCost <= budget) {
                     used += pointerCost;
                     blocks.push(pointer);
+                    hasPartialBlocks = true;
                 } else {
                     pointers.push(`${name} ${location}`);
                 }
@@ -1313,8 +1447,11 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             }
             used += cost;
             blocks.push(`${header}\n${body}`);
+            if (body !== c.raw_code || c.node_type === "html_anchor") hasPartialBlocks = true;
             if (deps.sessionOutput && c.node_type !== "html_anchor" && body === c.raw_code) {
                 delivered.push({ file: absWhole, start: c.start_line, body });
+            } else if (deps.sessionOutput) {
+                for (const range of excerptRanges) delivered.push({ file: absWhole, ...range });
             }
             if (bodyKey.length >= DUPLICATE_BODY_MIN_CHARS) shownBodies.set(bodyKey, location);
             const names = shownByFile.get(file) ?? [];
@@ -1323,7 +1460,10 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             if (symKey && c.node_type !== "html_anchor" && lineCount <= VERBATIM_MAX_LINES) names.push(symKey);
             shownByFile.set(file, names);
             if (!secondaryOnly && fileText !== null && codeForImports !== null) {
-                shownCode.push({ file, text: fileText, code: codeForImports });
+                const family = asksForFamily && p.rank === 2 && c.node_type === "func" && (!c.qualified_name || c.qualified_name === c.symbol_name)
+                    && fileTokens <= WHOLE_FILE_TOKENS && fileText.split("\n").length <= WHOLE_FILE_LINES
+                    ? { name, notes } : undefined;
+                shownCode.push({ file, text: fileText, code: codeForImports, family });
             }
         }
     }
@@ -1378,7 +1518,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     // Text the task asks to change wherever it appears: every line holding it, any
     // case, within token_budget (over it, one line saying where to get the list).
     const literals: string[] = [];
-    for (const term of extractLiteralTerms(task)) {
+    for (const term of literalTerms) {
         const mention = await literalMentions(engine, root, term, inScope);
         if (!mention) continue;
         const fullCost = estimateTokens(mention.full) + 1;
@@ -1397,6 +1537,9 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
 
     const provBadge = [...searchModes].map(mode => ` ${mode}`).join("");
     if (blocks.length === 0 && occurrences.length === 0 && literals.length === 0) {
+        const fromExport = !scopeNote && await namedExportContext(task, params.path,
+            new Set([...strong, ...weak]), inScope, budget, deps);
+        if (fromExport) return { content: [{ type: "text", text: fromExport }] };
         return {
             content: [{
                 type: "text" as const,
@@ -1405,6 +1548,34 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                     (gone.length > 0 ? `\nno longer in the current file (it changed since indexing): ${gone.join("; ")}` : ""),
             }],
         };
+    }
+
+    // Only spend remaining room on related functions after named code, occurrences and imports.
+    const siblings: string[] = [];
+    let room = Math.min(360, budget - used - 15);
+    for (const { file, text, family } of shownCode) {
+        if (!family || room <= 0) continue;
+        const terms = codeTokenize(family.name).filter(t => t.length >= 3 && !GENERIC_WORDS.has(t));
+        if (terms.length < 2) continue;
+        const absolute = path.resolve(root, file);
+        const parsed = await parseNavigationSource(engine.getParser(), absolute, text);
+        const qualified = qualifiedNames(parsed.chunks);
+        const visible = shownByFile.get(file)!;
+        for (const [index, c] of parsed.chunks.entries()) {
+            if (c.nodeType !== "func" || qualified[index] !== c.symbolName || visible.includes(c.symbolName)) continue;
+            const nameWords = codeTokenize(c.symbolName);
+            const signature = codeTokenize(c.rawCode.split(/[\n{]/, 1)[0]);
+            if (!terms.some(t => nameWords.includes(t)) || terms.filter(t => signature.includes(t)).length < 2) continue;
+            if (isSensitiveSignature(c.rawCode) || redactSecrets(c.rawCode) !== c.rawCode) continue;
+            const notes = family.notes.filter(n => n.qualified === c.symbolName);
+            const block = `// ${file}:L${c.startLine}-L${c.endLine}${engramComments(notes)}\n${c.rawCode}`;
+            const cost = estimateTokens(block) + 2;
+            if (cost > room) continue;
+            room -= cost;
+            siblings.push(block);
+            visible.push(c.symbolName);
+            if (deps.sessionOutput) delivered.push({ file: absolute, start: c.startLine, body: c.rawCode });
+        }
     }
 
     // What was shown in full counts as read for the blind-edit rule.
@@ -1423,11 +1594,10 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     const nSymbols = blocks.length;
     // Say what the agent holds: in the A/B, agents re-read the four bodies
     // they had just received (one more turn, ~20k tokens re-sent).
-    const complete = pointers.length === 0
-        && !blocks.some(b => b.includes(" lines: compress focus:") || b.includes("full body: compress focus:"));
+    const complete = pointers.length === 0 && !hasPartialBlocks;
     const holding = complete
-        ? "current and complete code; no further read is needed"
-        : "current code; the ones marked with a line count or listed below were not shown whole";
+        ? "current and complete code; no further read is needed for the symbols shown"
+        : "partial coverage; see the source ranges below";
     const wholeNote = wholeShown.size > 0 ? ` — a "whole file" block is the complete current file: no further read of it is needed` : "";
     parts.push(nSymbols === 0
         ? `context${provBadge}: no code block to show; where the text the task names appears:`
@@ -1440,6 +1610,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 : `context: ${nSymbols} symbol(s) the task names — ${holding}`);
     if (blocks.length > 0) parts.push("```\n" + blocks.join("\n\n") + "\n```");
     if (helpers.length > 0) parts.push("what that code imports (short definitions):\n```\n" + helpers.join("\n") + "\n```");
+    if (siblings.length > 0) parts.push("related functions in the same module:\n```\n" + siblings.join("\n\n") + "\n```");
     if (occurrences.length > 0) parts.push(occurrences.join("\n"));
     if (literals.length > 0) parts.push(literals.join("\n"));
     if (pointers.length > 0) parts.push(`over budget, not shown: ${pointers.join("; ")}`);

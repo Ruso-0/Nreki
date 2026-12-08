@@ -11,6 +11,7 @@ import path from "path";
 import { ASTParser, type ParsedChunk } from "./parser.js";
 import { shouldProcess } from "./utils/file-filter.js";
 import { readSource } from "./utils/read-source.js";
+import { parseNavigationSource } from "./utils/navigation-parse-cache.js";
 import { readAdmittedSource, ReadChecks } from "./utils/safe-read.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { qualifiedNames } from "./utils/engram-identity.js";
@@ -416,26 +417,35 @@ export async function getFileSymbols(
     parser: ASTParser,
     projectRoot?: string
 ): Promise<DefinitionResult[]> {
+    return (await getFileOutline(filePath, parser, projectRoot)).symbols;
+}
+
+export async function getFileOutline(
+    filePath: string,
+    parser: ASTParser,
+    projectRoot?: string
+): Promise<{ symbols: DefinitionResult[]; truncated: boolean; source: string; revision: string }> {
     await parser.initialize();
 
     const ext = path.extname(filePath).toLowerCase();
-    if (!parser.isSupported(ext)) return [];
+    const empty = { symbols: [], truncated: false, source: "", revision: "" };
+    if (!parser.isSupported(ext)) return empty;
 
     let content: string;
     try {
         content = readSource(filePath);
     } catch {
-        return [];
+        return empty;
     }
 
-    const result = await parser.parse(filePath, content);
+    const result = await parseNavigationSource(parser, filePath, content);
     const contentLines = content.split("\n");
     const relPath = projectRoot
         ? path.relative(projectRoot, filePath).replace(/\\/g, "/")
         : filePath;
 
     const qualified = qualifiedNames(result.chunks);
-    return result.chunks.map((chunk, i) => {
+    const symbols = result.chunks.map((chunk, i) => {
         const name = chunk.symbolName || extractName(chunk);
         return {
             filePath: relPath,
@@ -450,4 +460,5 @@ export async function getFileSymbols(
             aliases: chunk.aliases,
         };
     });
+    return { symbols, truncated: result.truncated === true, source: content, revision: result.revision };
 }

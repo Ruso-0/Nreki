@@ -1119,7 +1119,7 @@ server.registerTool(
     {
         description:
             "context: task -> code, mentions, importers (token_budget). fast_grep: exact text or regex in code, docs and configs -> file:line [symbol]; group_by match/file/count. " +
-            "search: concept. definition/references: by symbol. outline: symbols of path. type_shape: resolved TS type. " +
+            "search: concept. definition/references: symbol. outline path (query/offset/limit/token_budget), include_raw:false for names/ranges. type_shape: TS type. " +
             "prepare_refactor: rename sites. map: overview. orphan_oracle: unreachable files. type_graph: uses of type_name.",
         inputSchema: z.object({
             action: z.enum(["context", "search", "definition", "references", "outline", "map", "prepare_refactor", "orphan_oracle", "type_shape", "fast_grep", "type_graph"]),
@@ -1140,7 +1140,7 @@ server.registerTool(
             include_raw: optBool(a.include_raw), kind: optStr(a.kind), signatures: optBool(a.signatures),
             refresh: optBool(a.refresh), auto_context: optBool(a.auto_context), depth: optStr(a.depth),
             type_name: optStr(a.type_name), walk_depth: optNum(a.walk_depth), direction: optStr(a.direction),
-            max_nodes: optNum(a.max_nodes), token_budget: optNum(a.token_budget),
+            max_nodes: optNum(a.max_nodes), token_budget: optNum(a.token_budget), offset: optNum(a.offset), revision: optStr(a.revision),
             ignore_case: args.ignore_case, regex: optBool(a.regex), group_by: optStr(a.group_by),
         };
         return wrapWithCircuitBreaker(
@@ -1159,9 +1159,9 @@ server.registerTool(
     "nreki_code",
     {
         description:
-            "read: whole file, since:receipt skips known lines. compress focus:\"a,b\" (walk_depth). " +
-            "edit/batch_edit: change or delete (new_code:\"\") a symbol by name; syntax and types are checked before writing, nothing is written on error. " +
-            "mode patch: replace search_text with replace_text inside the symbol (cheapest; without symbol, a search_text unique in the file picks it). undo: revert the last edit of path. " +
+            "read: whole file, since:receipt skips known lines. compress focus:\"a,b\" (walk_depth), search_text for excerpts. " +
+            "edit/batch_edit: change or delete (new_code:\"\") named symbols, check syntax and available types; nothing is written on error. " +
+            "mode patch: replace search_text with replace_text inside symbol; omit symbol for a unique match. undo: revert last edit of path. " +
             "filter_output: shrink terminal text (output). Also: compress:true or level for skeletons, project_root.",
         inputSchema: z.object({
             action: z.enum(["read", "compress", "edit", "batch_edit", "undo", "filter_output"]),

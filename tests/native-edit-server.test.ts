@@ -83,7 +83,7 @@ describe("built MCP server native-edit integration", () => {
             const init = await runNode(root, [builtServer, "init", "--agent", "claude"]);
             expect(init.code, init.stderr).toBe(0);
             const installedHook = path.join(root, ".claude", "hooks", "nreki-enforcer.mjs");
-            expect(fs.readFileSync(installedHook, "utf8")).toContain("nreki-enforcer:v10");
+            expect(fs.readFileSync(installedHook, "utf8")).toContain("nreki-enforcer:v11");
             expect(serverStderr).toContain("PROJECT mode detected");
             const pid = transport.pid;
             expect(pid).not.toBeNull();

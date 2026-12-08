@@ -68,8 +68,15 @@ export async function boundedNavigation(
                 try { await beforeDeadline(reconcile, Math.min(richDeadline, started + 300)); }
                 catch (err) { if (!(err instanceof NavigationTimeout)) throw err; }
                 if (!engine.hasFreshIndex()) {
-                    const waitUntil = Math.min(richDeadline, started + (engine.hasIndexedFiles() ? 600 : 1650));
-                    const found = scan().then(() => hits.length ? undefined : reconcile);
+                    // A hit on a generic word can discard an almost ready ranked context.
+                    // Wait within the existing cold-start limit when measured file progress supports it.
+                    const coldWaitMs = 1650;
+                    const progress = engine.getIndexProgress();
+                    const elapsed = performance.now() - started;
+                    const nearReady = action === "context" && progress.filesVerified > 0 && !!progress.totalFiles
+                        && elapsed * progress.totalFiles / progress.filesVerified <= coldWaitMs;
+                    const waitUntil = Math.min(richDeadline, started + (nearReady || !engine.hasIndexedFiles() ? coldWaitMs : 600));
+                    const found = scan().then(() => hits.length && !nearReady ? undefined : reconcile);
                     await beforeDeadline(Promise.race([reconcile, found]), waitUntil);
                 }
             } catch (err) {

@@ -234,6 +234,46 @@ describe("Batch Edit ACID", () => {
         expect(result.error).toContain("Overlapping");
     });
 
+    const originalComponent = [
+        "export function BatchImport() {",
+        "    const caption = 'Import';",
+        "    function handleImport() {",
+        "        return 'pending';",
+        "    }",
+        "    return <button onClick={handleImport}>{caption}</button>;",
+        "}",
+    ].join("\r\n");
+
+    const componentCases = [[false, true], [true, true], [true, false]];
+    it.each(componentCases)("edits a component (insert helper: %s, edit child: %s)", async (insertHelper, editChild) => {
+        const prelude = "// Importación 🗂\r\n";
+        const file = writeTmp(`component-${insertHelper}-${editChild}.tsx`, prelude + originalComponent);
+        const parent: BatchEditOp = { path: file, symbol: "", mode: "patch",
+            search_text: "const caption = 'Import';", replace_text: "const caption = 'Import rows';" };
+        const edits = [parent];
+        if (editChild) edits.unshift({ path: file, symbol: "", mode: "patch", search_text: "return 'pending';", replace_text: "return 'ready';" });
+        const helper = "function defaultCaption() { return 'Import'; }";
+        if (insertHelper) edits.unshift({ path: file, symbol: "BatchImport", mode: "insert_before", new_code: helper });
+        const result = await batchSemanticEdit(edits, parser, sandbox, tmpDir);
+        expect(result.error).toBeUndefined();
+        const component = originalComponent.replace("'pending'", editChild ? "'ready'" : "'pending'").replace("'Import'", "'Import rows'");
+        expect(fs.readFileSync(file, "utf8")).toBe(prelude + (insertHelper ? helper + "\r\n\r\n" : "") + component);
+        expect(result.newRawCodes?.get(parent.rawCodeKey!)).toBe(component);
+    });
+
+    it("rejects intersecting nested patch anchors and preserves the entire batch", async () => {
+        const file = writeTmp("nested-conflict.tsx", originalComponent);
+        const other = writeTmp("unrelated.ts", "export const label = 'before';");
+        const result = await batchSemanticEdit([
+            { path: other, symbol: "", mode: "patch", search_text: "'before'", replace_text: "'after'" },
+            { path: file, symbol: "BatchImport", mode: "patch", search_text: "return 'pending';", replace_text: "return 'ready';" },
+            { path: file, symbol: "handleImport", mode: "patch", search_text: "'pending'", replace_text: "'done'" },
+        ], parser, sandbox, tmpDir);
+        expect(result.error).toMatch(/overlap/i);
+        expect(fs.readFileSync(file, "utf8")).toBe(originalComponent);
+        expect(fs.readFileSync(other, "utf8")).toBe("export const label = 'before';");
+    });
+
     it("should return error when symbol not found", async () => {
         const file = writeTmp("notfound.ts", "function exists(): void {}");
 
@@ -351,7 +391,7 @@ describe("Batch Edit ACID: Intra-Symbol Multi-Patching (Block 3)", () => {
         const result = await batchSemanticEdit(edits, parser, sandbox, tmpDir);
 
         expect(result.success).toBe(false);
-        expect(result.error).toMatch(/ALL edits to the same symbol must use mode:"patch"/i);
+        expect(result.error).toMatch(/send replace or insert_after on its own/i);
     });
 
     // STRESS — validates causal sequencing: P2 inherits P1's structural mutations.

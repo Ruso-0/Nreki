@@ -20,6 +20,8 @@ import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { handleContext, extractTaskIdentifiers, splitTaskIssues, CONTEXT_EDIT_HINT } from "../src/handlers/context-pack.js";
 import { handlePrepareRefactor } from "../src/handlers/navigate.js";
 import { handleCompress, handleRead } from "../src/handlers/code/read.js";
+import { focusExcerpts } from "../src/focus-excerpts.js";
+import { SessionOutput } from "../src/session-output.js";
 import { generateRepoMap, repoMapToText } from "../src/repo-map.js";
 import type { RouterDependencies } from "../src/router.js";
 
@@ -87,6 +89,7 @@ describe("fixed cost paid on every request", () => {
             const defs = tools.map(t => ({ name: t.name, description: t.description, parameters: t.inputSchema }));
             expect(defs.map(d => d.name).sort()).toEqual(["nreki_code", "nreki_guard", "nreki_navigate"]);
             const total = tok(JSON.stringify(defs));
+            expect(defs.find(d => d.name === "nreki_code")?.description).toContain("nothing is written on error");
             expect(total).toBeLessThan(800); // 2,080 before; advanced options are accepted undeclared
             // The array the client actually receives (807 while the SDK's `$schema`
             // and default `execution` fields were sent with every tool).
@@ -114,7 +117,7 @@ describe("fixed cost paid on every request", () => {
 
     it("instruction templates are short and keep the rules that change an agent's behaviour", () => {
         const read = (f: string) => fs.readFileSync(path.join(repoRoot, "templates", f), "utf8");
-        const limits: Record<string, number> = { "AGENTS.md": 550, "CLAUDE.md": 550, "SKILL.md": 800 }; // were 556 / 813 / 1,415
+        const limits: Record<string, number> = { "AGENTS.md": 550, "CLAUDE.md": 340, "SKILL.md": 800 };
         for (const [file, limit] of Object.entries(limits)) {
             const text = read(file);
             expect(tok(text.replace(/\r\n/g, "\n")), `${file} (LF)`).toBeLessThan(limit);
@@ -125,6 +128,8 @@ describe("fixed cost paid on every request", () => {
         }
         expect(read("AGENTS.md")).toContain("NREKI MCP instructions"); // init's upgrade marker
         expect(read("CLAUDE.md")).toContain("# NREKI ACTIVE");
+        expect(read("CLAUDE.md")).toContain("include_raw:false");
+        expect(read("CLAUDE.md")).toContain("search_text");
         expect(read("SKILL.md")).toContain("name: nreki-optimizer");
     });
 
@@ -207,6 +212,99 @@ describe("results carry no decoration", () => {
         expect(textOf(r)).toContain("step 109 of the computation");
     });
 
+    it("finds the answer near a literal inside a dominant C function without crediting a full read", async () => {
+        const file = path.join(dir, "rates.c");
+        const lines = ["int rate(int x) {", ...Array.from({ length: 140 }, (_, i) => `    x += ${i};`),
+            "    if (x == 700) {", "        return 43;", "    }", "    return x;", "}",
+            "int rateLegacy(int x) { if (x == 700) return 99; return 0; }"];
+        fs.writeFileSync(file, lines.join("\r\n"));
+        const params = { action: "compress", path: file, focus: "rate", search_text: "x == 700" };
+        const result = await handleCompress(params, deps);
+        const text = textOf(result);
+        expect(result.isError).not.toBe(true);
+        expect(text).toContain("return 43;");
+        expect(text).toContain("L140-L144");
+        expect(text).not.toContain("x += 10;");
+        expect(text).not.toContain("return 99;");
+        expect(tok(text)).toBeLessThan(tok(lines.join("\n")) * 0.2);
+        enforcer.registerSuccess("nreki_code", "compress", params);
+        expect(enforcer.evaluate("nreki_code", "batch_edit", { edits: [{ path: file, symbol: "rate" }] }).blocked).toBe(true);
+        const miss = await handleRead({ ...params, action: "read", search_text: "only in a different symbol" }, deps);
+        expect(textOf(miss)).toContain("No matching lines");
+        expect(textOf(miss)).not.toContain("return 43;");
+    });
+
+    it("bounds repeated and oversized matches and rejects an empty excerpt query", async () => {
+        const file = path.join(dir, "manyMatches.c");
+        fs.writeFileSync(file, ["int many(int x) {", "    // " + "x".repeat(12000),
+            ...Array.from({ length: 100 }, () => "    x += 1;"), "    return x;", "}"].join("\n"));
+        const params = { action: "compress", path: file, focus: "many", search_text: "x +=" };
+        const text = textOf(await handleCompress(params, deps));
+        expect(text).toContain("x += 1;");
+        expect(text).toMatch(/omitted/i);
+        expect(tok(text)).toBeLessThan(1100);
+        expect((await handleCompress({ ...params, search_text: "" }, deps)).isError).toBe(true);
+        expect((await handleCompress({ ...params, focus: undefined }, deps)).isError).toBe(true);
+    });
+
+    it("keeps excerpt matches inside the requested receiver even with overloads", async () => {
+        const file = path.join(dir, "formatters.ts");
+        fs.writeFileSync(file, [
+            "class Current {", "    format(x: string): string;", "    format(x: number): string;",
+            "    format(x: string | number): string {", "        return 'unit=' + x;", "    }", "}",
+            "class Legacy {", "    format(x: string) {", "        return 'unit=legacy' + x;", "    }", "}",
+        ].join("\n"));
+        const params = { action: "compress", path: file, focus: "Current.format", search_text: "unit=" };
+        const result = await handleCompress(params, deps);
+        expect(result.isError).not.toBe(true);
+        expect(textOf(result)).toContain("return 'unit=' + x");
+        expect(textOf(result)).not.toContain("legacy");
+        expect((await handleCompress({ ...params, focus: "Missing.format" }, deps)).isError).toBe(true);
+    });
+
+    it("shows the original formatted C++ condition at its actual column and preserves literal priority", async () => {
+        const file = path.join(dir, "columns.cpp");
+        const spaced = "if ( value == 217 )";
+        const long = " ".repeat(400) + spaced + " return 57;";
+        const repeats = Array.from({ length: 10 }, () => "    if ( value == 218 ) return 0;");
+        fs.writeFileSync(file, ["int lookup(int value) {", ...repeats, long,
+            "", "", "", "    if (value==218) return 43;", "    return value;", "}"].join("\r\n"));
+        const read = async (search_text: string) => textOf(await handleCompress({
+            action: "compress", path: file, focus: "lookup", search_text,
+        }, deps));
+        const formatted = await read("if (value==217)");
+        expect(formatted).toContain(spaced + " return 57;");
+        const exact = await read("if (value==218)");
+        expect(exact).toContain("return 43;");
+        expect(exact).not.toContain("return 0;");
+    });
+
+    it("keeps differing C++ literals and operators distinct and leaves TypeScript queries literal", async () => {
+        const file = path.join(dir, "tokens.cpp");
+        fs.writeFileSync(file, ["int evaluate(int value) {", '    const char *note = "A + B";',
+            "    value = value + +value;", "    /*", "    if ( value == 10 )", "    */",
+            '    const char *raw = R"tag(', "    if ( value == 11 )", ')tag";',
+            "    return value;", "}"].join("\n"));
+        for (const query of ['"A+B"', "value++value", "if(value==10)", "if(value==11)"]) {
+            const result = await handleCompress({ action: "compress", path: file, focus: "evaluate", search_text: query }, deps);
+            expect(textOf(result)).toContain("No matching lines");
+        }
+        const ts = path.join(dir, "spacing.ts");
+        fs.writeFileSync(ts, "function equal(x: number) { return x == 12; }");
+        expect(textOf(await handleCompress({ action: "compress", path: ts, focus: "equal", search_text: "x==12" }, deps)))
+            .toContain("No matching lines");
+    });
+
+    it("can find a formatted branch after a 10 MiB C string", () => {
+        const code = 'int f(int n) {\n    const char *text = "' + "x".repeat(10 * 1024 * 1024)
+            + '";\n\n\n    if ( n == 9 ) return 81;\n    return 0;\n}';
+        const chunk = { rawCode: code, startLine: 1, endLine: 7, startIndex: 0, endIndex: code.length,
+            shorthand: "int f(int n)", nodeType: "func", symbolName: "f" };
+        expect(focusExcerpts(new Set([chunk]), "if(n==9)", ".c").text).toContain("if ( n == 9 ) return 81;");
+        const spliced = { ...chunk, rawCode: "int f() { // continued " + "\\" + "\nif ( n == 9 ) return 81;\n}" };
+        expect(focusExcerpts(new Set([spliced]), "if(n==9)", ".c").text).toContain("line splices");
+    });
+
     it("an unknown focus lists the file's symbols so the retry needs no outline", async () => {
         const r = await handleCompress({ action: "compress", path: path.join(dir, "large-local/src/pricing.ts"), focus: "applyDiscont" }, deps);
         expect(r.isError).toBe(true);
@@ -254,7 +352,7 @@ describe("results carry no decoration", () => {
         expect(text).toMatch(/amountCents at: cross-file-contract\/src\/(consumer|models)\.ts:L\d+/);
         expect(text).toContain("totalCents at: cross-file-contract/verify.mjs:L2");
         // It says the bodies are complete: in the A/B agents re-read them (one more turn).
-        expect(text.split("\n")[0]).toBe("context: 4 symbol(s) the task names — current and complete code; no further read is needed");
+        expect(text.split("\n")[0]).toBe("context: 4 symbol(s) the task names — current and complete code; no further read is needed for the symbols shown");
         // In the 2026-11-13 holdout every NREKI agent sent batch_edit alone and ran the
         // checker on the next turn; with apply_patch the same agents chained both.
         expect(text.split("\n").at(-1)).toBe(CONTEXT_EDIT_HINT);
@@ -308,6 +406,48 @@ describe("results carry no decoration", () => {
         expect(tok(tight)).toBeLessThan(500);
         const roomy = textOf(await handleContext({ action: "context", query: many }, deps));
         expect(roomy).not.toContain("over budget");
+    });
+
+    it("context shows separated literal matches inside a named large function without granting a whole-symbol read", async () => {
+        const file = "dates/batch.ts";
+        const source = ["export function collectDates(d: Date) {",
+            "    const first = d.toISOString();",
+            ...Array.from({ length: 160 }, (_, i) => `    d.setDate(${i});`),
+            "    return [first, d.toISOString()];", "}"].join("\n");
+        write(dir, { [file]: source });
+        await engine.indexDirectory(dir);
+        const query = "inspect collectDates and toISOString";
+        const sessionOutput = new SessionOutput();
+        const text = textOf(await handleContext({ action: "context", query, path: file, token_budget: 300 }, { ...deps, sessionOutput }));
+        expect(text).toContain("const first = d.toISOString();");
+        expect(text).toContain("return [first, d.toISOString()];");
+        expect(text).not.toContain("d.setDate(88);");
+        expect(text.split("\n")[0]).toContain("partial");
+        expect(tok(text)).toBeLessThan(300);
+        expect(enforcer.evaluate("nreki_code", "batch_edit", { edits: [{ path: file, symbol: "collectDates" }] }).blocked).toBe(true);
+        const receipt = text.match(/Read receipt: (\S+)/)?.[1];
+        expect(receipt).toBeTruthy();
+        const delta = sessionOutput.delta(receipt!, path.join(dir, file), source);
+        expect(delta).toContain("d.setDate(88);");
+        expect(delta).not.toContain("const first = d.toISOString();");
+        expect(delta).not.toContain("return [first, d.toISOString()];");
+    });
+
+    it("context spends repeated paths on source when a named function misses another identifier from the task", async () => {
+        const file = "corpus/components/certificates/import-and-normalize/source/date-conversion.ts";
+        write(dir, {
+            "corpus/format.ts": "export function prettyDate(value: number) { return String(value); }",
+            [file]: ["export function convert(d: Date) {", ...Array.from({ length: 5 }, (_, i) =>
+                `    const date${i} = d.toISOString();`), "}"].join("\n"),
+        });
+        await engine.indexDirectory(dir);
+        const text = textOf(await handleContext({ action: "context", query: "inspect prettyDate and toISOString", path: "corpus" }, deps));
+        const occurrence = text.split("\n").find(s => s.startsWith("toISOString at:"))!;
+        expect(occurrence).toContain("const date0 = d.toISOString();");
+        expect(occurrence.match(/date-conversion\.ts/g)).toHaveLength(1);
+        for (const n of [2, 3, 4, 5, 6]) expect(occurrence).toContain(`L${n}`);
+        const before = "toISOString at: " + [2, 3, 4, 5, 6].map(n => `${file}:L${n}`).join(", ");
+        expect(tok(occurrence)).toBeLessThanOrEqual(tok(before));
     });
 
     it("context: a plain word that is also a method name does not win over search", async () => {

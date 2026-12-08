@@ -30,6 +30,51 @@ const textOf = (r: { content: Array<{ text?: string }> }): string =>
     r.content.map(c => c.text ?? "").join("\n");
 
 describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pruning, 135L whole epicenters & guard folding", () => {
+    it("puts an implementation before a bulky type on a behavior search and keeps the type for a schema query", async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-context-schema-"));
+        cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+        writeFiles(dir, { "types.ts": ["export interface Settings {",
+            ...Array.from({ length: 155 }, (_, i) => `  thermalChannel${i}: number;`), "}"].join("\n"),
+            "fan.ts": "export function calibrate(n: number) { return n * 3; }" });
+        const engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki.db"), watchPaths: [dir] });
+        cleanups.push(() => engine.shutdown());
+        await engine.initialize();
+        await engine.indexDirectory(dir);
+        const ranked = await Promise.all(["Settings","calibrate"].map(async name => {
+            const [c] = await engine.getChunksBySymbolExact(name, true);
+            return { path: c.path, shorthand: c.shorthand, rawCode: c.raw_code, startLine: c.start_line, endLine: c.end_line,
+                score: 1, nodeType: c.node_type, symbolName: c.symbol_name, qualifiedName: c.qualified_name };
+        }));
+        const search = vi.spyOn(engine, "search").mockResolvedValue(ranked);
+        try {
+            const run = async (query: string) => textOf(await handleContext({ action: "context", query }, { engine } as RouterDependencies));
+            const behavior = await run("thermal channel calibration stalls");
+            expect(behavior.indexOf("// fan.ts")).toBeLessThan(behavior.indexOf("// types.ts"));
+            expect(behavior).not.toContain("thermalChannel20:");
+            const contract = await run("thermal channel schema");
+            expect(contract.indexOf("// types.ts")).toBeLessThan(contract.indexOf("// fan.ts"));
+        } finally { search.mockRestore(); }
+    });
+
+    it("shows two distant operations inside one long search hit with their own source ranges", async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-distributed-context-"));
+        cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+        const lines = Array.from({ length: 290 }, () => "  sum += 1;");
+        lines[24] = "  sum += pressure * 17;";
+        lines[221] = "  sum += viscosity * 13;";
+        writeFiles(dir, { "pump.ts": ["export function evaluatePump(pressure: number, viscosity: number) {",
+            "  let sum = 0;", ...lines, "  return sum;", "}"].join("\n") });
+        const engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki.db"), watchPaths: [dir] });
+        cleanups.push(() => engine.shutdown());
+        await engine.initialize();
+        await engine.indexDirectory(dir);
+        const out = textOf(await handleContext({ action: "context", query: "pressure viscosity calibration", token_budget: 430 },
+            { engine } as RouterDependencies));
+        expect(out).toContain("sum += pressure * 17;");
+        expect(out).toContain("sum += viscosity * 13;");
+        expect(out.match(/sum \+= 1;/g)?.length ?? 0).toBeLessThan(24);
+    });
+
     it("1. Forbidden files are excluded from importedHelpers and importer lists as well as direct ranking", async () => {
         vi.stubEnv("NREKI_SEMANTIC", "");
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-ctx-forbidden-"));

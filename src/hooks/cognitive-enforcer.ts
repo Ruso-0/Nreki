@@ -111,6 +111,7 @@ interface EnforcerInput {
     symbol?: string;
     mode?: string;
     focus?: string;
+    search_text?: string;
     edits?: Array<{
         path?: string;
         symbol?: string;
@@ -492,6 +493,8 @@ export class CognitiveEnforcer {
 
     // LEY 5: Amnesia Quirúrgica
     public registerSuccess(tool: string, action: string, params: EnforcerInput) {
+        // A literal excerpt only shows nearby lines, even when the symbol was found.
+        if (tool === "nreki_code" && (action === "read" || action === "compress") && params.search_text !== undefined) return;
         let changed = false;
         try {
             if (tool === "nreki_navigate" && action === "outline" && params.path) {
