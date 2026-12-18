@@ -66,7 +66,7 @@ import { sawSymbol } from "./utils/qualified-name.js";
 import { formatStaleInstructionsBanner } from "./utils/stale-instructions.js";
 import { slimToolList } from "./utils/tool-list-slim.js";
 import { IDLE_TTL_MS, WorkspacePool, maxWorkspaces } from "./workspace-pool.js";
-import { nestedGitBoundary } from "./utils/project-filter.js";
+import { isInsidePath, nestedGitBoundary } from "./utils/project-filter.js";
 import { nestedRepoHint } from "./handlers/navigation-scope.js";
 import {
     canonicalPath,
@@ -884,11 +884,40 @@ async function applyClientRoots(roots: ReadonlyArray<{ uri: string; name?: strin
     return true;
 }
 
+/**
+ * A link above the workspace (e.g. /var -> /private/var) can change the prefix
+ * without changing the project. Match the exact physical root and leave all
+ * components below it untouched for the Git filters and safePath.
+ */
+function workspacePath(root: string, file: string): string | null {
+    if (isInsidePath(root, file)) return file;
+    let real: string;
+    try { real = fs.realpathSync.native(root); } catch { return null; }
+    let prefix = path.resolve(file);
+    for (;;) {
+        try {
+            if (fs.realpathSync.native(prefix) === real) {
+                // A link directly to the root must itself be shared by the client.
+                if (fs.lstatSync(prefix).isSymbolicLink()) {
+                    const granted = pinnedByEnv ? [process.env.NREKI_PROJECT_ROOT!] : [...clientRootDirs, ...configuredExtraRootDirs()];
+                    if (!granted.some(dir => path.relative(dir, prefix) === "")) return null;
+                }
+                return path.join(root, path.relative(prefix, file));
+            }
+        } catch { /* The target or one of its parents may not exist yet. */ }
+        const parent = path.dirname(prefix);
+        if (parent === prefix) return null;
+        prefix = parent;
+    }
+}
+
 /** `named`: the call passed this folder as project_root, not a path inside it. */
 function workspaceTarget(requested: string, named: boolean): { dir: string; source: WorkspaceSource } | { error: string } {
     const dir = path.resolve(requested);
     const under = (root: string, source: WorkspaceSource) => {
-        const nested = nestedGitBoundary(root, dir);
+        const local = workspacePath(root, dir);
+        if (!local) return { error: `Cannot resolve ${dir} under ${root}. Use the shared workspace path.` };
+        const nested = nestedGitBoundary(root, local);
         if (nested?.excluded && named) {
             return {
                 error: `${nested.root} is a Git checkout this workspace's filters leave out (a dot folder or an ignore rule), ` +
@@ -1056,8 +1085,11 @@ async function resolveWorkspaceDeps(rawArgs: Record<string, unknown>): Promise<R
         const targetPath = optStr(rawArgs.path);
         // "." or a subfolder still names the pinned project.
         const named = explicit ? path.resolve(root, explicit) : root;
-        const nested = targetPath && path.isAbsolute(targetPath) && isSameOrInside(targetPath, root) ? nestedGitBoundary(root, targetPath) : null;
-        if (!isSameOrInside(named, root) || nestedGitBoundary(root, named) || (nested && !nested.excluded)) {
+        const local = isSameOrInside(named, root) ? workspacePath(root, named) : null;
+        const target = targetPath && path.isAbsolute(targetPath) && isSameOrInside(targetPath, root)
+            ? workspacePath(root, targetPath) : root;
+        const nested = target && target !== root ? nestedGitBoundary(root, target) : null;
+        if (!local || !target || nestedGitBoundary(root, local) || (nested && !nested.excluded)) {
             return `NREKI_PROJECT_ROOT pins this server to ${root}. Start it with the requested project as NREKI_PROJECT_ROOT or remove that setting to switch workspaces.`;
         }
     } else if (!pinnedByEnv) {
@@ -1075,11 +1107,10 @@ async function resolveWorkspaceDeps(rawArgs: Record<string, unknown>): Promise<R
             const relative = currentWorkspace && targetPath && path.isAbsolute(targetPath)
                 ? path.relative(currentWorkspace.root, targetPath) : "";
             const outside = relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative);
-            if (currentWorkspace && targetPath && path.isAbsolute(targetPath) && !outside &&
+            if (currentWorkspace && targetPath && path.isAbsolute(targetPath) &&
                 isSameOrInside(targetPath, currentWorkspace.root)) {
                 requested = targetPath;
-            } else if (targetPath && path.isAbsolute(targetPath) && (!currentWorkspace || outside) &&
-                (!currentWorkspace || !isSameOrInside(targetPath, currentWorkspace.root))) {
+            } else if (targetPath && path.isAbsolute(targetPath) && (!currentWorkspace || outside)) {
                 const extraHit = extraRoots.find(dir => isSameOrInside(targetPath, dir)) ?? null;
                 if (extraHit) {
                     requested = targetPath;
@@ -1168,30 +1199,11 @@ function namesRelativePath(args: Record<string, unknown>): boolean {
 
 /** Rebase a shared root's alias, leaving all components below it for safePath. */
 function rebaseWorkspacePaths(args: Record<string, unknown>, root: string): void {
-    const inside = (rel: string) => rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
     const fields: unknown[] = [args, ...(Array.isArray(args.edits) ? args.edits : [])];
-    let aliases: string[] | undefined;
     for (const field of fields) {
         if (!field || typeof field !== "object" || !("path" in field) || typeof field.path !== "string") continue;
         const file = field.path;
-        if (!path.isAbsolute(file) || inside(path.relative(root, file)) || isSensitivePath(file)) continue;
-        if (!aliases) {
-            let real: string;
-            try { real = fs.realpathSync.native(root); } catch { return; }
-            aliases = [real];
-            const granted = pinnedByEnv ? [process.env.NREKI_PROJECT_ROOT!] : [...clientRootDirs, ...configuredExtraRootDirs()];
-            for (const dir of granted) {
-                try { if (fs.realpathSync.native(dir) === real) aliases.push(dir); }
-                catch { /* A removed grant cannot supply an alias. */ }
-            }
-        }
-        for (const alias of aliases) {
-            const relative = path.relative(alias, file);
-            if (inside(relative)) {
-                field.path = path.join(root, relative);
-                break;
-            }
-        }
+        if (path.isAbsolute(file) && !isSensitivePath(file)) field.path = workspacePath(root, file) ?? file;
     }
 }
 

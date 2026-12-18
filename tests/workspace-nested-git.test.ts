@@ -7,11 +7,14 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { findNestedGitRoot, listImmediateNestedGitRepos } from "../src/utils/project-filter.js";
 
 let root: string;
+let fixture: string;
 let child: string;
 let client: Client | undefined;
 
 beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-nested-git-"));
+    fixture = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-nested-git-"));
+    root = path.join(fixture, "project");
+    fs.mkdirSync(root);
     child = path.join(root, "web");
     fs.mkdirSync(child);
     fs.writeFileSync(path.join(child, ".git"), "gitdir: ../worktrees/web\n");
@@ -24,7 +27,50 @@ beforeEach(() => {
 afterEach(async () => {
     await client?.close();
     client = undefined;
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
+
+// macOS can hand callers a /var/... spelling while the server sees /private/var/...
+// as cwd. Exercise the alias on every platform, without canonicalizing the test input.
+it.for([true, false])("recognizes a nested checkout through an alias above the workspace (pinned %s)", async (pinned, ctx) => {
+    const container = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-parent-alias-"));
+    const alias = path.join(container, "shared");
+    const direct = path.join(container, "unshared");
+    try {
+        try {
+            fs.symlinkSync(fixture, alias, process.platform === "win32" ? "junction" : "dir");
+            fs.symlinkSync(root, direct, process.platform === "win32" ? "junction" : "dir");
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EPERM") return ctx.skip("directory links are unavailable");
+            throw err;
+        }
+        const viaAlias = path.join(alias, path.basename(root), "web");
+        const target = path.join(viaAlias, "live.js");
+        const call = await connect(pinned);
+        const denied = await call("nreki_navigate", {
+            action: "search", query: "parentCopyOnly", project_root: path.join(direct, "web"),
+        });
+        expect(denied.error, denied.text).toBe(true);
+        expect(denied.text).not.toContain("copy.js");
+        if (pinned) {
+            for (const selector of [{ project_root: viaAlias }, { path: target }]) {
+                const result = await call("nreki_navigate", { action: "search", query: "parentCopyOnly", ...selector });
+                expect(result.error, result.text).toBe(true);
+                expect(result.text).toContain("NREKI_PROJECT_ROOT");
+                expect(result.text).not.toContain("copy.js");
+            }
+        } else {
+            const result = await call("nreki_navigate", { action: "outline", path: target, include_raw: false });
+            expect(result.error, result.text).toBe(false);
+            expect(result.text).toContain("childLiveOnly");
+            const relative = await call("nreki_navigate", { action: "outline", path: "live.js", include_raw: false });
+            expect(relative.text).toContain("childLiveOnly");
+        }
+    } finally {
+        if (fs.lstatSync(alias, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(alias);
+        if (fs.lstatSync(direct, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(direct);
+        fs.rmdirSync(container);
+    }
 });
 
 async function connect(pinned = false) {
