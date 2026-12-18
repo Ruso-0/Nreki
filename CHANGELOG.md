@@ -1,5 +1,11 @@
 # Changelog
 
+## [14.2.1] - 2026-12-18
+
+**Upgrade.** For a project installation, run `npx nreki@14.2.1 init --project` in that project. For a user installation, run `npx nreki@14.2.1 init --global`. Restart the editors and agent sessions that use NREKI. 14.2.0 was tagged on GitHub but not published to npm, because two tests failed on macOS; 14.2.1 contains all of 14.2.0.
+
+- **macOS: a nested Git checkout under a path with two names.** macOS gives temporary folders two names, `/var/...` and `/private/var/...`. NREKI compared the client's root and the nested checkout under different names, so it could answer a call with the parent workspace's results, or refuse the nested checkout as a path outside the root. Both names are resolved before routing, and a direct link to a root the client did not share is still refused. The two tests that failed on macOS in the 14.2.0 CI pass on all nine jobs.
+
 ## [14.2.0] - 2026-12-17
 
 **Upgrade.** For a project installation, run `npx nreki@14.2.0 init --project` in that project. For a user installation, run `npx nreki@14.2.0 init --global`. Restart the editors and agent sessions that use NREKI to pick up the updated hooks.

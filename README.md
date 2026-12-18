@@ -11,13 +11,14 @@
 
 **NREKI checks `edit` and `batch_edit` in memory before writing files.** Use `nreki_code` with `batch_edit` to change a signature and its callers together. A validation error rejects the batch. Read the `[Validated]` footer for the checks performed and the work left to run.
 
-## What's new in 14.2.0
+## What's new in 14.2.1
 
 - [Claude Code hooks](#native-edits-in-claude-code) check for unsafe types and suppressions before native writes, then check the resulting changes together for type errors. They need an active NREKI server.
 - `batch_edit` accepts unique patches that span declarations. Changes to a concrete type, an exported member or a parameter are checked individually. An existing `any` elsewhere cannot excuse a new one.
+- On macOS, a nested Git checkout under a path with two names (`/var` and `/private/var`) is routed to its own workspace, not the parent one. 14.2.0 was tagged on GitHub but never published to npm, because these tests failed on macOS; 14.2.1 contains all of it.
 - SQLite's `quick_check(1)` checks the index for structural damage when it opens and before merging a replacement found on disk. If a replacement fails verification, this session stops saving it. The next open attempts recovery. Project memory lives separately in `.nreki/memory.sqlite`.
 
-**Upgrade in the same scope you already use.** Run `npx nreki@14.2.0 init --project` in each project installation or `npx nreki@14.2.0 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
+**Upgrade in the same scope you already use.** Run `npx nreki@14.2.1 init --project` in each project installation or `npx nreki@14.2.1 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
 
 <details>
 <summary>Earlier releases</summary>
