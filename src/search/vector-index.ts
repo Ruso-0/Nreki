@@ -374,7 +374,11 @@ export class VectorIndex {
     }
 
     /** Dense top-k for a query, or null when unavailable (no vectors yet, offline, timeout). */
-    async searchQuery(query: string, k: number, diagnostic: { fromCache: boolean; reason?: string } = { fromCache: false }): Promise<DenseHit[] | null> {
+    async searchQuery(
+        query: string, k: number,
+        diagnostic: { fromCache: boolean; reason?: string } = { fromCache: false },
+        accepts?: (id: number) => boolean,
+    ): Promise<DenseHit[] | null> {
         if (this.syncing && !this.stopped && this.syncWaitMs > 0) {
             this.ensureLoaded();
             if (this.ids.length === 0 || this.pendingTokens > 0) {
@@ -433,17 +437,21 @@ export class VectorIndex {
         const dim = this.dim;
         const m = this.matrix;
         // The same scores and order, rows in parallel (src/native/accelerator.ts).
-        const native = Number.isInteger(k) && k >= 0 && m.length >= n * dim
+        // The native top-k kernel has no row mask. Never truncate globally before applying a scope.
+        const native = !accepts && Number.isInteger(k) && k >= 0 && m.length >= n * dim
             ? nativeTopK(m.subarray(0, n * dim), dim, q, k) : null;
         if (native) return native.indices.map((i, j) => ({ id: this.ids[i], score: native.scores[j] }));
         const scores = new Float32Array(n);
+        const candidates: number[] = [];
         for (let i = 0; i < n; i++) {
+            if (accepts && !accepts(this.ids[i])) continue;
+            candidates.push(i);
             let s = 0;
             const off = i * dim;
             for (let j = 0; j < dim; j++) s += q[j] * m[off + j];
             scores[i] = s / 127;
         }
-        const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => scores[b] - scores[a]).slice(0, k);
+        const order = candidates.sort((a, b) => scores[b] - scores[a]).slice(0, k);
         return order.map(i => ({ id: this.ids[i], score: scores[i] }));
     }
 }

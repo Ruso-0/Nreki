@@ -14,6 +14,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { safeParse } from "./utils/safe-parse.js";
 import { rustSyntaxErrors } from "./utils/rust-syntax.js";
+import { balancedCss, scriptSyntaxErrors } from "./utils/syntax-second-opinion.js";
 import { ParserPool } from "./parser-pool.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
 import type { AnyReference } from "./utils/any-guard.js";
@@ -185,8 +186,39 @@ export class AstSandbox {
      * Parses the code and walks the resulting tree looking for
      * ERROR and MISSING nodes. Returns specific error locations
      * with human-readable fix suggestions.
+     *
+     * A grammar lags behind its language, so an ERROR node is only a suspicion
+     * (utils/syntax-second-opinion.ts), and what `original` already had is not
+     * the edit's: until 2026-12-17 one line the grammar did not know made
+     * batch_edit refuse every edit of its file.
      */
     async validateCode(code: string, language: string, original?: string): Promise<ValidationResult> {
+        const found = await this.confirmedErrors(code, language, original);
+        // Rust compares with the original itself. An unsupported language has nothing to compare.
+        if (found.valid || language === "rust" || original === undefined || !(language in LANGUAGE_MAP)) return found;
+        const key = (e: AstError) => `${e.nodeType}\n${e.context.trim()}`;
+        const before = new Map<string, number>();
+        for (const e of (await this.confirmedErrors(original, language)).errors) before.set(key(e), (before.get(key(e)) ?? 0) + 1);
+        const errors = found.errors.filter(e => {
+            const left = before.get(key(e)) ?? 0;
+            if (left > 0) before.set(key(e), left - 1);
+            return left === 0;
+        });
+        return errors.length === 0 ? { valid: true, errors: [], suggestion: "" }
+            : { valid: false, errors, suggestion: this.generateSuggestion(errors) };
+    }
+
+    /** The tree's errors, when a second reading of the language agrees that they are errors. */
+    private async confirmedErrors(code: string, language: string, original?: string): Promise<ValidationResult> {
+        const found = await this.treeErrors(code, language, original);
+        if (found.valid) return found;
+        const valid: ValidationResult = { valid: true, errors: [], suggestion: "" };
+        const script = scriptSyntaxErrors(code, language);
+        if (script) return script.length === 0 ? valid : { valid: false, errors: script, suggestion: this.generateSuggestion(script) };
+        return language === "css" && balancedCss(code) ? valid : found;
+    }
+
+    private async treeErrors(code: string, language: string, original?: string): Promise<ValidationResult> {
         await this.initialize();
 
         const lang = await this.loadLanguage(language);

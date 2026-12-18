@@ -226,6 +226,8 @@ describe("runInit — claude", () => {
         const final = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
         const readEntries = final.hooks.PreToolUse.filter((h: { matcher: string }) => h.matcher === "Read");
         expect(readEntries).toHaveLength(1);
+        // The relative command failed on every call once the agent's shell left the project root (A/B of 2026-12-17).
+        expect(readEntries[0].hooks).toEqual([{ type: "command", command: 'node "${CLAUDE_PROJECT_DIR}/.claude/hooks/nreki-enforcer.mjs"' }]);
     });
 
     it("upgrades legacy enforcer hook (no cwdPosix marker)", () => {

@@ -1,0 +1,309 @@
+/**
+ * context with `terms`: the task plus the strings the caller would have grepped for.
+ *
+ * In 15 recorded sessions the agent called context with the task alone, waited for the answer, and only then
+ * sent the greps it already had in mind (`new Date(`, `toISOString`, `ruc`), then read the lines they pointed
+ * at: 4 to 7 requests before its first edit. One call with both gives those lines. Checked on 337 queries
+ * from 221 commits and on 112 issues of other projects, with terms written by a model that had not seen the code.
+ *
+ * The answer is short on purpose. Of what agents read after it in 20 sessions, it had shown 16%: the rest of its
+ * 1,300 tokens was code nobody used. With the prices of those sessions, on 59 issues, reaching all the code to
+ * change cost 39% more than an agent's own grep and ranged Read; with the best passage and the places to look, 13%.
+ */
+import path from "node:path";
+import type { NrekiEngine } from "../engine.js";
+import type { ChunkRecord } from "../database.js";
+import type { McpToolResponse, RouterDependencies } from "../router.js";
+import { splitPassages } from "../search/keyword-index.js";
+import { visibleEngramsForFile } from "../utils/engram-identity.js";
+import { estimateTokens } from "../utils/token-estimator.js";
+import { expandSpanishContextQuery } from "../utils/spanish-query.js";
+
+const MAX_TERMS = 12;
+/** For the excerpts, once per issue of a list of separate ones (up to three). More shows more lines, for more than it saves. */
+const CODE_TOKENS = 200;
+const ISSUES_COUNTED = 3;
+/** Helpers tend to live in short files (lib/utils.ts), and agents read those whole next. */
+const SHORT_FILE_LINES = 60;
+const MAX_EXCERPTS = 8;
+/** Places worth a look that did not fit: a name and its lines cost a few tokens, and one exact read gets them. */
+const LIST_TOKENS = 150;
+const LIST_FILES = 12;
+const PLACES_PER_FILE = 3;
+/** Another excerpt of a file already shown has to be this much better than one of a new file. */
+const SAME_FILE = 0.7;
+/** What a term that is also part of the path adds. */
+const PATH_MATCH = 0.15;
+/** Best path prior (src/): scores stay comparable between words and exact text. */
+const TOP_PATH_PRIOR = 1.35;
+const EXACT_SCAN_MS = 600;
+
+interface Excerpt {
+    file: string;
+    rel: string;
+    name: string;
+    first: number;
+    last: number;
+    code: string;
+    /** The excerpt is the whole chunk, not a passage of a long one. */
+    whole: boolean;
+    row: ChunkRecord;
+    words: number;
+    exact: number;
+    score: number;
+    /** The best place for one issue of a task with several, by that issue's own words. */
+    leads?: true;
+}
+
+/** `ruc` is form.ruc and customer_ruc, not constructor: a short word has to stand on its own. */
+function exactMatcher(term: string): (text: string) => boolean {
+    if (/^[\p{L}\d]{1,4}$/u.test(term)) {
+        const word = new RegExp(`(?<![\\p{L}\\d])${term}(?![\\p{L}\\d])`, "iu");
+        return text => word.test(text);
+    }
+    const folded = term.toLowerCase();
+    return text => text.toLowerCase().includes(folded);
+}
+
+/** Terms arrive as an array, or as one string with `|` or line breaks from clients without the schema. */
+export function searchTerms(value: unknown): string[] {
+    const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(/[|\n]/) : [];
+    const terms = list.filter((t): t is string => typeof t === "string").map(t => t.trim()).filter(t => t.length >= 3 && t.length <= 120);
+    return [...new Set(terms)].slice(0, MAX_TERMS);
+}
+
+/**
+ * A list of separate issues ("1. … 2. …", "search filter; RUC validation"), not a report whose sentences are about one.
+ * Keeping a place for each sentence of a report cost 3 points on the issues of other projects.
+ */
+export function listsIssues(task: string): boolean {
+    return /^(?:[^\n]{0,300}\n\s*)?1[.)]\s/.test(task.trim()) || (task.length <= 200 && !task.includes("\n") && /[;,]/.test(task));
+}
+
+async function rankExcerpts(
+    engine: NrekiEngine, root: string, issues: string[], separate: boolean, terms: string[], accepts: (file: string) => boolean,
+): Promise<{ ranked: Excerpt[]; absent: string[] }> {
+    const index = await engine.passageIndex(accepts);
+    const found = new Map<string, Excerpt>();
+    const passages = new Map<number, ReturnType<typeof splitPassages>>();
+    const cut = (row: ChunkRecord) => {
+        let parts = passages.get(row.id);
+        if (!parts) passages.set(row.id, parts = splitPassages(row.raw_code));
+        return parts;
+    };
+    const at = (row: ChunkRecord, i: number): Excerpt | null => {
+        if (row.node_type === "html_anchor") return null;
+        const key = `${row.id}:${i}`;
+        const known = found.get(key);
+        if (known) return known;
+        const part = cut(row)[i];
+        if (!part) return null;
+        const excerpt: Excerpt = {
+            file: row.path, rel: path.relative(root, row.path).replace(/\\/g, "/"), name: row.qualified_name || row.symbol_name || "",
+            first: row.start_line + part.first, last: row.start_line + part.first + part.text.split("\n").length - 1,
+            code: part.text, whole: cut(row).length === 1, row, words: 0, exact: 0, score: 0,
+        };
+        found.set(key, excerpt);
+        return excerpt;
+    };
+
+    for (const issue of issues) {
+        const hits = index.byWords(`${expandSpanishContextQuery(issue)} ${terms.join(" ")}`, 160);
+        const best = hits[0]?.score ?? 1;
+        for (const hit of hits) {
+            const excerpt = at(hit.row, hit.passage);
+            if (excerpt) excerpt.words = Math.max(excerpt.words, hit.score / best);
+        }
+        // The terms of the other issues can bury this one: its own words keep one place for it.
+        if (separate && issues.length > 1) {
+            const own = index.byWords(expandSpanishContextQuery(issue), 1)[0];
+            const lead = own && at(own.row, own.passage);
+            if (lead) lead.leads = true;
+        }
+    }
+
+    // BM25 splits `new Date(` into common words. As exact text it names a few lines.
+    const absent: string[] = [];
+    const weights: number[] = [];
+    const common = Math.max(60, Math.floor(index.total * 0.08));
+    const started = performance.now();
+    for (const term of terms) {
+        if (performance.now() - started > EXACT_SCAN_MS) break;
+        const matches = exactMatcher(term);
+        const { rows, total } = index.holding(term, common, matches);
+        if (total === 0) {
+            absent.push(term);
+            continue;
+        }
+        const weight = Math.log(1 + index.total / total) / Math.log(1 + index.total);
+        weights.push(weight);
+        for (const row of rows) {
+            // A class repeats the text of its methods, which are rows of their own.
+            if (row.node_type === "class" && rows.some(o => o !== row && o.path === row.path && o.start_line >= row.start_line && o.end_line <= row.end_line)) continue;
+            cut(row).forEach((part, i) => {
+                if (!matches(part.text)) return;
+                const excerpt = at(row, i);
+                if (excerpt) excerpt.exact += weight;
+            });
+        }
+    }
+    const strongest = weights.sort((a, b) => b - a).slice(0, 3).reduce((sum, w) => sum + w, 0) || 1;
+    const pathTerms = terms.filter(t => /^[\w./-]+$/.test(t)).map(t => t.toLowerCase());
+    for (const e of found.values()) {
+        const prior = engine.pathPrior(e.file, e.row.node_type) / TOP_PATH_PRIOR;
+        const named = pathTerms.some(t => e.rel.toLowerCase().includes(t)) ? PATH_MATCH : 0;
+        e.score = e.words + (Math.min(1, e.exact / strongest) + named) * prior;
+    }
+    const ranked = [...found.values()].sort((a, b) => b.score - a.score || (a.last - a.first) - (b.last - b.first));
+    const inPath = (term: string) => ranked.some(e => e.rel.toLowerCase().includes(term.toLowerCase()));
+    return { ranked, absent: absent.filter(term => !inPath(term)) };
+}
+
+/** Best first, with a discount for each excerpt a file already has, until the budget is spent. Each issue's lead goes before. */
+function choose(ranked: Excerpt[], budget: number, small: (e: Excerpt) => Excerpt | null): Excerpt[] {
+    const pool = ranked.filter((e, i) => i < 200 || e.leads);
+    const perFile = new Map<string, number>();
+    const value = (e: Excerpt) => (e.leads ? 10 : 0) + e.score * SAME_FILE ** (perFile.get(e.rel) ?? 0);
+    const chosen: Excerpt[] = [];
+    let used = 0;
+    while (chosen.length < MAX_EXCERPTS && pool.length > 0) {
+        let best = 0;
+        for (let i = 1; i < pool.length; i++) if (value(pool[i]) > value(pool[best])) best = i;
+        const [found] = pool.splice(best, 1);
+        const e = small(found) ?? found;
+        if (chosen.some(o => holds(o, e) || holds(e, o))) continue;
+        const cost = estimateTokens(e.code) + 22;
+        // One minified line can exceed the whole answer: it stays in the list, with its lines.
+        if (used + cost > budget && (chosen.length > 0 || cost > budget * 1.5)) {
+            if (used > budget * 0.8) break;
+            continue;
+        }
+        chosen.push(e);
+        used += cost;
+        perFile.set(e.rel, (perFile.get(e.rel) ?? 0) + 1);
+    }
+    return chosen;
+}
+
+const holds = (outer: Excerpt, inner: Excerpt): boolean =>
+    outer.rel === inner.rel && inner.first >= outer.first && inner.last <= outer.last;
+
+/** The first name a passage declares: a handler inside a component says more than the component. */
+function placeName(e: Excerpt): string {
+    if (e.whole) return e.name;
+    return /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s*\*?\s*|def\s+|fn\s+|func\s+|(?:const|let|var)\s+(?:mut\s+)?)(?:\[\s*)?([\w$]+)/m.exec(e.code)?.[1] || e.name;
+}
+
+export async function contextForTerms(
+    deps: RouterDependencies, task: string, issues: string[], terms: string[], accepts: (file: string) => boolean,
+    read: (rel: string) => string | null, editHint: string, tokenBudget?: number,
+): Promise<McpToolResponse | null> {
+    const { engine } = deps;
+    const root = engine.getProjectRoot();
+    const sources = new Map<string, string | null>();
+    const separate = listsIssues(task);
+    const shares = separate ? Math.min(ISSUES_COUNTED, Math.max(1, issues.length)) : 1;
+    // A caller that states a budget wants that much: the excerpts take two thirds, the places to look the rest.
+    const codeTokens = tokenBudget === undefined ? CODE_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.66);
+    const listTokens = tokenBudget === undefined ? LIST_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.34);
+    let { ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, accepts);
+    let chosen: Excerpt[] = [];
+    const small = (e: Excerpt): Excerpt | null => {
+        const source = read(e.rel)?.replace(/\r\n/g, "\n").trimEnd();
+        if (!source) return null;
+        const last = source.split("\n").length;
+        return last <= SHORT_FILE_LINES ? { ...e, first: 1, last, code: source, name: "", whole: true } : null;
+    };
+    // The index may be behind the disk for a moment. Files shown are compared with it, and ranked again once if one changed.
+    for (let attempt = 0; attempt < 2; attempt++) {
+        chosen = choose(ranked, codeTokens, small);
+        let changed = false;
+        for (const e of chosen) {
+            if (sources.has(e.rel)) continue;
+            const source = read(e.rel);
+            sources.set(e.rel, source);
+            if (await engine.refreshFileChunksIfStale(e.file, source) !== null) changed = true;
+        }
+        if (!changed && [...sources.values()].every(s => s !== null)) break;
+        ({ ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null));
+        chosen = choose(ranked, codeTokens, small);
+    }
+    const linesOf = new Map<string, string[]>();
+    /** The excerpt as whole lines of the current file, or nothing when the file says something else there. */
+    const current = (e: Excerpt): Excerpt[] => {
+        let lines = linesOf.get(e.rel);
+        if (!lines) {
+            const source = sources.get(e.rel) ?? read(e.rel);
+            if (source === null) return [];
+            sources.set(e.rel, source);
+            linesOf.set(e.rel, lines = source.replace(/\r\n/g, "\n").split("\n"));
+        }
+        const shown = lines.slice(e.first - 1, e.last).join("\n");
+        if (!shown.includes(e.code)) return [];
+        // A symbol can start after its indentation: with it, the text can be patched as shown. Not a minified line.
+        return [shown.length <= e.code.length + 400 ? { ...e, code: shown } : e];
+    };
+    chosen = chosen.flatMap(current);
+    if (chosen.length === 0) return null;
+
+    const blocks: string[] = [];
+    for (const rel of new Set(chosen.map(e => e.rel))) {
+        const notes = await visibleEngramsForFile(engine, path.resolve(root, rel), sources.get(rel) ?? "");
+        const inFile = chosen.filter(e => e.rel === rel).sort((a, b) => a.first - b.first);
+        const runs: Excerpt[] = [];
+        for (const e of inFile) {
+            const previous = runs.at(-1);
+            if (previous && previous.row.id === e.row.id && e.first === previous.last + 1) {
+                previous.code += `\n${e.code}`;
+                previous.last = e.last;
+            } else runs.push({ ...e });
+        }
+        const read: string[] = [];
+        for (const e of runs) {
+            const place = e.name && !e.whole ? ` in ${e.name} (L${e.row.start_line}-L${e.row.end_line})` : "";
+            const noted = notes.filter(n => n.qualified === e.name).map(n => `\n// [Engram ${n.qualified}]: ${n.insight}`).join("");
+            blocks.push(`// ${rel}:L${e.first}-L${e.last}${place}${noted}\n${e.code}`);
+            if (e.whole && e.name) read.push(e.name);
+        }
+        if (read.length > 0) {
+            deps.enforcer?.registerFocusedSymbols(rel, read);
+            deps.chronos?.markReadUncompressed(path.resolve(root, rel), read);
+        }
+    }
+
+    const places = new Map<string, Excerpt[]>();
+    for (const e of ranked) {
+        if (chosen.some(o => holds(o, e))) continue;
+        const list = places.get(e.rel);
+        if (list) {
+            if (list.length < PLACES_PER_FILE && !list.some(o => holds(o, e) || holds(e, o))) list.push(e);
+        } else if (places.size < LIST_FILES) places.set(e.rel, [e]);
+    }
+    const rows: string[] = [];
+    let listed = 0;
+    for (const [rel, list] of places) {
+        const row = `${rel}: ${list.sort((a, b) => a.first - b.first).map(e => `${placeName(e)} L${e.first}-L${e.last}`.trim()).join(", ")}`;
+        const cost = estimateTokens(row) + 1;
+        if (listed + cost > listTokens) break;
+        listed += cost;
+        rows.push(row);
+    }
+
+    // No receipt here: in 110 recorded sessions one call used one, and its line came with every answer.
+    const hint = !deps.sessionOutput || deps.sessionOutput.changed("context-edit", editHint) ? editHint : "";
+    const render = (shownRows: string[]) => [
+        `\`\`\`\n${blocks.join("\n\n")}\n\`\`\``,
+        ...(shownRows.length ? [`more candidates, best first:\n${shownRows.join("\n")}`] : []),
+        ...(absent.length ? [`not in the indexed code: ${absent.join(", ")}`] : []),
+        ...(hint ? [hint] : []),
+    ].join("\n");
+    let text = render(rows);
+    while (tokenBudget !== undefined && rows.length > 0 && estimateTokens(text) > tokenBudget) {
+        rows.pop();
+        text = render(rows);
+    }
+    const tokens = estimateTokens(text);
+    const whole = [...new Set(chosen.map(e => e.rel))].reduce((sum, rel) => sum + estimateTokens(sources.get(rel) ?? ""), 0);
+    engine.logUsage("nreki_context", whole || tokens, tokens, Math.max(0, whole - tokens));
+    return { content: [{ type: "text", text }] };
+}

@@ -6,6 +6,7 @@ import { safePath } from "../utils/path-jail.js";
 import { isSecondaryPath, shouldProcess } from "../utils/file-filter.js";
 import { readSource } from "../utils/read-source.js";
 import { runRegexInWorker } from "../utils/regex-worker.js";
+import { addGrepContext } from "../utils/grep-options.js";
 
 export interface PartialQuery {
     terms: string[];
@@ -13,6 +14,7 @@ export interface PartialQuery {
     ignoreCase?: boolean;
     scopePath?: string;
     accepts?: (file: string) => boolean;
+    contextLines?: number;
     limit?: number;
     onMatch?: (line: string) => void;
     pathHints?: string[];
@@ -48,6 +50,7 @@ export async function partialNavigation(
     const matches: string[] = [];
     const limit = Math.min(20, Math.max(1, query.limit ?? 8));
     const scope = query.scopePath;
+    let contextLeft = 80;
     const accepts = (file: string): boolean => {
         const rel = scope ? path.relative(scope, file) : "";
         return (!scope || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel))) &&
@@ -100,9 +103,15 @@ export async function partialNavigation(
         }
         candidates.sort((a, b) => Number(a.comment) - Number(b.comment) || a.start - b.start);
         const relFile = path.relative(root, file).replace(/\\/g, "/");
-        for (const candidate of candidates) {
+        const selected = candidates.slice(0, limit - matches.length).map(candidate => {
             const line = 1 + (source.slice(0, candidate.start).match(/\n/g)?.length ?? 0);
-            const evidence = `${relFile}:L${line}  ${candidate.text}`;
+            return { line, text: `${relFile}:L${line}  ${candidate.text}` };
+        });
+        if (query.contextLines) {
+            selected.sort((a, b) => a.line - b.line);
+            contextLeft = addGrepContext(source, selected, query.contextLines, contextLeft).remaining;
+        }
+        for (const { text: evidence } of selected) {
             matches.push(evidence);
             query.onMatch?.(evidence);
             if (matches.length >= limit) break;

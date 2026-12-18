@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -116,11 +116,19 @@ const startupTimeoutError = (ms: number, progress: StartupProgress, output = "")
     new Error(`The browser did not answer on its local DevTools port within ${ms / 1000} s (stage: ${progress}). ` +
         "Run the audit again; if it keeps failing, check CHROME_BIN." + stderrNote(output));
 
+/** Chromium leaves the process running after rejecting the DevTools profile. */
+const DEVTOOLS_REFUSED_RE = /DevTools remote debugging requires a non-default data directory/i;
+
 /** Reads `stream` to its end, so the browser never blocks on a full pipe, keeping its last 4 KB. */
-function keepTail(stream: Readable | null): () => string {
+function keepTail(stream: Readable | null, onUpdate: (output: string) => void): () => string {
     let tail = "";
     stream?.setEncoding("utf8");
-    stream?.on("data", (chunk: string) => { tail = (tail + chunk).slice(-4096); });
+    stream?.on("data", (chunk: string) => {
+        // Match across chunk boundaries and before trimming a noisy chunk.
+        const output = tail + chunk;
+        tail = output.slice(-4096);
+        onUpdate(output);
+    });
     return () => tail.trim();
 }
 
@@ -190,19 +198,33 @@ export async function withAuditBrowser<T>(
     onEvent: (event: AuditEvent) => void,
     inspect: (connection: AuditConnection) => Promise<T>,
     allowRequest: AuditRequestPolicy = () => true,
-    launch: { proxyServer?: string } = {},
+    launch: {
+        proxyServer?: string;
+        spawnBrowser?: (executable: string, args: string[], options: SpawnOptions) => ChildProcess;
+    } = {},
 ): Promise<T> {
     const profile = await mkdtemp(path.join(tmpdir(), "nreki-web-audit-"));
     const startupMs = auditStartupMs();
     const progress = new StartupProgress();
     let socket: WebSocket | undefined;
     // Its stderr is read throughout; its last 4 KB go into an error, if one comes.
-    const browser = spawn(executable, auditBrowserArgs(profile, launch.proxyServer), {
+    const spawnFn = launch.spawnBrowser ?? spawn;
+    const browser = spawnFn(executable, auditBrowserArgs(profile, launch.proxyServer), {
         cwd: profile, stdio: ["ignore", "ignore", "pipe"], windowsHide: true,
         env: buildSafeChildEnv(["HOME", "PATH", "TMPDIR", "TEMP", "TMP", "LANG", "XDG_RUNTIME_DIR"]),
     });
-    const output = keepTail(browser.stderr);
     const stopped = new AbortController();
+    let starting = true;
+    const output = keepTail(browser.stderr, text => {
+        if (!starting || stopped.signal.aborted || !DEVTOOLS_REFUSED_RE.test(text)) return;
+        const detail = /\b0x3F0\b/i.test(text)
+            ? " The browser also reported Windows error 0x3F0. Check access to the user profile."
+            : " Check whether the browser accepts the temporary user profile.";
+        stopped.abort(new Error(
+            `Browser refused local DevTools remote debugging while ${progress}.${detail}` +
+            stderrNote(text.slice(-4096).trim()),
+        ));
+    });
     browser.once("error", e => stopped.abort(e));
     const closed = new Promise<void>(resolve => browser.once("close", (code, reason) => {
         stopped.abort(new Error(`Browser exited (${code ?? reason}) while ${progress}. ` +
@@ -219,6 +241,7 @@ export async function withAuditBrowser<T>(
         ws.addEventListener("close", () => stopped.abort(new Error("Browser disconnected.")));
         ws.addEventListener("error", () => stopped.abort(new Error("Local DevTools connection failed.")));
         await once(ws, "open", { signal: startup });
+        starting = false;
         progress.reach("running the audit");
         signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(AUDIT_RUN_MS)]);
 
@@ -258,6 +281,7 @@ export async function withAuditBrowser<T>(
         if (signal.aborted) throw signal.reason;
         throw error;
     } finally {
+        starting = false;
         try {
             if (socket?.readyState === WebSocket.OPEN) {
                 socket.send(JSON.stringify({ id: -1, method: "Browser.close" }));

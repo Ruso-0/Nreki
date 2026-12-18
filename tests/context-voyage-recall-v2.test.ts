@@ -240,7 +240,7 @@ describe("Voyage first-call readiness, relocated prewarm reuse & Context Pack 2.
 
         const res = await handleContext({
             action: "context",
-            query: "El prorrateo de reembolso anual con zona horaria calcula mal los días. No leas verify.mjs.",
+            query: "El prorrateo de reembolso anual con zona horaria calcula mal los días. No leas verify.mjs.", token_budget: 3000,
         }, { engine } as unknown as RouterDependencies);
         const text = textOf(res);
 

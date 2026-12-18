@@ -285,6 +285,7 @@ function spliceEol(rawCode: string, fileEol?: "\n" | "\r\n", content?: string): 
 function symbolPatch(target: SpliceTarget, search: string | undefined, replace: string | undefined,
     eol: "\n" | "\r\n", leadingIndent: string) {
     const { rawCode, sharedCallable } = target;
+    if (typeof replace !== "string") throw new Error('Patch requires "replace_text". Pass "" to delete the matched text.');
     const match = matchPatch(rawCode, target.symbolName, search, replace, eol, leadingIndent);
     const end = match.start + match.text.length;
     if (sharedCallable && (match.start < sharedCallable.start || end > sharedCallable.end)) {
@@ -937,7 +938,7 @@ export async function batchSemanticEdit(
             const symName = group.chunk.symbolName || extractName(group.chunk);
             for (const edit of group.edits) {
                 const mode = edit.mode || "replace";
-                const lines = countPayloadLines(edit.new_code ?? edit.replace_text ?? "");
+                const lines = countPayloadLines((mode === "patch" ? edit.replace_text : edit.new_code) ?? "");
                 const limit = payloadLineLimit(mode);
                 if (lines > limit) {
                     return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
@@ -1513,7 +1514,7 @@ export async function semanticEdit(
             : 0;
 
     // ─── LEY 4: GUILLOTINA DE OUTPUT (Doble Filo) ───
-    const payloadLines = countPayloadLines(newCode ?? replaceText ?? "");
+    const payloadLines = countPayloadLines((mode === "patch" ? replaceText : newCode) ?? "");
 
     // Filo 1: Bloquea payloads monstruosos
     const payloadLimit = payloadLineLimit(mode);

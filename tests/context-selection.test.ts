@@ -205,7 +205,7 @@ describe("context: which code it picks", () => {
     });
 
     it("a class named at the start of a sentence does not cancel the search of the issues", async () => {
-        const r = await handleContext({ action: "context", query: PROSE_TASK, path: "src" }, deps);
+        const r = await handleContext({ action: "context", query: PROSE_TASK, path: "src", token_budget: 3000 }, deps);
         const text = textOf(r);
         expect(r.isError).not.toBe(true);
         expect(text.split("\n")[0]).toContain("each of its 3 issues searched");
@@ -242,7 +242,7 @@ describe("context: which code it picks", () => {
         expect(text).not.toContain("dailyHeadline");
     });
 
-    it("an issue with no code in the scope is reported, and an unknown path says it was not used", async () => {
+    it("reports missing code within a scope and never broadens a missing path", async () => {
         const task = "1. The daily headline count of the report is wrong.\n2. Bills for a patient charge only the first visit of several visits.";
         const scoped = textOf(await handleContext({ action: "context", query: task, path: "src/reports" }, deps));
         expect(scoped).toContain("export function dailyHeadline(count: number): string {");
@@ -250,7 +250,8 @@ describe("context: which code it picks", () => {
         expect(scoped).not.toContain("totalOwed");
 
         const unknown = textOf(await handleContext({ action: "context", query: task, path: "no/such/dir" }, deps));
-        expect(unknown).toContain("path \"no/such/dir\" not found: the whole project was used");
-        expect(unknown).toContain("export function totalOwed(visits: Visit[]): number {");
+        expect(unknown).toContain('path "no/such/dir" not found');
+        expect(unknown).not.toContain("totalOwed");
+        expect(unknown).not.toContain("dailyHeadline");
     });
 });

@@ -18,9 +18,7 @@
  *   nreki_guard    → pin, unpin, status, report, reset, set_plan, memorize, audit
  */
 
-import fs from "fs";
 import path from "path";
-import { readSource } from "./utils/read-source.js";
 import { safePath } from "./utils/path-jail.js";
 import { getPinnedText } from "./pin-memory.js";
 
@@ -39,11 +37,7 @@ import { handleTypeGraph } from "./handlers/type-graph.js";
 import { handleContext } from "./handlers/context-pack.js";
 import * as code from "./handlers/code.js";
 import * as guard from "./handlers/guard.js";
-
-/** Escape XML-special characters to prevent prompt injection via filenames. */
-function escapeXml(s: string): string {
-    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
+import { sessionMemory } from "./session-memory.js";
 
 // ─── Types (consumed by handlers via `import type`) ─────────────────
 
@@ -66,6 +60,13 @@ export interface RouterDependencies {
     karmaPenalty?: number;
     sessionOutput?: SessionOutput;
     clientInfo?: { name: string; version: string };
+    /** Per workspace, in memory. IPC readiness and observed requests are separate facts. */
+    editChecks?: {
+        listening: boolean; allow: number; deny: number; skip: number;
+        accepted: number; rejected: number;
+        /** Batches of native edits checked through Claude Code's hooks, and how many broke something. */
+        reviewed?: number; reviewedWithErrors?: number;
+    };
 }
 
 /** Flat params for nreki_navigate (replaces target + options bag). */
@@ -91,12 +92,17 @@ export interface NavigateParams {
     direction?: string;
     max_nodes?: number;
     token_budget?: number;
+    /** fast_grep: filename or project-relative glob, and neighbouring lines per hit. */
+    glob?: string;
+    context_lines?: number;
     /** fast_grep: match any case (exact case is tried first by default). */
     ignore_case?: boolean;
     /** fast_grep: interpret query as a regular expression. */
     regex?: boolean;
     /** fast_grep: aggregate hits across the full index by matched value ("match"), file ("file"), or count only ("count"). */
     group_by?: string;
+    /** context: strings the caller would grep for (an array, or one string separated by `|`). */
+    terms?: unknown;
 }
 
 /** Flat params for nreki_code (replaces path + options bag). */
@@ -111,6 +117,9 @@ export interface CodeParams {
     tier?: number;
     output?: string;
     max_lines?: number;
+    /** read: one-based first line and number of lines to read. */
+    offset?: number;
+    limit?: number;
     mode?: string;
     auto_context?: boolean;
     compute_diff?: boolean;
@@ -212,52 +221,10 @@ export function applyContextHeartbeat(
             }
             return response;
         }
-        let memoryPayload = "";
-        let includesPlan = false;
-
-        // LAYER 1: Plan File
-        const rawPlanPath = deps.engine.getMemoryNote("nreki_master_plan");
-        // PATH JAIL: Validate plan path before reading.
-        // Without this, a prompt injection can set the plan to /etc/shadow
-        // and NREKI exfiltrates it into Claude's context every 15 calls.
-        let planPath: string | null = null;
-        if (rawPlanPath) {
-            try {
-                planPath = safePath(deps.engine.getProjectRoot(), rawPlanPath);
-            } catch {
-                planPath = null; // Path jail blocked — skip plan injection
-            }
-        }
-        if (planPath && fs.existsSync(planPath)) {
-            let planContent: string;
-            try { planContent = readSource(planPath); } catch { planContent = ""; }
-
-            if (planContent && planContent.length < 15000) {
-                includesPlan = true;
-                // PRESSURE LEVEL 2: Truncate plan to summary
-                if (pressure > 0.7) {
-                    const head = planContent.slice(0, 500);
-                    const tail = planContent.slice(-200);
-                    planContent = `${head}\n...[TRUNCATED — context pressure ${(pressure * 100).toFixed(0)}%]...\n${tail}`;
-                }
-                memoryPayload += `<nreki_plan file="${escapeXml(path.basename(planPath))}">\n${planContent}\n</nreki_plan>\n\n`;
-            } else if (planContent) {
-                memoryPayload +=
-                    `<nreki_plan file="${escapeXml(path.basename(planPath))}" status="too_large">\n` +
-                    `Plan exceeds 15,000 chars (${planContent.length.toLocaleString()}). ` +
-                    `Summarize or split, then re-anchor with nreki_guard action:"set_plan".\n</nreki_plan>\n\n`;
-            }
-        }
-
-        // LAYER 2: Scratchpad
-        const scratchpad = deps.engine.getMemoryNote("nreki_scratchpad");
-        if (scratchpad) {
-            memoryPayload +=
-                `<nreki_scratchpad>\n${scratchpad}\n</nreki_scratchpad>\n\n`;
-        }
-
-        // LAYER 2b: Pinned Rules
-        if (pinnedText && !pinsAlreadyShown) memoryPayload += `${pinnedText}\n\n`;
+        // LAYERS 1 and 2: plan, notes, pinned rules. PRESSURE LEVEL 2 cuts the plan to a summary.
+        const memory = sessionMemory(deps, { planMaxChars: pressure > 0.7 ? 700 : undefined, pins: !pinsAlreadyShown });
+        let memoryPayload = memory.text;
+        const includesPlan = memory.includesPlan;
 
         // LAYER 3: Recent Edits
         const history = deps.circuitBreaker.getState().history;
@@ -487,7 +454,10 @@ export async function handleCode(
         case "read": response = await code.handleRead(params, deps); break;
         case "compress": response = await code.handleCompress(params, deps); break;
         case "edit": response = await code.handleEdit(params, deps); break;
-        case "batch_edit": response = await code.handleBatchEdit(params, deps); break;
+        case "batch_edit":
+            response = await code.handleBatchEdit(params, deps);
+            if (deps.editChecks) deps.editChecks[response.isError ? "rejected" : "accepted"]++;
+            break;
         case "undo": response = await code.handleUndo(params, deps); break;
         case "filter_output": response = await code.handleFilterOutput(params, deps); break;
         default: {

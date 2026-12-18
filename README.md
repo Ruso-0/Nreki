@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-yellow?style=for-the-badge" alt="Apache 2.0">
 </p>
 
-**MCP plugin that validates AI agent edits in RAM before they touch disk.** When Claude Code, Cursor, or Copilot changes a function signature in one file and breaks 30 others, NREKI catches it in milliseconds - the file is never written. If the error is structural (missing import, forgotten `await`), NREKI auto-fixes it in RAM. Zero tokens wasted on fix-retry doom loops.
+**NREKI validates proposed edits in memory before writing them.** Use `nreki_code` with `batch_edit` to check a signature change and its callers together. A validation error rejects the batch. The `[Validated]` footer identifies the files, types and dependencies covered and any checks still needed. Native Claude Code edits require the optional preflight hook for this protection. Shell writes bypass it.
 
 **v14.0 — Memory in its own file, an operating-system index lock, Rust, and a `batch_edit` that reads the patch.**
 
@@ -113,11 +113,45 @@ AI proposes edit -> NREKI intercepts in RAM -> Compiler/LSP validates
 
 Three tools (`nreki_navigate`, `nreki_code`, `nreki_guard`), 26 actions (11 navigate + 6 code + 9 guard), 4 languages (TS/JS, Go via gopls, Python via pyright). Works with any MCP-compatible agent. Apache 2.0.
 
+### Verify the local build
+
+Run `npm run build` and `node scripts/verify-mcp-workflow.mjs`. The offline check connects to `dist/index.js` over MCP stdio in a temporary TypeScript project. It exercises each advertised action, the native edit hook, an incomplete signature change and its corrected batch. It verifies disk contents, compiles the project and runs the result. It uses local search, without Voyage or a model session.
+
+Use `nreki_guard action:"status"` to see the workspace's validation mode, accepted and rejected batches, and native preview counts when IPC is active. An idle endpoint does not prove a client has installed the hook. The counters cover this workspace in the running process. A rejected batch can be an input error. Read the returned diagnostic and the validation scope before interpreting a result.
+
+- `fast_grep` accepts `glob:"*.ts"` for filenames or `glob:"src/**/*.{ts,tsx}"` for project-relative paths. `path` further restricts the search. `context_lines:2` adds neighbouring lines around ungrouped hits. The default is zero, with a maximum radius of 10 and up to 80 added lines per answer.
+- For literal source, use `nreki_code action:"read" path:"src/cart.ts" offset:12 limit:20`. Line numbers start at 1. Large windows indicate truncation. A range never counts as a full read for edit checks.
+- For duplicate names, use `prepare_refactor` with `path` pointing to the definition. Include the callers in the same `batch_edit`. Each patch must supply `replace_text`, even when deleting text with `""`.
+
+The [local test prompt and launch commands](docs/prueba-local-nreki.md) include an optional Claude Code integration check. `node scripts/benchmark-agent-ab.mjs --batch-probe --self-test` verifies the setup offline. Adding a model in place of `--self-test` runs paid sessions. This particular comparison explicitly asks the assisted agent to use a batch.
+
+### Working with nested Git repositories
+
+If a folder holds a checkout and copies of its files, the parent index can find the copies while the checkout has its own index. This also applies when the parent has no Git metadata. Run `nreki_guard action:"status"` to check `Watched` and the list of skipped repositories.
+
+- To work in the checkout, pass its absolute directory as `project_root` or give an absolute `path` inside it. The checkout must be within a permitted workspace and admitted by the project filters. An absolute path moves the session, and the answer says so: from then on, relative paths and searches use the checkout. An edit whose relative path could mean either folder is rejected. To switch back, pass the parent as `project_root`.
+- A checkout the filters leave out, such as a Claude Code worktree under `.claude/`, has no index. Read and edit its files by absolute path. TypeScript validation also checks its local configuration when present. To search it, start NREKI in that folder.
+- After visiting multiple checkouts by absolute path, use `project_root` to disambiguate relative edits. For example, to edit `web/src/app.ts` in a nested checkout, name the absolute path of `web` as `project_root` and use `src/app.ts` for both reading and editing.
+- When `NREKI_PROJECT_ROOT` pins the server to the parent, start a separate server with the variable set to the checkout. The pin takes precedence over a tool request.
+- In `search`, `context` and `fast_grep`, use a relative `path` to restrict results to a file or directory in the active index. An absent path or a nested repository outside the index yields a diagnostic. Use `path:"."` to search the entire active project. `context` still names who imports the code it shows, and the short definitions that code imports, when they are outside `path`. `definition` and `references` show what is inside `path` and list the rest by location.
+- Keep all edits of a `batch_edit` within one repository. NREKI rejects a mixed batch before switching projects or writing either file. With an explicit `project_root`, all relative paths use that root.
+
+### Native edits in Claude Code
+
+`nreki init` registers hooks that Claude Code answers by calling the server directly (Claude Code 2.1.118 or later): no new process, and nothing in the context unless there is something to say.
+
+- After each batch of `Edit` or `Write` calls, NREKI type-checks the files on disk against the text they had before, with their importers when an exported signature changed, and names only the new errors. The first message says that silence means "checked", so the agent needs no `tsc` for those files. A file of another tsconfig is named as not checked.
+- When an exported API changed, the whole program is checked before the turn ends, and the turn is held once if an error is left.
+- After a compaction, the plan, the notes and the pinned rules come back at once.
+- In the A/B of 2026-12-17 (Sonnet 5.5, 10 tasks) these checks reported real errors in 4 of the 10 sessions, among them a duplicated type in a `.d.ts` and a missing property, and the agents fixed them in the same session. Those sessions ran `tsc` 15% less often, but with 10 tasks that difference is within the noise (95% interval −29% to +1%).
+- `NREKI_NATIVE_PREFLIGHT=1` still checks a native edit before it is written, and refuses it on error.
+
 ### Token cost
 
 Depending on the client, an agent pays NREKI's three tool definitions (~700 tokens) on every request of a session or once when it looks them up, and every tool result again on each later request. NREKI saves tokens only when it saves more than that: fewer turns and smaller results than the agent's own tools.
 
-- `nreki_navigate action:"context" query:"<the task>"` returns named symbols, their line ranges, field occurrences and importers in one call. A short list of issues can share one response budget while NREKI searches each issue. Preserve exact identifiers and example values from the task. For a large function, use the returned source ranges to decide whether a further read is necessary.
+- `nreki_navigate action:"context" query:"<the task>" terms:["new Date(", "formatDate"]` searches for the task and for the strings the agent would have grepped for, in one call. It returns about 400 tokens: the best passage, more places to look with their lines, and the terms that appear nowhere. A grep aimed at a known name is still cheaper; `context` pays off when only the symptom is known. Guesses are fine. On 148 issues of 97 repositories never used to design it, with terms written by a model that had not seen the code, every line to change was in the answer or in one named range of 60 lines or less in 22% of the tasks, against 5% from the issue title alone.
+- `nreki_navigate action:"context" query:"<the task>"` without terms returns named symbols, their line ranges, field occurrences and importers in one call, in about 400 tokens per issue (900 when the task names the code to change). Pass `token_budget` for more. A short list of issues can share one response budget while NREKI searches each issue. Preserve exact identifiers and example values from the task. For a large function, use the returned source ranges to decide whether a further read is necessary.
 - In Claude Code, a new project registration sets `alwaysLoad: true` in `.mcp.json`. A new global registration leaves loading to the client. The installer preserves an explicit user preference on update.
 - Use `compress focus:"a,b"` for full symbol bodies and their nearby dependencies. A focus that occupies most of the file can return the whole file. To inspect one branch, use `nreki_code action:"compress" path:"pricing.c" focus:"invoice_price" search_text:"if (region == 217)"`. This returns matching source with up to two adjacent lines on each side and a line range. Exact text takes priority. In C/C++, a single-line lookup can also match tokens with different spacing. Copy a distinctive identifier or the constant as written in the export, including hexadecimal notation. Omit `search_text` when the task needs the complete function.
 - For an inventory, use `nreki_navigate action:"outline" path:"pricing.c" include_raw:false` to get qualified names and line ranges. Add `query:"invoice"` to filter by part of a name. The default detailed view budgets 4,000 tokens for rows and up to 2,000 for selected bodies on the first unfiltered page. Filtered listings default to 2,000 tokens. A supplied `token_budget` (128–8,000) covers the listing and its bodies. Continue with the returned `offset` and `revision`, keeping the same filter. The outline labels incomplete parser coverage. Consecutive pages and focused reads can reuse the parse of unchanged source in memory.

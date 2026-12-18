@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
+import { estimateTokens } from "../src/utils/token-estimator.js";
 import { ASTParser } from "../src/parser.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
@@ -33,6 +34,27 @@ const engineOn = (root: string) => {
     cleanups.push(() => engine.shutdown());
     return engine;
 };
+it("fits fresh disk matches into the requested context budget while the index is warming", async () => {
+    const source = Array.from({ length: 8 }, (_, i) =>
+        "export const orderId" + i + " = buildSalesInvoice(" +
+        Array.from({ length: 50 }, (_, n) => n * n).join(", ") + ");").join("\n");
+    const engine = engineOn(project({ "pending.ts": source }));
+    await engine.initialize();
+    vi.spyOn(engine, "ensureIndexedBackground").mockReturnValue(false);
+    vi.spyOn(engine, "ensureIndexed").mockResolvedValue(undefined);
+    vi.spyOn(engine, "hasFreshIndex").mockReturnValue(false);
+    for (const token_budget of [300, 900]) {
+        const response = await handleContext({ action: "context", query: "buildSalesInvoice()", token_budget },
+            { engine } as RouterDependencies);
+        const text = response.content[0].text;
+        expect(text).toContain("partial coverage");
+        expect(text).toContain("pending.ts:L1");
+        expect(text).toContain("buildSalesInvoice");
+        expect(text).not.toContain("Read receipt");
+        expect(estimateTokens(text)).toBeLessThanOrEqual(token_budget);
+    }
+});
+
 /** Holds every dependency-graph request, as a cold graph of a large repository does. */
 const stallGraph = (engine: NrekiEngine) => {
     let release!: () => void;

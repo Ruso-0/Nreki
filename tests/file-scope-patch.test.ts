@@ -24,6 +24,34 @@ function fixture(name: string, content: string): string {
 }
 
 describe("file-scope patch coordinates and validation", () => {
+    it("requires explicit deletion and leaves every file untouched on an incomplete patch", async () => {
+        const original = "export function price(value: number) { return value * 4; }";
+        const a = fixture("a.ts", original);
+        const b = fixture("b.ts", original);
+        const single = await semanticEdit(a, "price", undefined, parser, sandbox, dir, "patch", false, " * 4");
+        expect(single.error).toContain("replace_text");
+        const batch = await batchSemanticEdit([
+            patch("a.ts", " * 4", " * 5", "price"),
+            { path: "b.ts", symbol: "", mode: "patch", search_text: " * 4" },
+        ], parser, sandbox, dir);
+        expect(batch.error).toContain("replace_text");
+        for (const file of [a, b]) expect(fs.readFileSync(file, "utf8")).toBe(original);
+        const deletion = await batchSemanticEdit([patch("a.ts", " * 4", "", "price")], parser, sandbox, dir);
+        expect(deletion.success, deletion.error).toBe(true);
+        expect(fs.readFileSync(a, "utf8")).toBe(original.replace(" * 4", ""));
+    });
+    it("counts the patch payload even when a stray new_code is also present", async () => {
+        const original = "export function scale(value: number) { return value * 4; }";
+        const file = fixture("scale.ts", original);
+        const large = " * 4" + "\n + 1".repeat(81);
+        const single = await semanticEdit(file, "scale", "", parser, sandbox, dir, "patch", false, " * 4", large);
+        expect(single.error).toMatch(/limit: 80L/);
+        const result = await batchSemanticEdit([
+            { ...patch("scale.ts", " * 4", large, "scale"), new_code: "" },
+        ], parser, sandbox, dir);
+        expect(result.error).toMatch(/limit: 80L/);
+        expect(fs.readFileSync(file, "utf8")).toBe(original);
+    });
     it("edits a script import in an HTML file without named elements", async () => {
         const file = fixture("index.html", '<html>\r\n  <script src="old.js"></script>\r\n</html>\r\n');
         const result = await semanticEdit(file, "<top-level>", undefined, parser, sandbox, dir, "patch", false,

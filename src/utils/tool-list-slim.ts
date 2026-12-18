@@ -5,8 +5,12 @@
  * the protocol's default. A client re-sends the tool list with every model
  * request, so the pair cost ~70 tokens per turn (807 -> 735 for NREKI's three
  * tools). Everything else, `additionalProperties` included, is kept.
+ *
+ * `nreki_hook` is left out: Claude Code's hooks call it, never an agent, and
+ * the client can call a tool the list does not show.
  */
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { HOST_HOOK_TOOL } from "../hooks/host-hooks.js";
 
 type Fields = Record<string, unknown>;
 
@@ -38,5 +42,5 @@ export function slimToolList(message: JSONRPCMessage): JSONRPCMessage {
     if (!("result" in message) || !isFields(message.result)) return message;
     const tools: unknown = message.result.tools;
     if (!Array.isArray(tools)) return message;
-    return { ...message, result: { ...message.result, tools: tools.map(slimTool) } };
+    return { ...message, result: { ...message.result, tools: tools.filter(tool => !isFields(tool) || tool.name !== HOST_HOOK_TOOL).map(slimTool) } };
 }

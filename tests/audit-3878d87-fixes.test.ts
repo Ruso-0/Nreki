@@ -83,6 +83,10 @@ describe("Audit 3878d87 regression suite", () => {
 
         expect(batchCalls).toHaveLength(1);
         expect(batchCalls[0]).toHaveLength(6);
+        // Taken once, by the next edit (2026-12-17): on the change it held the server after every native Edit.
+        expect(captureSpy).not.toHaveBeenCalled();
+        await kernel.interceptAtomicBatch([{ targetFile: files[0]!, proposedContent: "export const v0: number = 7;\n" }]);
+        await kernel.rollbackAll();
         expect(captureSpy).toHaveBeenCalledTimes(1);
 
         // External Python change must NOT trigger TypeScript program/baseline rebuild

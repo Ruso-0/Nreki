@@ -10,6 +10,17 @@ import { handleCode } from "../src/router.js";
 import { wrapWithCircuitBreaker } from "../src/middleware/circuit-breaker.js";
 import type { RouterDependencies } from "../src/router.js";
 
+it("does not count compiler error strings in type_graph data as tool failures", async () => {
+    const breaker = new CircuitBreaker();
+    for (let i = 0; i < 4; i++) {
+        const result = await wrapWithCircuitBreaker(breaker, "nreki_navigate", "type_graph", async () => ({
+            content: [{ type: "text", text: 'type Result = "error TS1234" | "ok"' }],
+        }), "result.ts", "Result");
+        expect(result.isError).toBeFalsy();
+    }
+    expect(breaker.getState().escalationLevel).toBe(0);
+});
+
 describe("E2E: Creative Circuit Breaker Flow", () => {
     let tmpDir: string;
     let deps: RouterDependencies;

@@ -1,7 +1,7 @@
 # AGENTS.md — NREKI MCP instructions for AI coding agents (Codex, Gemini, others)
 NREKI checks edits (syntax + types, in RAM) before writing them. Every tool result stays in your context for the rest of the session, so ask for the smallest answer.
 
-- Start: `nreki_navigate action:"context" query:"<the task, as given>"` returns the code the task names (symbols verbatim with line ranges, other mentions, importers) in one call. Often that is all you need to read before editing.
+- Start: `nreki_navigate action:"context" query:"<the task, as given>" terms:["<what you would grep for>"]` returns the lines to change and where else to look, in one call. Terms: API calls, names, UI or error text, files; guesses are fine.
 - Find: `nreki_navigate action:"fast_grep"` (exact text, gives file:line + symbol) or `action:"search"` (concept). `map` is an overview, not a way to find code.
 - Reuse the source in `context`. For missing symbols, `nreki_code action:"compress" focus:"a,b,c"` reads several in one call. Add `search_text` for lines inside a large function. For an inventory, use `outline` with `include_raw:false`. Use native Read for short ranges.
 - Use native Edit for simple single-file changes, including HTML, CSS, JSON and Markdown. Use `nreki_code action:"batch_edit"` for multi-file changes, signature changes with callers and renames.

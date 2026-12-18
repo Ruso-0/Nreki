@@ -26,6 +26,7 @@ import { projectNrekiVersions } from "../init/mcp-register.js";
 import { computeAudit, formatAuditReport } from "../audit.js";
 import { formatSearchProvenance } from "../engine/searcher.js";
 import { nativeBackend } from "../native/accelerator.js";
+import { nestedRepoHint } from "./navigation-scope.js";
 
 // ─── Pin ────────────────────────────────────────────────────────────
 
@@ -156,6 +157,14 @@ export async function handleStatus(
     const stats = engine.getStats();
     const root = engine.getProjectRoot();
     const notes: string[] = [];
+    const skippedNestedGit = engine.getSkippedNestedGitRepos?.() ?? [];
+    if (skippedNestedGit.length > 0) {
+        const shown = skippedNestedGit.slice(0, 4).join(", ") + (skippedNestedGit.length > 4 ? ` +${skippedNestedGit.length - 4}` : "");
+        const sampleRoot = path.join(root, skippedNestedGit[0]);
+        notes.push(
+            `  ⚠ Skipped nested Git repo(s): ${shown} (not indexed under ${root}). ${nestedRepoHint(root, sampleRoot)}`,
+        );
+    }
     const tracked = trackedNrekiState(root);
     if (tracked.length > 0) {
         const shown = tracked.slice(0, 3).join(", ") + (tracked.length > 3 ? ` +${tracked.length - 3}` : "");
@@ -177,8 +186,19 @@ export async function handleStatus(
             "config, and npm i nreki does not change it. Re-pin with npx nreki init --project, then reload the agents.",
         );
     }
-    if (process.env.NREKI_NATIVE_PREFLIGHT !== "1") {
-        notes.push("  Native Edit/Write: not pre-validated (opt-in: NREKI_NATIVE_PREFLIGHT=1); batch_edit validates before writing.");
+    const checks = deps.editChecks;
+    if (checks) {
+        notes.push(`  batch_edit (${deps.nrekiMode ?? "auto"} mode, this workspace): ${checks.accepted} accepted, ${checks.rejected} rejected.`);
+        if (checks.listening) {
+            notes.push(`  Native preflight IPC ready. Observed previews: ${checks.allow} allowed, ${checks.deny} denied, ${checks.skip} skipped.`);
+        } else if (process.env.NREKI_NATIVE_PREFLIGHT === "1") {
+            notes.push("  Native preflight requested but IPC unavailable. Use batch_edit for validation.");
+        }
+    }
+    if (checks?.reviewed) {
+        notes.push(`  Native Edit/Write: checked after each batch through Claude Code's hooks (${checks.reviewed} checked, ${checks.reviewedWithErrors ?? 0} broke something).`);
+    } else if (process.env.NREKI_NATIVE_PREFLIGHT !== "1") {
+        notes.push("  Native Edit/Write: none checked yet. Claude Code's hooks check them after each batch (npx nreki init writes the hooks); batch_edit validates before writing.");
     }
     const staleInstructions = detectStaleInstructionFiles(root);
     if (staleInstructions.length > 0) {
@@ -226,7 +246,7 @@ export async function handleStatus(
         ] : []),
         `  Files: ${stats.filesIndexed}`,
         `  Chunks: ${stats.totalChunks}`,
-        `  Compression: ${(stats.compressionRatio * 100).toFixed(1)}%`,
+        `  Compression: ${(stats.compressionRatio * 100).toFixed(1)}% (index skeleton ratio)`,
         `  Watched: ${stats.watchedPaths.join(", ")}`,
         `  Accelerator: ${nativeBackend()}`,
         ...semanticLines,
@@ -239,7 +259,7 @@ export async function handleStatus(
         latencyTracker.getSummary(),
     ].join("\n");
 
-    const heavyFiles = engine.getTopHeavyFiles(5);
+    const heavyFiles = engine.getTopHeavyFiles(5).filter(f => f.estimated_tokens >= 1500);
     let dangerZones = "";
     const unreadKey = heavyFiles.map(f => `${f.path}:${f.estimated_tokens}`).join("\n");
     const unreadChanged = deps.sessionOutput?.changed("heavy-files", unreadKey) ?? true;
@@ -343,7 +363,7 @@ export async function handleReport(
         `Original file tokens processed: ${sessionReport.totalOriginalTokens.toLocaleString()}`,
         `Overall Compression: ${(sessionReport.overallRatio * 100).toFixed(1)}%`,
         "",
-        `Output Avoided: ${usageStats.total_saved.toLocaleString()} estimated tokens across tools, including file compression.`,
+        `Output Avoided: ${usageStats.total_saved.toLocaleString()} estimated raw-file tokens not sent across tools (upper bound vs full-file reads, not net session cost).`,
         "Estimated input cost of the file tokens saved:",
         `  Sonnet 5.5 ($2/M input): $${sessionReport.savedUsdSonnet.toPrecision(3)}`,
         `  Opus 5.5 ($4/M input): $${sessionReport.savedUsdOpus.toPrecision(3)}`,

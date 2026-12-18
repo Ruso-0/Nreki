@@ -279,6 +279,30 @@ describe("Voyage semantic index (opt-in)", () => {
         expect(res[0]?.path.endsWith("counts.ts")).toBe(true);
     });
 
+    it("applies a scope before dense top-k even when the query vector is cached", async () => {
+        const dir = makeProject();
+        const db = new NrekiDB(path.join(dir, "scoped.db"), dir);
+        await db.initialize();
+        cleanups.push(() => db.close());
+        for (const file of ["src/guard/limits.ts", "src/format/counts.ts"]) {
+            db.insertChunk(path.join(dir, file), "fn", FILES[file], "function", 1, 4, 0, 10, path.basename(file));
+        }
+        vi.stubGlobal("fetch", voyageMock().fn);
+        const index = new VectorIndex(db, { apiKey: "k", model: "voyage-code-4" }, dir);
+        await index.sync();
+        const guard = db.chunkScope(f => f.endsWith("limits.ts"));
+        const format = db.chunkScope(f => f.endsWith("counts.ts"));
+        const best = await index.searchQuery(CONCEPT_QUERY, 1);
+        expect(best).toHaveLength(1);
+        expect(guard(best![0].id)).toBe(true);
+        const diagnostic = { fromCache: false };
+        const scoped = await index.searchQuery(CONCEPT_QUERY, 1, diagnostic, format);
+        expect(diagnostic.fromCache).toBe(true);
+        expect(scoped).toHaveLength(1);
+        expect(format(scoped![0].id)).toBe(true);
+        expect(await index.searchQuery(CONCEPT_QUERY, 1, diagnostic, () => false)).toEqual([]);
+    });
+
     it("retries a 429 and then stores the vectors", async () => {
         const dir = makeProject();
         const db = new NrekiDB(path.join(dir, "direct.db"), dir);

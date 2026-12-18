@@ -1,0 +1,191 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { NrekiEngine } from "../src/engine.js";
+import { handleContext } from "../src/handlers/context-pack.js";
+import { searchTerms } from "../src/handlers/context-terms.js";
+import type { NavigateParams, RouterDependencies } from "../src/router.js";
+import { KeywordIndex, splitPassages } from "../src/search/keyword-index.js";
+import { SessionOutput } from "../src/session-output.js";
+import { estimateTokens } from "../src/utils/token-estimator.js";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+
+async function project(files: Record<string, string>) {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "nreki-context-terms-")));
+    const write = (rel: string, text: string) => {
+        fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+        fs.writeFileSync(path.join(root, rel), text);
+    };
+    for (const [rel, text] of Object.entries(files)) write(rel, text);
+    const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
+    cleanups.push(() => { engine.shutdown(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); });
+    await engine.initialize();
+    await engine.indexDirectory(root);
+    const sessionOutput = new SessionOutput();
+    const ask = async (params: Partial<NavigateParams>) =>
+        (await handleContext({ action: "context", ...params }, { engine, sessionOutput } as RouterDependencies)).content[0].text;
+    return { root, engine, sessionOutput, write, ask };
+}
+
+/** A page as React projects write them: one component of several hundred lines. */
+const filler = (n: number, tag: string) => Array.from({ length: n }, (_, i) => `      <p className="row-${tag}-${i}">Line ${i} of the ${tag} block</p>`).join("\n");
+const page = `export function ComplaintsPage() {
+  const [form, setForm] = useState(emptyForm)
+  const validateForm = () => {
+    if (!form.name.trim()) return 'Name is required'
+    if (form.ruc && !/^\\d{11}$/.test(form.ruc)) return 'El RUC debe tener 11 digitos'
+    return null
+  }
+  return (
+    <main>
+${filler(150, "first")}
+      <h1>Libro de Reclamaciones</h1>
+${filler(150, "second")}
+      <button onClick={() => setForm(resetComplaintDraft(form))}>Discard</button>
+    </main>
+  )
+}
+`;
+const others = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`src/pages/Other${i}.tsx`,
+    `export function Other${i}() {\n  const list = loadRows(${i})\n  return <Table rows={list} title="Form ${i}" />\n}\n`]));
+
+describe("the whole body of a long function can be found", () => {
+    it("finds text far beyond the first 4,000 characters", async () => {
+        const { engine, root } = await project({ "src/pages/ComplaintsPage.tsx": page, ...others });
+        expect(page.indexOf("Libro de Reclamaciones")).toBeGreaterThan(4000);
+        for (const query of ["libro de reclamaciones", "reset complaint draft discard"]) {
+            const [first] = await engine.search(query, 5);
+            expect(path.relative(root, first.path).replace(/\\/g, "/"), query).toBe("src/pages/ComplaintsPage.tsx");
+        }
+    });
+
+    it("counts a word once per function, and forgets every passage on delete", () => {
+        const index = new KeywordIndex();
+        index.insert(1, "alpha", "a.ts", ["ledger total", "ledger balance", "ledger refund"]);
+        index.insert(2, "beta", "b.ts", ["invoice total"]);
+        expect(index.search("ledger", 10)).toHaveLength(1);
+        expect(index.searchPassages("refund", 10)).toMatchObject([{ rowid: 1, passage: 2 }]);
+        const alone = new KeywordIndex();
+        alone.insert(2, "beta", "b.ts", ["invoice total"]);
+        index.delete(1);
+        expect(index.searchPassages("ledger refund", 10)).toEqual([]);
+        expect(index.search("total", 10)).toEqual(alone.search("total", 10));
+    });
+
+    it("passages cover every line once, also with CRLF", () => {
+        for (const code of [page, page.replace(/\n/g, "\r\n")]) {
+            const parts = splitPassages(code);
+            expect(parts.length).toBeGreaterThan(5);
+            expect(parts.map(p => p.text).join("\n")).toBe(page);
+            for (const p of parts) expect(page.split("\n")[p.first]).toBe(p.text.split("\n")[0]);
+        }
+    });
+});
+
+describe("context with terms", () => {
+    it("shows the lines that hold what the caller would grep for, and says where else to look", async () => {
+        const { ask } = await project({ "src/pages/ComplaintsPage.tsx": page, ...others, "src/lib/dates.ts": "export const today = () => new Date().toISOString().split('T')[0]\n" });
+        const task = "What the last person wrote is still there";
+        const line = "      <button onClick={() => setForm(resetComplaintDraft(form))}>Discard</button>";
+        const without = await ask({ query: task });
+        const text = await ask({ query: task, terms: ["resetComplaintDraft", "setForm("] });
+        expect(without).not.toContain(line);
+        expect(text).toContain(line);
+        expect(text).toMatch(/\/\/ src\/pages\/ComplaintsPage\.tsx:L\d+-L\d+ in ComplaintsPage \(L1-L\d+\)/);
+        expect(text).not.toContain("Line 60 of the first block");
+        expect(text).toContain("more candidates, best first");
+        expect(estimateTokens(text)).toBeLessThan(600); // it was 1,600, and agents read again 84% of what they needed
+    });
+
+    it("exact punctuation counts: `new Date(` is not the words new and date", async () => {
+        const { ask } = await project({
+            "src/a.ts": "/** The new date of the report. */\nexport function newDateLabel(date: string) { return `new date: ${date}` }\n",
+            "src/b.ts": "export function dueDay(raw: string) { return new Date(raw).getDay() }\n",
+        });
+        const text = await ask({ query: "days are shown one day before", terms: ["new Date("] });
+        expect(text.indexOf("new Date(raw)")).toBeGreaterThan(0);
+        expect(text.indexOf("new Date(raw)")).toBeLessThan(text.indexOf("newDateLabel") < 0 ? Infinity : text.indexOf("newDateLabel"));
+    });
+
+    it("a short word has to stand on its own: ruc is not constructor", async () => {
+        const { ask } = await project({
+            "src/a.ts": "export class Ledger {\n  constructor(private rows: number[]) {}\n  instruct() { return this.rows }\n}\n",
+            "src/b.ts": "export function taxId(form: { ruc: string }) { return form.ruc.trim() }\n",
+        });
+        const text = await ask({ query: "the number is not validated", terms: ["ruc"] });
+        expect(text).toContain("form.ruc.trim()");
+        expect(`${text}constructor(`.indexOf("constructor(")).toBeGreaterThan(text.indexOf("form.ruc.trim()"));
+    });
+
+    it("every issue of a list keeps a place, also when the terms are about another one", async () => {
+        const list = (n: number) => Array.from({ length: 6 }, (_, i) => `export function searchRows${n}${i}(q: string) {\n  return rows.filter(r => r.name.toLowerCase().includes(q.toLowerCase()))\n}`).join("\n");
+        const { ask } = await project({ "src/pages/ComplaintsPage.tsx": page, "src/search/a.ts": list(1), "src/search/b.ts": list(2), "src/search/c.ts": list(3) });
+        const text = await ask({ query: "1. The row search must ignore case. 2. The complaints form accepts any RUC tax number.", terms: ["toLowerCase().includes", "searchRows"] });
+        expect(text).toContain("src/search/");
+        expect(text).toContain("El RUC debe tener 11 digitos");
+    });
+
+    it("a short file is shown whole, once", async () => {
+        const utils = "export const DAY = 86400000\n\nexport function formatDay(raw: string) {\n  return new Date(raw).toLocaleDateString()\n}\n\nexport function slug(text: string) {\n  return text.trim().toLowerCase()\n}\n";
+        const { ask } = await project({ "src/lib/utils.ts": utils, ...others });
+        const text = await ask({ query: "days are shown one day before", terms: ["toLocaleDateString", "formatDay"] });
+        expect(text).toContain(utils.trimEnd());
+        expect(text.split("toLocaleDateString()")).toHaveLength(2);
+    });
+
+    it("names the terms that are nowhere, so nobody greps for them again", async () => {
+        const { ask } = await project(others);
+        const text = await ask({ query: "the table shows wrong rows", terms: ["loadRows", "fetchTableRows", "Other3"] });
+        expect(text).toContain("not in the indexed code: fetchTableRows");
+        expect(text).not.toMatch(/not in the indexed code:.*(?:loadRows|Other3)/);
+    });
+
+    it("without terms, or when nothing matches them, the task alone decides as before", async () => {
+        const { ask } = await project(others);
+        const plain = await ask({ query: "Other3 shows the wrong title" });
+        const head = plain.split("\n")[0];
+        expect(head).toContain("the task names");
+        expect((await ask({ query: "Other3 shows the wrong title", terms: [] })).split("\n")[0]).toBe(head);
+        expect((await ask({ query: "Other3 shows the wrong title", terms: "  |x" })).split("\n")[0]).toBe(head);
+    });
+
+    it("shows the current file, and only text that can be patched as it is", async () => {
+        const { ask, write } = await project({ "src/pages/ComplaintsPage.tsx": page, ...others });
+        const edited = page.replace("'El RUC debe tener 11 digitos'", "'El RUC no es valido'").replace("  const [form", "  // moved\n  const [form");
+        write("src/pages/ComplaintsPage.tsx", edited); // the watcher has not seen it yet
+        const text = await ask({ query: "validate the tax number", terms: ["form.ruc"] });
+        expect(text).toContain("'El RUC no es valido'");
+        const [, first, last] = /\/\/ src\/pages\/ComplaintsPage\.tsx:L(\d+)-L(\d+)/.exec(text)!.map(Number);
+        expect(text).toContain(edited.split("\n").slice(first - 1, last).join("\n"));
+        expect(text).not.toContain("receipt");
+    });
+
+    it("three or more edits: says once that one batch does them", async () => {
+        const { ask } = await project({ "src/pages/ComplaintsPage.tsx": page, ...others });
+        expect(await ask({ query: "validate the tax number", terms: ["form.ruc"] })).toContain("batch_edit, edits:[{path, search_text, replace_text}]");
+        expect(await ask({ query: "the rows are wrong", terms: ["loadRows"] })).not.toContain("batch_edit");
+    });
+
+    it("respects path, forbidden files and an explicit token budget", async () => {
+        const { ask } = await project({ "src/pages/ComplaintsPage.tsx": page, ...others, "legacy/old.ts": "export const rucOld = (form: { ruc: string }) => form.ruc\n" });
+        const query = "validate the tax number";
+        expect(await ask({ query, terms: ["form.ruc"], path: "legacy" })).not.toContain("ComplaintsPage");
+        expect(await ask({ query: `${query}. Do not read ComplaintsPage.tsx.`, terms: ["form.ruc"] })).not.toContain("ComplaintsPage.tsx:");
+        for (const token_budget of [300, 600]) expect(estimateTokens(await ask({ query, terms: ["form.ruc", "loadRows"], token_budget }))).toBeLessThanOrEqual(token_budget);
+    });
+
+    it("keeps sensitive files out", async () => {
+        const { ask } = await project({ ...others, ".env.ts": "export const apiSecret = 'loadRowsSecret'\n" });
+        expect(await ask({ query: "rows are missing", terms: ["loadRowsSecret", "loadRows"] })).not.toContain("apiSecret");
+    });
+
+    it("accepts an array, or one string from clients without the schema", () => {
+        expect(searchTerms(["new Date(", "  ruc ", "ab", 7, "ruc"])).toEqual(["new Date(", "ruc"]);
+        expect(searchTerms("toISOString|new Date(\nformatDate")).toEqual(["toISOString", "new Date(", "formatDate"]);
+        expect(searchTerms(undefined)).toEqual([]);
+        expect(searchTerms(Array.from({ length: 40 }, (_, i) => `term${i}`))).toHaveLength(12);
+    });
+});

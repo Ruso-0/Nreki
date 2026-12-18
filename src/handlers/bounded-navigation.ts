@@ -1,5 +1,6 @@
 import type { NrekiEngine } from "../engine.js";
 import type { PartialQuery } from "../engine/partial-navigation.js";
+import { estimateTokens } from "../utils/token-estimator.js";
 import type { McpToolResponse } from "../router.js";
 import { beforeDeadline, NavigationTimeout, navigationScope, type NavigationMetrics } from "../utils/navigation-timing.js";
 import { RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
@@ -16,7 +17,7 @@ export interface WarmingCoverage { files: ReadonlySet<string>; total: number | n
  */
 export async function boundedNavigation(
     engine: NrekiEngine, action: NavigationMetrics["action"], started: number,
-    query: PartialQuery, complete: () => Promise<McpToolResponse>,
+    query: PartialQuery & { outputBudget?: number }, complete: () => Promise<McpToolResponse>,
     partial?: (coverage: WarmingCoverage) => Promise<McpToolResponse | null>,
 ): Promise<McpToolResponse> {
     // Older engine adapters implement only the complete query operations.
@@ -120,12 +121,23 @@ export async function boundedNavigation(
         const fresh = engine.hasFreshIndex();
         const label = fresh ? "Query budget reached" : "Index warming";
         const state = fresh ? "Partial local matches" : "Index pending";
-        const text = [
+        const lines = [
             `[${label}: ${progress.filesVerified}/${progress.totalFiles ?? "?"} files verified — partial coverage, absence not proven]`,
             `${state}. Voyage: ${engine.navigationVoyageState()}; results below use local source.`,
-            ...hits,
-            ...(detail ? [detail] : []),
-        ].join("\n");
+        ];
+        const footer = detail ? [detail] : [];
+        const budget = query.outputBudget;
+        let text = [...lines, ...hits, ...footer].join("\n");
+        if (budget !== undefined && estimateTokens(text) > budget) {
+            // A warming index only supplies individual lines, without read receipts.
+            // Keep complete matches and the coverage warning within the same budget.
+            const note = "[More matches omitted to fit the token budget.]";
+            for (const hit of hits) {
+                if (estimateTokens([...lines, hit, note].join("\n")) <= budget) lines.push(hit);
+            }
+            if (lines.length === 2) metrics.timeToFirstMatchMs = null;
+            text = [...lines, note].join("\n");
+        }
         return { content: [{ type: "text", text }] };
     } finally {
         metrics.responseMs = Math.round(performance.now() - started);

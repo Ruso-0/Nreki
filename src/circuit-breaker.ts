@@ -127,6 +127,7 @@ export function containsError(text: string): boolean {
 
 export class CircuitBreaker {
     private readonly projectRoot: string;
+    private pendingRedirect = false;
 
     private state: CircuitBreakerState = {
         history: [],
@@ -194,24 +195,14 @@ export class CircuitBreaker {
             this.state.consecutiveFailures++;
         } else {
             this.state.consecutiveFailures = 0;
-            // Success after a redirect means the redirect worked
-            if (this.state.escalationLevel > 0) {
+            // Credit the first successful call after each issued redirect, once.
+            if (this.pendingRedirect) {
                 this.stats.redirectsSuccessful++;
+                this.pendingRedirect = false;
             }
         }
 
-        // Track per-file failures (prevents bypass via action alternation)
-        if (normalizedPath) {
-            if (hasError) {
-                const current = this.state.perFileFailures.get(normalizedPath) ?? 0;
-                this.state.perFileFailures.set(normalizedPath, current + 1);
-            } else {
-                // Success on a file resets that file's counter
-                this.state.perFileFailures.delete(normalizedPath);
-            }
-        }
-
-        // Check for loop patterns
+        // checkForLoop computes per-file counts from the live history.
         return this.checkForLoop();
     }
 
@@ -232,20 +223,16 @@ export class CircuitBreaker {
         const now = Date.now();
         this.state.history = this.state.history.filter(r => now - r.timestamp <= HISTORY_TTL_MS);
 
-        // GC: purge perFileFailures for files no longer referenced in active history.
-        // Without this, file failure counts survive TTL eviction and accumulate
-        // phantom failures across sessions, causing false Pattern 4 trips.
-        const activeFiles = new Set<string>();
-        for (const r of this.state.history) {
-            if (r.filePath) activeFiles.add(r.filePath);
-        }
-        for (const file of this.state.perFileFailures.keys()) {
-            if (!activeFiles.has(file)) {
-                this.state.perFileFailures.delete(file);
-            }
-        }
-
+        // Rebuild from the bounded live window. A fresh failure in the same file
+        // must not keep its expired or evicted attempts alive.
         const history = this.state.history;
+        const counts = this.state.perFileFailures;
+        counts.clear();
+        for (const { filePath, errorHash } of history) {
+            if (!filePath) continue;
+            if (errorHash) counts.set(filePath, (counts.get(filePath) ?? 0) + 1);
+            else counts.delete(filePath);
+        }
 
         // Pattern 1: Same error hash appears 3+ times in last 10 calls
         const recentErrors = history.slice(-SAME_ERROR_WINDOW);
@@ -372,7 +359,8 @@ export class CircuitBreaker {
         this.state.lastTrippedSymbol = lastEntry?.symbolName ?? null;
 
         this.stats.loopsDetected++;
-        if (newLevel < MAX_ESCALATION_LEVEL) {
+        this.pendingRedirect = newLevel < MAX_ESCALATION_LEVEL;
+        if (this.pendingRedirect) {
             this.stats.redirectsIssued++;
         }
         this.stats.estimatedTokensSaved += 5 * TOKENS_PER_FAILED_ITERATION;
@@ -385,6 +373,7 @@ export class CircuitBreaker {
      * Clears everything including per-file failure tracking.
      */
     reset(): void {
+        this.pendingRedirect = false;
         this.state.tripped = false;
         this.state.tripReason = null;
         this.state.consecutiveFailures = 0;
@@ -405,16 +394,16 @@ export class CircuitBreaker {
         this.state.tripped = false;
         this.state.tripReason = null;
 
-        if (this.state.lastTrippedFile) {
-            // AMNESIA TOTAL: Remove all history entries for the tripped file.
-            // This resets Patterns 1, 2, 3, and 4 for that file,
-            // giving Claude 3 clean attempts with the new strategy.
-            this.state.history = this.state.history.filter(
-                (r) => r.filePath !== this.state.lastTrippedFile
-            );
-            this.state.perFileFailures.delete(this.state.lastTrippedFile);
-            this.state.consecutiveFailures = 0;
+        const file = this.state.lastTrippedFile;
+        if (file) {
+            this.state.history = this.state.history.filter(r => r.filePath !== file);
+            this.state.perFileFailures.delete(file);
+        } else {
+            // Terminal diagnostics need not name a file. Leaving the triggering
+            // failures in the window can escalate on the next successful build.
+            this.state.history = this.state.history.filter(r => r.filePath !== null || r.errorHash === null);
         }
+        this.state.consecutiveFailures = 0;
         // NOTE: Do NOT clear escalationLevel - it must persist so the next
         // failure escalates to the next level instead of restarting from 1.
     }

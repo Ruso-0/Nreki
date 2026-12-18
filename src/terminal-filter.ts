@@ -6,6 +6,8 @@
  * error output from failed builds or test runs.
  */
 
+import { estimateTokens } from "./utils/token-estimator.js";
+
 // ─── Types ───────────────────────────────────────────────────────────
 
 export interface ErrorSummary {
@@ -13,6 +15,8 @@ export interface ErrorSummary {
     uniqueErrors: string[];
     firstError: string | null;
     affectedFiles: string[];
+    /** Attribution for the breaker. A Python stack frame alone does not identify a failing file. */
+    failureFile?: string;
     summary: string;
 }
 
@@ -164,67 +168,149 @@ export function filterNodeModules(lines: string[]): string[] {
     return result;
 }
 
+// ─── Passing Test Run Collapsing ────────────────────────────────────
+
+const PASSING_TEST_LINE_RE =
+    /^(?:\s*(?:PASS|✓|✔)\s+\S+|\s*ok\s+(?:\d+\s+-\s+|\S+\s+\(?[\d.]+m?s\)?)|test\s+\S+\s+\.\.\.\s+ok\s*$|\S+::\S+\s+PASSED(?:\s+\[\s*\d+%\])?\s*$)/;
+
+export function isPassingTestLine(line: string): boolean {
+    return PASSING_TEST_LINE_RE.test(line);
+}
+
+/** Collapse runs of per-test/per-suite passing lines while keeping surrounding failures and summaries. */
+export function collapsePassingTests(lines: string[]): string[] {
+    if (lines.length === 0) return [];
+    const result: string[] = [];
+    let passCount = 0;
+    let samplePass: string | null = null;
+
+    const flush = () => {
+        if (passCount === 0) return;
+        if (passCount <= 2 && samplePass !== null) {
+            for (let k = 0; k < passCount; k++) result.push(lines[sampleIdx + k]);
+        } else {
+            result.push(`  [${passCount} passing test lines omitted]`);
+        }
+        passCount = 0;
+        samplePass = null;
+    };
+
+    let sampleIdx = 0;
+    for (let i = 0; i < lines.length; i++) {
+        if (PASSING_TEST_LINE_RE.test(lines[i])) {
+            if (passCount === 0) {
+                samplePass = lines[i];
+                sampleIdx = i;
+            }
+            passCount++;
+        } else {
+            flush();
+            result.push(lines[i]);
+        }
+    }
+    flush();
+    return result;
+}
+
 // ─── Error Summary Extraction ───────────────────────────────────────
 
 // Common error patterns
 const TS_ERROR_RE = /error TS(\d+):\s*(.+)/;
-const JEST_FAIL_RE = /(?:FAIL|✕|×|✗)\s+([\w/.-]+\.(?:ts|tsx|js|jsx|py|go|mjs|cjs|mts|cts|kt|kts|java|cpp|cc|cxx|hpp|hh|hxx|c|h))/;
-const VITEST_FAIL_RE = /(?:FAIL|×)\s+([\w/.-]+\.(?:ts|tsx|js|jsx|py|go|mjs|cjs|mts|cts|kt|kts|java|cpp|cc|cxx|hpp|hh|hxx|c|h))/;
-const NODE_ERROR_RE = /^(\w*Error):\s*(.+)/;
+const NODE_ERROR_RE = /^\s*(\w*Error):\s*(.+)/;
 const NPM_ERR_RE = /^npm (?:ERR!|error)\s*(.+)/i;
-const FILE_PATH_RE = /(?:^|\s)([\w/.-]+\.(?:ts|tsx|js|jsx|py|go|mjs|cjs|mts|cts|kt|kts|java|cpp|cc|cxx|hpp|hh|hxx|c|h))\b/g;
+// Require an extension boundary so .tsx and .jsx aren't reported as .ts and .js.
+// Accept drive letters, spaces in absolute paths, and Node's parenthesized frames.
+const SOURCE_PATH = String.raw`(?:[A-Za-z]:[\\/][^:*?"<>|\r\n]+?|[^\s:()*?"<>|]+)\.(?:tsx?|jsx?|py|go|rs|mjs|cjs|mts|cts|kts?|java|cs|cpp|cc|cxx|hpp|hh|hxx|c|h)\b`;
+const FILE_PATH_RE = new RegExp(String.raw`(?:^|[\s("'])(${SOURCE_PATH})`, "gi");
+const TEST_FAIL_RE = new RegExp(String.raw`^\s*(?:FAIL|✕|×|✗)\s+(${SOURCE_PATH})`, "i");
+/**
+ * Lines that report a failure. They are counted and feed the circuit breaker, so the word alone
+ * is not enough: three green runs of a test named "handles failed payments" tripped it.
+ */
+const FAILURE_PATTERNS = [
+    // Runners and build tools print the verdict in capitals, first or last on the line.
+    /^\s*(?:--- )?FAIL(?:ED|URES?)?\b/,
+    /\bFAILED(?:\s+\[\s*\d+%\])?[.!]?\s*$/,
+    /^\s*(?:not ok\b|[✕×✗✖]\s+\S)/,
+    /\b(?:build|command|tests?) fail(?:ed|ure)\b/i,
+    // file:line: error: …, file(line): error C2065: …, error[E0308]: …
+    /(?:^|[:)\]])\s*(?:fatal )?error(?:\[\w+\]| [A-Z]{1,6}\d+)?\s*:/i,
+    /^\s*(?:fatal|panic|exception):/i,
+    /^\s*\[?(?:ERROR|FATAL|SEVERE)\b/, // Maven, webpack, loggers
+    // Compilers that give the place without the word: Go, kotlinc; then ESLint and pytest.
+    /^\s*\S+\.go:\d+:\d+: \S/,
+    /^e: \S/,
+    /^\s+\d+:\d+\s+error\s/,
+    /^E\s{2,}\S/,
+    /^\s*(?:Exception in thread "[^"]*" )?(?:[\w$]+\.)+\w*(?:Error|Exception)\b/, // JVM
+    /\bpanicked at\b/,
+    /^make(?:\[\d+\])?: \*\*\*/,
+    /\bExitCode:\s*[1-9]|\bexit(?:ed)?(?: with)? (?:code|status):?\s*[1-9]/i,
+];
+/** Worth keeping when lines are cut, too loose to count: totals, causes, traces. */
+const FAILURE_SIGNAL_RE = /\b(?:\w*errors?|fail(?:ed|ing|ures?)?|\w*exception|fatal|panic(?:ked)?|traceback)\b/i;
+const STACK_OR_LOC_RE = /^\s+at\s+|:\d+(?::\d+)?\b|\(\d+,\d+\)/;
+
+/** "0 failed", "Failed: 0", "# fail 0", "0 Error(s)": totals that say nothing failed. */
+function reportsNoFailure(line: string): boolean {
+    return /\b0 (?:tests? )?(?:fail(?:ed|ing|ures?)|errors?)\b|\b(?:fail(?:ed|ures?)?|errors?)\s*[:= ]\s*0\b/i.test(line)
+        && !/\b[1-9]\d* (?:tests? )?(?:fail(?:ed|ing|ures?)|errors?)\b|\b(?:fail(?:ed|ures?)?|errors?)\s*[:= ]\s*[1-9]/i.test(line);
+}
+
+function diagnostic(line: string): string | null {
+    if (isPassingTestLine(line) || reportsNoFailure(line)) return null;
+    const ts = TS_ERROR_RE.exec(line);
+    if (ts) return `TS${ts[1]}: ${ts[2].trim()}`;
+    const runtime = NODE_ERROR_RE.exec(line);
+    if (runtime) return `${runtime[1]}: ${runtime[2].trim()}`;
+    const npm = NPM_ERR_RE.exec(line);
+    if (npm) return `npm: ${npm[1].trim()}`;
+    const test = TEST_FAIL_RE.exec(line);
+    if (test) return `FAIL: ${test[1]}`;
+    return FAILURE_PATTERNS.some(pattern => pattern.test(line)) ? line.trim() : null;
+}
 
 export function extractErrorSummary(text: string): ErrorSummary {
-    const lines = text.split("\n");
     const uniqueErrors = new Set<string>();
     const affectedFiles = new Set<string>();
+    const traceFiles = new Set<string>();
+    const pythonFiles = new Set<string>();
     let firstError: string | null = null;
+    let failureFile: string | undefined;
+    let firstDiagnostic = true;
+    const lines = text.split("\n");
 
-    for (const line of lines) {
-        let match;
-
-        // TypeScript errors
-        match = TS_ERROR_RE.exec(line);
-        if (match) {
-            const err = `TS${match[1]}: ${match[2].trim()}`;
-            uniqueErrors.add(err);
-            if (!firstError) firstError = err;
+    for (const [index, line] of lines.entries()) {
+        if (isPassingTestLine(line)) continue;
+        const error = diagnostic(line);
+        if (error) {
+            firstDiagnostic = firstError === null;
+            uniqueErrors.add(error);
+            firstError ??= error;
+            // Unlike JS frames, a Python traceback precedes the diagnostic.
+            // Show user frames nearest first without attributing every failure to the runner.
+            if (index > 0 && /^\s/.test(lines[index - 1])) {
+                const frames = pythonFrames(lines, index);
+                for (let j = 0; j < frames.length; j += 2) {
+                    const file = PYTHON_FRAME_RE.exec(lines[frames[j]])?.[1];
+                    if (file && !PYTHON_LIBRARY_RE.test(file)) pythonFiles.add(file);
+                }
+            }
+        } else if (!firstError || !STACK_OR_LOC_RE.test(line)) {
+            continue;
         }
-
-        // Node/runtime errors
-        match = NODE_ERROR_RE.exec(line);
-        if (match) {
-            const err = `${match[1]}: ${match[2].trim()}`;
-            uniqueErrors.add(err);
-            if (!firstError) firstError = err;
-        }
-
-        // npm errors
-        match = NPM_ERR_RE.exec(line);
-        if (match) {
-            const err = `npm: ${match[1].trim()}`;
-            uniqueErrors.add(err);
-            if (!firstError) firstError = err;
-        }
-
-        // Jest/Vitest failures
-        match = JEST_FAIL_RE.exec(line) || VITEST_FAIL_RE.exec(line);
-        if (match) {
-            const err = `FAIL: ${match[1].trim()}`;
-            uniqueErrors.add(err);
-            if (!firstError) firstError = err;
-        }
-
-        // Extract affected file paths
-        let fileMatch;
-        while ((fileMatch = FILE_PATH_RE.exec(line)) !== null) {
-            affectedFiles.add(fileMatch[1]);
+        for (const match of line.matchAll(FILE_PATH_RE)) {
+            if (/(^|[\\/])node_modules[\\/]/.test(match[1])) continue;
+            (error ? affectedFiles : traceFiles).add(match[1]);
+            if (firstDiagnostic) failureFile ??= match[1];
         }
     }
+    for (const file of pythonFiles) affectedFiles.add(file);
+    for (const file of traceFiles) affectedFiles.add(file);
 
     const errorCount = uniqueErrors.size;
     const uniqueList = [...uniqueErrors].sort();
-    const fileList = [...affectedFiles].sort();
+    const fileList = [...affectedFiles];
 
     let summary: string;
     if (errorCount === 0) {
@@ -240,15 +326,57 @@ export function extractErrorSummary(text: string): ErrorSummary {
         uniqueErrors: uniqueList,
         firstError,
         affectedFiles: fileList,
+        failureFile,
         summary,
     };
 }
 
 // ─── Main Filter Pipeline ───────────────────────────────────────────
 
-/** Estimate token count using ~3.5 chars/token for terminal output. */
-function estimateTokens(text: string): number {
-    return Math.ceil(text.length / 3.5);
+/** Lines kept from the end, where a run states its outcome: node:test ends with 8 lines of totals. */
+const OUTCOME_LINES = 8;
+
+const PYTHON_FRAME_RE = /^\s+File "([^"]+)", line \d+/;
+const PYTHON_LIBRARY_RE = /[\\/](?:site-packages|dist-packages|lib[\\/]python[\d.]+|Python\d+[\\/]Lib)[\\/]|^</i;
+
+/** Python prints where an error happened above it: those lines, the project's nearest frame first. */
+function pythonFrames(lines: string[], error: number): number[] {
+    const own: number[] = [], library: number[] = [];
+    for (let i = error - 1; i >= Math.max(0, error - 60) && /^\s+\S/.test(lines[i]); i--) {
+        const frame = PYTHON_FRAME_RE.exec(lines[i]);
+        if (frame) (PYTHON_LIBRARY_RE.test(frame[1]) ? library : own).push(i, i + 1);
+    }
+    return [...own, ...library];
+}
+
+/** Reserve the error lines before spending space on any surrounding context. */
+function truncatePreservingErrors(lines: string[], maxLines: number): string[] {
+    if (lines.length <= maxLines) return lines;
+    const keep = new Set<number>();
+    const add = (i: number) => { if (keep.size < maxLines && i >= 0 && i < lines.length) keep.add(i); };
+    const errors: number[] = [], signals: number[] = [];
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (diagnostic(line)) errors.push(i);
+        else if (FAILURE_SIGNAL_RE.test(line) && !isPassingTestLine(line) && !reportsNoFailure(line)) {
+            // A bare AssertionError or a custom Exception can still have a traceback.
+            // Keep its location without feeding extra failures to the circuit breaker.
+            if (pythonFrames(lines, i).length > 0) errors.push(i);
+            else signals.push(i);
+        }
+    }
+    // Include the last failure even if more diagnostics exist than fit.
+    for (const i of errors.slice(0, maxLines - 1)) add(i);
+    if (errors.length > 0) add(errors[errors.length - 1]);
+    const anchors = [...keep];
+    const outcome = Math.min(OUTCOME_LINES, Math.floor(maxLines / 5));
+    for (let i = lines.length - 1, n = 0; i >= 0 && n < outcome; i--) if (lines[i].trim()) { add(i); n++; }
+    for (const anchor of anchors) for (const i of pythonFrames(lines, anchor).slice(0, 2)) add(i);
+    for (const offset of [1, 2, -1, 3, 4, 5, 6]) for (const anchor of anchors) add(anchor + offset);
+    // Failures of a tool no pattern knows: from both ends, as causes come early and totals late.
+    for (let i = 0; i < signals.length; i++) { add(signals[i]); add(signals[signals.length - 1 - i]); }
+    for (let i = 0; keep.size < maxLines; i++) add(i);
+    return [...keep].sort((a, b) => a - b).map(i => lines[i]);
 }
 
 export function filterTerminalOutput(
@@ -271,32 +399,29 @@ export function filterTerminalOutput(
         };
     }
 
-    const originalTokens = estimateTokens(raw);
-
-    // Pipeline: strip ANSI → split → deduplicate → filter node_modules
     const stripped = stripAnsiCodes(raw);
-    const lines = stripped.split("\n");
-    const deduped = deduplicateLines(lines);
-    const filtered = filterNodeModules(deduped);
-
-    // Truncate to max lines
-    let finalLines = filtered;
-    let truncated = false;
-    if (finalLines.length > maxLines) {
-        finalLines = finalLines.slice(0, maxLines);
-        truncated = true;
-    }
-
-    // Extract error summary from the cleaned (but not truncated) text
+    const originalTokens = estimateTokens(stripped);
+    const limit = Number.isFinite(maxLines) ? Math.max(1, Math.floor(maxLines)) : 100;
+    const lines = stripped.split(/\r?\n/);
+    const filtered = collapsePassingTests(filterNodeModules(deduplicateLines(lines)));
+    // The note takes one of the lines: glued to the last one, it ran into the outcome of the run.
+    const noted = filtered.length > limit && limit > 1;
+    const selected = truncatePreservingErrors(filtered, noted ? limit - 1 : limit);
     const errorSummary = extractErrorSummary(stripped);
 
-    // Build final output
-    let filteredText = finalLines.join("\n");
-    if (truncated) {
-        filteredText += `\n  [... truncated to ${maxLines} lines, ${filtered.length - maxLines} lines omitted]`;
+    let filteredText = selected.join("\n");
+    if (noted) {
+        const note = `\n  [... truncated to ${selected.length} lines, ${filtered.length - selected.length} lines omitted]`;
+        if (estimateTokens(filteredText + note) <= originalTokens) filteredText += note;
     }
 
-    const filteredTokens = estimateTokens(filteredText);
+    // Even a deduplication marker can cost more than the duplicate text.
+    // Falling back to source lines must still respect max_lines and keep failures.
+    let filteredTokens = estimateTokens(filteredText);
+    if (filteredTokens >= originalTokens) {
+        filteredText = lines.length <= limit ? stripped : truncatePreservingErrors(lines, limit).join("\n");
+        filteredTokens = estimateTokens(filteredText);
+    }
     const reductionPercent = originalTokens > 0
         ? Math.round((1 - filteredTokens / originalTokens) * 100)
         : 0;

@@ -357,6 +357,9 @@ export async function handleEdit(
     if ((mode === "insert_before" || mode === "insert_after") && !new_code) {
         return { content: [{ type: "text" as const, text: `Error: "new_code" (non-empty) is required for mode "${mode}".` }], isError: true };
     }
+    if (mode === "patch" && typeof replace_text !== "string") {
+        return { content: [{ type: "text", text: 'Error: patch requires "replace_text". Pass "" to delete the matched text.' }], isError: true };
+    }
     if (mode === "patch" && (!search_text || search_text.length < 2)) {
         return { content: [{ type: "text" as const, text: `Error: "search_text" (min 2 chars) is required for patch mode.` }], isError: true };
     }
@@ -740,6 +743,12 @@ export async function handleBatchEdit(
                     type: "text" as const,
                     text: `Error: edit[${i}] missing "new_code" (non-empty string required for ${editMode} mode).`,
                 }],
+                isError: true,
+            };
+        }
+        if (editMode === "patch" && typeof e.replace_text !== "string") {
+            return {
+                content: [{ type: "text", text: `Error: edit[${i}] requires "replace_text" for patch mode. Pass "" to delete the matched text.` }],
                 isError: true,
             };
         }

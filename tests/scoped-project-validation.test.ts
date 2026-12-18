@@ -22,6 +22,25 @@ afterEach(() => {
     for (const dir of roots.splice(0)) fs.rmSync(dir, { force: true, recursive: true, maxRetries: 3 });
 });
 
+it("checks the worktree's own consumers and ignores pre-existing errors in standalone validation", async () => {
+    const dir = project({
+        "tsconfig.json": '{"compilerOptions":{"strict":false,"types":[]},"include":["src"]}',
+        "src/price.ts": "export const price = 0;",
+        "tree/.git": "gitdir: ../.git/worktrees/tree",
+        "tree/tsconfig.json": '{"compilerOptions":{"strict":true,"types":[]},"include":["src"]}',
+        "tree/src/price.ts": 'export function price() { return "20"; }',
+        "tree/src/consumer.ts": 'import { price } from "./price"; export const amount: string = price();',
+        "tree/src/old.ts": 'export const preexisting: number = "invalid";',
+    });
+    const file = path.join(dir, "tree", "src", "price.ts");
+    const before = new Map([[file, fs.readFileSync(file, "utf8")]]);
+    const check = (value: string) => standaloneContractError(dir, before,
+        new Map([[file, "export function price() { return " + value + "; }"]]));
+    expect(await check("null")).toMatch(/consumer\.ts.*TS2322/);
+    expect(await check('"21"')).toBeNull();
+    expect(fs.readFileSync(file, "utf8")).toBe(before.get(file));
+});
+
 it.each(["file", "hologram"] as const)("scopes diagnostics after a %s commit and validates the next edit from disk", async mode => {
     const dir = project({
         "tsconfig.json": '{"compilerOptions":{"strict":true,"skipLibCheck":true,"types":[]}}',

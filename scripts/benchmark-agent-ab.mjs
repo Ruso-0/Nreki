@@ -3,6 +3,7 @@
  * --model MODEL [--runs 3..5] to run Claude Code and print a JSON report.
  * Use --task c-export for static source inspection, optionally adding
  * --reference-build PATH for a three-arm comparison with another built package.
+ * --batch-probe checks the local multi-file workflow against a native control.
  * CLAUDE_BIN and PYTHON may name executable paths. Each trial starts clean.
  */
 import assert from "node:assert/strict";
@@ -129,6 +130,7 @@ function metrics(stdout) {
     const requestIds = new Set();
     const preHooks = new Set();
     const excerptResults = new Set();
+    const multiFileResults = new Set();
     let mcpConnected = null;
     let result;
     for (const line of stdout.split(/\r?\n/).filter(Boolean)) {
@@ -142,6 +144,8 @@ function metrics(stdout) {
             for (const part of event.message.content) {
                 if (part.type !== "tool_result" || part.is_error || !part.tool_use_id) continue;
                 const text = Array.isArray(part.content) ? part.content.map(item => item.text ?? "").join("\n") : part.content;
+                const written = typeof text === "string" && /^\[OK\] (\d+) files modified:/m.exec(text);
+                if (written && Number(written[1]) >= 2) multiFileResults.add(part.tool_use_id);
                 if (typeof text === "string" && /^(?:context: [^\n]+, source excerpts for |\/\/ excerpts for )/m.test(text)) {
                     excerptResults.add(part.tool_use_id);
                 }
@@ -177,6 +181,8 @@ function metrics(stdout) {
         input: u.input_tokens, output: u.output_tokens, cachedRead, cachedWrite,
         calls: calls.size, nrekiCalls: nrekiCalls.length, actions, requests: requestIds.size, requestIds: [...requestIds],
         mcpConnected, preToolHookResponses: preHooks.size,
+        acceptedMultiFileBatches: nrekiCalls.filter(call => call.name.endsWith("__nreki_code")
+            && call.input?.action === "batch_edit" && multiFileResults.has(call.id)).length,
         contextExcerptResults: nrekiCalls.filter(call => call.name.endsWith("__nreki_navigate")
             && call.input?.action === "context" && excerptResults.has(call.id)).length,
         turns: Number.isSafeInteger(result.num_turns) && result.num_turns >= 0 ? result.num_turns : null,
@@ -234,11 +240,11 @@ function armOrder(repeat, threeArms) {
     return [...arms.slice(offset), ...arms.slice(0, offset)];
 }
 
-async function trialArgs(cwd, model, build, threeArms) {
+async function trialArgs(cwd, model, build, useHooks, batchProbe = false) {
     const args = ["-p", "--model", model, "--output-format", "stream-json", "--verbose", "--strict-mcp-config",
-        "--tools", threeArms ? "Read,Edit,Write,Grep,Glob,ToolSearch" : "Read,Edit,Write,Grep,Glob", "--permission-mode", "acceptEdits", "--no-session-persistence"];
-    // --bare skips hooks. The three-arm comparison uses project settings on every arm.
-    if (threeArms) args.push("--setting-sources", "project,local", "--include-hook-events");
+        "--tools", useHooks ? "Read,Edit,Write,Grep,Glob,ToolSearch" : "Read,Edit,Write,Grep,Glob", "--permission-mode", "acceptEdits", "--no-session-persistence"];
+    // --bare skips hooks. Both arms must use the same settings sources.
+    if (useHooks) args.push("--setting-sources", "project,local", "--include-hook-events");
     else args.push("--bare");
     if (!build) {
         args.push("--mcp-config", JSON.stringify({ mcpServers: {} }));
@@ -247,9 +253,10 @@ async function trialArgs(cwd, model, build, threeArms) {
     const { runInit } = await import(pathToFileURL(path.join(build, "dist/init/init-runner.js")).href);
     runInit({ cwd, home: cwd, agent: "claude", mcp: false, voyage: false });
     const env = { NREKI_PROJECT_ROOT: cwd, NREKI_SEMANTIC: "off", NREKI_TRUST_DIR: cwd + "-trust" };
+    if (batchProbe) env.NREKI_NATIVE_PREFLIGHT = "1";
     const mcp = { mcpServers: { nreki: { command: node, args: [path.join(build, "dist/index.js")], env } } };
     args.push("--mcp-config", JSON.stringify(mcp), "--allowedTools", "mcp__nreki__nreki_navigate,mcp__nreki__nreki_code,mcp__nreki__nreki_guard");
-    if (!threeArms) args.push("--settings", path.join(cwd, ".claude/settings.json"), "--append-system-prompt-file", path.join(cwd, "CLAUDE.md"));
+    if (!useHooks) args.push("--settings", path.join(cwd, ".claude/settings.json"), "--append-system-prompt-file", path.join(cwd, "CLAUDE.md"));
     return args;
 }
 
@@ -263,38 +270,48 @@ function trialEnv(cwd) {
     return { ...env, CLAUDE_CONFIG_DIR: cwd + "-config", NREKI_TRUST_DIR: cwd + "-trust" };
 }
 
-async function trial(cwd, task, build, model, claude, threeArms) {
+async function trial(cwd, task, build, model, claude, useHooks, batchProbe) {
     writeFixture(task, cwd);
-    const args = await trialArgs(cwd, model, build, threeArms);
+    const args = await trialArgs(cwd, model, build, useHooks, batchProbe);
+    const input = batchProbe && build ? task.prompt +
+        ' Use nreki_navigate action "prepare_refactor" on Invoice before editing. Use nreki_code action "batch_edit" for the interface and its callers together.' : task.prompt;
     const started = performance.now();
-    const out = spawnSync(claude, args, { cwd, env: threeArms ? trialEnv(cwd) : process.env, input: task.prompt, encoding: "utf8", windowsHide: true, timeout: 300000, maxBuffer: 32 * 1024 * 1024 });
+    const out = spawnSync(claude, args, { cwd, env: useHooks ? trialEnv(cwd) : process.env, input, encoding: "utf8", windowsHide: true, timeout: 300000, maxBuffer: 32 * 1024 * 1024 });
     const ms = Math.round(performance.now() - started);
     if (out.error) throw out.error;
     if (out.status !== 0) throw Error(`Claude exited with ${out.status}: ${out.stderr.slice(-500)}`);
     const counts = metrics(out.stdout);
-    if (threeArms && (!counts.requests || counts.mcpConnected !== Boolean(build) || (build && !counts.preToolHookResponses))) {
-        throw Error(`Incomplete three-arm telemetry: ${JSON.stringify({ build, requests: counts.requests, mcpConnected: counts.mcpConnected, preToolHookResponses: counts.preToolHookResponses })}`);
+    if (useHooks && (!counts.requests || counts.mcpConnected !== Boolean(build) || (build && !counts.preToolHookResponses))) {
+        throw Error(`Incomplete hook telemetry: ${JSON.stringify({ build, requests: counts.requests, mcpConnected: counts.mcpConnected, preToolHookResponses: counts.preToolHookResponses })}`);
     }
     return { ...counts, ms, passed: task.verify(cwd) };
 }
 
 async function main() {
-    const { values } = parseArgs({ options: { model: { type: "string" }, runs: { type: "string", default: "3" }, task: { type: "string" },
+    const { values } = parseArgs({ options: { model: { type: "string" }, runs: { type: "string" }, task: { type: "string" },
+        "batch-probe": { type: "boolean" },
         "reference-build": { type: "string" }, "self-test": { type: "boolean" }, help: { type: "boolean" } } });
     if (values.help) {
+        console.log("--batch-probe [--runs 1..5] uses isolated project hooks and an explicit batch_edit instruction in the NREKI arm of typescript-refactor. Default one pair. Use --self-test to check offline, or --model MODEL for paid sessions.");
         console.log("node scripts/benchmark-agent-ab.mjs --self-test | --model MODEL [--runs 3..5] [--task NAME] [--reference-build PATH]\nDefault: two arms, four coding tasks, bare-mode authentication. For the optional c-export task, --reference-build PATH compares native, the supplied installed/built NREKI package, and the local build with project hooks; 3–5 rounds launch 9–15 model sessions. This mode uses a clean Claude configuration directory and needs authentication available there (e.g. ANTHROPIC_API_KEY). --self-test --reference-build PATH checks both installations offline. Live runs require a local build and Claude Code. The Python task requires Python 3.");
         return;
     }
-    const runs = Number(values.runs);
+    const batchProbe = values["batch-probe"] === true;
+    const runs = Number(values.runs ?? (batchProbe ? 1 : 3));
     const reference = values["reference-build"];
     const threeArms = reference !== undefined;
+    if (batchProbe && (threeArms || (values.task && values.task !== "typescript-refactor"))) {
+        throw Error("--batch-probe only supports typescript-refactor and the local build.");
+    }
     if (threeArms && (!reference.trim() || (values.task && values.task !== exportTask.name))) {
         throw Error("--reference-build requires a built package path and is only available for c-export.");
     }
     const allTasks = [...tasks, exportTask];
-    const selected = threeArms ? [exportTask] : values.task ? allTasks.filter(task => task.name === values.task) : tasks;
+    const selected = batchProbe ? tasks.filter(t => t.name === "typescript-refactor")
+        : threeArms ? [exportTask] : values.task ? allTasks.filter(task => task.name === values.task) : tasks;
     if (!selected.length) throw Error("Unknown task: " + values.task);
-    if (!Number.isInteger(runs) || runs < 3 || runs > 5) throw Error("--runs must be 3, 4, or 5.");
+    const minimumRuns = batchProbe ? 1 : 3;
+    if (!Number.isInteger(runs) || runs < minimumRuns || runs > 5) throw Error(`--runs must be between ${minimumRuns} and 5.`);
     const builds = threeArms ? { reference: describeBuild(reference), nreki: describeBuild(repo) } : null;
     if (builds && builds.reference.root === builds.nreki.root) throw Error("Choose a reference package separate from the local build.");
     const claude = process.env.CLAUDE_BIN || "claude";
@@ -331,8 +348,16 @@ async function main() {
                 assistant("msg_2", [inventory, nreki("4", "navigate", { action: "context" })]), excerptResult, excerptResult, result].join("\n"));
             assert.deepEqual(usage, { tokens: 10, input: 1, output: 2, cachedRead: 3, cachedWrite: 4, calls: 4, nrekiCalls: 3,
                 actions: { context: 1, outline: 1, outlineInventory: 1, compress: 1, compressSearchText: 1 },
-                requests: 2, requestIds: ["msg_1", "msg_2"], mcpConnected: true, preToolHookResponses: 1, contextExcerptResults: 1,
+                requests: 2, requestIds: ["msg_1", "msg_2"], mcpConnected: true, preToolHookResponses: 1, contextExcerptResults: 1, acceptedMultiFileBatches: 0,
                 turns: 2, reportedUsd: 0.04 });
+            const batchCall = id => nreki(id, "code", { action: "batch_edit" });
+            const answer = (id, n, is_error = false) => JSON.stringify({ type: "user", message: { content: [
+                { type: "tool_result", tool_use_id: id, is_error, content: `[OK] ${n} files modified: a.ts, b.ts` },
+            ] } });
+            const sample = metrics([assistant("m1", ["a", "b", "c", "d"].map(batchCall)), answer("a", 2),
+                answer("a", 2), answer("b", 2, true), answer("c", 1), answer("unrelated", 2), result].join("\n"));
+            assert.equal(sample.actions.batch_edit, 4);
+            assert.equal(sample.acceptedMultiFileBatches, 1);
             const good = { ...usage, passed: true, ms: 15 };
             const bad = { ...good, passed: false };
             const aggregate = summarizeTrials([good, bad]);
@@ -350,15 +375,16 @@ async function main() {
                     assert.ok(Math.max(...counts) - Math.min(...counts) <= 1);
                 }
             }
-            if (builds) {
-                for (const arm of armOrder(1, true)) {
+            if (builds || batchProbe) {
+                for (const arm of armOrder(1, threeArms)) {
                     const cwd = fs.mkdtempSync(path.join(dir, "install-"));
-                    const build = builds[arm]?.root;
-                    const args = await trialArgs(cwd, "offline", build, true);
+                    const build = arm === "native" ? undefined : builds?.[arm].root ?? repo;
+                    const args = await trialArgs(cwd, "offline", build, true, batchProbe);
                     assert.ok(!args.includes("--bare") && !args.includes("--append-system-prompt-file"));
                     const config = JSON.parse(args[args.indexOf("--mcp-config") + 1]);
                     if (build) {
                         assert.deepEqual(config.mcpServers.nreki.args, [path.join(build, "dist/index.js")]);
+                        if (batchProbe) assert.equal(config.mcpServers.nreki.env.NREKI_NATIVE_PREFLIGHT, "1");
                         const read = file => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n").trim();
                         for (const [installed, template] of [["CLAUDE.md", "CLAUDE.md"], [".claude/skills/nreki-optimizer/SKILL.md", "SKILL.md"],
                             [".claude/hooks/nreki-enforcer.mjs", "hooks/nreki-enforcer.mjs"]]) {
@@ -380,7 +406,7 @@ async function main() {
                         assert.deepEqual(fs.readdirSync(cwd), []);
                     }
                 }
-                console.log(JSON.stringify({ offlineBuildsVerified: builds }));
+                console.log(JSON.stringify({ offlineBuildsVerified: builds ?? { nreki: describeBuild(repo) } }));
             }
             console.log("Five baselines and reference solutions verified, including the C source line. Transcript counters and cost per verified solution passed.");
             return;
@@ -391,7 +417,7 @@ async function main() {
                 for (const arm of armOrder(repeat, threeArms)) {
                     const cwd = fs.mkdtempSync(path.join(dir, "trial-"));
                     const build = arm === "native" ? undefined : builds?.[arm].root ?? repo;
-                    const row = { task: task.name, repeat, arm, ...await trial(cwd, task, build, values.model, claude, threeArms) };
+                    const row = { task: task.name, repeat, arm, ...await trial(cwd, task, build, values.model, claude, threeArms || batchProbe, batchProbe) };
                     trials.push(row);
                     console.error(JSON.stringify(row));
                 }
@@ -401,7 +427,13 @@ async function main() {
             const rows = trials.filter(row => row.task === task.name && row.arm === arm);
             return { task: task.name, arm, ...summarizeTrials(rows) };
         }));
-        console.log(JSON.stringify({ model: values.model, runs, ...(builds && { builds }), summary, trials }, null, 2));
+        const probe = batchProbe ? {
+            localBuild: describeBuild(repo),
+            assistedRunsWithVerifiedBatch: trials.filter(row => row.arm === "nreki" && row.passed && row.acceptedMultiFileBatches > 0).length,
+            assistedRuns: runs,
+            interpretation: "Explicit batch_edit instruction in the assisted arm. All trials count, including native fallbacks.",
+        } : undefined;
+        console.log(JSON.stringify({ model: values.model, runs, ...(builds && { builds }), probe, summary, trials }, null, 2));
     } finally {
         fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }

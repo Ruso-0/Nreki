@@ -373,19 +373,17 @@ export async function standaloneContractError(
     const backend = new TsCompilerWrapper();
     backend.projectRoot = toPosixUtil(path.resolve(projectRoot));
     backend.initConfig(projectRoot);
-    if (backend.implicitJsMode) {
-        const subEdits = [...proposed.entries()].map(([targetFile, proposedContent]) => ({
-            targetFile,
-            proposedContent,
-            baseContent: original.get(targetFile) ?? null,
-        }));
-        const sub = await backend.validateEnclosingSubconfigs(subEdits);
-        if (sub.errors.length > 0) {
-            return `NREKI: ${sub.errors.map(e => `${e.file}:${e.line}:${e.column} ${e.code} - ${e.message}`).join("; ")}`;
-        }
-        if (sub.regressions.length > 0) {
-            return "NREKI: edit weakens exported type safety for " + sub.regressions.map(describeContractChange).join("\n");
-        }
+    const subEdits = [...proposed.entries()].map(([targetFile, proposedContent]) => ({
+        targetFile,
+        proposedContent,
+        baseContent: original.get(targetFile) ?? null,
+    }));
+    const sub = await backend.validateEnclosingSubconfigs(subEdits);
+    if (sub.errors.length > 0) {
+        return `NREKI: ${sub.errors.map(e => `${e.file}:${e.line}:${e.column} ${e.code} - ${e.message}`).join("; ")}`;
+    }
+    if (sub.regressions.length > 0) {
+        return "NREKI: edit weakens exported type safety for " + sub.regressions.map(describeContractChange).join("\n");
     }
     const dtsFiles = [...files].filter(file => /\.d\.[cm]?ts$/i.test(file));
     const roots = [...new Set([...backend.rootNames, ...files])];
@@ -1695,14 +1693,14 @@ export class TsCompilerWrapper {
     }
 
     /**
-     * When the workspace root has no tsconfig/jsconfig (`implicitJsMode`), an edited file
-     * inside `packages/api/` may still belong to `packages/api/tsconfig.json` (e.g. `strict: true`).
-     * Validate against every nearest enclosing subproject config inside `projectRoot`.
+     * Check the nearest subproject when no root config exists, or when a file
+     * belongs to a separate Git checkout (for instance an unindexed worktree).
+     * Never inherit a subproject above that checkout for this extra check.
      */
     public async validateEnclosingSubconfigs(
         edits: ReadonlyArray<{ targetFile: string; proposedContent: string | null; baseContent?: string | null }>,
     ): Promise<{ errors: NrekiStructuredError[]; regressions: TypeRegression[] }> {
-        if (!this.implicitJsMode || edits.length === 0) return { errors: [], regressions: [] };
+        if (edits.length === 0) return { errors: [], regressions: [] };
         const norm = (p: string): string => {
             const posix = this.toPosix(path.resolve(p));
             return ts.sys.useCaseSensitiveFileNames ? posix : posix.toLowerCase();
@@ -1712,11 +1710,17 @@ export class TsCompilerWrapper {
 
         const findSubconfig = (absTarget: string): string | null => {
             let dir = path.dirname(absTarget);
+            let nearest: string | null = null;
             while (norm(dir) !== rootKey && norm(dir).startsWith(rootKey + "/")) {
-                const tsFile = path.join(dir, "tsconfig.json");
-                if (ts.sys.fileExists(tsFile)) return tsFile;
-                const jsFile = path.join(dir, "jsconfig.json");
-                if (ts.sys.fileExists(jsFile)) return jsFile;
+                if (!nearest) {
+                    const tsFile = path.join(dir, "tsconfig.json");
+                    const jsFile = path.join(dir, "jsconfig.json");
+                    if (ts.sys.fileExists(tsFile)) nearest = tsFile;
+                    else if (ts.sys.fileExists(jsFile)) nearest = jsFile;
+                    if (nearest && this.implicitJsMode) return nearest;
+                }
+                const marker = path.join(dir, ".git");
+                if (ts.sys.fileExists(marker) || ts.sys.directoryExists(marker)) return nearest;
                 const parent = path.dirname(dir);
                 if (parent === dir) break;
                 dir = parent;
@@ -1724,22 +1728,25 @@ export class TsCompilerWrapper {
             return null;
         };
 
-        const beforeOverlay = new Map<string, string | null>();
-        const afterOverlay = new Map<string, string | null>();
         const byConfig = new Map<string, Set<string>>();
-
         for (const edit of edits) {
             const abs = path.resolve(this.projectRoot, edit.targetFile);
-            const posix = this.toPosix(abs);
-            const pre = edit.baseContent !== undefined ? edit.baseContent : (ts.sys.readFile(abs) ?? null);
-            beforeOverlay.set(norm(posix), pre);
-            afterOverlay.set(norm(posix), edit.proposedContent);
-            if (!/\.(?:d\.[cm]?ts|[cm]?[jt]sx?)$/i.test(posix)) continue;
+            if (!/\.(?:d\.[cm]?ts|[cm]?[jt]sx?)$/i.test(abs)) continue;
             const cfg = findSubconfig(abs);
             if (!cfg) continue;
             let group = byConfig.get(cfg);
             if (!group) { group = new Set(); byConfig.set(cfg, group); }
-            group.add(posix);
+            group.add(this.toPosix(abs));
+        }
+        if (byConfig.size === 0) return { errors: [], regressions: [] };
+
+        const beforeOverlay = new Map<string, string | null>();
+        const afterOverlay = new Map<string, string | null>();
+        for (const edit of edits) {
+            const abs = path.resolve(this.projectRoot, edit.targetFile);
+            const pre = edit.baseContent !== undefined ? edit.baseContent : (ts.sys.readFile(abs) ?? null);
+            beforeOverlay.set(norm(abs), pre);
+            afterOverlay.set(norm(abs), edit.proposedContent);
         }
 
         const errors: NrekiStructuredError[] = [];

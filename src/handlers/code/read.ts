@@ -60,12 +60,99 @@ const TIER_LABEL: Record<1 | 2 | 3, string> = {
 
 // ─── Read ───────────────────────────────────────────────────────────
 
+const AUTO_SHIELD_TOKENS = 12_000;
+/** What a file over that answers with. It was up to 12,000 tokens too: in the A/B of 2026-12-17 one call returned 4,300 of skeleton, and the agent then read the lines it needed. */
+const SHIELD_REPLY_TOKENS = 1_500;
+
+function rangeError(text: string): McpToolResponse {
+    return { content: [{ type: "text", text }], isError: true };
+}
+
+/** A line request provides source only. Even a window covering the whole file
+ * must not grant a full-read passport, clear Chronos, or create a receipt. */
+function readRange(
+    params: CodeParams, deps: RouterDependencies, file: string, source: string, notes: string,
+): McpToolResponse {
+    const start = params.offset ?? 1;
+    const lines = source.split("\n");
+    if (lines.at(-1) === "") lines.pop(); // A final newline does not create a new source line.
+    const name = path.basename(file);
+    if (start > lines.length) {
+        return rangeError(`${name} has ${lines.length} lines. Requested offset ${start} is past the end.`);
+    }
+    const last = Math.min(lines.length, start - 1 + (params.limit ?? lines.length));
+    const requested = lines.slice(start - 1, last).join("\n").replace(/\r$/, "");
+    const warnings = notes + (deps.chronos?.getContextWarnings(file) ?? "");
+    const context = warnings.length > AUTO_SHIELD_TOKENS || estimateTokens(warnings) > AUTO_SHIELD_TOKENS / 2
+        ? "\n[Notes omitted to fit the read budget.]" : warnings;
+
+    // Bound the tokenizer's input too. Prefer complete lines, except when even
+    // the first line is too long, in which case label the partial line explicitly.
+    let cap = AUTO_SHIELD_TOKENS * 4;
+    while (cap > 0) {
+        const clipped = requested.length > cap;
+        const boundary = clipped ? requested.lastIndexOf("\n", cap) : requested.length;
+        const body = boundary < 0
+            ? requested.slice(0, cap).replace(/[\uD800-\uDBFF]$/, "")
+            : requested.slice(0, boundary).replace(/\r$/, "");
+        const end = clipped ? start + body.split("\n").length - 1 : last;
+        const hint = boundary < 0 ? ` [Line ${start} truncated. Showing its prefix only.]`
+            : clipped ? ` [Truncated. Continue with offset:${end + 1}.]` : "";
+        const text = `${name} (lines ${start}-${end} of ${lines.length})${hint}${context}\n\n\`\`\`\n${body}\n\`\`\``;
+        const tokens = estimateTokens(text);
+        if (tokens <= AUTO_SHIELD_TOKENS) {
+            deps.engine.logUsage("nreki_read", tokens, tokens, 0);
+            return { content: [{ type: "text", text }] };
+        }
+        cap = Math.floor(body.length * AUTO_SHIELD_TOKENS / tokens * 0.95);
+    }
+    return rangeError(`Cannot fit line ${start} of ${name} in the read budget.`);
+}
+
+/** Bound the complete reply even when the compressor returns nearly verbatim data. */
+function shieldedRead(result: AdvancedCompressionResult, fullTokens: number, notes: string, imports: string): string {
+    const prefix = `[AUTO-SHIELD: File >12k tokens (${fullTokens.toLocaleString()}t) — returned compressed, NOT verbatim. `;
+    const hint = 'Read lines with offset and limit, or a symbol with compress focus:"<symbol>".]';
+    const fenced = (body: string) => "\n\n```\n" + body + "\n```";
+    const reply = prefix + describeAdvanced(result, fullTokens).label + ". " + hint + notes +
+        fenced(result.compressed) + (imports ? "\n\n" + imports : "");
+    if (estimateTokens(reply) <= SHIELD_REPLY_TOKENS) return reply;
+
+    // Prefer whole lines of the source over optional related signatures. Never label a preview as a full read.
+    const header = prefix + "Preview truncated. " + hint;
+    if (estimateTokens(header + notes) >= SHIELD_REPLY_TOKENS) return header + " Notes omitted.";
+    let body = result.compressed;
+    while (body) {
+        const preview = header + notes + fenced(body);
+        const size = estimateTokens(preview);
+        if (size <= SHIELD_REPLY_TOKENS) return preview;
+        const end = body.lastIndexOf("\n", Math.floor(body.length * SHIELD_REPLY_TOKENS / size * 0.95));
+        if (end <= 0) break;
+        body = body.slice(0, end);
+    }
+    return header + notes;
+}
+
 export async function handleRead(
     params: CodeParams,
     deps: RouterDependencies,
 ): Promise<McpToolResponse> {
     const { engine } = deps;
     await engine.initialize();
+
+    const range = params.offset !== undefined || params.limit !== undefined;
+    if (range) {
+        for (const value of [params.offset, params.limit]) {
+            if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
+                return rangeError("read offset and limit must be positive integers. The first line is 1.");
+            }
+        }
+        if (params.focus !== undefined || params.compress === true || params.level !== undefined ||
+            params.tier !== undefined || params.search_text !== undefined || params.since !== undefined ||
+            params._nreki_bypass !== undefined) {
+            return rangeError("Use read offset/limit separately from focus, compression, search_text, since or _nreki_bypass.");
+        }
+    }
 
     // read + focus asks for symbols, not the file. focus used to be ignored:
     // four reads returned four whole files (4,764 tokens) in the 2026-11-13
@@ -145,6 +232,8 @@ export async function handleRead(
             }
         }
 
+        if (range) return readRange(params, deps, resolvedPath, rawContent, notes + autoContextBlock);
+
         // Verbatim reads count too: the heartbeat and context pressure are driven
         // by total_output, and only the compressed paths used to log (T-01).
         const lineCount = rawContent.split("\n").length;
@@ -164,7 +253,9 @@ export async function handleRead(
             engine.logUsage("nreki_read", tokens, tokens, useDelta ? Math.max(0, estimateTokens(rawContent) - tokens) : 0);
             return { content: [{ type: "text", text }] };
         };
-        if (stat.size < 1024 || lineCount < 100) {
+        // A dense file can exceed the token limit in a single line.
+        const fullTokens = estimateTokens(rawContent);
+        if ((stat.size < 1024 || lineCount < 100) && fullTokens <= AUTO_SHIELD_TOKENS) {
             return verbatim(`raw, ${lineCount}L`);
         }
 
@@ -176,35 +267,22 @@ export async function handleRead(
             ? params.level as CompressionLevel
             : "medium";
 
-        if (!compress) {
-            const forceRaw = params._nreki_bypass === "chronos_recovery";
-            const fullTokens = estimateTokens(rawContent);
+        if (!compress || fullTokens > AUTO_SHIELD_TOKENS) {
+            const forceRaw = !compress && params._nreki_bypass === "chronos_recovery";
 
             // ─── ZERO-BOUNCE I/O (v9.0) ─────────────────────────────
-            if (!forceRaw && fullTokens > 12000) {
-                const zbResult = await engine.compressFileAdvanced(resolvedPath, "medium", rawContent);
+            if (!forceRaw && fullTokens > AUTO_SHIELD_TOKENS) {
+                const zbResult = await engine.compressFileAdvanced(resolvedPath, level, rawContent);
                 engine.markFileRead(resolvedPath);
                 // CRITICAL: Do NOT call chronos.markReadUncompressed here.
                 // The agent did not see the raw logic. Edit gating stays active for fragile files.
 
-                engine.logUsage(
-                    "nreki_read",
-                    estimateTokens(zbResult.compressed) + extraTokens,
-                    estimateTokens(zbResult.compressed) + extraTokens,
-                    Math.max(0, zbResult.tokensSaved - extraTokens),
-                );
-
-                const shield = describeAdvanced(zbResult, fullTokens);
-                return {
-                    content: [{
-                        type: "text" as const,
-                        text:
-                            `[AUTO-SHIELD: File >12k tokens (${fullTokens.toLocaleString()}t) — returned compressed, NOT verbatim. ` +
-                            `${shield.label}. To inspect bodies, use compress with focus:"<symbol>".]${notes}\n\n` +
-                            `\`\`\`\n${zbResult.compressed}\n\`\`\`` +
-                            (autoContextBlock ? `\n\n${autoContextBlock}` : ""),
-                    }],
-                };
+                // A fragile file says so here too: its notice names the bypass that reads it whole.
+                const fragile = deps.chronos?.getContextWarnings(resolvedPath) ?? "";
+                const text = shieldedRead(zbResult, fullTokens, notes + fragile, autoContextBlock);
+                const shown = estimateTokens(text);
+                engine.logUsage("nreki_read", fullTokens, shown, Math.max(0, fullTokens - shown));
+                return { content: [{ type: "text" as const, text }] };
             }
             // ─── END ZERO-BOUNCE ─────────────────────────────────────
 
@@ -227,7 +305,7 @@ export async function handleRead(
             : "";
 
         const jitWarning = deps.chronos ? deps.chronos.getContextWarnings(resolvedPath) : "";
-        const described = describeAdvanced(result, estimateTokens(rawContent));
+        const described = describeAdvanced(result, fullTokens);
 
         return {
             content: [{
@@ -260,6 +338,9 @@ export async function handleCompress(
     params: CodeParams,
     deps: RouterDependencies,
 ): Promise<McpToolResponse> {
+    if (params.offset !== undefined || params.limit !== undefined) {
+        return rangeError("Use action:\"read\" for offset/limit line ranges without compression.");
+    }
     const { engine } = deps;
     await engine.initialize();
 
@@ -316,7 +397,7 @@ export async function handleCompress(
         if (!focus) {
             const rawForBypass = readSource(resolvedPath);
             const bypassLineCount = rawForBypass.split("\n").length;
-            if (bypassLineCount < 100) {
+            if (bypassLineCount < 100 && estimateTokens(rawForBypass) <= AUTO_SHIELD_TOKENS) {
                 engine.markFileRead(resolvedPath);
                 deps.enforcer?.registerRawRead(resolvedPath);
                 deps.chronos?.markReadUncompressed(resolvedPath);

@@ -13,6 +13,7 @@
 
 import { CircuitBreaker, containsError } from "../circuit-breaker.js";
 import type { McpToolResponse } from "../router.js";
+import { filterTerminalOutput } from "../terminal-filter.js";
 import { latencyTracker } from "../utils/latency-tracker.js";
 import { estimateTokens } from "../utils/token-estimator.js";
 
@@ -46,7 +47,7 @@ const INACTIVITY_TIMEOUT_MS = 60_000;
 const READ_ONLY_ACTIONS = new Set<string>([
     // nreki_navigate
     "search", "definition", "references", "outline", "map",
-    "fast_grep", "prepare_refactor", "orphan_oracle", "type_shape", "context",
+    "fast_grep", "prepare_refactor", "orphan_oracle", "type_shape", "type_graph", "context",
     // nreki_code (read-only sub-actions; filter_output deliberately excluded)
     "read", "compress",
     // nreki_guard (state inspection + agent's own memory annotations)
@@ -153,6 +154,43 @@ function generateBreakerResponse(
 
 const middlewareStates = new WeakMap<CircuitBreaker, { lastActivity: number; lastAction: string }>();
 
+// Terminal diagnostics are available before the filtered output is formatted.
+// Keep this signal out of the MCP payload and record just one call, even when
+// the middleware sees the handler's result (or the diagnostic spans >2 KB).
+const recordedTerminalResponses = new WeakSet<McpToolResponse>();
+
+/** Text cut to its size limit can leave a code block open, and the redirect after it would read as output. */
+function closeCodeBlock(text: string): string {
+    return (text.match(/^```/gm) ?? []).length % 2 === 0 ? text : `${text}\n\`\`\``;
+}
+
+export function recordTerminalResponse(
+    cb: CircuitBreaker,
+    text: string,
+    firstError: string | null,
+    filePath?: string,
+): McpToolResponse {
+    const check = cb.recordToolCall(
+        "nreki_code:filter_output", firstError?.slice(0, 2048) ?? "", filePath, undefined, firstError !== null,
+    );
+    let response: McpToolResponse = { content: [{ type: "text", text }] };
+    if (check.tripped) {
+        if (check.level < 3) cb.softReset();
+        const warning = generateBreakerResponse(check.level, null, filePath ?? null, check.reason);
+        const message = warning.content.map(c => c.text).join("\n");
+        // Keep the failure that tripped it, as the middleware below does: its first line alone
+        // ("FAIL: cart.test.ts") loses the values the agent needs to change course.
+        const evidence = closeCodeBlock((text.length <= 2048 ? text : filterTerminalOutput(text, 20).filtered_text).slice(0, 2048));
+        const cause = firstError?.slice(0, 2048) ?? "";
+        response = {
+            content: [{ type: "text", text: `${evidence.includes(cause) ? "" : `${cause}\n`}${evidence}\n\n${message}` }],
+            isError: true,
+        };
+    }
+    recordedTerminalResponses.add(response);
+    return response;
+}
+
 /**
  * Wrap a router handler with passive circuit breaker monitoring.
  * State is isolated per CircuitBreaker instance via WeakMap — no global singleton.
@@ -217,6 +255,8 @@ export function wrapWithCircuitBreaker(
             };
         }
 
+        if (action === "filter_output" && recordedTerminalResponses.delete(response)) return response;
+
         // Record the result for pattern detection
         // Truncate to 2KB before hashing — terminal output can be megabytes
         const responseText = response.content.map(c => c.text ?? "").filter(Boolean).join("\n").slice(0, 2048);
@@ -244,7 +284,7 @@ export function wrapWithCircuitBreaker(
                 // Keep the error that tripped it: it was replaced by the redirect,
                 // and the agent lost the compiler's message it needed to change course.
                 const redirect = breaker.content.map(c => c.text ?? "").join("\n");
-                return { content: [{ type: "text" as const, text: `${responseText}\n\n${redirect}` }], isError: true };
+                return { content: [{ type: "text" as const, text: `${closeCodeBlock(responseText)}\n\n${redirect}` }], isError: true };
             }
         } else {
             cb.recordToolCall(toolAction, "", filePath, symbolName);

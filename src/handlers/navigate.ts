@@ -6,7 +6,6 @@
  * Heartbeat wrapping is the router's responsibility.
  */
 
-import fs from "fs";
 import path from "path";
 import type Parser from "web-tree-sitter";
 import type { McpToolResponse, NavigateParams, RouterDependencies } from "../router.js";
@@ -29,12 +28,14 @@ import { logger } from "../utils/logger.js";
 import { runDefectRadar, stripForRadar } from "../utils/defect-radar.js";
 import { engramHash, isImmortalEngram, placeEngrams } from "../utils/engram-identity.js";
 import { isSecondaryPath } from "../utils/file-filter.js";
+import { navigationScope } from "./navigation-scope.js";
 import { splitQualifiedName } from "../utils/qualified-name.js";
 import { declaredEntries, isConventionalEntry } from "../utils/entry-points.js";
 import { ensureKernelBooted } from "./code/kernel-bridge.js";
 import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
 import { boundedNavigation, type WarmingCoverage } from "./bounded-navigation.js";
 import { GROUP_BY_HIT_CAP } from "./fast-grep-caps.js";
+import { addGrepContext, grepGlob } from "../utils/grep-options.js";
 import { navigationStage } from "../utils/navigation-timing.js";
 import { findRegexMatchesInChunk, RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
 import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSelectorQuery } from "../utils/web-graph.js";
@@ -76,12 +77,17 @@ export async function handleSearch(
     const started = performance.now();
     const query = (params.query ?? "").trim();
     const words = query.match(/[\p{L}\p{N}_$]{3,}/gu) ?? [];
+    const target = navigationScope(deps.engine.getProjectRoot(), params.path);
+    if (target.error) return target.error;
     return boundedNavigation(deps.engine, "search", started, {
+        scopePath: target.scopePath, accepts: target.acceptsPath,
         terms: [query, ...words.filter(word => word !== query)], ignoreCase: true, limit: params.limit,
-    }, () => completeSearch(params, deps));
+    }, () => completeSearch(params, deps, target.acceptsPath));
 }
 
-async function completeSearch(params: NavigateParams, deps: RouterDependencies): Promise<McpToolResponse> {
+async function completeSearch(
+    params: NavigateParams, deps: RouterDependencies, acceptsPath?: (file: string) => boolean,
+): Promise<McpToolResponse> {
     const { engine } = deps;
     await engine.initialize();
 
@@ -117,7 +123,9 @@ async function completeSearch(params: NavigateParams, deps: RouterDependencies):
         }
     }
     const indexReady = engine.hasFreshIndex();
-    const results = indexReady ? await engine.search(query, limit) : [];
+    const results = !indexReady ? [] : acceptsPath
+        ? await engine.search(query, limit, { acceptsPath })
+        : await engine.search(query, limit);
     const lastProv = engine.getLastSearchProvenance?.(results);
     const provenanceTag = formatSearchProvenance(lastProv);
     if (!indexReady) {
@@ -292,11 +300,21 @@ export async function handleDefinition(
 
     const symbol = params.symbol ?? "";
     const root = engine.getProjectRoot();
+    const scope = navigationScope(root, params.path);
+    if (scope.error) return scope.error;
     const parser = engine.getParser();
     const kind = typeof params.kind === "string" ? params.kind : "any";
     // With the engine, candidates come from the index instead of re-reading the tree.
-    const results = await findDefinition(root, parser, symbol, kind as SymbolKind, engine);
+    const found = await findDefinition(root, parser, symbol, kind as SymbolKind, engine);
+    const inScope = scope.acceptsPath ?? (() => true);
+    const results = found.filter(r => inScope(r.filePath));
+    const locations = (list: typeof found) => list.map(r => `${r.filePath}:L${r.startLine}-L${r.endLine} (${r.kind})`).join("; ");
 
+    if (results.length === 0 && found.length > 0) {
+        return {
+            content: [{ type: "text" as const, text: `Not defined in ${JSON.stringify(params.path)}: "${symbol}". Defined at: ${locations(found)}` }],
+        };
+    }
     if (results.length === 0) {
         return {
             content: [{
@@ -319,10 +337,8 @@ export async function handleDefinition(
             `\`\`\`\n${r.body}\n\`\`\``
         );
     });
-    if (results.length > shown.length) {
-        formatted.push(`Also defined at: ${results.slice(shown.length)
-            .map(r => `${r.filePath}:L${r.startLine}-L${r.endLine} (${r.kind})`).join("; ")}`);
-    }
+    const others = [...results.slice(shown.length), ...found.filter(r => !inScope(r.filePath))];
+    if (others.length > 0) formatted.push(`Also defined at: ${locations(others)}`);
 
     // Full bodies returned above count as inspected, for CognitiveEnforcer and
     // for Chronos alike (audit 2026-12-03 F13).
@@ -401,6 +417,8 @@ export async function handleReferences(
 
     const symbol = params.symbol ?? "";
     const root = engine.getProjectRoot();
+    const scope = navigationScope(root, params.path);
+    if (scope.error) return scope.error;
     const parser = engine.getParser();
     const results = await findReferences(root, parser, symbol, engine);
     let weakJsRefs = 0;
@@ -440,7 +458,13 @@ export async function handleReferences(
     }
 
     const formatted: string[] = [];
+    // `path` can also mean "the symbol defined there": its callers elsewhere are counted, never left out in silence.
+    const outside: string[] = [];
     for (const [file, refs] of [...byFile.entries()].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) {
+        if (scope.acceptsPath && !scope.acceptsPath(file)) {
+            outside.push(`${file} (${refs.length})`);
+            continue;
+        }
         formatted.push(`### ${file} (${refs.length} reference${refs.length > 1 ? "s" : ""})`);
         for (const ref of refs) {
             formatted.push(`**L${ref.line}:**`);
@@ -448,8 +472,10 @@ export async function handleReferences(
         }
     }
 
+    if (outside.length > 0) formatted.push(`Outside ${JSON.stringify(params.path)}: ${outside.join(", ")}. Omit path to see those lines.`);
+
     const refTokens = results.reduce(
-        (sum, r) => sum + estimateTokens(r.context), 0,
+        (sum, r) => sum + (!scope.acceptsPath || scope.acceptsPath(r.filePath) ? estimateTokens(r.context) : 0), 0,
     );
 
     engine.logUsage("nreki_refs", refTokens, refTokens, 0);
@@ -823,18 +849,36 @@ export async function handlePrepareRefactor(
         };
     }
 
-    // ─── NREKI LAYER 2: TYPE-SAFE PREDICTIVE BLAST RADIUS ───
-    if (deps.kernel && !deps.kernel.isBooted() && !looksLikeWebSelectorQuery(symbolName)) {
-        await ensureKernelBooted(deps);
-    }
-    if (deps.kernel?.isBooted() && !looksLikeWebSelectorQuery(symbolName)) {
+    // Scope the declaration, never its callers. A same-named export in another
+    // file can otherwise produce a misleading "Safe to change" report.
+    const projectRoot = engine.getProjectRoot();
+    const scope = navigationScope(projectRoot, params.path);
+    if (scope.error) return scope.error;
+    const parser = engine.getParser();
+    let caution = "";
+    if (!looksLikeWebSelectorQuery(symbolName)) {
         try {
-            const parser = engine.getParser();
-            const root = engine.getProjectRoot();
-            const defs = await findDefinition(root, parser, symbolName, "any", engine);
-
-            if (defs.length > 0) {
-                const targetFile = safePath(deps.engine.getProjectRoot(), defs[0].filePath);
+            const found = (await engine.getChunksBySymbolExact(symbolName)).map(c => ({
+                filePath: path.relative(projectRoot, path.resolve(projectRoot, c.path)).replace(/\\/g, "/"),
+                startLine: c.start_line,
+            }));
+            const inScope = scope.acceptsPath ?? (() => true);
+            const defs = found.filter(d => inScope(d.filePath));
+            const locations = (list: typeof found) => list.slice(0, 10).map(d => `${d.filePath}:L${d.startLine}`).join(", ") +
+                (list.length > 10 ? ` (+${list.length - 10} more)` : "");
+            if (!defs.length && found.length) {
+                return { content: [{ type: "text", text:
+                    `Not defined in ${JSON.stringify(params.path)}: "${symbolName}". Defined at: ${locations(found)}` }] };
+            }
+            if (defs.length > 1) {
+                const multipleFiles = new Set(defs.map(d => d.filePath)).size > 1;
+                caution = `Multiple definitions of "${symbolName}": ${locations(defs)}. ` +
+                    (multipleFiles ? "Pass path for the defining file. " : "") +
+                    "Verify each occurrence before renaming.";
+                if (multipleFiles && deps.kernel) return { content: [{ type: "text", text: caution }] };
+            }
+            if (defs.length === 1 && deps.kernel && await ensureKernelBooted(deps)) {
+                const targetFile = safePath(projectRoot, defs[0].filePath);
                 const br = deps.kernel.predictBlastRadius(targetFile, symbolName);
 
                 const jitWarning = deps.chronos ? deps.chronos.getContextWarnings(targetFile) : "";
@@ -857,8 +901,6 @@ export async function handlePrepareRefactor(
     }
     // ─── LAYER 1: HEURISTIC AST FALLBACK ───
 
-    const parser = engine.getParser();
-
     // Files whose declarations name the symbol, and those whose text holds it as a word beside one.
     const candidateFiles = new Set([
         ...await engine.searchFilesBySymbol(symbolName),
@@ -870,7 +912,6 @@ export async function handlePrepareRefactor(
 
     // Project-relative POSIX paths: absolute Windows paths were ~3× longer and
     // doubled again by JSON escaping.
-    const projectRoot = deps.engine.getProjectRoot();
     const rel = (file: string): string => path.relative(projectRoot, file).replace(/\\/g, "/") || file;
 
     // Each candidate is read under the rules that indexed it (utils/safe-read.ts): never through
@@ -932,6 +973,8 @@ export async function handlePrepareRefactor(
     }
 
     const lines: string[] = [`## Prepare Refactor: \`${symbolName}\``];
+    if (caution) lines.push(caution);
+    if (scope.scopePath) lines.push("Name matches across the project. Verify which refer to the selected declaration.");
 
     if (highConfidence.length > 0) {
         lines.push(`### HIGH CONFIDENCE (${highConfidence.length} - structural usage)`);
@@ -1310,35 +1353,21 @@ export async function handleFastGrep(
     }
 
     const root = engine.getProjectRoot();
-    let scopeRel = "";
-    let scopePath: string | undefined;
-    const rawScope = params.path?.trim();
-    if (rawScope && rawScope !== ".") {
-        let absScope: string;
-        try {
-            absScope = safePath(root, rawScope);
-        } catch (err) {
-            return {
-                content: [{ type: "text" as const, text: `Security error: ${(err as Error).message}` }],
-                isError: true,
-            };
-        }
-        if (!fs.existsSync(absScope)) {
-            return {
-                content: [{ type: "text" as const, text: `Error: path "${rawScope}" not found.` }],
-                isError: true,
-            };
-        }
-        // Index paths use the workspace spelling, including when the root itself is a symlink.
-        try {
-            const physical = path.relative(fs.realpathSync(root), fs.realpathSync(absScope));
-            scopePath = safePath(root, physical);
-        } catch (err) {
-            return { content: [{ type: "text" as const, text: String(err) }], isError: true };
-        }
-        scopeRel = path.relative(root, absScope).replace(/\\/g, "/");
+    const target = navigationScope(root, params.path);
+    if (target.error) return target.error;
+    const scopePath = target.scopePath;
+    const scopeRel = scopePath ? path.relative(root, scopePath).replace(/\\/g, "/") : "";
+    const radius = params.context_lines ?? 0;
+    if (!Number.isInteger(radius) || radius < 0 || radius > 10) {
+        return { isError: true, content: [{ type: "text", text: "context_lines must be an integer from 0 to 10." }] };
+    }
+    let accepts: ((file: string) => boolean) | undefined;
+    try { accepts = grepGlob(root, params.glob); }
+    catch (err) {
+        return { isError: true, content: [{ type: "text", text: "Invalid glob: " + (err as Error).message }] };
     }
     return boundedNavigation(engine, "fast_grep", started, {
+        accepts, contextLines: groupBy ? 0 : radius,
         terms: [query], scopePath, regex: useRegex, ignoreCase: params.ignore_case === true, limit: params.limit,
     }, () => completeFastGrep(params, deps, root, scopeRel, scopePath, groupBy),
     // While the index warms, grouped counts over the files verified so far, marked partial.
@@ -1368,7 +1397,9 @@ async function completeFastGrep(
     // A grouped answer counts every hit up to GROUP_BY_HIT_CAP (inventories such as 309 colors
     // across 27 files are whole). One hit more is asked for, so a search that reached the cap is
     // told from one that ended there.
-    const limit = groupBy ? GROUP_BY_HIT_CAP + 1 : (explicitLimit ?? 200);
+    const limit = groupBy ? GROUP_BY_HIT_CAP : (explicitLimit ?? 200);
+    const fetchLimit = limit + 1;
+    const accepts = grepGlob(root, params.glob);
     let regexFailure: string | undefined;
     let truncated = false;
     // The indexed and text files the searches read, and those they could not read again under the
@@ -1380,9 +1411,9 @@ async function completeFastGrep(
         const coverage = { examined: -1, skipped: 0, text: 0 };
         try {
             // The project's text files NREKI does not index are searched too, after the code.
-            const hits = await navigationStage("searchMs", () => engine.fastGrep(q, limit, {
+            const hits = await navigationStage("searchMs", () => engine.fastGrep(q, fetchLimit, {
                 ignoreCase, scopePath, regex: useRegex, pattern, ...(warming ? { onlyFiles: warming.files } : {}),
-                text: true, coverage,
+                text: true, coverage, accepts,
             }));
             readCoverage.examined = Math.max(readCoverage.examined, coverage.examined);
             readCoverage.skipped = Math.max(readCoverage.skipped, coverage.skipped);
@@ -1457,10 +1488,10 @@ async function completeFastGrep(
                 }
             }
             // Share the output limit across terms, even if the first term is very common.
-            for (let i = 0; merged.length < limit && hitGroups.some(group => i < group.length); i++) {
+            for (let i = 0; merged.length < fetchLimit && hitGroups.some(group => i < group.length); i++) {
                 for (const group of hitGroups) {
                     const hit = group[i];
-                    if (!hit || merged.length === limit) continue;
+                    if (!hit || merged.length === fetchLimit) continue;
                     const key = JSON.stringify([hit.path, hit.start_line, hit.symbol_name, hit.raw_code.length]);
                     if (seenChunk.has(key)) continue;
                     seenChunk.add(key);
@@ -1478,13 +1509,13 @@ async function completeFastGrep(
         }
     }
 
-    // A grouped answer that reached its cap counts the first GROUP_BY_HIT_CAP hits, and says so.
-    if (groupBy && chunks.length > GROUP_BY_HIT_CAP) {
+    // Fetch one extra match, including for an ungrouped query ending exactly at the limit.
+    if (chunks.length > limit) {
         truncated = true;
-        chunks = chunks.slice(0, GROUP_BY_HIT_CAP);
+        chunks = chunks.slice(0, limit);
     }
 
-    const scopeSuffix = scopeRel ? ` in "${scopeRel}"` : "";
+    const scopeSuffix = (scopeRel ? ` in "${scopeRel}"` : "") + (params.glob ? ` glob "${params.glob}"` : "");
     if (chunks.length === 0) {
         // Nothing in the verified files proves nothing yet: the caller looks on disk instead.
         if (warming && !regexFailure) return null;
@@ -1609,6 +1640,8 @@ async function completeFastGrep(
             Number(isSecondaryPath(a.relPath)) - Number(isSecondaryPath(b.relPath)) ||
             a.relPath.localeCompare(b.relPath));
 
+    const radius = groupBy ? 0 : params.context_lines ?? 0;
+    let contextLeft = 80, omittedContext = false;
     for (const { fileChunks, relPath } of orderedFiles) {
 
         // Sort chunks from most specific (innermost method/function) to broadest (enclosing class)
@@ -1702,6 +1735,11 @@ async function completeFastGrep(
         }
 
         fileHits.sort((a, b) => a.line - b.line);
+        if (radius && fileChunks[0].source !== undefined) {
+            const window = addGrepContext(fileChunks[0].source, fileHits, radius, contextLeft);
+            contextLeft = window.remaining;
+            omittedContext ||= window.omitted;
+        }
         if (fileHits.length > 0) {
             hitsByFile.push({ relPath, hits: fileHits, occurrenceCount: fileOccurrences });
         }
@@ -1755,7 +1793,7 @@ async function completeFastGrep(
     const repeated = new Map<string, GrepHit[]>();
     for (const { hits } of hitsByFile) {
         for (const hit of hits) {
-            if (hit.context) repeated.set(hit.context, [...(repeated.get(hit.context) ?? []), hit]);
+            if (!radius && hit.context) repeated.set(hit.context, [...(repeated.get(hit.context) ?? []), hit]);
         }
     }
     const printedGroups = new Set<string>();
@@ -1783,19 +1821,20 @@ async function completeFastGrep(
         if (hidden > 0) overflow.push({ relPath, count: hidden });
     }
 
+    if (omittedContext) lines.push("[Neighbouring lines capped at 80. Narrow the query or path for more.]");
     const inTextFiles = textFilesHit.size > 0 ? ` and ${textFilesHit.size} text file(s)` : "";
     lines.splice(1, 0, `Found ${matchCount} match(es) within ${symbolsHit.size} AST symbol(s)${inTextFiles}.\n`);
     if (overflow.length > 0) {
         const hidden = matchCount - coveredCount;
         const listed = overflow.slice(0, 40).map(o => `${o.relPath} (${o.count})`).join(", ");
         const more = overflow.length > 40 ? `, +${overflow.length - 40} more files` : "";
+        const chunkCap = truncated ? ` across first ${chunks.length} chunks (limit=${limit})` : "";
         lines.push(
-            `\n[Output capped at ${shownCount} lines. ${hidden} more match(es) in: ${listed}${more}. ` +
-            `Refine the query, or pass limit (up to 500) to show more lines.]`,
+            `\n[Output capped at ${shownCount} lines${chunkCap}. ${hidden} more match(es) in: ${listed}${more}. ` +
+            `Pass limit (up to 500), group_by:"count"|"match", or refine query.]`,
         );
-    }
-    if (chunks.length >= limit) {
-        lines.push(`\n[Showing first ${chunks.length} matching chunks (limit=${limit}). Pass a higher limit (up to 500), group_by:"count"|"match", or refine query if needed.]`);
+    } else if (truncated) {
+        lines.push(`\n[Showing first ${chunks.length} chunks (limit=${limit}). Pass limit (up to 500), group_by:"count"|"match", or refine query.]`);
     }
 
     const finalText = lines.join("\n");

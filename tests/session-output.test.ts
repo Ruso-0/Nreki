@@ -68,6 +68,8 @@ describe("session output", () => {
         fs.writeFileSync(path.join(dir, "model.ts"), "export interface Invoice {\n    cents: number;\n}");
         fs.writeFileSync(path.join(dir, "data.json"), JSON.stringify({ records: "data".repeat(2800) }));
         fs.writeFileSync(path.join(dir, "plan.md"), "Check the totals.");
+        // A genuinely heavy, unread source exercises the once-per-session warning.
+        fs.writeFileSync(path.join(dir, "heavy.ts"), 'export const data = [\n' + "    123456,\n".repeat(600) + '];\n');
         const client = new Client({ name: "claude-code", version: "1.0" });
         try {
             await client.connect(new StdioClientTransport({
@@ -86,9 +88,9 @@ describe("session output", () => {
             const read = (since?: string) => call("code", { action: "read", path: "consumer.ts", ...(since ? { since } : {}) });
             const first = await context();
             expect(first).toContain(body);
-            expect(first).toContain("follow [Validated] and run the outstanding checks and tests");
+            expect(first).toContain("one nreki_code batch_edit");
             expect(first).not.toContain("same cell");
-            expect(await context()).not.toContain("follow [Validated]");
+            expect(await context()).not.toContain("batch_edit");
             const receipt = /Read receipt: (\S+)/.exec(first)?.[1];
             expect(receipt).toBeTruthy();
             const partial = await read(receipt);
@@ -113,6 +115,7 @@ describe("session output", () => {
             const status = () => call("guard", { action: "status" });
             const before = await status();
             expect(before).toContain("DANGER ZONES");
+            expect(before).toContain("heavy.ts");
             expect(before).not.toContain("data.json");
             expect(await status()).not.toContain("DANGER ZONES");
         } finally {

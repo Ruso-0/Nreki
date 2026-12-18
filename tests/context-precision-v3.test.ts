@@ -250,7 +250,7 @@ describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pru
 
         const out = textOf(await handleContext({
             action: "context",
-            query: "delivery promise transit business days after dispatch cutoff and holiday open day",
+            query: "delivery promise transit business days after dispatch cutoff and holiday open day", token_budget: 3000,
         }, deps));
 
         // Primary service is shown whole AND appears first
@@ -331,7 +331,7 @@ describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pru
         // 3a: 106-line primary file is shown whole verbatim via concept search and unlocked in CognitiveEnforcer
         const mediumOut = textOf(await handleContext({
             action: "context",
-            query: "reconcile medium return refund unit share after discount",
+            query: "reconcile medium return refund unit share after discount", token_budget: 3000,
         }, { engine, enforcer } as unknown as RouterDependencies));
 
         expect(mediumOut).toContain("src/returns/reconcile-return.ts (whole file");

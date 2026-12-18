@@ -56,6 +56,8 @@ export class IndexPipeline {
     /** Folders and files the last reconciliation could not read (EACCES/EPERM), resolved.
      * Their rows stay in SQLite, since lost access is not a deletion, but are not served. */
     readonly unreadable = new Set<string>();
+    /** Resolved directory paths pruned during reconciliation because they hold their own `.git`. */
+    readonly nestedGitRepos = new Set<string>();
     progress = newIndexProgress();
     constructor(
         private db: NrekiDB,
@@ -407,7 +409,8 @@ export class IndexPipeline {
         // Paths this pass cannot read. They replace the previous pass's entries under
         // `root` only at the end, so lookups meanwhile keep excluding what was unreadable.
         const unreadable = new Set<string>();
-        const files = await this.walkDirectory(walkRoot, unreadable);
+        const nestedGit = new Set<string>();
+        const files = await this.walkDirectory(walkRoot, unreadable, nestedGit);
         this.progress.totalFiles = files.length;
         this.progress.walkMs = Math.round(performance.now() - started);
         const watchRoots = this.config.watchPaths.map(w => path.resolve(w));
@@ -461,6 +464,8 @@ export class IndexPipeline {
         await this.initCore();
         for (const entry of [...this.unreadable]) if (isInsideDir(root, entry)) this.unreadable.delete(entry);
         for (const entry of unreadable) this.unreadable.add(entry);
+        for (const entry of [...this.nestedGitRepos]) if (isInsideDir(root, entry)) this.nestedGitRepos.delete(entry);
+        for (const entry of nestedGit) this.nestedGitRepos.add(entry);
         this.progress.unreadable = unreadable.size;
         if (unreadable.size > 0) {
             const shown = [...unreadable].slice(0, 5).map(entry => path.relative(root, entry) || ".").join(", ");
@@ -479,7 +484,7 @@ export class IndexPipeline {
         return { indexed, skipped, errors };
     }
 
-    private async walkDirectory(dirPath: string, unreadable: Set<string>): Promise<string[]> {
+    private async walkDirectory(dirPath: string, unreadable: Set<string>, nestedGit?: Set<string>): Promise<string[]> {
         const absolute = path.resolve(dirPath);
         const watchRoot = this.config.watchPaths.map(root => path.resolve(root)).find(root => {
             const rel = path.relative(root, absolute);
@@ -495,6 +500,9 @@ export class IndexPipeline {
         }
         this.progress.filesSkippedGitignore = filter.filesSkippedGitignore;
         for (const entry of filter.unreadable) unreadable.add(path.resolve(entry));
+        if (nestedGit) {
+            for (const rel of filter.nestedGitRepos) nestedGit.add(path.resolve(watchRoot, rel));
+        }
         return files;
     }
 }

@@ -21,6 +21,8 @@ import type {
     TsHealingContext, LspHealingContext,
 } from "./types.js";
 import { detectFileSignatureRegressions, isToxicType } from "./ttrd.js";
+import { withoutEnvironmentErrors } from "./missing-dependencies.js";
+import { isFlowSource } from "../utils/syntax-second-opinion.js";
 import { attemptAutoHealing, attemptLspAutoHealing } from "./healer.js";
 import { countErrors, errorsBeyondBaseline, type ErrorBaseline } from "./error-baseline.js";
 import { formatErrorList } from "./error-format.js";
@@ -159,6 +161,13 @@ export class NrekiKernel {
 
     // Performance Modes
     public mode: "file" | "project" | "hologram" = "project";
+    /** reviewAppliedEdits leaves the whole-project baseline to the next edit that needs it: 1.2 s on 390 files. */
+    private projectBaselineStale = false;
+    /**
+     * Inside reviewAppliedEdits: a declaration file's contracts are not compared. On a 2,700-line index.d.ts each side
+     * took 5.8 s, and the agent waited 48 s for three checks (A/B of 2026-12-17); its new errors are still reported.
+     */
+    private reviewing = false;
 
     /** Max file size for JIT classification. Files larger than this are
      *  skipped to prevent synchronous event loop blocking during
@@ -813,6 +822,11 @@ export class NrekiKernel {
         edits: NrekiEdit[], dependents: string[], computeDiff: boolean, allowHealing = true,
     ): Promise<NrekiInterceptResult> {
         await this.flushExternalChangesLocked();
+        if (this.mode === "project" && this.projectBaselineStale && this.mutatedFiles.size === 0) {
+            this.tsBackend.updateProgram();
+            this.tsBackend.captureBaseline(undefined, this.mode);
+            this.projectBaselineStale = false;
+        }
         if (!this.mutatedFiles.size) this.validatedStubChanges.clear();
         // Corruption guard: if a previous timeout left the VFS in a partial state, rebuild
         // Moved inside mutex to prevent concurrent purgeCache() calls.
@@ -986,7 +1000,9 @@ export class NrekiKernel {
             }
 
             // TTRD: Extract pre-mutation type contracts (before VFS injection)
-            const preContracts = await this.tsBackend.extractCanonicalTypes(explicitlyEditedFiles);
+            const contractFiles = this.reviewing
+                ? new Set([...explicitlyEditedFiles].filter(f => !/\.d\.[cm]?ts$/i.test(f))) : explicitlyEditedFiles;
+            const preContracts = await this.tsBackend.extractCanonicalTypes(contractFiles);
 
             // File/hologram mode check the edited files and their direct importers;
             // native previews (!allowHealing) also compare surface for external importers.
@@ -1158,15 +1174,14 @@ export class NrekiKernel {
             this.tsBackend.updateProgram();
 
             // BUG 3 FIXED: Compute AI errors exactly ONCE.
-            const originalFatalErrors = await this.tsBackend.getDiagnostics(filesToEvaluate, explicitlyEditedFiles, this.mode);
-            const subconfigCheck = this.tsBackend.implicitJsMode
-                ? await this.tsBackend.validateEnclosingSubconfigs(edits)
-                : { errors: [], regressions: [] };
+            const originalFatalErrors = withoutEnvironmentErrors(
+                await this.tsBackend.getDiagnostics(filesToEvaluate, explicitlyEditedFiles, this.mode), this.projectRoot);
+            const subconfigCheck = await this.tsBackend.validateEnclosingSubconfigs(edits);
             if (subconfigCheck.errors.length > 0) {
                 const seenDiag = new Set(
                     originalFatalErrors.map(e => `${this.toPosix(path.resolve(this.projectRoot, e.file))}:${e.line}:${e.column}:${e.code}`),
                 );
-                for (const e of subconfigCheck.errors) {
+                for (const e of withoutEnvironmentErrors(subconfigCheck.errors, this.projectRoot)) {
                     const k = `${this.toPosix(path.resolve(this.projectRoot, e.file))}:${e.line}:${e.column}:${e.code}`;
                     if (!seenDiag.has(k)) {
                         seenDiag.add(k);
@@ -1348,7 +1363,7 @@ export class NrekiKernel {
             }
 
             // TTRD post-contracts (clean path)
-            const postContracts = await this.tsBackend.extractCanonicalTypes(explicitlyEditedFiles);
+            const postContracts = await this.tsBackend.extractCanonicalTypes(contractFiles);
             const regressions = [
                 ...this.tsBackend.computeTypeRegressions(preContracts, postContracts),
                 ...subconfigCheck.regressions,
@@ -1473,6 +1488,80 @@ export class NrekiKernel {
                 // commit can never materialize the native tool's preview.
                 await this.rollbackAllLocked(true);
             }
+        });
+    }
+
+    /**
+     * What edits already on disk broke. A native tool writes the file itself, so nothing is staged: the text each file
+     * had before goes back in memory, its errors are the baseline, and the disk is validated as the proposal. Only the
+     * edited files and `dependents` are checked, in every mode: the caller adds the importers when the API changed.
+     * `whole` checks every file of the program instead, as tsc would, against the same files before the edits.
+     * Writes nothing, and leaves the compiler on what the disk holds.
+     */
+    public async reviewAppliedEdits(
+        edits: ReadonlyArray<{ targetFile: string; before: string | null }>, dependents: string[] = [], whole = false,
+    ): Promise<NrekiInterceptResult> {
+        if (!this.booted) throw new Error("[NREKI] Kernel not booted");
+        if (edits.length === 0) return { safe: true, exitCode: 0, latencyMs: "0.00" };
+        return this.mutex.withLock(async () => {
+            if (this.mutatedFiles.size > 0) throw new Error("[NREKI] Another edit is awaiting commit.");
+            const edited = new Set(edits.map(e => this.resolvePosixPath(safePath(this.projectRoot, e.targetFile))));
+            // The rest of the disk first. The watcher reports these files too: their new text is the proposal below, and
+            // each rebuild of the program costs ~100 ms on a 70-file React project.
+            for (const file of dependents) {
+                if (this.isPreviewFileStale(safePath(this.projectRoot, file))) this.pendingExternalChanges.add(this.resolvePosixPath(file));
+            }
+            for (const p of edited) this.pendingExternalChanges.delete(p);
+            await this.flushExternalChangesLocked();
+            const proposals: NrekiEdit[] = [...edited].map(p => ({ targetFile: p, proposedContent: this.diskContentOrNull(p) }));
+            const mode = this.mode;
+            const everything = whole && mode !== "hologram";
+            this.mode = everything ? "project" : mode === "project" ? "file" : mode;
+            try {
+                this.logicalTime += 1000;
+                for (const { targetFile, before } of edits) {
+                    const p = this.resolvePosixPath(targetFile);
+                    this.vfs.set(p, before === null ? null : before.replace(/^\uFEFF/, ""));
+                    this.vfsClock.set(p, new Date(this.logicalTime));
+                    if (before === null) this.rootNames.delete(p);
+                }
+                if (everything) {
+                    this.tsBackend.updateProgram();
+                    this.tsBackend.captureBaseline(undefined, this.mode);
+                }
+                this.projectBaselineStale = false; // the one just taken, if any, is the right one for this call
+                this.reviewing = true;
+                return await this.interceptAtomicBatchLocked(proposals, dependents, false, false);
+            } finally {
+                this.reviewing = false;
+                for (const p of edited) {
+                    this.bumpDiskVersion(p);
+                    this.jitClassifiedCache.delete(p);
+                    this.shadowContent.delete(p);
+                    this.prunedFiles.delete(p);
+                }
+                this.tsBackend.releaseMutatedDocuments(edited);
+                await this.rollbackAllLocked(true);
+                await this.resyncSidecarsFromDisk(edited);
+                this.mode = mode;
+                this.projectBaselineStale = mode === "project";
+            }
+        });
+    }
+
+    /**
+     * The files that hold a type error as the disk is now. One without any cannot hold a new one, so only these need the
+     * comparison with the state before an edit, which checks each file twice: usually none, once the callers are updated.
+     */
+    public async filesWithErrors(files: readonly string[]): Promise<string[]> {
+        if (!this.booted || this.mode === "hologram") return [...files];
+        return this.mutex.withLock(async () => {
+            await this.flushExternalChangesLocked();
+            const program = this.tsBackend.tsProgram;
+            return files.filter(file => {
+                const source = program?.getSourceFile(this.resolvePosixPath(file));
+                return !program || !source || program.getSemanticDiagnostics(source).length > 0;
+            });
         });
     }
 
@@ -2360,11 +2449,12 @@ export class NrekiKernel {
         if (!references || references.length === 0) {
             return {
                 safe: true,
-                report: `No external dependents found for ${symbolName}. Safe to change.`,
+                report: `No external references found for ${symbolName} in the current TypeScript program.`,
             };
         }
 
         const dependents = new Map<string, Array<{ line: number; context: string; reason: string }>>();
+        const specifiers = new Set<ts.Node>();
         let totalUsages = 0;
 
         for (const ref of references) {
@@ -2398,6 +2488,12 @@ export class NrekiKernel {
 
                 if (usageNode && usageNode.parent) {
                     const p = usageNode.parent;
+                    // TypeScript can return both names of an aliased binding. Count that
+                    // import/export once but keep distinct calls even on the same line.
+                    if (ts.isImportSpecifier(p) || ts.isExportSpecifier(p)) {
+                        if (specifiers.has(p)) continue;
+                        specifiers.add(p);
+                    }
                     if (ts.isCallExpression(p)) reason = "Function call (expects specific arguments/return type)";
                     else if (ts.isPropertyAccessExpression(p)) reason = "Property access";
                     else if (ts.isBinaryExpression(p)) reason = "Binary operation / Assignment";
@@ -2419,20 +2515,26 @@ export class NrekiKernel {
         if (dependents.size === 0) {
             return {
                 safe: true,
-                report: `${symbolName} is only used internally in ${path.relative(this.projectRoot, posixPath)}. Safe to change.`,
+                report: `All references found to ${symbolName} are in ${path.relative(this.projectRoot, posixPath)} in the current TypeScript program.`,
             };
         }
 
         // 3. Format tactical report for the LLM
         const lines: string[] = [
-            `${totalUsages} references across ${dependents.size} files will break if you change this signature.`,
+            `${totalUsages} external references across ${dependents.size} file(s) to review for this change.`,
             `Dependent files:\n`,
         ];
 
         for (const [file, usages] of dependents.entries()) {
             lines.push(`${file} (${usages.length} usages)`);
+            const rows = new Map<number, { context: string; reasons: Set<string> }>();
             for (const u of usages) {
-                lines.push(`  L${u.line}: ${u.context} (${u.reason})`);
+                const row = rows.get(u.line) ?? { context: u.context, reasons: new Set<string>() };
+                row.reasons.add(u.reason);
+                rows.set(u.line, row);
+            }
+            for (const [line, row] of rows) {
+                lines.push(`  L${line}: ${row.context} (${[...row.reasons].join(", ")})`);
             }
         }
 
@@ -2472,6 +2574,9 @@ export class NrekiKernel {
             };
         }
         if (/\.(jsx?|mjs|cjs)$/i.test(posixPath)) {
+            // TypeScript reads a Flow annotation as an error, or a name it cannot find.
+            const head = this.vfs.has(posixPath) ? this.vfs.get(posixPath) ?? "" : this.diskContentOrNull(posixPath) ?? "";
+            if (isFlowSource(head)) return { backend: null };
             return this.compilerOptions?.allowJs && this.compilerOptions?.checkJs
                 ? {
                     backend: "typescript",
@@ -2644,7 +2749,9 @@ export class NrekiKernel {
                 this.tsBackend.releaseMutatedDocuments(new Set(changed));
                 this.logicalTime += 1000;
                 this.tsBackend.updateProgram();
-                if (this.mode === "project") this.tsBackend.captureBaseline(undefined, this.mode);
+                // Taken by the next edit that needs it. Taken here, it held the server 1 s after every native Edit
+                // of a 390-file project once the compiler had started, and the agent's next hook waited for it.
+                if (this.mode === "project") this.projectBaselineStale = true;
             }
 
             await this.resyncSidecarsFromDisk(changed);

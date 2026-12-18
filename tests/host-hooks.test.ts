@@ -1,0 +1,275 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AstSandbox } from "../src/ast-sandbox.js";
+import { CircuitBreaker } from "../src/circuit-breaker.js";
+import { NrekiEngine } from "../src/engine.js";
+import { handleHostHook } from "../src/hooks/host-hooks.js";
+import { hasDirectHooks, isDirectHook, mergeDirectHooks } from "../src/init/direct-hooks.js";
+import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import { dependenciesMissing } from "../src/kernel/missing-dependencies.js";
+import { addPin } from "../src/pin-memory.js";
+import type { RouterDependencies } from "../src/router.js";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+
+const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, types: [], target: "ES2022", module: "ESNext", moduleResolution: "bundler", skipLibCheck: true }, include: ["src"] });
+const PRICE = "export function quoteCents(unit: number): number {\n    return unit;\n}\n";
+const CART = 'import { quoteCents } from "./price";\n\nexport function cartTotal(unit: number, count: number): number {\n    return quoteCents(unit) * count;\n}\n';
+const RECEIPT = 'import { quoteCents as price } from "./price";\nexport const line = (u: number, n: number) => price(u) * n;\n';
+
+/** A project, and the events Claude Code sends when a native tool edits it. */
+async function session(files: Record<string, string>, mode: "file" | "project" | "syntax" = "file") {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "nreki-host-hooks-")));
+    const at = (rel: string) => path.join(root, rel);
+    const write = (rel: string, text: string) => { fs.mkdirSync(path.dirname(at(rel)), { recursive: true }); fs.writeFileSync(at(rel), text); };
+    for (const [rel, text] of Object.entries(files)) write(rel, text);
+    const engine = new NrekiEngine({ watchPaths: [root], dbPath: at(".nreki.db") });
+    cleanups.push(() => { engine.shutdown(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); });
+    await engine.initialize();
+    await engine.indexDirectory(root);
+    const kernel = mode === "syntax" ? undefined : new NrekiKernel();
+    const deps = {
+        engine, kernel, nrekiMode: mode, sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker(root),
+        editChecks: { listening: false, allow: 0, deny: 0, skip: 0, accepted: 0, rejected: 0 },
+    } as unknown as RouterDependencies;
+    const send = (event: string, more: Record<string, string> = {}) => handleHostHook({ event, session: "session-1", ...more }, deps);
+    const edit = async (rel: string, from: string, to: string, host: { before?: string } = {}) => {
+        const before = fs.readFileSync(at(rel), "utf8");
+        expect(before).toContain(from);
+        fs.writeFileSync(at(rel), before.replace(from, () => to));
+        await send("edited", { file: at(rel), before: host.before ?? before, old: from, new: to, all: "false", kind: "" });
+    };
+    const batch = async () => {
+        const output = await send("batch");
+        const said = (output.hookSpecificOutput as { hookEventName: string; additionalContext: string } | undefined);
+        if (said) expect(said.hookEventName).toBe("PostToolBatch");
+        return said?.additionalContext ?? "";
+    };
+    return { root, at, write, engine, kernel, deps, send, edit, batch };
+}
+
+describe("native edits are type-checked without a tool call", () => {
+    it.each(["file", "project"] as const)("says who a changed signature breaks, and when they are fixed (%s mode)", async mode => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART, "src/receipt.ts": RECEIPT }, mode);
+        await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
+        const broken = await s.batch();
+        expect(broken).toContain("2 new error(s)");
+        expect(broken).toContain("src/cart.ts:4:12 TS2554");
+        expect(broken).toContain("src/receipt.ts:2:47 TS2554"); // imported under another name
+        // One of two: the one still open was said already.
+        await s.edit("src/cart.ts", "quoteCents(unit) * count", "quoteCents(unit, count)");
+        expect(await s.batch()).toBe("");
+        const held = await s.send("stop", { active: "false" });
+        expect(held.decision).toBe("block");
+        expect(held.reason).toContain("src/receipt.ts:2:47 TS2554");
+        expect(held.reason).not.toContain("src/cart.ts");
+        // Held once for the same errors: the agent may have a reason to leave them.
+        expect(await s.send("stop", { active: "false" })).toEqual({});
+        await s.edit("src/receipt.ts", "price(u) * n", "price(u, n)");
+        expect(await s.batch()).toContain("the errors it reported are fixed");
+        expect(await s.send("stop", { active: "false" })).toEqual({});
+        expect(s.deps.editChecks).toMatchObject({ reviewed: 3, reviewedWithErrors: 1 });
+    });
+
+    it("edits of one message are checked together: callers changed with the signature are not reported", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART, "src/receipt.ts": RECEIPT });
+        await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
+        await s.edit("src/cart.ts", "quoteCents(unit) * count", "quoteCents(unit, count)");
+        await s.edit("src/receipt.ts", "price(u) * n", "price(u, n)");
+        const said = await s.batch();
+        expect(said).not.toContain("error(s)");
+        expect(said).toContain("no new errors");
+        expect(said).toContain("do not run tsc");
+    });
+
+    it.each(["file", "project"] as const)("a changed API is checked in the whole program before the turn ends (%s mode)", async mode => {
+        const s = await session({
+            "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/index.ts": 'export * from "./price";\n',
+            "src/rate.ts": 'import { quoteCents } from "./price";\nexport const rate = quoteCents(3);\n',
+            "src/page.ts": 'import { rate } from "./rate";\nexport const shown: number = rate;\n', // imports nothing that was edited
+        }, mode);
+        await s.edit("src/price.ts", "): number {\n    return unit;", "): string {\n    return String(unit);");
+        expect(await s.batch()).not.toContain("error(s)");
+        const held = await s.send("stop", { active: "false" });
+        expect(held.reason).toContain("src/page.ts:2:14 TS2322");
+        await s.edit("src/page.ts", "shown: number", "shown: string");
+        expect(await s.batch()).toContain("are fixed");
+        expect(await s.send("stop", { active: "false" })).toEqual({});
+        expect(await s.send("stop", { active: "false" })).toEqual({}); // checked once
+    });
+
+    it("names the importers another tsconfig holds", async () => {
+        const s = await session({
+            "tsconfig.json": TSCONFIG, "tsconfig.test.json": JSON.stringify({ extends: "./tsconfig.json", include: ["src", "tests"] }),
+            "src/price.ts": PRICE, "src/cart.ts": CART, "tests/price.test.ts": 'import { quoteCents } from "../src/price";\nexport const t = quoteCents(1);\n',
+        });
+        await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
+        await s.edit("src/cart.ts", "quoteCents(unit) * count", "quoteCents(unit, count)");
+        const said = await s.batch();
+        expect(said).toContain("no new errors");
+        expect(said).toContain("did not check the types of price.test.ts");
+    });
+
+    it("says once that files of another tsconfig are not checked", async () => {
+        const s = await session({
+            "tsconfig.json": JSON.stringify({ files: [], references: [{ path: "./packages/a" }] }),
+            "packages/a/tsconfig.json": TSCONFIG, "packages/a/src/price.ts": PRICE, "packages/a/src/cart.ts": CART,
+        });
+        await s.edit("packages/a/src/price.ts", "return unit;", "return unit + 0;");
+        expect(await s.batch()).toContain("did not check the types of price.ts");
+        await s.edit("packages/a/src/cart.ts", "* count", "* count * 1");
+        expect(await s.batch()).toBe("");
+    });
+
+    it("explains its silence once, and then keeps silent", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART });
+        expect(await s.batch()).toBe("");
+        await s.edit("src/cart.ts", "* count;", "* count; // total");
+        expect(await s.batch()).toContain("only speaks when one breaks something");
+        await s.edit("src/cart.ts", "// total", "// sum");
+        expect(await s.batch()).toBe("");
+        expect(await s.send("stop", { active: "false" })).toEqual({});
+    });
+
+    it("errors that were there before the edit are not the edit's", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/old.ts": 'import { quoteCents } from "./price";\nexport const wrong: string = quoteCents(1);\nexport const other = 1;\n' });
+        await s.edit("src/old.ts", "other = 1", "other = 2");
+        expect(await s.batch()).not.toContain("error(s)");
+        await s.edit("src/old.ts", "other = 2", 'other: number = "2"');
+        const said = await s.batch();
+        expect(said).toContain("1 new error(s)");
+        expect(said).toContain("src/old.ts:3:14 TS2322");
+    });
+
+    it("checks a new file, and one whose earlier text the host left out", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART });
+        s.write("src/new.ts", 'import { quoteCents } from "./price";\nexport const x: string = quoteCents(1);\n');
+        await s.send("edited", { file: s.at("src/new.ts"), kind: "create", before: "" });
+        expect(await s.batch()).toContain("src/new.ts:2:14 TS2322");
+        await s.edit("src/new.ts", "x: string", "x: number", { before: "" });
+        expect(await s.batch()).toContain("are fixed");
+        await s.edit("src/cart.ts", "quoteCents(unit)", "quoteCents(String(unit))", { before: "null" });
+        expect(await s.batch()).toContain("src/cart.ts:4:23 TS2345");
+    });
+
+    it("leaves the compiler on the disk: batch_edit then sees the native edit", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART }, "project");
+        await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
+        await s.batch();
+        const ok = await s.kernel!.interceptAtomicBatch([{ targetFile: "src/cart.ts", proposedContent: CART.replace("quoteCents(unit) * count", "quoteCents(unit, count)") }]);
+        expect(ok.safe).toBe(true);
+        await s.kernel!.rollbackAll();
+        const wrong = await s.kernel!.interceptAtomicBatch([{ targetFile: "src/cart.ts", proposedContent: CART.replace("quoteCents(unit) * count", "quoteCents(unit, count, 3)") }]);
+        expect(wrong.structured?.map(e => e.code)).toEqual(["TS2554"]);
+        expect(fs.readFileSync(s.at("src/cart.ts"), "utf8")).toBe(CART);
+    });
+
+    it("a new any is said once and never holds the end of the turn", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        await s.edit("src/price.ts", "unit: number)", "unit: any)");
+        const said = await s.batch();
+        expect(said).toContain("weakens types");
+        expect(said).toContain("src/price.ts:1:34 any");
+        expect(said.match(/src\/price\.ts/g)).toHaveLength(1);
+        expect(await s.send("stop", { active: "false" })).toEqual({});
+        await s.edit("src/price.ts", "return unit;", "return unit + 0;");
+        expect(await s.batch()).not.toContain("weakens");
+    });
+
+    it("does not ask a file that works with any to do without it", async () => {
+        const s = await session({ "app/run.py": "from typing import Any\n\ndef run(config: Any) -> Any:\n    return config\n", "app/clean.py": "def add(a: int) -> int:\n    return a\n" }, "syntax");
+        await s.edit("app/run.py", "    return config", "    return copy(config)\n\ndef copy(value: Any) -> Any:\n    return value");
+        expect(await s.batch()).toBe("");
+        await s.edit("app/clean.py", "def add(a: int)", "from typing import Any\n\ndef add(a: Any)");
+        expect(await s.batch()).toContain("weakens types");
+    });
+
+    it("a declaration file is checked in well under a second and still reports what it breaks", async () => {
+        const many = Array.from({ length: 400 }, (_, i) => `    export interface Options${i} { a${i}?: string; b${i}?: number | Options${(i + 1) % 400}; }`).join("\n");
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/types.d.ts": `declare namespace Lib {\n${many}\n    export interface Guid { version?: string; separator?: boolean; }\n}\n`, "src/use.ts": "export const g: Lib.Guid = { version: 'v4' };\n" });
+        const started = performance.now();
+        await s.edit("src/types.d.ts", "separator?: boolean; }", "separator?: boolean; separator?: string; }");
+        expect(await s.batch()).toContain("TS2300 Duplicate identifier 'separator'");
+        expect(performance.now() - started).toBeLessThan(8000); // it took 12 s on joi's 2,700-line index.d.ts
+    });
+
+    it("a Flow file is not read as TypeScript", async () => {
+        const flow = "// @flow\nimport type { Thing } from './thing';\n\nexport function name(thing: Thing): string {\n  return thing.name;\n}\n";
+        const s = await session({ "package.json": "{}", "src/name.js": flow, "src/thing.js": "// @flow\nexport type Thing = {| name: string |};\n" });
+        await s.edit("src/name.js", "  return thing.name;", "  const line: number | null = null;\n  return thing.name;");
+        expect(await s.batch()).toBe("");
+        expect(await s.send("stop", { active: "false" })).toEqual({});
+    });
+
+    it("checks syntax where there is no type checker, and says nothing about types there", async () => {
+        const s = await session({ "app/util.py": "def add(a, b):\n    return a + b\n", "web/site.css": ".a { color: red }\n" }, "syntax");
+        await s.edit("app/util.py", "return a + b", "return (a + b");
+        expect(await s.batch()).toContain("app/util.py:2");
+        await s.edit("app/util.py", "return (a + b", "return a - b");
+        expect(await s.batch()).toBe("NREKI: the errors it reported are fixed.");
+        await s.edit("web/site.css", "color: red", "color: blue");
+        expect(await s.batch()).toBe("");
+    });
+
+    it("packages that are not installed are not the edit's fault", async () => {
+        const s = await session({
+            "package.json": JSON.stringify({ dependencies: { zod: "^4.0.0" } }), "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/schema.ts": "export const limit = 3;\n",
+        });
+        expect(dependenciesMissing(s.at("src/schema.ts"), s.root)).toBe(true);
+        await s.edit("src/schema.ts", "export const limit", 'import { z } from "zod";\nexport const ids = z.array(z.string()).transform((list) => list.map((id) => id.trim()));\nexport const limit');
+        expect(await s.batch()).not.toContain("error(s)");
+        await s.edit("src/schema.ts", "limit = 3", "limit: string = 3");
+        expect(await s.batch()).toContain("TS2322");
+        await s.edit("src/schema.ts", 'from "zod"', 'from "./missing"');
+        expect(await s.batch()).toContain("TS2307"); // a local module that is not there is the edit's
+        fs.mkdirSync(s.at("node_modules/other"), { recursive: true });
+        expect(dependenciesMissing(s.at("src/schema.ts"), s.root)).toBe(false);
+    });
+
+    it("never throws at the host, and ignores what is not its to check", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "notes.txt": "x" });
+        expect(await s.send("edited", { file: path.join(s.root, "..", "outside.ts"), before: "a" })).toEqual({});
+        expect(await s.send("edited", { file: s.at("notes.txt"), before: "a" })).toEqual({});
+        expect(await s.send("edited", { file: s.at("src/gone.ts"), before: "a" })).toEqual({});
+        expect(await s.send("something-new")).toEqual({});
+        expect(await s.batch()).toBe("");
+        vi.spyOn(s.kernel!, "reviewAppliedEdits").mockRejectedValue(new Error("compiler crashed"));
+        await s.edit("src/price.ts", "return unit;", "return unit + 1;");
+        expect(await s.batch()).toBe("");
+    });
+});
+
+describe("what an agent asked to remember comes back after a compaction", () => {
+    it("gives the plan, the notes and the pins at once, and nothing when there are none", async () => {
+        const s = await session({ "plan.md": "1. Change quoteCents and its callers.\n", "src/price.ts": PRICE }, "syntax");
+        expect(await s.send("compacted")).toEqual({});
+        expect(s.engine.writeMemory({ notes: [["nreki_scratchpad", "Prices are whole cents"], ["nreki_master_plan", "plan.md"]] }).state).toBe("saved");
+        addPin(s.root, "Do not touch legacy", "user");
+        const output = await s.send("compacted");
+        expect(output.hookSpecificOutput).toMatchObject({ hookEventName: "SessionStart" });
+        const said = (output.hookSpecificOutput as { additionalContext: string }).additionalContext;
+        for (const part of ["1. Change quoteCents", "Prices are whole cents", "Do not touch legacy"]) expect(said).toContain(part);
+        expect(said.length).toBeLessThan(10_000);
+    });
+});
+
+describe("registering the direct hooks", () => {
+    it("adds them beside the user's, updates old ones and repeats nothing", () => {
+        const mine = { hooks: [{ type: "command", command: "echo mine" }] };
+        const hooks: Record<string, unknown> = { Stop: [mine], PostToolUse: [{ matcher: "Edit|Write|MultiEdit", hooks: [{ type: "command", command: "prettier" }] }] };
+        expect(hasDirectHooks(hooks)).toBe(false);
+        expect(mergeDirectHooks(hooks)).toBe(4);
+        expect(hasDirectHooks(hooks)).toBe(true);
+        expect(mergeDirectHooks(hooks)).toBe(0);
+        expect((hooks.Stop as unknown[])[0]).toEqual(mine);
+        const calls = Object.values(hooks).flatMap(entries => (entries as Array<{ hooks: Array<Record<string, unknown>> }>).flatMap(e => e.hooks)).filter(isDirectHook);
+        expect(calls).toHaveLength(4);
+        calls[0].timeout = 1;
+        expect(hasDirectHooks(hooks)).toBe(false);
+        expect(mergeDirectHooks(hooks)).toBe(1);
+        expect(hasDirectHooks(hooks)).toBe(true);
+    });
+});

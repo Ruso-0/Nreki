@@ -22,6 +22,7 @@ import {
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { TokenMonitor } from "../src/monitor.js";
+import { estimateTokens } from "../src/utils/token-estimator.js";
 
 // ─── Shared mock ────────────────────────────────────────────────────
 
@@ -216,8 +217,10 @@ describe("Backward Compatibility: nreki_code tools", () => {
             "  at Module._compile (internal/modules/cjs/loader.js:1063:30)\n" +
             "  at node_modules/ts-node/src/index.ts:1618:12\n";
         const result = await handleCode("filter_output", { action: "filter_output", output: noisy, max_lines: 50 }, deps);
-        expect(result.content[0].text).toContain("Terminal Filter");
-        expect(result.content[0].text).toContain("reduction");
+        const text = result.content[0].text;
+        expect(text).toContain("ELIFECYCLE");
+        expect(text).toContain("TS2345: Argument mismatch");
+        expect(estimateTokens(text)).toBeLessThanOrEqual(estimateTokens(noisy));
     });
 
     it("old 'terminal' action gives helpful rename hint", async () => {

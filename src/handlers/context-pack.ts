@@ -15,7 +15,8 @@
  *      hit is listed as such;
  *   4. per file, who imports it (what an API change can break);
  *   5. the short definitions (≤ 6 lines) of what the shown code imports.
- * `path` narrows all of it to a folder or file of the project.
+ * `path` narrows the code found (1 to 3) to a folder or file of the project; who imports
+ * that code and what it imports (4 and 5) are named wherever they are.
  *
  * 3 and 5 come from the pre-registered A/B of 2026-11-13 (tasks that name no
  * code): after `context` the agents still spent 2 turns reading — the third
@@ -24,7 +25,6 @@
  * (money.ts, clock.ts) before editing.
  */
 
-import fs from "fs";
 import path from "path";
 import type { McpToolResponse, NavigateParams, RouterDependencies } from "../router.js";
 import type { ChunkRecord } from "../database.js";
@@ -33,6 +33,7 @@ import type { NrekiEngine } from "../engine.js";
 import { estimateTokens } from "../utils/token-estimator.js";
 import { focusExcerpts } from "../focus-excerpts.js";
 import { isSecondaryPath } from "../utils/file-filter.js";
+import { navigationScope, type NavigationScope } from "./navigation-scope.js";
 import { readSource } from "../utils/read-source.js";
 import { isSensitivePath, safePath } from "../utils/path-jail.js";
 import { escapeRegExp, extractDependencies, isSensitiveSignature, redactSecrets } from "../utils/imports.js";
@@ -48,13 +49,25 @@ import { qualifiedNames, visibleEngramsForFile, type VisibleEngram } from "../ut
 import type { DeliveredCode } from "../session-output.js";
 import { boundedNavigation } from "./bounded-navigation.js";
 import { namedExportContext } from "./context-export.js";
+import { contextForTerms, listsIssues, searchTerms } from "./context-terms.js";
 
 export { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
-/** Default size of the package (estimated tokens). */
-export const CONTEXT_DEFAULT_BUDGET = 2000;
+/**
+ * Default size of the package (estimated tokens), once per issue of the task, up to three.
+ * It was 2000: more of the changed lines, at a price the agent's own grep and ranged Read do not have. On 59 issues of
+ * other projects, with the prices of 20 recorded sessions, reaching all the code to change cost 90% more than without
+ * NREKI; with 400, 29% more. Code the task names is seldom the wrong one, so it keeps more room.
+ */
+export const CONTEXT_DEFAULT_BUDGET = 400;
+const CONTEXT_NAMED_BUDGET = 900;
+const NAMED_TASK_CHARS = 1200;
 const CONTEXT_MAX_BUDGET = 8000;
-/** A symbol longer than this is shown as its first line + a pointer. */
+/**
+ * A symbol longer than this is shown as its first line + a pointer.
+ * On the same queries, 160 shows more of the changed lines in 20 and fewer in 3 for 19% more tokens; 240, in 32 and 6
+ * for 32% more. Those tokens stay in the session, where they cost over twice as much as the reads they avoid.
+ */
 const VERBATIM_MAX_LINES = 80;
 /** Shorter bodies cost less than a "same code as" pointer. */
 const DUPLICATE_BODY_MIN_CHARS = 160;
@@ -253,15 +266,15 @@ async function searchTask(
         : issues.length > 3
             ? `${issues.length} sub-issues`
             : undefined;
-    // A scope drops hits: ask for more, keep the first k inside it.
+    // Apply the scope to both retrieval pools before either top-k cut.
     const retrievals: SearchProvenance[] = [];
     const find = async (query: string, k: number): Promise<SearchResult[]> => {
         // Dense embeddings already understand Spanish; keep their input unchanged.
         const searchQuery = resolveVoyageConfig() ? query : expandSpanishContextQuery(query);
-        const limit = scope ? k * 3 : k;
-        const found = perIssueRerank && searchQuery === query
-            ? await engine.search(query, limit)
-            : await engine.search(searchQuery, limit, {
+        const found = perIssueRerank && searchQuery === query && !scope
+            ? await engine.search(query, k)
+            : await engine.search(searchQuery, k, {
+                acceptsPath: scope ?? undefined,
                 phrase: query,
                 rerank: perIssueRerank,
                 ...(unrerankedReason && !perIssueRerank ? { unrerankedReason } : {}),
@@ -280,6 +293,9 @@ async function searchTask(
     const epicenters = new Set<string>();
     if (issues.length === 1) {
         const all = await find(issues[0], 6);
+        if (retrievals[0].mode.startsWith("bm25") && !schemaIntent.test(issues[0])) {
+            prioritizeNamedImplementation(issues[0], all);
+        }
         modes.add(formatSearchProvenance(retrievals[0]));
         const refined = await refineIssueHits(engine, root, all.slice(0, 5), scope);
         for (const p of refined.primaryRels) primary.add(p);
@@ -347,21 +363,6 @@ async function searchTask(
 /** `path` passed to context: only code under it is shown (agents pass path:"src"). Takes absolute paths. */
 type Scope = ((file: string) => boolean) | null;
 
-function resolveScope(root: string, requested: string | undefined): { scope: Scope; note: string } {
-    const p = requested?.trim();
-    if (!p || p === ".") return { scope: null, note: "" };
-    let prefix: string;
-    try {
-        const abs = safePath(root, p);
-        if (!fs.existsSync(abs)) return { scope: null, note: `path "${p}" not found: the whole project was used` };
-        prefix = relOf(root, abs);
-    } catch {
-        return { scope: null, note: `path "${p}" is not inside the project: the whole project was used` };
-    }
-    if (prefix === "") return { scope: null, note: "" };
-    return { scope: (file: string) => { const rel = relOf(root, file); return rel === prefix || rel.startsWith(prefix + "/"); }, note: "" };
-}
-
 /** Files explicitly forbidden by a negative imperative in the prompt ("Do not read verify.mjs", "No leas verify.mjs"). */
 function extractForbiddenFiles(task: string): Set<string> {
     const out = new Set<string>();
@@ -379,13 +380,19 @@ function extractForbiddenFiles(task: string): Set<string> {
     return out;
 }
 
-/** Extract a compact interior window around query-matching lines inside a >80-line symbol. */
+/**
+ * Extract a compact interior window around query-matching lines inside a >80-line symbol.
+ * `shown` lines are already in the answer (a function nested in the symbol, given whole):
+ * the window looks elsewhere instead of repeating them. `size` is its length in lines.
+ */
 function focusedLargeSymbolWindow(
     rawCode: string,
     startLine: number,
     name: string,
     queryTerms: ReadonlySet<string>,
     spread: boolean,
+    shown: (line: number) => boolean,
+    size = LARGE_WINDOW_LINES,
 ): { body: string; matchedSlice: string | null; ranges?: Array<{ start: number; body: string }> } {
     const lines = rawCode.replace(/\r\n/g, "\n").split("\n");
     const fallback = `${lines[0]}\n// … ${lines.length} lines: compress focus:"${name}"`;
@@ -395,6 +402,7 @@ function focusedLargeSymbolWindow(
     const lineScores = new Int32Array(lines.length);
     let anyMatch = false;
     for (let i = 1; i < lines.length; i++) {
+        if (shown(startLine + i)) continue;
         const lower = lines[i].toLowerCase();
         let score = 0;
         for (const t of terms) {
@@ -427,7 +435,9 @@ function focusedLargeSymbolWindow(
         }
         if (peaks.length >= 2 && Math.max(...peaks) - Math.min(...peaks) >= LARGE_WINDOW_LINES) {
             const ranges = peaks.sort((a, b) => a - b).map(row => {
-                const first = Math.max(1, row - 5), last = Math.min(lines.length - 1, row + 5);
+                let first = row, last = row;
+                while (first > Math.max(1, row - 5) && !shown(startLine + first - 1)) first--;
+                while (last < Math.min(lines.length - 1, row + 5) && !shown(startLine + last + 1)) last++;
                 return { start: startLine + first, end: startLine + last, body: lines.slice(first, last + 1).join("\n") };
             });
             const excerpts = ranges.map(r => `${name} L${r.start}-L${r.end}\n${r.body}`).join("\n");
@@ -436,20 +446,27 @@ function focusedLargeSymbolWindow(
         }
     }
 
-    const winLen = Math.min(LARGE_WINDOW_LINES, lines.length - 1);
-    let clusterStart = 1;
-    let bestSum = -1;
-    let running = 0;
-    for (let i = 1; i < lines.length; i++) {
-        running += lineScores[i];
-        if (i - winLen >= 1) running -= lineScores[i - winLen];
-        const candidateStart = Math.max(1, i - winLen + 1);
-        if (running > bestSum) {
-            bestSum = running;
-            clusterStart = candidateStart;
+    // The window stays inside one run of lines not shown yet: without any, the whole symbol.
+    let clusterStart = 1, runFirst = 1, runLast = lines.length - 1, bestSum = 0;
+    for (let first = 1; first < lines.length; first++) {
+        if (shown(startLine + first)) continue;
+        let last = first;
+        while (last + 1 < lines.length && !shown(startLine + last + 1)) last++;
+        let running = 0;
+        for (let i = first; i <= last; i++) {
+            running += lineScores[i];
+            if (i - size >= first) running -= lineScores[i - size];
+            if (running > bestSum) {
+                bestSum = running;
+                clusterStart = Math.max(first, i - size + 1);
+                runFirst = first;
+                runLast = last;
+            }
         }
+        first = last;
     }
-    const clusterEnd = Math.min(lines.length - 1, clusterStart + winLen - 1);
+    const winLen = Math.min(size, runLast - runFirst + 1);
+    const clusterEnd = Math.min(runLast, clusterStart + winLen - 1);
     let mFirst = clusterStart;
     let mLast = clusterStart;
     let seenMatch = false;
@@ -461,8 +478,8 @@ function focusedLargeSymbolWindow(
     }
     const matchSpan = Math.min(winLen, mLast - mFirst + 1);
     const lead = Math.floor((winLen - matchSpan) * 0.35);
-    const bestStart = Math.max(1, Math.min(lines.length - winLen, mFirst - lead));
-    const winEnd = Math.min(lines.length - 1, bestStart + winLen - 1);
+    const bestStart = Math.max(runFirst, Math.min(runLast - winLen + 1, mFirst - lead));
+    const winEnd = Math.min(runLast, bestStart + winLen - 1);
     const slice = lines.slice(bestStart, winEnd + 1).join("\n");
     const fileStart = startLine + bestStart;
     const fileEnd = startLine + winEnd;
@@ -600,6 +617,30 @@ export function foldGuardStatements(rawCode: string, startLine: number, name: st
         i = lastEnd + 1;
     }
     return folded && out.length <= VERBATIM_MAX_LINES ? out.join("\n") : null;
+}
+
+/** A compound name can identify the implementation more precisely than prose in a caller.
+ * Keep the leading file unless its close runner-up matches the entire compound name. */
+function prioritizeNamedImplementation(query: string, hits: SearchResult[]): void {
+    if (hits.length < 2) return;
+    const terms = new Set(codeTokenize(query.normalize("NFD").replace(/\p{M}/gu, ""))
+        .filter(t => t.length >= 4 && !GENERIC_WORDS.has(t) && !TASK_WORDS.has(t)));
+    if (terms.size < 2) return;
+    const head = hits[0];
+    const names = hits.map(hit => [...new Set(codeTokenize((hit.symbolName ?? "").normalize("NFD").replace(/\p{M}/gu, "")))]);
+    const overlap = names.map(words => words.filter(word => terms.has(word)).length);
+    let best = 0;
+    for (let i = 1; i < hits.length; i++) {
+        const hit = hits[i];
+        if (hit.nodeType !== "func" && hit.nodeType !== "method") continue;
+        if (overlap[i] < 2 || overlap[i] <= overlap[best]) continue;
+        if (hit.path !== head.path) {
+            if (i !== 1 || hit.score < head.score * 0.9 || overlap[i] !== names[i].length) continue;
+            if (hits.some(other => other.path === head.path && other.symbolName === hit.symbolName)) continue;
+        }
+        best = i;
+    }
+    if (best > 0) hits.unshift(hits.splice(best, 1)[0]);
 }
 
 /**
@@ -863,7 +904,7 @@ function relOf(root: string, p: string): string {
 }
 
 function chunkLocation(c: ChunkRecord): string {
-    return `${c.path}\u0000${c.start_line}\u0000${c.end_line}\u0000${c.symbol_name}`;
+    return `${c.path}\u0000${c.start_line}\u0000${c.end_line}\u0000${c.qualified_name || c.symbol_name}`;
 }
 
 /** Lines listed per literal term, and literal terms per task. */
@@ -917,9 +958,9 @@ const TEXT_CHANGE = /\b(?:should (?:say|read|show)|must (?:say|read|show))\b|deb
  * context, and the agent needed fast_grep to find the 20+ lines (2026-11-27).
  */
 async function literalMentions(
-    engine: NrekiEngine, root: string, term: string, inScope: (file: string) => boolean,
+    engine: NrekiEngine, root: string, term: string, inScope: (file: string) => boolean, scopePath?: string,
 ): Promise<{ full: string; short: string } | null> {
-    const hits = await engine.fastGrep(term, 400, { ignoreCase: true });
+    const hits = await engine.fastGrep(term, 400, { ignoreCase: true, scopePath });
     const anyCase = new RegExp(escapeRegExp(term), "i");
     const byFile = new Map<string, Set<number>>();
     for (const h of hits) {
@@ -975,10 +1016,13 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
     const root = engine.getProjectRoot();
     const { strong, weak, pathHints } = extractTaskIdentifiers(task);
     const rustNames: string[] = task.match(/\b[A-Z][\w]*::[A-Za-z_][\w]*\b/g) ?? [];
-    const { scope } = resolveScope(root, params.path);
+    const target = navigationScope(root, params.path);
+    if (target.error) return target.error;
+    const scope = target.acceptsPath;
     const forbidden = extractForbiddenFiles(task);
     return boundedNavigation(engine, "context", started, {
-        terms: rustNames.length ? rustNames : strong.length ? strong : weak.length ? weak : [task],
+        outputBudget: params.token_budget === undefined ? undefined : Math.min(CONTEXT_MAX_BUDGET, Math.max(300, Math.floor(params.token_budget))),
+        terms: [...searchTerms(params.terms), ...(rustNames.length ? rustNames : strong.length ? strong : weak.length ? weak : [task])],
         pathHints,
         definitionOffsets: rustNames.length ? async (file, source) => {
             if (!rustNames.some(name =>
@@ -987,15 +1031,27 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
             return chunks.filter(chunk => chunk.aliases?.some(alias => rustNames.includes(alias))).map(chunk => chunk.startIndex);
         } : undefined,
         ignoreCase: true,
-        scopePath: scope && params.path ? safePath(root, params.path) : undefined,
+        scopePath: target.scopePath,
         accepts: file => {
             const rel = relOf(root, file).toLowerCase();
             return !forbidden.has(rel) && !forbidden.has(path.posix.basename(rel)) && (!scope || scope(file));
         },
-    }, () => completeContext(params, deps));
+    }, () => completeContext(params, deps, target));
 }
 
-async function completeContext(params: NavigateParams, deps: RouterDependencies): Promise<McpToolResponse> {
+/**
+ * Said once, next to the code to change: CLAUDE.md already asked for batch_edit, and in 10 sessions nobody used it.
+ * Each call costs about 190 tokens besides its arguments, so from the third edit on one batch is cheaper, and checked.
+ */
+export const BATCH_HINT =
+    "3 or more edits: one nreki_code batch_edit, edits:[{path, search_text, replace_text}]. They are checked together before writing.";
+const editHintFor = (deps: RouterDependencies): string => deps.sessionOutput && !/codex/i.test(deps.clientInfo?.name ?? "")
+    ? BATCH_HINT
+    : CONTEXT_EDIT_HINT;
+
+async function completeContext(
+    params: NavigateParams, deps: RouterDependencies, target: NavigationScope = {},
+): Promise<McpToolResponse> {
     const { engine } = deps;
     const task = (params.query ?? "").trim();
     if (task.length < 3) {
@@ -1004,7 +1060,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     const root = engine.getProjectRoot();
     const { strong, weak, pathHints, capitalized } = extractTaskIdentifiers(task);
     const order = definitionOrder(root, pathHints);
-    const { scope, note: scopeNote } = resolveScope(root, params.path);
+    const scope = target.acceptsPath;
     const forbiddenFiles = extractForbiddenFiles(task);
     const isForbidden = (file: string): boolean => {
         if (forbiddenFiles.size === 0) return false;
@@ -1014,9 +1070,19 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     const inScope = (file: string): boolean => !isForbidden(file) && (!scope || scope(file));
     const effectiveScope: Scope = scope || forbiddenFiles.size > 0 ? inScope : null;
 
+    // The caller knows what it would grep for. Without those terms, or when nothing holds them, the task alone decides.
+    const terms = searchTerms(params.terms);
+    if (terms.length > 0) {
+        const parts = splitTaskIssues(task);
+        const budget = params.token_budget === undefined ? undefined : Math.min(CONTEXT_MAX_BUDGET, Math.max(300, Math.floor(params.token_budget)));
+        const answer = await contextForTerms(deps, task, parts.length > 0 ? parts : [task], terms, inScope,
+            file => readFileText(root, file, false), editHintFor(deps), budget);
+        if (answer) return answer;
+    }
+
     const picked: Picked[] = [];
     const seen = new Set<string>();
-    const keyOf = (c: ChunkRecord) => `${c.path}\u0000${c.start_line}\u0000${c.end_line}`;
+    const keyOf = chunkLocation;
     const take = (c: ChunkRecord, via: string, rank: number, issue?: string): void => {
         const k = keyOf(c);
         if (seen.has(k)) return;
@@ -1140,8 +1206,10 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
         const kept = picked.filter(p => p.rank === 2 || files.has(p.chunk.path));
         picked.length = 0;
         seen.clear();
-        for (const p of kept) take(p.chunk, p.via, p.rank);
+        // take() deduplicates by range. A prose match must not mask the search rank of that same range.
+        for (const p of kept) if (p.rank === 2) take(p.chunk, p.via, p.rank);
         for (const r of hits) take(r, "search", primarySearch.has(relOf(root, r.path)) ? 0.5 : 0, r.issue);
+        for (const p of kept) if (p.rank < 2) take(p.chunk, p.via, 0.25);
     } else if (picked.some(p => p.rank >= 2) && picked.some(p => p.rank < 2)) {
         // Every issue already named an explicit symbol: prune unhinted lowercase weak words,
         // while keeping PascalCase types/classes (e.g. `interface Invoice`) named by the task.
@@ -1159,7 +1227,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
         // Property-shaped only (camelCase / snake_case): a PascalCase word that is
         // no symbol here is usually a product or library name found in comments.
         if (!/^[a-z][a-z0-9]*[A-Z_]/.test(word) && !/_/.test(word)) continue;
-        let hits = await engine.fastGrep(word, 60);
+        let hits = await engine.fastGrep(word, 60, { scopePath: target.scopePath });
         if (engine.refreshFileChunksIfStale && hits.length > 0) {
             const seenFiles = new Set<string>();
             let staleHit = false;
@@ -1169,7 +1237,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 const live = readFileText(root, relOf(root, h.path), false);
                 if ((await engine.refreshFileChunksIfStale(h.path, live)) !== null) staleHit = true;
             }
-            if (staleHit) hits = await engine.fastGrep(word, 60);
+            if (staleHit) hits = await engine.fastGrep(word, 60, { scopePath: target.scopePath });
         }
         const whole = new RegExp(`(^|[^\\w$])${escapeRegExp(word)}(?![\\w$])`);
         const at: Array<{ file: string; line: number; source: string }> = [];
@@ -1247,8 +1315,16 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     }
 
     // A method inside a class that is also in the package is shown once, in the class.
-    const contains = (outer: ChunkRecord, inner: ChunkRecord) =>
-        outer !== inner && outer.path === inner.path && outer.start_line <= inner.start_line && outer.end_line >= inner.end_line;
+    const contains = (outer: ChunkRecord, inner: ChunkRecord): boolean => {
+        if (outer === inner || outer.path !== inner.path ||
+            outer.start_line > inner.start_line || outer.end_line < inner.end_line) return false;
+        if (outer.end_index > outer.start_index && inner.end_index > inner.start_index) {
+            return outer.start_index <= inner.start_index && outer.end_index >= inner.end_index &&
+                (outer.start_index < inner.start_index || outer.end_index > inner.end_index);
+        }
+        // Search results may lack offsets. Sharing a line does not imply containment.
+        return outer.raw_code.length > inner.raw_code.length && outer.raw_code.includes(inner.raw_code);
+    };
     const kept = picked.filter(p => !picked.some(o => contains(o.chunk, p.chunk) &&
         o.chunk.end_line - o.chunk.start_line + 1 <= VERBATIM_MAX_LINES));
 
@@ -1256,8 +1332,13 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     // The default grows with the issues of the task (up to 3): one issue's worth each.
     // A terse list needs one search per topic, within the same response budget as its unsplit form.
     const briefTopics = issueCount > 1 && task.length <= 200 && !task.includes("\n") && /[,;]/.test(task);
+    // A pasted report names code all over: what it names is not what to change.
+    const named = naming.size > 0 && searched.length === 0 && task.length <= NAMED_TASK_CHARS;
+    // What search guessed keeps to its size like a budget the caller gave. Code the task names may exceed it once.
+    const strict = params.token_budget !== undefined || !named;
     const budget = Math.min(CONTEXT_MAX_BUDGET, Math.max(300, Math.floor(
-        params.token_budget ?? CONTEXT_DEFAULT_BUDGET * Math.min(3, searched.length > 0 && !briefTopics ? issueCount : 1))));
+        params.token_budget ?? (named ? CONTEXT_NAMED_BUDGET
+            : CONTEXT_DEFAULT_BUDGET * Math.min(3, searched.length > 0 && !briefTopics && listsIssues(task) ? issueCount : 1)))));
     kept.sort((a, b) => b.rank - a.rank || (a.via === "search" && b.via === "search" ? a.orderIdx - b.orderIdx : order(a.chunk, b.chunk)));
     const byFile = new Map<string, Picked[]>();
     for (const p of kept) {
@@ -1269,14 +1350,17 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     // Search chose the code, so the agent cannot trust a lone chunk of it: a
     // small file is shown whole (in the A/B they read each such file next).
     const searchLed = viaSearch || conceptual || viaOccurrence;
-    const blocks: string[] = [];
+    const blocksByFile: string[][] = [];
+    let nBlocks = 0;
+    // Only part of a symbol over VERBATIM_MAX_LINES is shown. A window of a 189-line function
+    // once took the room of the next hit, which fitted whole: these wait for the whole ones.
+    const partsLast: Array<() => void> = [];
+    const bestHits = new Set([kept[0], ...searched.map(issue => kept.find(p => p.via === "search" && p.issue === issue))]);
     const pointers: string[] = [];
     // The response header, fences and edit hint are part of an explicit caller budget.
-    const editHint = deps.sessionOutput && !/codex/i.test(deps.clientInfo?.name ?? "")
-        ? "After batch_edit, follow [Validated] and run the outstanding checks and tests."
-        : CONTEXT_EDIT_HINT;
+    const editHint = editHintFor(deps);
     const delivered: DeliveredCode[] = [];
-    let used = params.token_budget === undefined ? 0 : estimateTokens(editHint) + (deps.sessionOutput ? 54 : 30);
+    let used = !strict ? 0 : estimateTokens(editHint) + (deps.sessionOutput ? 54 : 30);
     const shownByFile = new Map<string, string[]>();
     const wholeShown = new Set<string>();
     const shownCode: Array<{ file: string; text: string; code: string; family?: { name: string; notes: VisibleEngram[] } }> = [];
@@ -1321,10 +1405,21 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             if (remapped.length === 0) continue;
             items.splice(0, items.length, ...remapped);
         }
-        items.sort((a, b) => a.chunk.start_line - b.chunk.start_line);
+        // Spend the budget on the strongest search evidence before earlier, less relevant declarations.
+        if (!items.some(p => p.via === "search")) items.sort((a, b) => a.chunk.start_line - b.chunk.start_line);
+        else {
+            // The functions picked inside a large symbol go before it, so its window shows other lines.
+            const holdsAnother = (p: Picked) => items.some(o => contains(p.chunk, o.chunk));
+            items.sort((a, b) => Number(holdsAnother(a)) - Number(holdsAnother(b)));
+        }
+        const fileBlocks: string[] = [];
+        blocksByFile.push(fileBlocks);
+        const addBlock = (block: string): void => { fileBlocks.push(block); nBlocks++; };
+        const shownLines: Array<{ first: number; last: number }> = [];
         const rel = file;
         let importers = "";
         try {
+            // Who breaks if this file changes: `path` narrows the code shown, never this warning.
             // A file the task forbids is not named either (its path is evidence too).
             const deps2 = (await engine.findDependents(rel)).map(d => d.replace(/\\/g, "/"))
                 .filter(d => !isForbidden(path.resolve(root, d)));
@@ -1353,9 +1448,10 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             const dominantEpicenter = isEpicenter && maxItemLines >= lines * 0.85;
             const wholeLimit = dominantEpicenter ? PRIMARY_WHOLE_FILE_LINES : secondaryOnly ? SECONDARY_WHOLE_FILE_LINES : WHOLE_FILE_LINES;
             const wholeTokLimit = dominantEpicenter ? PRIMARY_WHOLE_FILE_TOKENS : WHOLE_FILE_TOKENS;
-            if (lines <= wholeLimit && estimateTokens(body) <= wholeTokLimit && (used + cost <= budget || blocks.length === 0)) {
+            if (lines <= wholeLimit && estimateTokens(body) <= wholeTokLimit &&
+                (used + cost <= budget || (nBlocks === 0 && !strict))) {
                 used += cost;
-                blocks.push(`${header}\n${body}`);
+                addBlock(`${header}\n${body}`);
                 if (deps.sessionOutput) delivered.push({ file: absWhole, start: 1, body });
                 wholeShown.add(file);
                 shownByFile.set(file, items.map(p => p.chunk.qualified_name || p.chunk.symbol_name).filter(Boolean));
@@ -1363,7 +1459,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 continue;
             }
         }
-        for (const p of items) {
+        const show = (p: Picked): void => {
             const c = p.chunk;
             const lineCount = c.end_line - c.start_line + 1;
             const name = c.qualified_name || c.symbol_name || "(top level)";
@@ -1373,8 +1469,9 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 return note.startLine >= c.start_line && note.endLine <= c.end_line && c.raw_code.includes(note.body);
             });
             const header = `// ${rel}:L${c.start_line}-L${c.end_line}${importers}${engramComments(chunkNotes)}`;
-            importers = ""; // once per file
             const fallbackPointer = `${c.raw_code.split("\n")[0]}\n// … ${lineCount} lines: compress focus:"${name}"`;
+            // The best hit may go over the default budget, never over one the caller set: then only part of it is shown.
+            const mayExceed = nBlocks === 0 && !strict;
             let body: string;
             let codeForImports: string | null = null;
             let excerptRanges: Array<{ start: number; body: string }> = [];
@@ -1382,15 +1479,18 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 body = `${c.raw_code}\n// full body: compress focus:"${name}"`;
             } else if (p.via === "search" && preferImplementation && bulkyType(c.node_type, lineCount)) {
                 body = fallbackPointer;
-            } else if (lineCount <= VERBATIM_MAX_LINES) {
+            } else if (lineCount <= VERBATIM_MAX_LINES && (nBlocks > 0 || mayExceed || used + estimateTokens(header) + estimateTokens(c.raw_code) + 2 <= budget)) {
                 body = c.raw_code;
                 codeForImports = c.raw_code;
             } else {
-                const inferred = p.via === "search" || p.via === "occurrence";
+                const inferred = p.via === "search" || p.via === "occurrence" || lineCount <= VERBATIM_MAX_LINES;
+                const isShown = (line: number) => shownLines.some(r => line >= r.first && line <= r.last);
+                const nestedShown = shownLines.some(r => r.first >= c.start_line && r.last <= c.end_line);
                 // Preconditions folded first: the whole algorithm, top to bottom, in one call.
-                const foldedBody = inferred && lineCount <= FOLD_MAX_SOURCE_LINES ? foldGuardStatements(c.raw_code, c.start_line, name) : null;
+                const foldedBody = inferred && !nestedShown && lineCount <= FOLD_MAX_SOURCE_LINES
+                    ? foldGuardStatements(c.raw_code, c.start_line, name) : null;
                 const foldCost = foldedBody !== null ? estimateTokens(header) + estimateTokens(foldedBody) + 2 : Infinity;
-                if (foldedBody !== null && (used + foldCost <= budget || blocks.length === 0)) {
+                if (foldedBody !== null && (used + foldCost <= budget || mayExceed)) {
                     body = foldedBody;
                     codeForImports = foldedBody;
                 } else {
@@ -1412,14 +1512,20 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                             excerptRanges = excerpt.delivered;
                         }
                     }
-                    if (inferred && body === fallbackPointer && foldedBody === null) {
+                    if (inferred && body === fallbackPointer && (foldedBody === null || nBlocks === 0)) {
                         const terms = p.issue ? termsForWindow(p.issue) : windowQueryTerms;
-                        const win = focusedLargeSymbolWindow(c.raw_code, c.start_line, name, terms, task.length <= 200);
-                        if (win.matchedSlice !== null && (used + estimateTokens(header) + estimateTokens(win.body) + 2 <= budget || blocks.length === 0)) {
+                        // A best hit over the caller's budget was left out, with no code at all: its window shrinks first.
+                        const sizes = nBlocks === 0 && !mayExceed ? [LARGE_WINDOW_LINES, LARGE_WINDOW_LINES / 2, LARGE_WINDOW_LINES / 4] : [LARGE_WINDOW_LINES];
+                        for (const size of sizes) {
+                            const win = focusedLargeSymbolWindow(c.raw_code, c.start_line, name, terms,
+                                size === LARGE_WINDOW_LINES && task.length <= 200, isShown, size);
+                            if (win.matchedSlice === null) break;
+                            if (used + estimateTokens(header) + estimateTokens(win.body) + 2 > budget && !mayExceed) continue;
                             body = win.body;
                             // The first source line is also visible and can reference imported types.
                             codeForImports = c.raw_code.split("\n", 1)[0] + "\n" + win.matchedSlice;
                             excerptRanges = win.ranges ?? [];
+                            break;
                         }
                     }
                 }
@@ -1433,20 +1539,34 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                 const pointerCost = estimateTokens(pointer) + 1;
                 if (used + pointerCost <= budget) {
                     used += pointerCost;
-                    blocks.push(pointer);
+                    addBlock(pointer);
+                    importers = ""; // once per file
                     hasPartialBlocks = true;
                 } else {
                     pointers.push(`${name} ${location}`);
                 }
-                continue;
+                return;
             }
             const cost = estimateTokens(header) + estimateTokens(body) + 2;
-            if (used + cost > budget && blocks.length > 0) {
+            if (nBlocks === 0 && used + cost > budget && (strict || cost > CONTEXT_MAX_BUDGET)) {
+                // A minified one-line function can exceed the entire budget. A pointer is not a read.
+                const sig = c.raw_code.match(/^[^\n{]{1,120}(?=\s*\{)/)?.[0].trim();
+                const label = sig ? `${sig} …` : name;
+                const pointer = `// ${location} — ${label} (over budget, not shown: compress focus:${JSON.stringify(name)})`;
+                used += estimateTokens(pointer) + 1;
+                addBlock(pointer);
+                hasPartialBlocks = true;
+                return;
+            }
+            if (used + cost > budget && nBlocks > 0) {
                 pointers.push(`${name} ${rel}:L${c.start_line}-L${c.end_line}`);
-                continue;
+                return;
             }
             used += cost;
-            blocks.push(`${header}\n${body}`);
+            addBlock(`${header}\n${body}`);
+            importers = ""; // once per file
+            if (body === c.raw_code) shownLines.push({ first: c.start_line, last: c.end_line });
+            else for (const r of excerptRanges) shownLines.push({ first: r.start, last: r.start + r.body.split("\n").length - 1 });
             if (body !== c.raw_code || c.node_type === "html_anchor") hasPartialBlocks = true;
             if (deps.sessionOutput && c.node_type !== "html_anchor" && body === c.raw_code) {
                 delivered.push({ file: absWhole, start: c.start_line, body });
@@ -1457,7 +1577,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
             const names = shownByFile.get(file) ?? [];
             // A symbol cut to its first line or a partial window was not read whole: it must not unlock a blind replace.
             const symKey = c.qualified_name || c.symbol_name;
-            if (symKey && c.node_type !== "html_anchor" && lineCount <= VERBATIM_MAX_LINES) names.push(symKey);
+            if (symKey && c.node_type !== "html_anchor" && body === c.raw_code) names.push(symKey);
             shownByFile.set(file, names);
             if (!secondaryOnly && fileText !== null && codeForImports !== null) {
                 const family = asksForFamily && p.rank === 2 && c.node_type === "func" && (!c.qualified_name || c.qualified_name === c.symbol_name)
@@ -1465,8 +1585,16 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
                     ? { name, notes } : undefined;
                 shownCode.push({ file, text: fileText, code: codeForImports, family });
             }
+        };
+        for (const p of items) {
+            const partial = p.chunk.end_line - p.chunk.start_line + 1 > VERBATIM_MAX_LINES;
+            // The best hit of each issue keeps its turn: waiting, the second issue of a task was left without code.
+            if (partial && p.via === "search" && !bestHits.has(p)) partsLast.push(() => show(p));
+            else show(p);
         }
     }
+    for (const showPart of partsLast) showPart();
+    const blocks = blocksByFile.flat();
 
     // What the shown code imports, when it is short: in the A/B the agents
     // opened money.ts and clock.ts for a 3-line percentOf and a constant.
@@ -1519,7 +1647,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     // case, within token_budget (over it, one line saying where to get the list).
     const literals: string[] = [];
     for (const term of literalTerms) {
-        const mention = await literalMentions(engine, root, term, inScope);
+        const mention = await literalMentions(engine, root, term, inScope, target.scopePath);
         if (!mention) continue;
         const fullCost = estimateTokens(mention.full) + 1;
         const line = used + fullCost <= budget || (blocks.length === 0 && literals.length === 0) ? mention.full : mention.short;
@@ -1537,14 +1665,13 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
 
     const provBadge = [...searchModes].map(mode => ` ${mode}`).join("");
     if (blocks.length === 0 && occurrences.length === 0 && literals.length === 0) {
-        const fromExport = !scopeNote && await namedExportContext(task, params.path,
+        const fromExport = await namedExportContext(task, target.scopePath,
             new Set([...strong, ...weak]), inScope, budget, deps);
         if (fromExport) return { content: [{ type: "text", text: fromExport }] };
         return {
             content: [{
                 type: "text" as const,
                 text: `context${provBadge}: nothing in the index matches this task. Try fast_grep with an exact string, or search with other words.` +
-                    (scopeNote ? ` (${scopeNote})` : "") +
                     (gone.length > 0 ? `\nno longer in the current file (it changed since indexing): ${gone.join("; ")}` : ""),
             }],
         };
@@ -1611,6 +1738,7 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
     if (blocks.length > 0) parts.push("```\n" + blocks.join("\n\n") + "\n```");
     if (helpers.length > 0) parts.push("what that code imports (short definitions):\n```\n" + helpers.join("\n") + "\n```");
     if (siblings.length > 0) parts.push("related functions in the same module:\n```\n" + siblings.join("\n\n") + "\n```");
+    const firstNote = parts.length;
     if (occurrences.length > 0) parts.push(occurrences.join("\n"));
     if (literals.length > 0) parts.push(literals.join("\n"));
     if (pointers.length > 0) parts.push(`over budget, not shown: ${pointers.join("; ")}`);
@@ -1619,14 +1747,43 @@ async function completeContext(params: NavigateParams, deps: RouterDependencies)
         parts.push(`no code found for: ${unfound.map(i => `"${i.length > 70 ? `${i.slice(0, 70)}…` : i}"`).join("; ")}`);
     }
     if (gone.length > 0) parts.push(`no longer in the current file (it changed since indexing): ${gone.join("; ")}`);
-    if (scopeNote) parts.push(scopeNote);
+
+    const afterNotes = parts.length;
     // In the Codex A/Bs agents sent batch_edit alone and ran the checker on the
     // next turn (~20k tokens re-sent); with apply_patch they did both in one cell.
     // Tool descriptions are not sent in code mode, so this result is where it can be said.
     if (deps.sessionOutput && delivered.length) parts.push(`Read receipt: ${deps.sessionOutput.remember(delivered)}`);
     if (!deps.sessionOutput || deps.sessionOutput.changed("context-edit", editHint)) parts.push(editHint);
-    const text = parts.join("\n");
-    const tokens = estimateTokens(text);
+    // Metadata has a variable cost (especially the receipt and pointer list).
+    // Compact only prose. Code already granted a receipt must remain byte-for-byte visible.
+    let text = parts.join("\n");
+    let tokens = estimateTokens(text);
+    if (strict && tokens > budget && nSymbols > 0) {
+        const heading = `context${provBadge}: ${nSymbols} block(s), ${complete ? "complete" : "partial coverage"}`;
+        if (heading.length < parts[0].length) parts[0] = heading;
+        const index = parts.findIndex(part => part.startsWith("over budget, not shown:"));
+        if (index >= 0 && pointers.length > 1 && estimateTokens(parts.join("\n")) > budget) {
+            parts[index] = `over budget, not shown: ${pointers[0]} (+${pointers.length - 1} more)`;
+        }
+        text = parts.join("\n");
+        tokens = estimateTokens(text);
+    }
+    if (strict && tokens > budget && firstNote < afterNotes) {
+        // Long lists of field locations, literals and unresolved symbols may overflow the
+        // estimate. Keep source and receipts intact. Admit only complete rows of notes.
+        const notes = parts.slice(firstNote, afterNotes).join("\n").split("\n");
+        const base = ["context: partial coverage (notes omitted to fit budget)", ...parts.slice(1, firstNote)];
+        const tail = parts.slice(afterNotes);
+        let left = 0, right = notes.length;
+        while (left < right) {
+            const mid = Math.ceil((left + right) / 2);
+            const candidate = [...base, ...notes.slice(0, mid), ...tail].join("\n");
+            if (estimateTokens(candidate) <= budget) left = mid;
+            else right = mid - 1;
+        }
+        text = [...base, ...notes.slice(0, left), ...tail].join("\n");
+        tokens = estimateTokens(text);
+    }
     const savedTokens = Math.max(0, rawFilesTokens - tokens);
     engine.logUsage("nreki_context", rawFilesTokens || tokens, tokens, savedTokens);
     return { content: [{ type: "text" as const, text }] };

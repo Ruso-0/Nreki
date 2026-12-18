@@ -392,8 +392,8 @@ describe("F14: native Read receipts belong to one session", () => {
         const settingsPath = path.join(project, ".claude", "settings.json");
         type Settings = { hooks?: Record<string, Array<{ matcher?: string; hooks: Array<{ type: string; command: string }> }>> };
         const wired = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as Settings;
-        expect(Object.keys(wired.hooks ?? {}).sort()).toEqual(["PostToolUse", "PreToolUse"]);
-        expect(wired.hooks!.PostToolUse.map(e => e.matcher)).toEqual(["Read", "Bash", "PowerShell"]);
+        expect(Object.keys(wired.hooks ?? {}).sort()).toEqual(["PostToolBatch", "PostToolUse", "PreToolUse", "SessionStart", "Stop"]);
+        expect(wired.hooks!.PostToolUse.map(e => e.matcher)).toEqual(["Read", "Bash", "PowerShell", "Edit|Write|MultiEdit"]);
         expect(wired.hooks!.PreToolUse.map(e => e.matcher)).toContain("mcp__.*nreki.*");
         // A hook of the user's that shares NREKI's PostToolUse matcher stays.
         const mine = { type: "command", command: "node my-post-read.mjs" };
@@ -417,9 +417,9 @@ describe("F14: native Read receipts belong to one session", () => {
         registerGlobalAgent("claude", { home, version: "13.4.0" });
         const userSettings = path.join(home, ".claude", "settings.json");
         const global = JSON.parse(fs.readFileSync(userSettings, "utf8")) as Settings;
-        expect(Object.keys(global.hooks ?? {}).sort()).toEqual(["PostToolUse", "PreToolUse"]);
+        expect(Object.keys(global.hooks ?? {}).sort()).toEqual(["PostToolBatch", "PostToolUse", "PreToolUse", "SessionStart", "Stop"]);
         unregisterGlobalAll(home);
-        expect(fs.existsSync(userSettings) ? fs.readFileSync(userSettings, "utf8") : "").not.toContain("nreki-enforcer.mjs");
+        expect(fs.existsSync(userSettings) ? fs.readFileSync(userSettings, "utf8") : "").not.toMatch(/nreki/);
     }, 60_000);
 });
 

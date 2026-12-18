@@ -14,7 +14,7 @@
 import fs from "fs";
 import path from "path";
 import chokidar, { type FSWatcher } from "chokidar";
-import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, ProjectFilter } from "./utils/project-filter.js";
+import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, listImmediateNestedGitRepos, ProjectFilter } from "./utils/project-filter.js";
 
 import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
 import type { EngramRevision, MemoryChange, MemoryKey, MemoryWrite, TidyResult } from "./memory-store.js";
@@ -46,7 +46,7 @@ import { partialNavigation, type PartialQuery } from "./engine/partial-navigatio
 import {
     auxiliaryStage, beforeDeadline, DEPENDENCY_GRAPH, navigationScope, navigationStage, VOYAGE_RERANK, type NavigationMetrics,
 } from "./utils/navigation-timing.js";
-import { MIN_RERANK_RELEVANCE, SearchEngine } from "./engine/searcher.js";
+import { MIN_RERANK_RELEVANCE, SearchEngine, type SearchOptions } from "./engine/searcher.js";
 import { VectorIndex } from "./search/vector-index.js";
 import { resolveVoyageConfig } from "./search/voyage.js";
 
@@ -585,7 +585,7 @@ export class NrekiEngine {
     async search(
         query: string,
         limit: number = 10,
-        options?: { phrase?: string; rerank?: boolean; unrerankedReason?: string },
+        options?: SearchOptions,
     ) {
         await this.ensureIndexedForLookup();
         return navigationStage("searchMs", async () => {
@@ -1012,6 +1012,27 @@ export class NrekiEngine {
             .filter(row => !this.isUnreadable(row.path)));
     }
 
+    /** The two searches behind context with `terms`: by words, passage by passage, and by exact text. */
+    async passageIndex(acceptsPath: (file: string) => boolean): Promise<{
+        total: number;
+        byWords: (query: string, limit: number) => Array<{ row: ChunkRecord; passage: number; score: number }>;
+        holding: (text: string, limit: number, matches: (code: string) => boolean) => { rows: ChunkRecord[]; total: number };
+    }> {
+        await this.ensureIndexedForLookup();
+        await this.db.prepareKeywordIndex();
+        const accepts = this.db.chunkScope(file => acceptsPath(file) && !this.isUnreadable(file));
+        return {
+            total: this.db.chunkCount(),
+            byWords: (query, limit) => this.db.searchPassages(query, limit, accepts),
+            holding: (text, limit, matches) => this.db.chunksContaining(text, limit, accepts, matches),
+        };
+    }
+
+    /** How likely a path is to hold the code of a task: src/ up, tests, scripts and docs down. */
+    pathPrior(file: string, nodeType: string): number {
+        return this.db.pathBoost(file, nodeType);
+    }
+
     /**
      * Re-index a finalist file on demand when live disk bytes already read by the caller
      * differ from the SQLite snapshot (for example during Chokidar's debounce window).
@@ -1044,6 +1065,7 @@ export class NrekiEngine {
         limit: number = 50,
         opts: {
             ignoreCase?: boolean; scopePath?: string; regex?: boolean; pattern?: RegExp; onlyFiles?: ReadonlySet<string>;
+            accepts?: (file: string) => boolean;
             /** Also the project's text files NREKI does not index, after the indexed code (fast_grep). */
             text?: boolean;
             /**
@@ -1060,12 +1082,13 @@ export class NrekiEngine {
         if (this.fgCache.size === 0 && !withText) return [];
         const scope = opts.scopePath;
         const textFiles = withText
-            ? (await this.textFiles.list()).filter(file => scope === undefined || isInsidePath(scope, file))
+            ? (await this.textFiles.list()).filter(file => (!scope || isInsidePath(scope, file)) && (!opts.accepts || opts.accepts(file)))
             : [];
 
         const cache = this.fgCache;
         const inScope = (i: number): boolean => {
             if (opts.onlyFiles && !opts.onlyFiles.has(cache.paths[i])) return false;
+            if (opts.accepts && !opts.accepts(cache.paths[i])) return false;
             if (!opts.scopePath) return true;
             const rel = path.relative(opts.scopePath, cache.paths[i]);
             return !(rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel));
@@ -1565,6 +1588,18 @@ export class NrekiEngine {
     }
 
     // ─── DB Delegation Wrappers (Stats & Tracking) ─────────────────
+
+    /** Project-relative POSIX paths of nested Git repositories pruned under the project root. */
+    getSkippedNestedGitRepos(): string[] {
+        const root = this.getProjectRoot();
+        const found = new Set<string>(this.hasFreshIndex() ? [] : listImmediateNestedGitRepos(root, this.config.ignorePaths));
+        for (const abs of this.indexer.nestedGitRepos) {
+            if (!isInsidePath(root, abs)) continue;
+            const rel = path.relative(root, abs).replace(/\\/g, "/");
+            if (rel) found.add(rel);
+        }
+        return [...found].sort();
+    }
 
     /** Get indexing statistics. */
     getStats(): IndexStats {

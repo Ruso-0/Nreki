@@ -30,6 +30,7 @@ import { fileURLToPath } from "url";
 import type { DetectedAgent } from "./agent-detect.js";
 import { codexForwardedEnv, codexUpdateNote, launchCommand, type McpAction, type McpHost } from "./mcp-register.js";
 import { hookVersion } from "./hook-upgrade.js";
+import { CLAUDE_DIRECT_HOOK_EVENTS, isDirectHook, mergeDirectHooks } from "./direct-hooks.js";
 import { BLOCK_BEGIN, BLOCK_END, replaceNrekiBlockSafely } from "../utils/nreki-block.js";
 
 export type GlobalAgent = McpHost;
@@ -500,12 +501,14 @@ function mergeGlobalClaudeHooks(home: string, hookAbs: string, dryRun: boolean):
         }
     }
 
+    changed += mergeDirectHooks(settings.hooks);
+
     if (changed === 0) return { path: label, op: "skipped", note: "PreToolUse/PostToolUse hooks already wired" };
     if (!dryRun) {
         ensureDir(path.dirname(settingsAbs));
         fs.writeFileSync(settingsAbs, serializeJson(settings, previous), "utf-8");
     }
-    return { path: label, op: previous === null ? "created" : "merged", note: `wired ${changed} PreToolUse/PostToolUse matcher(s)` };
+    return { path: label, op: previous === null ? "created" : "merged", note: `wired ${changed} hook matcher(s)` };
 }
 
 // ─── Global Codex TOML (~/.codex/config.toml, no fixed cwd) ─────────────────
@@ -840,9 +843,9 @@ export function unregisterGlobalAll(
             // already had: remove that command only, and the matcher only when
             // nothing of the user's is left in it. Both events: a PostToolUse
             // entry left behind would run a deleted hook file after every Read.
-            const isNrekiHook = (c: any) => typeof c?.command === "string" && c.command.includes("nreki-enforcer.mjs");
+            const isNrekiHook = (c: any) => isDirectHook(c) || (typeof c?.command === "string" && c.command.includes("nreki-enforcer.mjs"));
             let removedHooks = 0;
-            for (const event of CLAUDE_HOOK_EVENTS) {
+            for (const event of new Set<string>([...CLAUDE_HOOK_EVENTS, ...CLAUDE_DIRECT_HOOK_EVENTS])) {
                 if (!Array.isArray(parsed?.hooks?.[event])) continue;
                 const kept: any[] = [];
                 let removedHere = 0;

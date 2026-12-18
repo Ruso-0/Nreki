@@ -68,7 +68,7 @@ export const launchDir = process.cwd();
  * on macOS the temp folder is /var/… for HOME but /private/var/… for
  * process.cwd(), so NREKI took the global plugin folder for a project (CI, v12.5.0).
  */
-function canonicalPath(p: string): string {
+export function canonicalPath(p: string): string {
     const resolved = path.resolve(p);
     const tail: string[] = [];
     let cur = resolved;

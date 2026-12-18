@@ -5,7 +5,9 @@
 import type { McpToolResponse, CodeParams, RouterDependencies } from "../../router.js";
 import { safePath } from "../../utils/path-jail.js";
 import { restoreBackupWithContent } from "../../undo.js";
-import { filterTerminalOutput } from "../../terminal-filter.js";
+import { filterTerminalOutput, type FilterResult } from "../../terminal-filter.js";
+import { recordTerminalResponse } from "../../middleware/circuit-breaker.js";
+import { estimateTokens } from "../../utils/token-estimator.js";
 import { acquireFileLock, releaseFileLock } from "../../middleware/file-lock.js";
 import { logger } from "../../utils/logger.js";
 
@@ -85,8 +87,8 @@ export async function handleFilterOutput(
     const { engine, circuitBreaker } = deps;
 
     const output = typeof params.output === "string" ? params.output : "";
-    const max_lines = typeof params.max_lines === "number"
-        ? Math.min(1000, Math.max(1, params.max_lines))
+    const max_lines = typeof params.max_lines === "number" && Number.isFinite(params.max_lines)
+        ? Math.min(1000, Math.max(1, Math.floor(params.max_lines)))
         : 100;
 
     if (!output) {
@@ -100,66 +102,47 @@ export async function handleFilterOutput(
     }
 
     const result = filterTerminalOutput(output, max_lines);
-
-    engine.logUsage(
-        "nreki_filter_output",
-        result.filtered_tokens,
-        result.filtered_tokens,
-        Math.max(0, result.original_tokens - result.filtered_tokens),
+    const { firstError, failureFile } = result.error_summary;
+    const response = recordTerminalResponse(
+        circuitBreaker, formatTerminalOutput(result, max_lines), firstError, failureFile,
     );
+    // Count the actual returned payload. A mandatory redirect is not subject
+    // to the compression budget and must not be credited as a saving.
+    const returned = estimateTokens(response.content[0].text);
+    const saved = response.isError ? 0 : Math.max(0, result.original_tokens - returned);
+    engine.logUsage("nreki_filter_output", result.original_tokens, returned, saved);
+    return response;
+}
 
-    let circuitWarning = "";
-    if (result.error_summary.errorCount > 0) {
-        const loopCheck = circuitBreaker.recordToolCall(
-            "nreki_filter_output",
-            output,
-            result.error_summary.affectedFiles[0] ?? undefined,
-        );
-        if (loopCheck.tripped) {
-            circuitWarning =
-                "\n\n## ⚠️ CIRCUIT BREAKER TRIPPED\n" +
-                `**${loopCheck.reason}**\n` +
-                "**STOP all fix attempts and ask the human for guidance.**\n";
+function formatTerminalOutput(result: FilterResult, maxLines: number): string {
+    const { original_tokens: original, filtered_tokens: filtered, filtered_text: text, error_summary: errors } = result;
+    if (filtered >= original) return text;
+
+    const body: string[] = [];
+    if (errors.errorCount > 0) {
+        body.push(errors.summary);
+        const files = errors.affectedFiles;
+        if (files.length) {
+            const extra = files.length > 15 ? ` (+${files.length - 15} more)` : "";
+            body.push(`**Affected files:** ${files.slice(0, 15).join(", ")}${extra}`);
         }
     }
+    body.push("```", text, "```");
+    const block = body.join("\n");
+    if (block.split("\n").length + 3 > maxLines) return text;
 
-    const summaryLines = [
-        `## Terminal Filter Results`,
-        `${result.original_tokens.toLocaleString()} → ${result.filtered_tokens.toLocaleString()} tokens ` +
-        `(${result.reduction_percent}% reduction)`,
-        "",
-    ];
-
-    if (result.error_summary.errorCount > 0) {
-        summaryLines.push(`### Error Summary`);
-        summaryLines.push(`${result.error_summary.summary}`);
-        summaryLines.push("");
-        if (result.error_summary.uniqueErrors.length > 0) {
-            summaryLines.push(`**Unique errors (${result.error_summary.uniqueErrors.length}):**`);
-            for (const err of result.error_summary.uniqueErrors.slice(0, 20)) {
-                summaryLines.push(`- ${err}`);
-            }
-            summaryLines.push("");
-        }
-        if (result.error_summary.affectedFiles.length > 0) {
-            summaryLines.push(`**Affected files:** ${result.error_summary.affectedFiles.join(", ")}`);
-            summaryLines.push("");
-        }
+    // The counts are part of the payload. Crossing a digit boundary can
+    // change the token count again. Fall back to the plain body if it
+    // doesn't converge, or if the wrapper erases the saving.
+    let count = filtered;
+    for (let i = 0; i < 4; i++) {
+        const percent = Math.floor((1 - count / original) * 100);
+        const heading = `## Terminal Filter Results\n${original} → ${count} tokens (${percent}% reduction)`;
+        const candidate = `${heading}\n\n${block}`;
+        const actual = estimateTokens(candidate);
+        if (actual >= original) return text;
+        if (actual === count) return candidate;
+        count = actual;
     }
-
-    summaryLines.push("### Filtered Output");
-    summaryLines.push("```");
-    summaryLines.push(result.filtered_text);
-    summaryLines.push("```");
-
-    const saved = Math.max(0, result.original_tokens - result.filtered_tokens);
-    summaryLines.push("");
-    summaryLines.push(`${saved.toLocaleString()} tokens saved by filter.`);
-
-    return {
-        content: [{
-            type: "text" as const,
-            text: summaryLines.join("\n") + circuitWarning,
-        }],
-    };
+    return text;
 }

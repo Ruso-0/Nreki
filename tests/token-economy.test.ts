@@ -117,12 +117,15 @@ describe("fixed cost paid on every request", () => {
 
     it("instruction templates are short and keep the rules that change an agent's behaviour", () => {
         const read = (f: string) => fs.readFileSync(path.join(repoRoot, "templates", f), "utf8");
-        const limits: Record<string, number> = { "AGENTS.md": 550, "CLAUDE.md": 340, "SKILL.md": 800 };
+        const limits: Record<string, number> = { "AGENTS.md": 550, "CLAUDE.md": 270, "SKILL.md": 800 };
         for (const [file, limit] of Object.entries(limits)) {
             const text = read(file);
             expect(tok(text.replace(/\r\n/g, "\n")), `${file} (LF)`).toBeLessThan(limit);
             expect(tok(text.replace(/\r?\n/g, "\r\n")), `${file} (CRLF)`).toBeLessThan(limit);
-            for (const rule of ['action:"context"', "batch_edit", 'mode:"patch"', "patch 80 lines", "replace 120", "insert_before/insert_after 160", "[Validated", "redundant", "any"]) {
+            // CLAUDE.md is paid by every session: what a refusal or a footer already says where it matters is not in it.
+            const rules = file === "CLAUDE.md" ? ['action:"context"', "batch_edit", "replace_text", "do not run tsc", "any", "memorize"]
+                : ['action:"context"', "batch_edit", 'mode:"patch"', "patch 80 lines", "replace 120", "insert_before/insert_after 160", "[Validated", "redundant", "any"];
+            for (const rule of rules) {
                 expect(text, `${file} lost "${rule}"`).toContain(rule);
             }
         }

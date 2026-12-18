@@ -153,6 +153,8 @@ async function filesChecked(kernel: NrekiKernel, run: () => Promise<void>): Prom
     return [...checked].sort();
 }
 
+// Since 2026-12-17 the baseline is taken when the next edit needs it, not on the change: after every native Edit it
+// held the server 1 s on a 390-file project. That edit re-checks only the files the change affects.
 describe("M3: an outside change re-checks the files it affects, not the whole project", () => {
     it("project mode: a body changed outside NREKI re-checks that file only", async () => {
         const files: Record<string, string> = { "a.ts": "export function a(): number { return 1; }\n" };
@@ -163,7 +165,11 @@ describe("M3: an outside change re-checks the files it affects, not the whole pr
         const a = path.join(dir, "a.ts");
         fs.writeFileSync(a, "export function a(): number { return 2; }\n");
 
-        expect(await filesChecked(kernel, () => kernel.notifyExternalChange([a]))).toEqual(["a.ts"]);
+        expect(await filesChecked(kernel, () => kernel.notifyExternalChange([a]))).toEqual([]);
+        expect(await filesChecked(kernel, async () => {
+            await kernel.interceptAtomicBatch([{ targetFile: a, proposedContent: "export function a(): number { return 3; }\n" }]);
+            await kernel.rollbackAll();
+        })).toEqual(["a.ts"]);
     });
 
     it("project mode: an importer the change broke is a pre-existing error, not the next edit's", async () => {
@@ -176,9 +182,12 @@ describe("M3: an outside change re-checks the files it affects, not the whole pr
         kernel.boot(dir, "project");
         const a = path.join(dir, "a.ts");
         fs.writeFileSync(a, "export const a: string = \"x\";\n");
-        expect(await filesChecked(kernel, () => kernel.notifyExternalChange([a]))).toEqual(["a.ts", "b.ts"]);
+        expect(await filesChecked(kernel, () => kernel.notifyExternalChange([a]))).toEqual([]);
 
-        const r = await kernel.interceptAtomicBatch([{ targetFile: path.join(dir, "c.ts"), proposedContent: "export const c = 2;\n" }]);
+        let r: { safe: boolean; errorText?: string } = { safe: false };
+        expect(await filesChecked(kernel, async () => {
+            r = await kernel.interceptAtomicBatch([{ targetFile: path.join(dir, "c.ts"), proposedContent: "export const c = 2;\n" }]);
+        })).toEqual(["a.ts", "b.ts", "c.ts"]);
         expect(r.errorText ?? "").not.toContain("b.ts");
         expect(r.safe).toBe(true);
     });

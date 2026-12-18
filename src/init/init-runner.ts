@@ -25,6 +25,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import type { DetectedAgent } from "./agent-detect.js";
 import { detectAgent, isKnownAgent, KNOWN_AGENTS } from "./agent-detect.js";
+import { CLAUDE_DIRECT_HOOK_EVENTS, hasDirectHooks, isDirectHook, mergeDirectHooks } from "./direct-hooks.js";
 import {
     CLAUDE_HOOK_EVENTS,
     CLAUDE_HOOK_MATCHERS,
@@ -428,22 +429,28 @@ function mergeClaudeSettings(cwd: string, dryRun: boolean): InitResult["actions"
     if (!settings.hooks) settings.hooks = {};
 
     // Bash/PowerShell: the hook measures only plain whole-file dumps (`cat big.ts`) and lets the rest pass.
-    const command = "node .claude/hooks/nreki-enforcer.mjs";
+    const command = CLAUDE_PROJECT_HOOK_COMMAND;
     let added = 0;
     for (const event of CLAUDE_HOOK_EVENTS) {
         const entries = settings.hooks[event] ?? (settings.hooks[event] = []);
         for (const matcher of CLAUDE_HOOK_MATCHERS[event]) {
             const entry = entries.find(h => h.matcher === matcher);
+            const mine = entry?.hooks?.find(isNrekiHookCommand);
             if (!entry) {
                 entries.push({ matcher, hooks: [{ type: "command", command }] });
                 added++;
-            } else if (Array.isArray(entry.hooks) && !entry.hooks.some(isNrekiHookCommand)) {
+            } else if (mine && mine.command !== command) {
+                mine.command = command; // the relative form of earlier versions
+                added++;
+            } else if (Array.isArray(entry.hooks) && !mine) {
                 // The user's own hook for this tool (a Bash guard, say) keeps running beside NREKI's.
                 entry.hooks.push({ type: "command", command });
                 added++;
             }
         }
     }
+
+    added += mergeDirectHooks(settings.hooks);
 
     if (added === 0) {
         return { path: targetRel, op: "skipped", note: "PreToolUse/PostToolUse hooks already wired" };
@@ -453,19 +460,26 @@ function mergeClaudeSettings(cwd: string, dryRun: boolean): InitResult["actions"
         ensureDir(path.dirname(settingsPath));
         fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), "utf-8");
     }
-    return { path: targetRel, op: "merged", note: `added ${added} PreToolUse/PostToolUse matcher(s)` };
+    return { path: targetRel, op: "merged", note: `added ${added} hook matcher(s)` };
 }
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const isNrekiHookCommand = (h: unknown): boolean =>
+/**
+ * Claude Code runs a hook in the folder its shell is in: after an agent's `cd src`, the relative
+ * `node .claude/hooks/nreki-enforcer.mjs` of earlier versions failed on every call (A/B of 2026-12-17).
+ */
+export const CLAUDE_PROJECT_HOOK_COMMAND = 'node "${CLAUDE_PROJECT_DIR}/.claude/hooks/nreki-enforcer.mjs"';
+const isNrekiHookCommand = (h: unknown): h is { command: string } =>
     isPlainObject(h) && typeof h.command === "string" && h.command.includes("nreki-enforcer.mjs");
+/** Either kind: the hook file, or a call to the server (init/direct-hooks.ts). */
+const isNrekiHook = (h: unknown): boolean => isNrekiHookCommand(h) || isDirectHook(h);
 
 /** True when `settingsAbs` runs NREKI's hook for every matcher of every event NREKI registers. */
 function settingsRunNrekiHook(settingsAbs: string): boolean {
     let parsed: unknown;
     try { parsed = JSON.parse(fs.readFileSync(settingsAbs, "utf-8").replace(/^﻿/, "")); } catch { return false; }
     const hooks = isPlainObject(parsed) && isPlainObject(parsed.hooks) ? parsed.hooks : undefined;
-    if (!hooks) return false;
+    if (!hooks || !hasDirectHooks(hooks)) return false;
     return CLAUDE_HOOK_EVENTS.every(event => {
         const entries = hooks[event];
         return Array.isArray(entries) && CLAUDE_HOOK_MATCHERS[event].every(matcher =>
@@ -495,14 +509,14 @@ export function stripNrekiHookCommands(cwd: string, rel: string, dryRun: boolean
     let removed = 0;
     // Both events: a PostToolUse entry left behind would run a deleted hook
     // file after every Read (hook v8 registers PostToolUse too).
-    for (const event of CLAUDE_HOOK_EVENTS) {
+    for (const event of new Set<string>([...CLAUDE_HOOK_EVENTS, ...CLAUDE_DIRECT_HOOK_EVENTS])) {
         const entries = hooks && Array.isArray(hooks[event]) ? hooks[event] as unknown[] : null;
         if (!hooks || !entries) continue;
         const kept: unknown[] = [];
         let removedHere = 0;
         for (const entry of entries) {
             if (!isPlainObject(entry) || !Array.isArray(entry.hooks)) { kept.push(entry); continue; }
-            const others = entry.hooks.filter(h => !isNrekiHookCommand(h));
+            const others = entry.hooks.filter(h => !isNrekiHook(h));
             removedHere += entry.hooks.length - others.length;
             if (others.length > 0) kept.push({ ...entry, hooks: others });
         }

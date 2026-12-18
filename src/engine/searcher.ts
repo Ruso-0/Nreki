@@ -18,6 +18,13 @@ import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 export { resolveVoyageConfig, type VoyageConfig } from "../search/voyage.js";
 import { auxiliaryStage, DEPENDENCY_GRAPH, VOYAGE_RECALL, VOYAGE_RERANK } from "../utils/navigation-timing.js";
 
+export interface SearchOptions {
+    phrase?: string;
+    rerank?: boolean;
+    unrerankedReason?: string;
+    acceptsPath?: (file: string) => boolean;
+}
+
 export function formatSearchProvenance(p?: SearchProvenance | null): string {
     if (!p || p.mode === "bm25") return "[BM25 only]";
     if (p.mode === "dense+rerank") {
@@ -102,7 +109,7 @@ export class SearchEngine {
     async search(
         query: string,
         limit: number = 10,
-        options?: { phrase?: string; rerank?: boolean; unrerankedReason?: string },
+        options?: SearchOptions,
     ): Promise<SearchResult[]> {
         // 1. Fetch deep pool (5x limit, min 40) to overcome Semantic Dilution
         const fetchLimit = Math.max(limit * 5, 40);
@@ -111,15 +118,18 @@ export class SearchEngine {
         // Expand Spanish hints on the lexical BM25 side (even without Voyage) so
         // English source files compete fairly with Spanish queries/comments.
         const lexicalQuery = expandSpanishContextQuery(query);
-        let rawResults = this.db.searchKeywordOnly(lexicalQuery, fetchLimit, options?.phrase ?? query)
-            .filter(row => !this.isUnreadable(row.path));
+        const accepts = options?.acceptsPath ? this.db.chunkScope(options.acceptsPath) : undefined;
+        const visible = (row: { path: string }) =>
+            !this.isUnreadable(row.path) && (!options?.acceptsPath || options.acceptsPath(row.path));
+        let rawResults = this.db.searchKeywordOnly(lexicalQuery, fetchLimit, options?.phrase ?? query, accepts)
+            .filter(visible);
 
         // Opt-in dense recall (NREKI_SEMANTIC=voyage): finds chunks that share no
         // words with the query. Any failure (no vectors yet, offline) keeps BM25.
         let provenance: SearchProvenance;
         if (vectors) {
             const diag: { fromCache: boolean; reason?: string } = { fromCache: false };
-            const dense = await auxiliaryStage(VOYAGE_RECALL, () => vectors.searchQuery(query, fetchLimit, diag), null);
+            const dense = await auxiliaryStage(VOYAGE_RECALL, () => vectors.searchQuery(query, fetchLimit, diag, accepts), null);
             // searchQuery always gives the reason of a null; none means the stage ran out of time.
             if (!dense) diag.reason ??= "no answer in time";
             if (dense?.length) {
@@ -129,8 +139,7 @@ export class SearchEngine {
                 // Even matching symbol names can have two equally plausible definitions.
                 const clearSymbol = reranker && consensus && lexicalHead.rrf_score > 1.1 * (rawResults[1]?.rrf_score ?? 0) &&
                     this.db.matchingSymbolIds(query, [lexicalHead]).has(lexicalHead.id);
-                rawResults = this.fuseDense(rawResults, dense, lexicalQuery, fetchLimit)
-                    .filter(row => !this.isUnreadable(row.path));
+                rawResults = this.fuseDense(rawResults, dense, lexicalQuery, fetchLimit).filter(visible);
                 let didRerank = false;
                 let lowConfidence = false;
                 let bestRerankScore: number | undefined;
@@ -224,7 +233,7 @@ export class SearchEngine {
         // alias that tokenization never retrieved. Keep prose on its usual path.
         const name = (options?.phrase ?? query).trim();
         const exact = /^[\p{ID_Start}_$][\p{ID_Continue}$]*(?:\.[\p{ID_Start}_$][\p{ID_Continue}$]*|\["(?:[^"\\]|\\.)*"\])*$/u.test(name)
-            ? this.db.getChunksBySymbolExact(name).filter(row => !this.isUnreadable(row.path)) : [];
+            ? this.db.getChunksBySymbolExact(name).filter(visible) : [];
         const exactRows = new Set<HybridSearchResult>();
         if (exact.length) {
             const candidates = new Map(rawResults.map(row => [row.id, row]));
@@ -257,13 +266,18 @@ export class SearchEngine {
         scoredResults.sort((a, b) => b.score - a.score);
 
         // Per-file diminishing returns so a single large file with many methods
-        // does not monopolize the top-K results.
+        // does not monopolize the top-K results. At 0.55/0.30 the function a question
+        // describes often lost its place to weaker files: on 1,025 questions taken from doc
+        // comments (5 projects), 0.7/0.5 puts it in the top 10 409 times instead of 360.
+        // 0.8/0.6 reached 439, but asked with the messages of 337 real commits it left out a
+        // changed file 11 times, against 4. Measured on BM25 alone: Voyage keeps its old factors.
+        const [second, later] = provenance.mode.startsWith("bm25") ? [0.7, 0.5] : [0.55, 0.30];
         const fileCounts = new Map<string, number>();
         for (const item of scoredResults) {
             const count = fileCounts.get(item.path) || 0;
             fileCounts.set(item.path, count + 1);
-            if (count === 1) item.score *= 0.55;
-            else if (count >= 2) item.score *= 0.30;
+            if (count === 1) item.score *= second;
+            else if (count >= 2) item.score *= later;
         }
         scoredResults.sort((a, b) => b.score - a.score);
 

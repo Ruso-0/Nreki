@@ -43,6 +43,80 @@ export function isInsidePath(parent: string, child: string): boolean {
     return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
 }
 
+/**
+ * The innermost Git checkout between `parentRoot` and `targetPath`. `excluded`: the filters leave it out
+ * (a dot folder such as a Claude Code worktree, an ignore rule), so it gets no index of its own and its
+ * files belong to `within`, the closest root that has one.
+ */
+export function nestedGitBoundary(parentRoot: string, targetPath: string, ignorePaths = DEFAULT_IGNORE):
+    { root: string; excluded: boolean; within: string } | null {
+    const parent = path.resolve(parentRoot);
+    const target = path.resolve(targetPath);
+    const rel = path.relative(parent, target);
+    if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) return null;
+    const parts = rel.split(path.sep);
+    let current = parent;
+    let found: { root: string; excluded: boolean; within: string } | null = null;
+    for (const part of parts) {
+        if (!part || part === ".git") return found;
+        current = path.join(current, part);
+        let stat: fs.Stats | undefined;
+        try {
+            stat = fs.lstatSync(current, { throwIfNoEntry: false });
+        } catch {
+            return found;
+        }
+        if (!stat) return found;
+        if (stat.isSymbolicLink()) return found;
+        if (!stat.isDirectory()) return found;
+        try {
+            const marker = fs.lstatSync(path.join(current, ".git"), { throwIfNoEntry: false });
+            if (!marker) continue;
+            // An excluded checkout can itself contain a submodule. Keep the index owner
+            // outside the exclusion, but track the deepest physical owner for atomic writes.
+            if (found?.excluded) {
+                found = { root: current, excluded: true, within: found.within };
+                continue;
+            }
+            // Reuse the indexer's policy, including nested ignore files and tool-specific
+            // vendor folders. Load ignore rules only when we actually meet a Git boundary.
+            const owner: string = found?.root ?? parent;
+            const filter = new ProjectFilter(owner, ignorePaths);
+            filter.allowsPath(current, true);
+            if (!filter.nestedGitRepos.has(slash(path.relative(owner, current)))) {
+                found = { root: current, excluded: true, within: owner };
+                continue;
+            }
+            found = { root: current, excluded: false, within: current };
+        } catch {
+            return { root: current, excluded: true, within: found?.root ?? parent };
+        }
+    }
+    return found;
+}
+
+/** Only repositories pruned specifically for a regular Git directory or gitfile are activatable. */
+export function findNestedGitRoot(parentRoot: string, targetPath: string, ignorePaths = DEFAULT_IGNORE): string | null {
+    const boundary = nestedGitBoundary(parentRoot, targetPath, ignorePaths);
+    return boundary && !boundary.excluded ? boundary.root : null;
+}
+
+/** Immediate child directories of `root` skipped because they hold their own `.git`. */
+export function listImmediateNestedGitRepos(root: string, ignorePaths = DEFAULT_IGNORE): string[] {
+    const resolved = path.resolve(root);
+    let entries: fs.Dirent[];
+    try {
+        entries = fs.readdirSync(resolved, { withFileTypes: true });
+    } catch {
+        return [];
+    }
+    const filter = new ProjectFilter(resolved, ignorePaths);
+    for (const entry of entries) {
+        if (entry.isDirectory()) filter.allowsEntry(resolved, entry);
+    }
+    return [...filter.nestedGitRepos].sort();
+}
+
 type IgnoreRule = { dir: string; matcher: Ignore };
 
 /** One traversal's view of nested ignore files. Parent directory exclusions are final,
@@ -54,6 +128,8 @@ export class ProjectFilter {
     /** Paths this process may not list, probe or read (EACCES/EPERM). Nothing below them is
      * admitted, and callers must not take their absence from a walk as a deletion. */
     readonly unreadable = new Set<string>();
+    /** Child directories pruned because they hold their own `.git` (project-relative POSIX paths). */
+    readonly nestedGitRepos = new Set<string>();
     private readonly custom;
     /** Dot-folders admitted like any other folder (lowercase); every other dot-folder stays out. */
     private readonly dotFolders: ReadonlySet<string>;
@@ -119,7 +195,9 @@ export class ProjectFilter {
         if (ignored || !directory) return !ignored;
         if (!named && this.isToolFolder(file, base)) return false;
         try {
-            return !fs.lstatSync(path.join(file, ".git"), { throwIfNoEntry: false });
+            const marker = fs.lstatSync(path.join(file, ".git"), { throwIfNoEntry: false });
+            if (relative && (marker?.isFile() || marker?.isDirectory())) this.nestedGitRepos.add(relative);
+            return !marker;
         } catch (error) {
             // POSIX: without search permission even <dir>/.git cannot be probed.
             if (!isPermissionError(error)) throw error;

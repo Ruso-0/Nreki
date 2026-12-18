@@ -27,7 +27,7 @@ import { MEMORY_KEYS, MemoryStore, stateFileFor, type LegacyMemory, type LegacyS
 import type { StoredEngram } from "./utils/engram-identity.js";
 
 // ─── Motores de Búsqueda (Segregación de Dominio) ───
-import { KeywordIndex } from "./search/keyword-index.js";
+import { KeywordIndex, PASSAGE_INDEX_CHARS, splitPassages } from "./search/keyword-index.js";
 import { embeddingHash, embeddingInput } from "./search/embedding-input.js";
 import { isPermissionError, ProjectFilter } from "./utils/project-filter.js";
 import { readSource } from "./utils/read-source.js";
@@ -748,8 +748,8 @@ export class NrekiDB {
             if (!rows) break;
             for (const [id, file, short, body, kind, symbol, comment] of rows) {
                 lastId = Number(id);
-                index.insert(lastId, this.buildKeywordIndexText(String(file), String(short), String(body),
-                    String(kind), String(symbol), String(comment ?? "")));
+                index.insert(lastId, this.keywordHeader(String(file), String(short), String(symbol), String(comment ?? "")),
+                    String(file), this.keywordPassages(String(body), String(kind)));
                 if (performance.now() - slice >= KEYWORD_SLICE_MS) {
                     yield;
                     if (stale()) return;
@@ -776,19 +776,10 @@ export class NrekiDB {
     }
 
     /**
-     * Build rich lexical + conceptual text for BM25 indexing.
-     * Combines file path segments, symbol name, signature shorthand, JSDoc/header
-     * comments, and body tokens (excluding noisy import lines and avoiding full-body
-     * duplication on large class containers whose methods are indexed separately).
+     * What identifies a chunk for BM25, repeated with each passage of its body: file path segments,
+     * symbol name, signature shorthand and JSDoc/header comments.
      */
-    private buildKeywordIndexText(
-        filePath: string,
-        shorthand: string,
-        rawCode: string,
-        nodeType: string = "",
-        symbolName: string = "",
-        contextComment: string = "",
-    ): string {
+    private keywordHeader(filePath: string, shorthand: string, symbolName: string, contextComment: string): string {
         const posixPath = this.searchPath(filePath).replace(/\\/g, "/");
         const segments = posixPath.split("/").filter(Boolean).slice(-3);
         const baseStem = path.basename(posixPath, path.extname(posixPath));
@@ -797,15 +788,15 @@ export class NrekiDB {
         const cleanShort = shorthand.replace(/\/\*\s*TG:L\d+-L\d+\s*\*\//g, "");
         const symTokens = symbolName ? `${symbolName} ${symbolName}` : "";
         const commentTokens = contextComment ? `${contextComment} ${contextComment}` : "";
+        return `${pathTokens}\n${symTokens}\n${cleanShort}\n${cleanShort}\n${commentTokens}`;
+    }
 
-        // Strip import statements from rawCode so imported symbols don't pollute this file's BM25
-        const bodyWithoutImports = rawCode.replace(/^\s*import\b[^\n]*$/gm, "");
-        const bodySlice =
-            nodeType === "class" && bodyWithoutImports.length > 1500
-                ? bodyWithoutImports.split("\n").slice(0, 35).join("\n")
-                : bodyWithoutImports.slice(0, 4000);
-
-        return `${pathTokens}\n${symTokens}\n${cleanShort}\n${cleanShort}\n${commentTokens}\n${bodySlice}`;
+    /** The whole body, in passages. A large class gives only its opening lines: its methods are chunks of their own. */
+    private keywordPassages(rawCode: string, nodeType: string): string[] {
+        // Import statements are not indexed, so imported symbols don't pollute this file's BM25.
+        const withoutImports = (text: string) => text.replace(/^\s*import\b[^\n]*$/gm, "").slice(0, PASSAGE_INDEX_CHARS);
+        if (nodeType === "class" && rawCode.length > 1500) return [withoutImports(rawCode.split("\n").slice(0, 35).join("\n"))];
+        return splitPassages(rawCode).map(p => withoutImports(p.text));
     }
 
     /** Lazy-build the in-memory raw identifier index on first searchRawCode call. */
@@ -1357,7 +1348,9 @@ export class NrekiDB {
         if (this.kwIndexLoaded) {
             this.kwIndex.insert(
                 rowid,
-                this.buildKeywordIndexText(filePath, shorthand, rawCode, nodeType, symbolName, contextComment),
+                this.keywordHeader(filePath, shorthand, symbolName, contextComment),
+                filePath,
+                this.keywordPassages(rawCode, nodeType),
             );
         }
         this.addRawIdents(filePath, rawCode);
@@ -1797,6 +1790,22 @@ export class NrekiDB {
 
     // ─── Search Operations ───────────────────────────────────────
 
+    /** Local to one request. Avoid a second scan of the SQLite chunks table for each scoped query. */
+    chunkScope(acceptsPath: (file: string) => boolean): (id: number) => boolean {
+        this.ensureKeywordIndex();
+        const paths = new Map<string, boolean>();
+        return id => {
+            const file = this.kwIndex.pathOf(id);
+            if (file === undefined) return false;
+            let allowed = paths.get(file);
+            if (allowed === undefined) {
+                allowed = acceptsPath(file);
+                paths.set(file, allowed);
+            }
+            return allowed;
+        };
+    }
+
     /**
      * Keyword-only search using BM25 (v11.0.0: only retrieval mode post-amputation).
      * Uses the in-memory KeywordIndex with path boosting.
@@ -1805,9 +1814,10 @@ export class NrekiDB {
         queryText: string,
         limit: number = 10,
         phraseText: string = queryText,
+        accepts?: (id: number) => boolean,
     ): HybridSearchResult[] {
         this.ensureKeywordIndex();
-        const kwResults = this.kwIndex.search(queryText, Math.max(limit * 4, 40));
+        const kwResults = this.kwIndex.search(queryText, Math.max(limit * 4, 40), accepts);
         if (kwResults.length === 0) return [];
 
         const chunkMap = this.fetchChunksBatch(kwResults.map(r => r.rowid));
@@ -1847,6 +1857,32 @@ export class NrekiDB {
             results.sort((a, b) => b.rrf_score - a.rrf_score);
         }
         return results.slice(0, limit);
+    }
+
+    /** The passages of long functions that match best, each on its own (context with `terms`). */
+    searchPassages(
+        queryText: string, limit: number, accepts: (id: number) => boolean,
+    ): Array<{ row: ChunkRecord; passage: number; score: number }> {
+        this.ensureKeywordIndex();
+        const found = this.kwIndex.searchPassages(queryText, limit * 2, accepts);
+        const rows = this.fetchChunksBatch([...new Set(found.map(hit => hit.rowid))]);
+        return found.flatMap(({ rowid, passage, score }) => {
+            const row = rows.get(rowid);
+            return row ? [{ row, passage, score: score * this.getPathBoost(row.path, row.node_type) }] : [];
+        }).sort((a, b) => b.score - a.score).slice(0, limit);
+    }
+
+    /** Chunks whose code holds `text` in any ASCII case and `matches`, with how many there are; none beyond `limit`. */
+    chunksContaining(
+        text: string, limit: number, accepts: (id: number) => boolean, matches: (code: string) => boolean,
+    ): { rows: ChunkRecord[]; total: number } {
+        const ids = (this.db.exec("SELECT id, raw_code FROM chunks WHERE instr(lower(raw_code), lower(?)) > 0", [text])[0]?.values ?? [])
+            .filter(([id, code]) => accepts(Number(id)) && matches(String(code))).map(([id]) => Number(id));
+        return { rows: ids.length > limit ? [] : [...this.fetchChunksBatch(ids).values()], total: ids.length };
+    }
+
+    chunkCount(): number {
+        return Number(this.db.exec("SELECT count(*) FROM chunks")[0]?.values[0][0] ?? 0);
     }
 
     /**
@@ -1964,17 +2000,18 @@ export class NrekiDB {
     }
 
     /**
-     * Find the heaviest files by total raw code size.
-     * Zero disk I/O - queries indexed data in SQLite.
+     * Estimate from each indexed file's stored size. Summing raw chunks double counts
+     * nested symbols. Older rows without sizes use their furthest indexed byte offset.
      */
     getTopHeavyFiles(limit: number = 5): Array<{ path: string; estimated_tokens: number }> {
         if (!this._ready) return [];
         const stmt = this.db.prepare(`
-            SELECT path, SUM(LENGTH(raw_code)) as total_chars
-            FROM chunks
-            WHERE lower(path) NOT LIKE '%.json'
-            GROUP BY path
-            ORDER BY total_chars DESC
+            SELECT f.path, CASE WHEN f.size >= 0 THEN f.size ELSE
+                COALESCE((SELECT MAX(end_index) FROM chunks c WHERE c.path = f.path), 0)
+            END AS bytes
+            FROM files f
+            WHERE lower(f.path) NOT LIKE '%.json' AND f.hash != ''
+            ORDER BY bytes DESC, f.path
             LIMIT ?
         `);
         try {
@@ -1982,10 +2019,10 @@ export class NrekiDB {
 
             const results: Array<{ path: string; estimated_tokens: number }> = [];
             while (stmt.step()) {
-                const row = stmt.getAsObject() as { path: string; total_chars: number };
+                const row = stmt.getAsObject() as { path: string; bytes: number };
                 results.push({
                     path: row.path,
-                    estimated_tokens: Math.ceil(row.total_chars / 3.5),
+                    estimated_tokens: Math.ceil(row.bytes / 3.5),
                 });
             }
             return results;
