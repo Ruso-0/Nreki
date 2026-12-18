@@ -7,7 +7,7 @@ import { AstSandbox } from "../src/ast-sandbox.js";
 import { batchSemanticEdit, type BatchEditOp } from "../src/semantic-edit.js";
 
 // The shapes are those of the batches Sonnet wrote in the A/B of 2026-12-17 that batch_edit refused
-// although each search_text was unique in its file (t03, t05 and t06 of D:\ab-mediciones\completa-20261217).
+// although each search_text was unique in its file (tasks t03, t05 and t06).
 const parser = new ASTParser();
 const sandbox = new AstSandbox();
 let dir: string;

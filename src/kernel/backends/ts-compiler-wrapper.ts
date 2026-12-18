@@ -344,13 +344,21 @@ interface ContractWalk {
     branch?: string;
     input: boolean;
     optional?: ContractMember;
+    field?: ContractMember;
+    unresolvedDependency: (type: ts.Type) => boolean;
 }
 
 import { detectFileSignatureRegressions } from "../ttrd.js";
+import { dependenciesMissing } from "../missing-dependencies.js";
 import { escapeRegExp } from "../../utils/imports.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { logger } from "../../utils/logger.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
+
+/** An unresolved symbol has the Any flag too, but isn't the type of JSON.parse or an explicit any. */
+function isErrorType(value: ts.Type): boolean {
+    return !!(value.flags & ts.TypeFlags.Any) && "intrinsicName" in value && value.intrinsicName === "error";
+}
 
 /** Compare exports before a syntax-only write using the same contract rules as the project kernel. */
 export async function standaloneContractError(
@@ -1028,6 +1036,26 @@ export class TsCompilerWrapper {
         };
     }
 
+    /** The installation can deprive a callback of its contextual type. It cannot
+     * justify dropping unrelated untyped parameters, even in the same file. */
+    private lostCallbackContext(diag: ts.Diagnostic, program: ts.Program): boolean {
+        if ((diag.code !== 7006 && diag.code !== 7031) || !diag.file || diag.start === undefined) return false;
+        const pos = diag.start;
+        const checker = program.getTypeChecker();
+        let node: ts.Node | undefined = diag.file;
+        let unresolved = false;
+        while (node) {
+            // A local declaration starts its own context. A callback inside that
+            // declaration can in turn get its parameter types from a missing API.
+            if (ts.isFunctionDeclaration(node) || ts.isVariableDeclaration(node)) unresolved = false;
+            const source = ts.isCallExpression(node) || ts.isNewExpression(node) ? node.expression
+                : ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) ? node.type : undefined;
+            if (source && isErrorType(checker.getTypeAtLocation(source))) unresolved = true;
+            node = ts.forEachChild(node, child => child.pos <= pos && pos < child.end ? child : undefined);
+        }
+        return unresolved && dependenciesMissing(diag.file.fileName, this.projectRoot);
+    }
+
     private toStructured(diag: ts.Diagnostic): NrekiStructuredError {
         const pos = diag.file && diag.start != null
             ? ts.getLineAndCharacterOfPosition(diag.file, diag.start)
@@ -1167,7 +1195,7 @@ export class TsCompilerWrapper {
         visited: Set<ts.Type> = new Set()
     ): { total: number; hard: number } {
         const score = { total: 0, hard: 0 };
-        if (depth > 3) return score;
+        if (depth > 3 || context.unresolvedDependency(type)) return score;
         if (type.flags & ts.TypeFlags.Object) {
             if (visited.has(type)) return score;
             visited = new Set(visited).add(type);
@@ -1237,7 +1265,18 @@ export class TsCompilerWrapper {
                     context.objectInputs.set(key, fits ? { broad, nullish, toxicity, optionalAt } : null);
                 }
             }
-            walk(sig.getReturnType(), { ...context, path: sigPath + "()", optional: undefined });
+            const result = sig.getReturnType();
+            const field = context.field;
+            if (field?.path === context.path && !context.input) {
+                // A class's public methods sit under its synthetic prototype. Even
+                // awaitable results can reach the general walk's depth limit there.
+                const value = checker.getAwaitedType(result) ?? result;
+                if (!context.unresolvedDependency(value) && this.isTopType(value, checker)) {
+                    field.outputRisk = Math.max(field.outputRisk ?? 0, value.flags & ts.TypeFlags.Any ? 10 : 2);
+                    field.opaqueReturn = true;
+                }
+            }
+            walk(result, { ...context, path: sigPath + "()", optional: undefined });
         }
 
         if (type.flags & ts.TypeFlags.Object) {
@@ -1251,8 +1290,12 @@ export class TsCompilerWrapper {
                 const path = /^[\w$]+$/.test(name)
                     ? (context.path ? context.path + "." + name : name)
                     : context.path + "[" + JSON.stringify(name) + "]";
-                const member = { path, branch: context.branch, typeStr: checker.typeToString(value, propDecl), toxicity: 0, optionalUnknown: 0 };
-                member.toxicity = walk(value, { ...context, path, optional: prop.flags & ts.SymbolFlags.Optional ? member : context.optional });
+                const member: ContractMember = { path, branch: context.branch, typeStr: checker.typeToString(value, propDecl), toxicity: 0, optionalUnknown: 0 };
+                if (!context.input && !context.unresolvedDependency(value)) {
+                    if (value.flags & ts.TypeFlags.Any) member.outputRisk = 10;
+                    else if (value.flags & ts.TypeFlags.Unknown) member.outputRisk = 2;
+                }
+                member.toxicity = walk(value, { ...context, path, field: member, optional: prop.flags & ts.SymbolFlags.Optional ? member : context.optional });
                 const key = context.branch ? JSON.stringify([context.branch, path]) : path;
                 const prior = context.members.get(key);
                 if (prior) {
@@ -1260,6 +1303,8 @@ export class TsCompilerWrapper {
                     if (prior.toxicity && !member.toxicity) member.typeStr = prior.typeStr;
                     member.toxicity += prior.toxicity;
                     member.optionalUnknown += prior.optionalUnknown;
+                    member.outputRisk = Math.max(prior.outputRisk ?? 0, member.outputRisk ?? 0);
+                    member.opaqueReturn ||= prior.opaqueReturn;
                 }
                 context.members.set(key, member);
             }
@@ -1379,13 +1424,16 @@ export class TsCompilerWrapper {
      * `Promise<unknown>`). A type predicate returns boolean, and an `unknown`
      * parameter is an input to narrow: neither counts.
      */
-    private isOpaqueExport(exp: ts.Symbol, type: ts.Type, checker: ts.TypeChecker): boolean {
+    private isOpaqueExport(exp: ts.Symbol, type: ts.Type, checker: ts.TypeChecker, context: ContractWalk): boolean {
         if (!(exp.flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Variable)) &&
             !(exp.valueDeclaration && ts.isExportAssignment(exp.valueDeclaration))) return false;
         const signatures = type.getCallSignatures();
-        if (signatures.length === 0) return this.isTopType(type, checker);
-        return signatures.some(sig => !this.declaredByLibrary(sig.getDeclaration())
-            && this.isTopType(checker.getAwaitedType(sig.getReturnType()) ?? sig.getReturnType(), checker));
+        if (signatures.length === 0) return !context.unresolvedDependency(type) && this.isTopType(type, checker);
+        return signatures.some(sig => {
+            if (this.declaredByLibrary(sig.getDeclaration())) return false;
+            const result = checker.getAwaitedType(sig.getReturnType()) ?? sig.getReturnType();
+            return !context.unresolvedDependency(result) && this.isTopType(result, checker);
+        });
     }
 
     async extractCanonicalTypes(files: Set<string>): Promise<Map<string, Map<string, PreEditContract>>> {
@@ -1403,6 +1451,11 @@ export class TsCompilerWrapper {
             const fileSymbol = checker.getSymbolAtLocation(sf);
             if (!fileSymbol || !fileSymbol.exports) continue;
 
+            // TS displays its error sentinel as "any" too. Only that sentinel can
+            // be discounted on a fresh clone. JSON.parse and real anys still count.
+            let missing: boolean | undefined;
+            const unresolvedDependency = (value: ts.Type): boolean => isErrorType(value)
+                && (missing ??= dependenciesMissing(posixPath, this.projectRoot));
             const fileContracts = new Map<string, PreEditContract>();
             const exports = checker.getExportsOfModule(fileSymbol);
 
@@ -1421,9 +1474,11 @@ export class TsCompilerWrapper {
                 const members = new Map<string, ContractMember>();
                 const objectInputs: NonNullable<PreEditContract["objectInputs"]> = new Map();
                 const inputArity = new Map<string, number>();
-                const { total: toxicity, hard: hardToxicity } = this.getToxicityScoreFromType(type, checker, { members, objectInputs, inputArity, path: "", input: false });
-                const isUntyped = (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
-                const opaque = this.isOpaqueExport(target, type, checker);
+                const context: ContractWalk = { members, objectInputs, inputArity, path: "", input: false, unresolvedDependency };
+                const { total: toxicity, hard: hardToxicity } = this.getToxicityScoreFromType(type, checker, context);
+                const isUntyped = (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 && !unresolvedDependency(type);
+                const opaque = this.isOpaqueExport(target, type, checker, context)
+                    || [...members.values()].some(member => member.opaqueReturn);
 
                 let typeStr = checker.typeToString(type, undefined, ts.TypeFormatFlags.UseFullyQualifiedType);
                 const cleanType = typeStr.replace(/\s+/g, " ");
@@ -1460,8 +1515,18 @@ export class TsCompilerWrapper {
             for (const [symbol, oldData] of preSymbols.entries()) {
                 const newData = postSymbols.get(symbol);
                 if (!newData) continue;
-                const newlyUnsafe = newData.hardToxicity > oldData.hardToxicity ||
+                // Removing an old any/unknown must not mask a different member's
+                // loss of type, even when the export's aggregate score improved.
+                let newlyUnsafe = newData.hardToxicity > oldData.hardToxicity ||
                     (newData.isUntyped && !oldData.isUntyped) || (newData.opaque && !oldData.opaque);
+                if (!newlyUnsafe) for (const [name, member] of newData.members) {
+                    if (!member.outputRisk) continue;
+                    const before = oldData.members.get(name);
+                    if ((before || member.opaqueReturn) && member.outputRisk > (before?.outputRisk ?? 0)) {
+                        newlyUnsafe = true;
+                        break;
+                    }
+                }
                 if (!newlyUnsafe && newData.toxicity <= oldData.toxicity) continue;
 
                 // If a discriminant itself changed, fall back to the old field path.
@@ -1493,7 +1558,8 @@ export class TsCompilerWrapper {
                     if (oldType === newType) {
                         for (const [name, member] of newData.members) {
                             const before = previousMember(name, member);
-                            if (member.toxicity - (before ? 0 : member.optionalUnknown) <= (before?.toxicity ?? 0)) continue;
+                            if (member.toxicity - (before ? 0 : member.optionalUnknown) <= (before?.toxicity ?? 0)
+                                && (member.outputRisk ?? 0) <= (before?.outputRisk ?? 0)) continue;
                             oldType = `${member.path ?? name}: ${before?.typeStr ?? "(new member)"}`;
                             newType = `${member.path ?? name}: ${member.typeStr}`;
                             break;
@@ -1810,7 +1876,7 @@ export class TsCompilerWrapper {
                     const entry = this.baselineEntry(d);
                     if (entry.content !== null && take(free(baselineContent.get(entry.content)))) continue;
                     if (take(free(baselineFine.get(entry.fine)))) continue;
-                    errors.push(this.toStructured(d));
+                    if (!this.lostCallbackContext(d, postProg)) errors.push(this.toStructured(d));
                 }
             }
 
@@ -2021,7 +2087,7 @@ export class TsCompilerWrapper {
         // Store raw diagnostics for attemptAutoHealing bridge (until Act 5)
         this.lastRawDiagnostics = fatalErrors;
 
-        return fatalErrors.map(d => this.toStructured(d));
+        return fatalErrors.filter(d => !this.lostCallbackContext(d, program)).map(d => this.toStructured(d));
     }
 
     // Safe fix whitelist: only 100% structural fixes that don't mutate business logic.

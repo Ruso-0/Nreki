@@ -8,11 +8,13 @@ import fs from "fs";
 import path from "path";
 import type { NrekiStructuredError } from "./types.js";
 
-/** Modules, globals and namespaces that come from packages, and the implicit any their absence leaves. */
+/** Missing packages, ambient globals, namespaces and JSX declarations. */
 const ENVIRONMENT_CODES = new Set([
     "TS2307", "TS2792", "TS2882", "TS2875", "TS7016", "TS2688",
     "TS2503", "TS2580", "TS2582", "TS2584", "TS2591", "TS2593",
-    "TS7005", "TS7006", "TS7026", "TS7031", "TS7034", "TS7053",
+    // TS7006/TS7031 depend on whether a callback lost its contextual type.
+    // The TypeScript backend still has the source tree and checks those there.
+    "TS7026",
 ]);
 
 /** The package `file` belongs to declares dependencies, and no node_modules from there up holds any. */

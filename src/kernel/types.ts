@@ -75,6 +75,9 @@ export interface PreEditContract {
         toxicity: number;
         /** The score from `unknown` and `object` under an optional field. */
         optionalUnknown: number;
+        /** Top types at this particular field or method return, independent of sibling fields. */
+        outputRisk?: number;
+        opaqueReturn?: boolean;
         path?: string;
         branch?: string;
     }>;

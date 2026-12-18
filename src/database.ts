@@ -559,7 +559,7 @@ export class NrekiDB {
         }
         try {
             const now = this.stampOnDisk();
-            if (now !== examined) {
+            if (now === null || now !== examined) {
                 // Moved away (e.g. into another process's quarantine): nothing is left here to
                 // protect, and an image saved here later is still verified before each save.
                 if (now === null && this.imageGone()) return { kind: "gone" };
@@ -587,11 +587,14 @@ export class NrekiDB {
         }
     }
 
-    /** Whether sql.js can read `db`: it opens any bytes and fails only at the first query. */
+    /**
+     * sql.js may read the schema even when table pages are corrupt. Check structural integrity
+     * on open and before merging a peer's replacement. This omits the slower cross-checks
+     * between table rows and their indexes performed by integrity_check.
+     */
     private static readable(db: SqlJsDatabase): boolean {
         try {
-            db.exec("SELECT COUNT(*) FROM sqlite_master");
-            return true;
+            return db.exec("PRAGMA quick_check(1)")[0]?.values[0]?.[0] === "ok";
         } catch {
             return false;
         }
@@ -1069,6 +1072,11 @@ export class NrekiDB {
         // ~50 000/engine that the caching avoided.
         if (this.noSaveReason !== null) return;
         const onDisk = this.stampOnDisk();
+        if (onDisk === null && !this.imageGone()) {
+            // A stat failure does not give this session permission to overwrite a peer's image.
+            this.stopSaving("the index file could not be identified before saving");
+            return;
+        }
         if (onDisk !== null && onDisk !== this.diskStamp && !this.mergeMemoryFromDisk()) {
             this.stopSaving("the replacement index could not be verified and must be recovered on the next open");
             return;

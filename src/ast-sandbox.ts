@@ -94,6 +94,36 @@ const COMMENT_NODE_TYPES = new Set(["comment", "line_comment", "block_comment", 
 /** Python statements whose `Any` is not a use of it (see findPythonAnyReferences). */
 const PYTHON_IMPORT_NODE_TYPES = new Set(["import_statement", "import_from_statement", "future_import_statement"]);
 
+/** Bind the names used in Python type expressions, without treating imports themselves as uses. */
+type PythonBindings = Map<string, string>;
+const pythonTyping = (name: string): boolean => name === "typing" || name === "typing_extensions";
+
+// Keep the map copied into each nested scope proportional to typing imports, not file size.
+function shadowPythonName(bindings: PythonBindings, name: string): void {
+    if (bindings.has(name) || pythonTyping(name) || /^(?:Any|Annotated|Literal|cast)$/.test(name)) bindings.set(name, "");
+}
+
+function bindPythonImports(node: Parser.SyntaxNode, bindings: PythonBindings): void {
+    const module = node.childForFieldName("module_name");
+    for (const child of node.namedChildren) {
+        if (child.id === module?.id || (child.type !== "dotted_name" && child.type !== "aliased_import")) continue;
+        const name = child.childForFieldName("name")?.text ?? child.text;
+        const local = child.childForFieldName("alias")?.text ?? name.split(".")[0];
+        const imported = module ? pythonTyping(module.text) : pythonTyping(name);
+        if (imported) bindings.set(local, name);
+        else shadowPythonName(bindings, local);
+    }
+}
+
+/** A name from typing, optionally qualified or aliased. A local binding shadows a typing name. */
+function pythonTypingName(node: Parser.SyntaxNode | null, bindings: PythonBindings): string {
+    if (node?.type === "identifier") return bindings.get(node.text) ?? node.text;
+    if (node?.type !== "attribute") return "";
+    const object = node.childForFieldName("object");
+    return object && pythonTyping(bindings.get(object.text) ?? object.text)
+        ? node.childForFieldName("attribute")?.text ?? "" : "";
+}
+
 // ─── AstSandbox ──────────────────────────────────────────────────────
 
 export class AstSandbox {
@@ -354,12 +384,12 @@ export class AstSandbox {
     }
 
     /**
-     * Python: every name `Any` (typing.Any, t.Any, a bare Any) outside import
-     * statements, in source order, for the differential no-new-Any check
-     * (any-guard.ts, audit 2026-12-04 M1). Strings, comments and the builtin
-     * `any()` are not names `Any`. null when the grammar is unavailable.
+     * Python typing.Any, including its imported aliases and forward annotations.
+     * Compare uses within each declaration. Ordinary string values, import statements
+     * and metadata such as Literal["Any"] are not references to the type.
      */
     async findPythonAnyReferences(code: string): Promise<AnyReference[] | null> {
+        if (!code.includes("Any")) return [];
         await this.initialize();
         const lang = await this.loadLanguage("python");
         if (!lang) return null;
@@ -368,27 +398,88 @@ export class AstSandbox {
             return safeParse(parser, code, (tree) => {
                 const lines = code.split(/\r?\n/);
                 const found: AnyReference[] = [];
-                const visit = (node: Parser.SyntaxNode, depth: number, scope: string): void => {
-                    if (depth > 500 || PYTHON_IMPORT_NODE_TYPES.has(node.type)) return;
-                    if (node.type === "function_definition" || node.type === "class_definition") {
-                        scope += "/" + node.childForFieldName("name")?.text;
-                    } else if (node.type === "assignment") {
-                        const target = node.childForFieldName("left");
-                        if (target?.type === "identifier") scope += "/" + target.text;
-                    }
-                    if (node.type === "identifier") {
-                        if (code.slice(node.startIndex, node.endIndex) === "Any") {
-                            const { row, column } = node.startPosition;
+                const visit = (node: Parser.SyntaxNode, depth: number, scope: string, bindings: PythonBindings,
+                    inType = false, forward?: Parser.Point): void => {
+                    if (depth > 500) return;
+                    if (PYTHON_IMPORT_NODE_TYPES.has(node.type)) return bindPythonImports(node, bindings);
+                    if (node.type === "identifier" || node.type === "attribute") {
+                        // Keep visiting the receiver of e.g. cast(A, value).field, never treat .A as an alias.
+                        const receiver = node.type === "attribute" ? node.childForFieldName("object") : null;
+                        if (receiver && receiver.type !== "identifier") visit(receiver, depth + 1, scope, bindings, inType, forward);
+                        if ((inType || node.type === "attribute" || node.text === "Any")
+                            && pythonTypingName(node, bindings) === "Any") {
+                            const pos = (node.childForFieldName("attribute") ?? node).startPosition;
+                            const row = forward?.row ?? pos.row;
+                            const column = (forward?.column ?? 0) + pos.column;
                             found.push({ line: row + 1, column: column + 1, lineText: (lines[row] ?? "").trim(), scope });
                         }
                         return;
                     }
-                    for (let i = 0; i < node.childCount; i++) {
-                        const child = node.child(i);
-                        if (child) visit(child, depth + 1, scope);
+                    if (node.type === "string") {
+                        // Reuse the grammar for e.g. "dict[str, t.Any]". No evaluation or escape decoding.
+                        if (!inType || forward) return;
+                        const part = node.namedChildren.find(c => c.type === "string_content");
+                        if (!part || part.startPosition.row !== part.endPosition.row) return;
+                        const prefix = "_: ";
+                        safeParse(parser, prefix + part.text, parsed => {
+                            const annotation = parsed.rootNode.firstNamedChild?.firstNamedChild?.childForFieldName("type");
+                            if (annotation && !parsed.rootNode.hasError) visit(annotation, depth + 1, scope, bindings, true,
+                                { row: part.startPosition.row, column: part.startPosition.column - prefix.length });
+                        });
+                        return;
+                    }
+                    if (node.type === "function_definition" || node.type === "class_definition") {
+                        const name = node.childForFieldName("name");
+                        const local = new Map(bindings);
+                        if (name) {
+                            scope += "/" + name.text;
+                            shadowPythonName(local, name.text);
+                        }
+                        for (const param of node.childForFieldName("parameters")?.namedChildren ?? []) {
+                            const id = param.type === "identifier" ? param : param.firstNamedChild;
+                            if (id?.type === "identifier") shadowPythonName(local, id.text);
+                        }
+                        for (const child of node.namedChildren) {
+                            if (child.id !== name?.id) visit(child, depth + 1, scope, child.type === "block" ? local : bindings);
+                        }
+                        if (name) shadowPythonName(bindings, name.text);
+                        return;
+                    }
+                    if (node.type === "typed_parameter" || node.type === "typed_default_parameter") {
+                        const id = node.firstNamedChild;
+                        if (id?.type === "identifier") scope += "/parameter:" + id.text;
+                    }
+                    if (node.type === "assignment") {
+                        const left = node.childForFieldName("left");
+                        if (left?.type === "identifier") {
+                            scope += "/" + left.text;
+                            for (const child of node.namedChildren) {
+                                if (child.id !== left.id) visit(child, depth + 1, scope, bindings, child.type === "identifier");
+                            }
+                            shadowPythonName(bindings, left.text);
+                            return;
+                        }
+                    }
+                    if (node.type === "generic_type" || node.type === "subscript") {
+                        const kind = pythonTypingName(node.firstNamedChild, bindings);
+                        if (kind === "Literal") return;
+                        if (kind === "Annotated") {
+                            const arg = node.type === "generic_type" ? node.namedChild(1)?.firstNamedChild : node.namedChild(1);
+                            if (arg) visit(arg, depth + 1, scope, bindings, true, forward);
+                            return;
+                        }
+                    }
+                    const cast = node.type === "argument_list" && pythonTypingName(node.parent?.firstNamedChild ?? null, bindings) === "cast";
+                    for (let i = 0; i < node.namedChildCount; i++) {
+                        const child = node.namedChild(i);
+                        if (!child) continue;
+                        if (i === 0 && child.type === "identifier" && /^(?:typed_parameter|typed_default_parameter|default_parameter|keyword_argument)$/.test(node.type)) continue;
+                        if (node.type === "parameters" && child.type === "identifier") continue;
+                        const typeArg = node.type === "subscript" && i > 0 && child.type === "identifier";
+                        visit(child, depth + 1, scope, bindings, inType || node.type === "type" || typeArg || (cast && i === 0), forward);
                     }
                 };
-                visit(tree.rootNode, 0, "");
+                visit(tree.rootNode, 0, "", new Map());
                 return found;
             });
         } finally {

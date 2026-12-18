@@ -13,9 +13,10 @@ interface DirectHook { event: string; matcher?: string; timeout: number; input: 
 /** `${…}` is filled in by Claude Code from the hook's payload; a field that is not there arrives empty. */
 const DIRECT_HOOKS: readonly DirectHook[] = [
     {
-        event: "PreToolUse", matcher: "Edit|Write", timeout: 20,
+        event: "PreToolUse", matcher: "Edit|Write|MultiEdit", timeout: 20,
         input: {
             event: "pre", session: "${session_id}", tool: "${tool_name}", file: "${tool_input.file_path}",
+            edits: "${tool_input.edits}",
             old: "${tool_input.old_string}", new: "${tool_input.new_string}", all: "${tool_input.replace_all}", content: "${tool_input.content}",
         },
     },
@@ -56,6 +57,16 @@ export function hasDirectHooks(hooks: Record<string, unknown>): boolean {
 /** Write the missing or outdated ones into `hooks`, beside whatever the user has there. Returns how many changed. */
 export function mergeDirectHooks(hooks: Record<string, unknown>): number {
     let changed = 0;
+    // MultiEdit joined the native edit matcher. Keep other hooks using the old matcher intact.
+    const pre = hooks.PreToolUse;
+    if (Array.isArray(pre)) {
+        hooks.PreToolUse = pre.flatMap(entry => {
+            if (!isObject(entry) || entry.matcher !== "Edit|Write" || !Array.isArray(entry.hooks)
+                || !entry.hooks.some(isDirectHook)) return [entry];
+            const others = entry.hooks.filter(h => !isDirectHook(h));
+            return others.length ? [{ ...entry, hooks: others }] : [];
+        });
+    }
     for (const h of DIRECT_HOOKS) {
         const mine = entriesOf(hooks, h);
         const call = callOf(h);

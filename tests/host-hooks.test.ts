@@ -99,6 +99,7 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.batch()).not.toContain("error(s)");
         const held = await s.send("stop", { active: "false" });
         expect(held.reason).toContain("src/page.ts:2:14 TS2322");
+        expect((await s.send("stop", { active: "true" })).reason).toContain("src/page.ts:2:14 TS2322");
         await s.edit("src/page.ts", "shown: number", "shown: string");
         expect(await s.batch()).toContain("are fixed");
         expect(await s.send("stop", { active: "false" })).toEqual({});
@@ -199,6 +200,43 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.send("stop", { active: "true" })).toEqual({});
     });
 
+    it("Stop checks pending edits even when PostToolBatch was skipped or failed", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        await s.edit("src/price.ts", "return unit;", "return unit as any;");
+        expect((await s.send("stop")).reason).toContain("return unit as any");
+        await s.edit("src/price.ts", "return unit as any;", "return unit;");
+        expect(await s.send("stop")).toEqual({});
+        vi.spyOn(s.kernel!, "reviewAppliedEdits").mockRejectedValueOnce(new Error("temporary outage"));
+        await s.edit("src/price.ts", "return unit;", "return String(unit);");
+        expect(await s.batch()).toBe("");
+        expect((await s.send("stop")).reason).toContain("TS2322");
+    });
+
+    it("an early error in a batch of more than 40 files stays open until corrected", async () => {
+        const s = await session({}, "syntax");
+        for (let i = 0; i < 41; i++) {
+            const rel = `src/file${i}.ts`;
+            s.write(rel, i === 0 ? "export const value = 1 as any;" : "export const value = 1;");
+            await s.send("edited", { file: s.at(rel), kind: "create" });
+        }
+        expect(await s.batch()).toContain("src/file0.ts");
+        expect((await s.send("stop")).reason).toContain("src/file0.ts");
+        await s.edit("src/file0.ts", "1 as any", "1");
+        expect(await s.send("stop")).toEqual({});
+    });
+
+    it("uses the pre-write baseline when the host omits originalFile, but ignores cancelled writes", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        const file = s.at("src/price.ts");
+        const content = PRICE.replace("return unit;", "return String(unit);");
+        expect(await s.send("pre", { tool: "Write", file, content })).toEqual({});
+        expect(await s.send("stop")).toEqual({});
+        expect(await s.send("pre", { tool: "Write", file, content })).toEqual({});
+        s.write("src/price.ts", content);
+        await s.send("edited", { file, kind: "update", before: "" });
+        expect(await s.batch()).toContain("TS2322");
+    });
+
     it("a new suppression is an error too", async () => {
         const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
         await s.edit("src/price.ts", "    return unit;", "    // @ts-ignore\n    return unit;");
@@ -256,6 +294,12 @@ describe("native edits are type-checked without a tool call", () => {
         expect(dependenciesMissing(s.at("src/schema.ts"), s.root)).toBe(true);
         await s.edit("src/schema.ts", "export const limit", 'import { z } from "zod";\nexport const ids = z.array(z.string()).transform((list) => list.map((id) => id.trim()));\nexport const limit');
         expect(await s.batch()).not.toContain("error(s)");
+        await s.edit("src/schema.ts", "limit = 3", "limit = JSON.parse('3')");
+        const weak = await s.batch();
+        expect(weak).toContain("weaker type limit:");
+        expect(weak).not.toContain("weaker type ids:");
+        await s.edit("src/schema.ts", "limit = JSON.parse('3')", "limit = 3");
+        expect(await s.batch()).toContain("are fixed");
         await s.edit("src/schema.ts", "limit = 3", "limit: string = 3");
         expect(await s.batch()).toContain("TS2322");
         await s.edit("src/schema.ts", 'from "zod"', 'from "./missing"');
@@ -297,14 +341,34 @@ describe("an edit that adds an any or a suppression is refused before it is writ
         expect(refused(await pre("src/new.ts", { tool: "Write", content: "export const a: any = 1;\nexport const b: any = 2;\n" })).match(/:\d+:\d+ any /g)).toHaveLength(2);
         // Every one is listed, not just the first.
         expect(refused(await edit("src/price.ts", "unit: number)", "unit: any, rate: any)")).match(/src\/price\.ts:1:\d+ any/g)).toHaveLength(2);
-        // Allowed: unknown, an edit near an any that was there before, an old_string Claude Code will refuse itself, other files.
-        expect(await edit("src/price.ts", "unit: number)", "unit: unknown)")).toEqual({});
+        expect(refused(await edit("src/price.ts", "unit: number)", "unit: unknown)"))).toContain("unknown");
+        // A new validation boundary and a catch parameter still need narrowing.
+        expect(await pre("src/check.ts", { tool: "Write", content:
+            'export function parse(x: unknown): number { if (typeof x === "number") return x; throw Error(); }' +
+            'try { parse(0); } catch (err: unknown) { if (err instanceof Error) console.log(err.message); }',
+        })).toEqual({});
         expect(await edit("src/old.ts", "= 1;", "= 2;")).toEqual({});
         expect(await edit("src/price.ts", "not in the file", "x: any")).toEqual({});
         expect(await pre("notes.md", { tool: "Write", content: "any" })).toEqual({});
         // Without the tool's name, the fields tell an Edit from a Write.
         expect(refused(await pre("src/price.ts", { old: "unit: number)", new: "unit: any)" }))).toContain("any");
         expect(fs.readFileSync(s.at("src/price.ts"), "utf8")).toBe(PRICE);
+    });
+
+    it("previews sequential MultiEdit entries and refuses uninspectable edits", async () => {
+        const s = await session({ "src/price.ts": PRICE }, "syntax");
+        const file = s.at("src/price.ts");
+        const first = { old_string: "return unit;", new_string: "return 2 * unit;" };
+        const bad = { old_string: "2 * unit", new_string: "unit as any" };
+        const good = { ...bad, new_string: "unit * 3" };
+        const multi = (edits: string | Array<typeof first>) =>
+            handleHostHook({ event: "pre", tool: "MultiEdit", file, edits }, s.deps);
+        expect(refused(await multi(JSON.stringify([first, bad])))).toContain("unit as any");
+        expect(refused(await multi([first, bad]))).toContain("unit as any");
+        expect(await multi([first, good])).toEqual({});
+        expect(refused(await multi("[object Object]"))).toContain("batch_edit");
+        expect(refused(await multi("[]"))).toContain("batch_edit");
+        expect(fs.readFileSync(file, "utf8")).toBe(PRICE);
     });
 
     it("refuses a shell command that writes a source file, and nothing else", async () => {
@@ -319,6 +383,12 @@ describe("an edit that adds an any or a suppression is refused before it is writ
             "node -e \"require('fs').writeFileSync('src/a.ts', 'x')\"",
             "Set-Content -Path src\\price.ts -Value $x",
             "git apply fix.diff",
+            "sed -i 's/a/b/;s/c/d/' 'src/price list.ts'",
+            "echo x > \"src/new file.ts\"",
+            "node --eval \"require('fs').appendFileSync('src/x.ts', 'x')\"",
+            "python -c \"open('src/a.py', 'r+').write(x)\"",
+            "[IO.File]::WriteAllText('src/price.ts', $text)",
+            "bash -c 'git apply fix.diff'",
         ]) expect(refused(await shell(command)), command).toContain("writes a source file");
         for (const command of [
             "npx tsc --noEmit -p . 2>&1 | tail -20",
@@ -329,6 +399,9 @@ describe("an edit that adds an any or a suppression is refused before it is writ
             "python - <<'EOF'\nprint(open('src/price.ts').read())\nEOF",
             "git apply --check fix.diff",
             "git format-patch -1",
+            "rg 'git apply' src",
+            "rg 'sed -i' src/price.ts",
+            "cat src/price.ts > src/price.ts.backup",
         ]) expect(await shell(command), command).toEqual({});
     });
 });
@@ -356,7 +429,14 @@ describe("registering the direct hooks", () => {
         expect(hasDirectHooks(hooks)).toBe(true);
         expect(mergeDirectHooks(hooks)).toBe(0);
         expect((hooks.Stop as unknown[])[0]).toEqual(mine);
-        expect((hooks.PreToolUse as Array<{ matcher: string }>).map(e => e.matcher)).toEqual(["Edit|Write", "Bash|PowerShell"]);
+        expect((hooks.PreToolUse as Array<{ matcher: string }>).map(e => e.matcher)).toEqual(["Edit|Write|MultiEdit", "Bash|PowerShell"]);
+        const original = { type: "command", command: "echo user" };
+        const legacy = { matcher: "Edit|Write", hooks: [original, { type: "mcp_tool", tool: "nreki_hook" }] };
+        const oldSettings = { PreToolUse: [legacy] };
+        mergeDirectHooks(oldSettings);
+        expect(oldSettings.PreToolUse[0]).toEqual({ matcher: "Edit|Write", hooks: [original] });
+        expect(oldSettings.PreToolUse.filter(e => e.hooks.some(isDirectHook))).toHaveLength(2);
+        expect(JSON.stringify(oldSettings.PreToolUse)).toContain("${tool_input.edits}");
         const calls = Object.values(hooks).flatMap(entries => (entries as Array<{ hooks: Array<Record<string, unknown>> }>).flatMap(e => e.hooks)).filter(isDirectHook);
         expect(calls).toHaveLength(6);
         calls[0].timeout = 1;

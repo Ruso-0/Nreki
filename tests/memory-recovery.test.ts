@@ -119,6 +119,69 @@ describe("memory recovery paths", () => {
         expect(fs.readFileSync(path.join(root, ".nreki", "quarantine", moved[0])).equals(garbage)).toBe(true);
     });
 
+    it("rebuilds a damaged files table while preserving notes and the original bytes", async () => {
+        const db = await open();
+        db.upsertFile("src/before.ts", "h".padEnd(64, "0"), 1, 1);
+        expect(db.writeMemory({ notes: [["nreki_scratchpad", "keep this note"]] }).state).toBe("saved");
+        db.save();
+        db.close();
+
+        const raw = new DatabaseSync(dbPath, { readOnly: true });
+        let page: number;
+        try {
+            page = Number(raw.prepare("SELECT rootpage FROM sqlite_master WHERE name='files' AND type='table'").get()?.rootpage);
+        } finally {
+            raw.close();
+        }
+        const image = fs.readFileSync(dbPath);
+        const pageSize = image.readUInt16BE(16) === 1 ? 65536 : image.readUInt16BE(16);
+        expect(page).toBeGreaterThan(1);
+        expect(page * pageSize).toBeLessThanOrEqual(image.length);
+        image.fill(0xff, (page - 1) * pageSize, page * pageSize);
+        fs.writeFileSync(dbPath, image);
+        const damaged = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+            expect(Number(damaged.prepare("SELECT COUNT(*) AS n FROM sqlite_master").get()?.n)).toBeGreaterThan(0);
+            expect(damaged.prepare("PRAGMA quick_check(1)").get()?.quick_check).not.toBe("ok");
+        } finally {
+            damaged.close();
+        }
+
+        const rebuilt = await open();
+        expect(rebuilt.getMemoryNote("nreki_scratchpad")).toBe("keep this note");
+        rebuilt.upsertFile("src/after.ts", "h".padEnd(64, "0"), 1, 1);
+        rebuilt.save();
+        rebuilt.close();
+        expect(rowsIn(dbPath, "files")).toBe(1);
+        const moved = quarantined().filter(name => name.startsWith(".nreki.db."));
+        expect(moved).toHaveLength(1);
+        expect(fs.readFileSync(path.join(root, ".nreki", "quarantine", moved[0])).equals(image)).toBe(true);
+        const again = await open();
+        expect(again.getMemoryNote("nreki_scratchpad")).toBe("keep this note");
+        again.close();
+        expect(quarantined().filter(name => name.startsWith(".nreki.db."))).toEqual(moved);
+    });
+
+    it("keeps a replacement image if stat fails before a save", async () => {
+        const session = await open();
+        session.save();
+        const replacement = Buffer.from("only copy on disk".repeat(128));
+        fs.writeFileSync(dbPath, replacement);
+        const stat = fs.statSync;
+        const spy = vi.spyOn(fs, "statSync").mockImplementation((target, options) => {
+            if (path.resolve(String(target)) === dbPath) throw Object.assign(new Error("stat failed"), { code: "EIO" });
+            return stat(target, options);
+        });
+        try {
+            session.save();
+        } finally {
+            spy.mockRestore();
+            session.close();
+        }
+        expect(fs.readFileSync(dbPath)).toEqual(replacement);
+        expect(quarantined()).toEqual([]);
+    });
+
     it.each(["damaged", "foreign"])("keeps the only %s image across saves and restarts until quarantine succeeds", async (kind) => {
         if (kind === "foreign") {
             useTrustDir(tmp("nreki-foreign-trust-"));

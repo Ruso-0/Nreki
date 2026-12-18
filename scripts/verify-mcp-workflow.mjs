@@ -118,7 +118,13 @@ async function checkHostHooks(tools) {
     const denied = output => output.hookSpecificOutput?.permissionDecision === "deny" ? output.hookSpecificOutput.permissionDecisionReason : "";
     assert.match(denied(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: any)", all: "" })), / any /);
     assert.match(denied(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: number) /* x */ // @ts-ignore", all: "" })), /@ts-ignore/);
-    assert.deepEqual(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: unknown)", all: "" }), {});
+    assert.match(denied(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: unknown)", all: "" })), /unknown/);
+    assert.match(denied(await hook({ event: "pre", tool: "Write", file: price,
+        content: source[price].replace("return unit;", "return unit as any;") })), /any/);
+    assert.match(denied(await hook({ event: "pre", tool: "MultiEdit", file: price,
+        edits: JSON.stringify([{ old_string: "return unit;", new_string: "return unit as unknown as number;" }]) })), /double cast/);
+    assert.deepEqual(await hook({ event: "pre", tool: "Write", file: price,
+        content: source[price] + "function parse(v: unknown) { return typeof v === 'number' ? v : 0; }\n" }), {});
     assert.match(denied(await hook({ event: "shell", command: `sed -i 's/number/any/' ${path.basename(price)}` })), /writes a source file/);
     assert.equal(read(price), source[price]);
     console.log("PASS  Direct hooks named the broken caller, held the turn while it stayed, noticed the fix, and refused new any, suppressions and shell writes.");
@@ -203,6 +209,12 @@ async function verify() {
     await check("guard", { action: "status" }, [/NREKI status/i,
         /batch_edit .*1 accepted, 2 rejected/, /Observed previews: 1 allowed, 1 denied, 0 skipped/]);
     await check("guard", { action: "report" }, [/Session Report/i, /NREKI calls: [1-9]/]);
+    const checked = snapshot();
+    await check("code", { action: "batch_edit", edits: [
+        { path: archive, mode: "patch", search_text: "return 10;", replace_text: "return 20;" },
+        { path: price, mode: "patch", search_text: "return unit * count;", replace_text: "return (unit as unknown as number) * count;" },
+    ] }, [/double cast/], true);
+    assert.deepEqual(snapshot(), checked, "Unsafe cast changed part of a batch");
     await check("guard", { action: "reset" }, [/circuit breaker/i]);
     const out = path.join(scratch, "compiled");
     compile(out);
@@ -235,7 +247,8 @@ try {
     } finally {
         assert.equal(path.dirname(fs.realpathSync(scratch)), temp);
         assert.match(path.basename(scratch), /^nreki-mcp-workflow-[\w-]+$/);
-        fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+        // On Windows the server's working directory can remain locked briefly after close().
+        await fs.promises.rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
         assert.ok(!fs.existsSync(scratch), "Temporary workspace was not removed");
     }
 }

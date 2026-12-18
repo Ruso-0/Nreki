@@ -1,4 +1,4 @@
-# NREKI - Bulletproof Shield for AI Coding Agents
+# NREKI — Code navigation and edit checks for AI agents
 
 <p align="center">
   <img src="https://img.shields.io/npm/v/nreki?style=for-the-badge&color=blue" alt="npm version">
@@ -9,7 +9,18 @@
   <img src="https://img.shields.io/badge/License-Apache_2.0-yellow?style=for-the-badge" alt="Apache 2.0">
 </p>
 
-**NREKI validates proposed edits in memory before writing them.** Use `nreki_code` with `batch_edit` to check a signature change and its callers together. A validation error rejects the batch. The `[Validated]` footer identifies the files, types and dependencies covered and any checks still needed. Native Claude Code edits require the optional preflight hook for this protection. Shell writes bypass it.
+**NREKI checks `edit` and `batch_edit` in memory before writing files.** Use `nreki_code` with `batch_edit` to change a signature and its callers together. A validation error rejects the batch. Read the `[Validated]` footer for the checks performed and the work left to run.
+
+## What's new in 14.2.0
+
+- [Claude Code hooks](#native-edits-in-claude-code) check for unsafe types and suppressions before native writes, then check the resulting changes together for type errors. They need an active NREKI server.
+- `batch_edit` accepts unique patches that span declarations. Changes to a concrete type, an exported member or a parameter are checked individually. An existing `any` elsewhere cannot excuse a new one.
+- SQLite's `quick_check(1)` checks the index for structural damage when it opens and before merging a replacement found on disk. If a replacement fails verification, this session stops saving it. The next open attempts recovery. Project memory lives separately in `.nreki/memory.sqlite`.
+
+**Upgrade in the same scope you already use.** Run `npx nreki@14.2.0 init --project` in each project installation or `npx nreki@14.2.0 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
+
+<details>
+<summary>Earlier releases</summary>
 
 **v14.0 — Memory in its own file, an operating-system index lock, Rust, and a `batch_edit` that reads the patch.**
 
@@ -17,12 +28,10 @@
 - Saves of the index take a lock the operating system holds for its process. An unreadable `.nreki.db` is never deleted, and a damaged one no longer stops NREKI from starting.
 - Rust: tree-sitter-rust 0.23.3, Rust 2024 syntax, crate and module imports, hook v10.
 - `batch_edit`: a patch whose `search_text` is unique in the file needs no `symbol`, and a patch keeps its indentation when it starts on a declaration's line.
-- To upgrade to 14.1.0, run `npx nreki@14.1.0 init --project` in a project installation or `npx nreki@14.1.0 init --global` for a user installation. Restart the editors that use it. Use Node.js 22.x from 22.13, or 24 or later.
 
 **v13.5 — Strict contracts and zero-`any` checks, warm workspaces and an optional Rust accelerator.**
 
 - `edit` and `batch_edit` block weakened exported contracts and newly introduced TypeScript `any` or Python `Any` before writing. Existing annotations can stay, and TypeScript mixin constructor signatures are supported.
-- Run `npx nreki@13.5.0 init --no-prompt` to install hook v9 and start the server with `NREKI_NATIVE_PREFLIGHT=1` to check Claude Code’s native `Edit`, `MultiEdit` and `Write`.
 - Switching projects keeps up to three workspaces warm by default, including the current one. Returning to a project reuses its index and compiler state.
 - The npm package runs in JavaScript by default. With Rust installed, run `npm run build:native` in a checkout or `npm --prefix node_modules/nreki run build:native` after a local install to accelerate supported regex searches and vector ranking.
 - Run `nreki_guard action:"status"` to see which backend is active.
@@ -33,9 +42,7 @@
 
 **v12.3.0 — one command installs NREKI.** Run `npx nreki init` in a project: it writes each agent's instructions and registers NREKI as that agent's MCP server (Claude Code, Codex, Antigravity, Cursor, VS Code/Copilot), with the project folder pinned so NREKI indexes the right code. Without agent files in the project it installs for the agents found on your computer. `--voyage` turns on semantic search. `NREKI_PROJECT_ROOT` names the project for hosts that start servers in another folder (measured: Antigravity starts a global plugin's server in the plugin folder). `npx nreki deinit` removes the registrations too.
 
-**v12.2.0 — Spanish/hybrid recall, symbol deletion, and opt-in native edit preflight.** By default, NREKI writes its session marker without opening any local IPC socket or pipe: the Claude hook keeps large-file `Read` steering active and lets native `Edit`, `MultiEdit` and `Write` pass silently. Claude instructions (`CLAUDE.md`, `SKILL.md`, and MCP initialization) use native `Edit` for single-file changes and reserve `nreki_code action:"batch_edit"` for cross-file signature changes and renames (`AGENTS.md` keeps the `batch_edit` + checker workflow for Codex). `edit` and `batch_edit` also accept `mode:"replace"` with `new_code:""` to delete a symbol under full AST and compiler validation, and `context` / hybrid search bridges Spanish software/business terms into English on the lexical side while keeping exact names, paths and Voyage queries unchanged.
-
-In v12.2.0, `NREKI_NATIVE_PREFLIGHT=1` enabled the Claude hook v5 preview for native `Edit`, `MultiEdit` and `Write` over authenticated local IPC. The hook returned diagnostics for rejected edits and stayed silent on success. It previewed changes without auto-healing, restored the kernel under the same lock and batched file watcher updates. Its checks covered added suppression comments and new explicit TypeScript `any` types. Version 13.5 also applies the zero-`any` check to `edit` and `batch_edit` by default. Declaration surface checks preserved triple-slash directives, ignored ordinary comments and JSDoc, and accounted for `export *` and `export =` when deciding whether changes were additive. Shell writes bypass the Claude hook. For transactional multi-file writes, use `batch_edit`.
+**v12.2.0 — Spanish/hybrid recall, symbol deletion and opt-in native edit preflight.** This release introduced a local IPC preview for native Claude Code edits. It also added symbol deletion via `mode:"replace"` with `new_code:""` and Spanish-to-English lexical search for common software terms. See [native edits in Claude Code](#native-edits-in-claude-code) for the current defaults.
 
 **v12.1.2 — fixes from an external audit of 12.1.1.**
 - Secrets are blanked across a typed or commented initializer before code is sent to the optional Voyage index.
@@ -58,6 +65,8 @@ In v12.2.0, `NREKI_NATIVE_PREFLIGHT=1` enabled the Claude hook v5 preview for na
 **v12.1.0 — fewer turns, honest footers.** `nreki_navigate action:"context"` returns, in one call, the code a task names; for a task that names no code it returns the best hits of each issue. The `[Validated]` footer says when re-running tsc is redundant. `Class.method` names work everywhere, and an optional Voyage index adds semantic search. Measured with Codex on two new projects, three pairs each: 33 % fewer tokens, then 1.8 % more (see [Token cost](#token-cost)). Also included are the fixes from two external security and integrity audits. See [CHANGELOG.md](CHANGELOG.md#1210---2026-11-13).
 
 **v12.0.0 — Edit-Safety MCP (BREAKING).** NREKI is an edit-safety layer: it validates and atomically commits agent edits, and provides local code navigation. Host agents bring their own semantic retrieval. **`hybrid_search` (NREKI + BM25 RRF fusion) was removed** — its +10pp recall did not justify the ~4.3× token cost for a use case that does not exist when the agent already has grep. `search` (BM25 keywords + dependency topology, with an optional Voyage semantic index) and `fast_grep` (RAM-resident exact substring) cover local navigation; `nreki_code` batch-edits with in-RAM compiler/LSP validation. See [CHANGELOG.md](CHANGELOG.md#1200) for the migration path. (v11.0.0 removed ONNX embeddings; v12.0.0 removed the hybrid_search fusion — same precedent.)
+
+</details>
 
 <p align="center"><img src="docs/demo.gif" alt="NREKI outline with defect + ghost tags"></p>
 
@@ -115,7 +124,9 @@ Three tools (`nreki_navigate`, `nreki_code`, `nreki_guard`), 26 actions (11 navi
 
 ### Verify the local build
 
-Run `npm run build` and `node scripts/verify-mcp-workflow.mjs`. The offline check connects to `dist/index.js` over MCP stdio in a temporary TypeScript project. It exercises each advertised action, the native edit hook, an incomplete signature change and its corrected batch. It verifies disk contents, compiles the project and runs the result. It uses local search, without Voyage or a model session.
+From a source checkout with dependencies installed, run `node scripts/download-wasm.js`, `npm run build` and `node scripts/verify-mcp-workflow.mjs`. The offline check connects to `dist/index.js` over MCP stdio in a temporary TypeScript project. It exercises each advertised action, the native edit hook, an incomplete signature change and its corrected batch. It verifies disk contents, compiles the project and runs the result. It uses local search, without Voyage or a model session.
+
+With Claude Code installed, run `node scripts/verify-claude-preflight.mjs` or pass the path to its executable as the last argument. This starts the actual client in an isolated project with scripted responses from a loopback server. It checks that four rejected edits leave the files untouched and a valid edit lands. It does not measure a model's choices or use a paid model.
 
 Use `nreki_guard action:"status"` to see the workspace's validation mode, accepted and rejected batches, and native preview counts when IPC is active. An idle endpoint does not prove a client has installed the hook. The counters cover this workspace in the running process. A rejected batch can be an input error. Read the returned diagnostic and the validation scope before interpreting a result.
 
@@ -138,14 +149,15 @@ If a folder holds a checkout and copies of its files, the parent index can find 
 
 ### Native edits in Claude Code
 
-`nreki init` registers hooks that Claude Code answers by calling the server directly (Claude Code 2.1.118 or later): no new process, and nothing in the context unless there is something to say.
+`nreki init` registers direct MCP hooks for Claude Code 2.1.118 or later. The hooks require a connected NREKI server and a project the server can access. If the server is offline, Claude Code can continue without these checks.
 
-- After each batch of `Edit` or `Write` calls, NREKI type-checks the files on disk against the text they had before, with their importers when an exported signature changed, and names only the new errors. The first message says that silence means "checked", so the agent needs no `tsc` for those files. A file of another tsconfig is named as not checked.
-- No `any`, ever. An `Edit` or `Write` that adds an `any` (or `as unknown as T`, a JSDoc `{any}`, Python's `Any`) or a suppression (`@ts-ignore`, `# type: ignore`, `eslint-disable`) is refused before it is written, listing every one. A shell command that writes a source file (`sed -i`, a heredoc, a Python or Node script, `git apply`) is refused too: it would skip these checks.
-- The turn does not end while the session's edits leave an error, an `any`, a suppression or a weaker exported type: Stop holds it again each time the errors change. The same errors, unchanged after three holds (or ten holds in one turn), are shown to the user instead, so an agent that cannot fix them does not spend the quota forever. When an exported API changed, the whole program is checked.
+- Before `Edit`, `Write` and `MultiEdit`, NREKI checks for new TypeScript `any` (including `as any`), unsafe uses of `unknown`, JSDoc `{any}`, Python `typing.Any` and suppressions. The hook reports up to eight diagnostics at a time and has a 4 MiB source limit. If the host cannot provide inspectable `MultiEdit` entries, use individual edits or `batch_edit`.
+- Keep concrete types, including in tests. Use typed fixtures. For untrusted data, start with `unknown` and narrow it with a predicate or schema before use. Existing annotations and the TypeScript mixin constructor rest signature are allowed. Only newly introduced problems block edits.
+- After native edits, NREKI compares the resulting files to their original versions and checks importers when an exported signature changes. Run the appropriate compiler and tests for uncovered files. Bash and PowerShell hooks recognize common source-writing commands such as `sed -i` and `git apply`. Pattern checks cannot cover every script or external write.
+- At Stop, NREKI rechecks pending edits and unresolved errors. It can check the whole TypeScript program after an API change. It asks the agent to fix outstanding issues up to three times for the same errors, or ten times total in one turn. After that, it reports what remains to the user and lets the turn end.
 - After a compaction, the plan, the notes and the pinned rules come back at once.
-- In the A/B of 2026-12-17 (Sonnet 5.5, 10 tasks) these checks caught one mistake the agent had not seen, a duplicated property in a `.d.ts`. Three other reports were steps of a change the agent was still making, or a type error it then hid with `Any`, which is now reported. The sessions ran `tsc` 14% less often, within the noise of 10 tasks (95% interval −31% to 0%).
-- `NREKI_NATIVE_PREFLIGHT=1` still checks a native edit before it is written, and refuses it on error.
+- In ten paired Sonnet 5.5 tasks on December 17, 2026, a development build flagged one previously unnoticed duplicate property. Two other warnings involved incomplete changes. In a fourth session the agent used Python `Any` to silence a type error, prompting the stricter checks in this release. No assisted session used `batch_edit`. The measured cost difference was +3% (95% interval −3% to +10%). These results predate the final fixes.
+- Set `NREKI_NATIVE_PREFLIGHT=1` on the server for the additional IPC preview of native edits before writing. Use `batch_edit` when changes across files need to pass validation together.
 
 ### Token cost
 

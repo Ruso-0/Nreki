@@ -2,7 +2,7 @@
  * The shortcuts an agent takes when `any` is refused (2026-12-05), closed on
  * every edit path: edit, batch_edit and native edits.
  * - A double cast through a top type (`x as unknown as User`, `<User><unknown>x`)
- *   switches the check off as `as any` does. Test files keep it for mocks.
+ *   switches the check off as `as any` does. Tests need typed fixtures too.
  * - JSDoc `{any}` in JavaScript and TypeScript, and `Any` in `.pyi` stubs.
  * - An exported contract weakened to `Record<string, unknown>`, an index
  *   signature, `object` or `{}` (TTRD scored them 0), and a new export that
@@ -95,7 +95,7 @@ function kernelDeps(dir: string): RouterDependencies {
 // ─── The guard ──────────────────────────────────────────────────────
 
 describe("lazy shortcuts the guard refuses", () => {
-    it("TypeScript: a double cast through unknown, any's siblings and {} counts; one cast, legacy ones and test files do not", async () => {
+    it("TypeScript: reject unsafe assertions in production and tests while tolerating legacy casts", async () => {
         const legacy = "export interface User { name: string }\nexport const old = (JSON.parse(\"{}\") as unknown) as User;\n";
         const add = (line: string) => findNewAny("src/a.ts", legacy, legacy + line + "\n", undefined, { relPath: "src/a.ts" });
         for (const line of [
@@ -112,7 +112,7 @@ describe("lazy shortcuts the guard refuses", () => {
             expect(await add(line), line).toMatchObject({ kind: "double-cast", line: 3 });
         }
         for (const line of [
-            "export const one = JSON.parse(\"{}\") as unknown;",
+            "const raw: unknown = JSON.parse(\"{}\");",
             "export const two = JSON.parse(\"{}\") as User;",
             "export const three = (JSON.parse(\"{}\") as User) as Partial<User>;",
             "export const four = { name: \"a\" } satisfies User;",
@@ -122,10 +122,10 @@ describe("lazy shortcuts the guard refuses", () => {
         ]) {
             expect(await add(line), line).toBeNull();
         }
-        // Legacy double casts never block an unrelated edit, and a test file keeps them for mocks.
+        // Legacy double casts never block an unrelated edit. New mocks need a typed fixture.
         expect(await findNewAny("src/a.ts", legacy, legacy + "export const k = 1;\n", undefined, { relPath: "src/a.ts" })).toBeNull();
         const mock = "export const db = { query: () => 1 } as unknown as User;\n";
-        expect(await findNewAny("tests/a.test.ts", "", mock, undefined, { relPath: "tests/a.test.ts" })).toBeNull();
+        expect(await findNewAny("tests/a.test.ts", "", mock, undefined, { relPath: "tests/a.test.ts" })).toMatchObject({ kind: "double-cast" });
         expect(await findNewAny("src/a.ts", "", mock, undefined, { relPath: "src/a.ts" })).toMatchObject({ kind: "double-cast", line: 1 });
     });
 
@@ -188,7 +188,7 @@ describe("edit and batch_edit refuse the shortcuts before writing", () => {
         }
     });
 
-    it("batchSemanticEdit: `<T><unknown>x` aborts the batch; the same cast in a test file goes through", async () => {
+    it("batchSemanticEdit rejects double assertions in source and tests and accepts typed fixtures", async () => {
         const dir = project({
             "src/a.ts": "export function c(x: string): number { return x.length; }\n",
             "tests/a.test.ts": "export const fake = 1;\n",
@@ -206,7 +206,13 @@ describe("edit and batch_edit refuse the shortcuts before writing", () => {
         const mock = await batchSemanticEdit([
             { path: "tests/a.test.ts", symbol: "fake", new_code: "export const fake = { query: () => 1 } as unknown as Map<string, number>;" },
         ], parser, sandbox, dir);
-        expect(mock.success, mock.error).toBe(true);
+        expect(mock.success).toBe(false);
+        expect(mock.error).toContain("double cast");
+        expect(read(dir, "tests/a.test.ts")).toContain("export const fake = 1;");
+        const typed = await batchSemanticEdit([
+            { path: "tests/a.test.ts", symbol: "fake", new_code: "export const fake = new Map<string, number>();" },
+        ], parser, sandbox, dir);
+        expect(typed.success, typed.error).toBe(true);
     });
 
     it.each(["a.ts", "a.js"])("a new JSDoc {any} is refused by edit and batch_edit in %s", async (file) => {
