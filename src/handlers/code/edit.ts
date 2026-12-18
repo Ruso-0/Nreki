@@ -909,7 +909,7 @@ export async function handleBatchEdit(
                         for (const edit of batchOps) {
                             if (edit.mode && edit.mode !== "replace" && edit.mode !== "patch") continue;
                             if (isLspFile(edit.path) || isWebMarkupOrStyleFile(edit.path)) continue; // the importer cap below is TypeScript's
-                            if (edit.symbol === TOP_LEVEL) { sigChanged = true; break; }
+                            if (edit.symbol === TOP_LEVEL || edit.encloses) { sigChanged = true; break; }
                             const key = edit.rawCodeKey ?? `${safePath(engine.getProjectRoot(), edit.path)}::${edit.symbol}`;
                             const oldRaw = result.oldRawCodes?.get(key);
                             const newRaw = result.newRawCodes?.get(key);
@@ -950,7 +950,7 @@ export async function handleBatchEdit(
                                     type: "text" as const,
                                     text:
                                         `## Batch Edit: BLOCKED\n\n` +
-                                        `${batchOps.some(e => e.symbol === TOP_LEVEL) ? "File-scope patch" : "Signature change"} affects ${allDepSet.size} importer(s) outside this batch ` +
+                                        `${batchOps.some(e => e.symbol === TOP_LEVEL) ? "File-scope patch" : batchOps.some(e => e.encloses) ? "Patch over whole declarations" : "Signature change"} affects ${allDepSet.size} importer(s) outside this batch ` +
                                         `(hologram mode validates at most ${DEPENDENT_CHECK_CAP}). ` +
                                         `Add the affected callers to the batch until ≤ ${DEPENDENT_CHECK_CAP} remain outside, ` +
                                         `or split the change. No files were modified.`,
@@ -1048,9 +1048,11 @@ export async function handleBatchEdit(
                     const oldRaw = result.oldRawCodes.get(key);
                     const newRaw = result.newRawCodes.get(key);
                     if (oldRaw && newRaw !== undefined) {
-                        const changed = newRaw === "" ? oldRaw.trim().startsWith("export") : detectSignatureChange(oldRaw, newRaw);
+                        // A patch over whole declarations inside the symbol may change theirs, which its own signature does not show.
+                        const changed = (edit.encloses === true && oldRaw !== newRaw) ||
+                            (newRaw === "" ? oldRaw.trim().startsWith("export") : detectSignatureChange(oldRaw, newRaw));
                         if (changed) {
-                            changedSymbols.add(edit.symbol);
+                            changedSymbols.add(edit.encloses ? `${edit.symbol} (members patched)` : edit.symbol);
                             // The graph is keyed like result.files ("./src/a.ts" or an absolute path would miss).
                             changedCodeFiles.add(path.relative(engine.getProjectRoot(), absPath).replace(/\\/g, "/"));
                         }

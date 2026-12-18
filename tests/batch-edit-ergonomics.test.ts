@@ -97,13 +97,16 @@ describe("batch_edit: the patch text decides the target", () => {
         expect(fs.readFileSync(file, "utf8")).toBe(CACHE.replace(header, replacement));
     });
 
-    it("rejects a patch crossing two methods even when the class contains the whole anchor", async () => {
+    it("edits the class that holds a patch crossing two of its methods, and counts it as a signature change", async () => {
         const file = write(CACHE);
         const anchor = 'return join(dir, "rows");\n    }\n\n    save(dir: string)';
-        const result = await run([{ path: file, symbol: "", mode: "patch", search_text: anchor, replace_text: anchor }]);
-        expect(result.error).toContain("Cache.load");
-        expect(result.error).toContain("Cache.save");
-        expect(fs.readFileSync(file, "utf8")).toBe(CACHE);
+        const replacement = 'return join(dir, "rows");\n    }\n\n    persist(dir: string)';
+        const ops: BatchEditOp[] = [{ path: file, symbol: "", mode: "patch", search_text: anchor, replace_text: replacement }];
+        const result = await run(ops);
+        expect(result.error).toBeUndefined();
+        expect(ops[0].symbol).toBe("Cache");
+        expect(ops[0].encloses).toBe(true);
+        expect(fs.readFileSync(file, "utf8")).toBe(CACHE.replace(anchor, replacement));
     });
 
     it("turns a <top-level> patch inside a declaration into a patch of that declaration", async () => {
@@ -115,13 +118,16 @@ describe("batch_edit: the patch text decides the target", () => {
         expect(ops[0].symbol).toBe("second");
     });
 
-    it("refuses a symbol-less patch whose text crosses two declarations, naming them", async () => {
+    it("patches the file scope when a symbol-less text crosses two top-level declarations", async () => {
         const file = write(CACHE);
-        const result = await run([{ path: file, symbol: "", mode: "patch", search_text: "    return 1;\n}\n\nexport function second", replace_text: "    return 1;\n}\n\nexport function later" }]);
-        expect(result.success).toBe(false);
-        expect(result.error).toMatch(/first/);
-        expect(result.error).toMatch(/second/);
-        expect(fs.readFileSync(file, "utf8")).toBe(CACHE);
+        const search = "    return 1;\n}\n\nexport function second";
+        const replace = "    return 1;\n}\n\nexport function later";
+        const ops: BatchEditOp[] = [{ path: file, symbol: "", mode: "patch", search_text: search, replace_text: replace }];
+        const result = await run(ops);
+        // A file-scope patch counts as a signature change: edit.ts checks the importers, as for a renamed export.
+        expect(result.error).toBeUndefined();
+        expect(ops[0].symbol).toBe("<top-level>");
+        expect(fs.readFileSync(file, "utf8")).toBe(CACHE.replace(search, replace));
     });
 
     it("refuses a symbol-less patch whose text is not unique in the file", async () => {

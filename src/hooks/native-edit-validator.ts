@@ -73,6 +73,26 @@ export function nativeEditContent(request: NativeEditRequest, original: string |
     return null;
 }
 
+/**
+ * The lint and type-check suppressions `proposed` adds, read in its comments when the parser can,
+ * so a string that merely mentions one does not count. A test file may add `@ts-expect-error`.
+ * The native-edit hooks (host-hooks.ts) use this too: both paths refuse the same ones.
+ */
+export async function addedSuppressions(sandbox: Pick<RouterDependencies["sandbox"], "extractCommentText">, file: string,
+    relative: string, language: string, original: string | null, proposed: string): Promise<string[]> {
+    let added = findNewSuppressions(file, original ?? "", proposed);
+    if (added.length > 0 && typeof sandbox.extractCommentText === "function") {
+        const [beforeComments, afterComments] = await Promise.all([
+            original ? sandbox.extractCommentText(original, language) : Promise.resolve(""),
+            sandbox.extractCommentText(proposed, language),
+        ]);
+        if (beforeComments !== null && afterComments !== null) {
+            added = findNewSuppressions(file, beforeComments, afterComments);
+        }
+    }
+    return isTestFile(relative) ? added.filter(s => !s.startsWith("@ts-expect-error")) : added;
+}
+
 function diskText(file: string): string | null {
     try {
         if (fs.statSync(file).size > MAX_SOURCE_BYTES) throw new Error("NREKI: native edit target exceeds 4 MiB. Use batch_edit.");
@@ -107,21 +127,9 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
                 : syntax.suggestion);
         }
         const relative = path.relative(deps.engine.getProjectRoot(), file).replace(/\\/g, "/");
-        let addedSuppressions = findNewSuppressions(file, original ?? "", proposed);
-        if (addedSuppressions.length > 0 && typeof deps.sandbox.extractCommentText === "function") {
-            const [beforeComments, afterComments] = await Promise.all([
-                original ? deps.sandbox.extractCommentText(original, language) : Promise.resolve(""),
-                deps.sandbox.extractCommentText(proposed, language),
-            ]);
-            if (beforeComments !== null && afterComments !== null) {
-                addedSuppressions = findNewSuppressions(file, beforeComments, afterComments);
-            }
-        }
-        if (isTestFile(relative)) {
-            addedSuppressions = addedSuppressions.filter(s => !s.startsWith("@ts-expect-error"));
-        }
-        if (addedSuppressions.length > 0) {
-            return deny(antiSweepMessage(relative, addedSuppressions));
+        const suppressions = await addedSuppressions(deps.sandbox, file, relative, language, original, proposed);
+        if (suppressions.length > 0) {
+            return deny(antiSweepMessage(relative, suppressions));
         }
         const addedAny = await findNewAny(file, original, proposed, deps.sandbox, { relPath: relative });
         if (addedAny) return deny(explicitAnyMessage(relative, addedAny));

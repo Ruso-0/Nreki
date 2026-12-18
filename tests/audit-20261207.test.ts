@@ -161,22 +161,22 @@ describe("batch_edit: a symbol-less patch is judged by its text, not the whitesp
         expect(fs.readFileSync(file, "utf8")).toBe(source.replace(search, replace));
     });
 
-    it("refuses text holding a whole method and its comment, naming remedies that work", async () => {
+    it("text holding a whole method and its comment edits the class, as naming the class did", async () => {
         const { parser, sandbox } = await tools();
         const project = mkTmp("nreki-a1207-patch-");
         const file = path.join(project, "cache.ts");
         fs.writeFileSync(file, DOC_CLASS);
         const docAndSave = "    /** Saves the rows. */\n" + SAVE;
 
-        const refused = await batchSemanticEdit([
-            { path: file, symbol: "", mode: "patch", search_text: docAndSave, replace_text: "" },
-        ], parser, sandbox, project);
-        expect(refused.success).toBe(false);
-        expect(refused.error).toContain('holds all of "Cache.save"');
-        expect(refused.error).toContain('("Cache")');
-        expect(refused.error).toContain('mode:"replace"');
-        expect(fs.readFileSync(file, "utf8")).toBe(DOC_CLASS);
+        const ops: BatchEditOp[] = [{ path: file, symbol: "", mode: "patch", search_text: docAndSave, replace_text: "" }];
+        const byText = await batchSemanticEdit(ops, parser, sandbox, project);
+        expect(byText.error).toBeUndefined();
+        expect(ops[0].symbol).toBe("Cache");
+        // save's own signature is not compared, so edit.ts counts the edit as a signature change.
+        expect(ops[0].encloses).toBe(true);
+        expect(fs.readFileSync(file, "utf8")).toBe(DOC_CLASS.replace(docAndSave, ""));
 
+        fs.writeFileSync(file, DOC_CLASS);
         const viaParent = await batchSemanticEdit([
             { path: file, symbol: "Cache", mode: "patch", search_text: docAndSave, replace_text: "" },
         ], parser, sandbox, project);

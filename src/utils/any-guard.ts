@@ -168,6 +168,12 @@ function doubleCastReferences(filePath: string, text: string, kind: ts.ScriptKin
  * annotation is allowed and removing one cannot hide a new one elsewhere.
  */
 export function firstAddedAny(before: readonly AnyReference[], after: readonly AnyReference[]): AnyLocation | null {
+    const first = addedAnys(before, after)[0];
+    return first ? { line: first.line, column: first.column } : null;
+}
+
+/** Every reference of `after` that `before` does not account for, by the same count as firstAddedAny. */
+export function addedAnys(before: readonly AnyReference[], after: readonly AnyReference[]): AnyReference[] {
     const baseline = new Map<string, { count: number; lines: Map<string, number> }>();
     for (const ref of before) {
         const scope = baseline.get(ref.scope) ?? { count: 0, lines: new Map<string, number>() };
@@ -187,12 +193,13 @@ export function firstAddedAny(before: readonly AnyReference[], after: readonly A
             changed.push(ref);
         }
     }
+    const added: AnyReference[] = [];
     for (const ref of changed) {
         const scope = baseline.get(ref.scope);
-        if (!scope || scope.count === 0) return { line: ref.line, column: ref.column };
-        scope.count--;
+        if (!scope || scope.count === 0) added.push(ref);
+        else scope.count--;
     }
-    return null;
+    return added;
 }
 
 /** The JSDoc comment a part of one (a tag, a type) belongs to. */
@@ -268,32 +275,56 @@ export interface AnyGuardOptions {
  * through a top type (TypeScript, outside test files), a JSDoc `any`
  * (JavaScript or TypeScript), an `Any` (Python, stubs included); else null. Python needs the
  * sandbox's parser; without one the check is skipped, as it is for every other
- * language.
+ * language. The first of findNewAnys, so both report the same kinds.
  */
 export async function findNewAny(
     filePath: string, original: string | null, proposed: string, finder?: PythonAnyFinder, options: AnyGuardOptions = {},
 ): Promise<NewAny | null> {
+    const first = (await findNewAnys(filePath, original, proposed, finder, options))[0];
+    return first ? { line: first.line, column: first.column, language: first.language, ...(first.kind ? { kind: first.kind } : {}) } : null;
+}
+
+/** One `any` an edit adds, with the text of its line: the same one after lines above it move. */
+export interface NewAnyLine extends NewAny {
+    lineText: string;
+}
+
+/** Every one findNewAny looks for, in that order: explicit, double casts, JSDoc; or Python's `Any`. */
+export async function findNewAnys(
+    filePath: string, original: string | null, proposed: string, finder?: PythonAnyFinder, options: AnyGuardOptions = {},
+): Promise<NewAnyLine[]> {
+    const found: NewAnyLine[] = [];
+    const add = (refs: readonly AnyReference[], language: NewAny["language"], kind?: NewAny["kind"]) => {
+        for (const r of refs) found.push({ line: r.line, column: r.column, lineText: r.lineText, language, ...(kind ? { kind } : {}) });
+    };
     const tsKind = tsScriptKindFor(filePath);
     if (tsKind !== null) {
-        const explicit = addedReference(tsAnyReferences, filePath, original, proposed, tsKind);
-        if (explicit) return { ...explicit, language: "typescript" };
+        add(addedReferences(tsAnyReferences, filePath, original, proposed, tsKind), "typescript");
         if (options.relPath === undefined || !isTestFile(options.relPath)) {
-            const cast = addedReference(doubleCastReferences, filePath, original, proposed, tsKind);
-            if (cast) return { ...cast, language: "typescript", kind: "double-cast" };
+            add(addedReferences(doubleCastReferences, filePath, original, proposed, tsKind), "typescript", "double-cast");
         }
     }
     const docKind = tsKind ?? jsScriptKindFor(filePath);
     if (docKind !== null) {
-        const doc = addedReference(jsDocAnyReferences, filePath, original, proposed, docKind);
-        return doc ? { ...doc, language: tsKind === null ? "javascript" : "typescript", kind: "jsdoc" } : null;
+        add(addedReferences(jsDocAnyReferences, filePath, original, proposed, docKind), tsKind === null ? "javascript" : "typescript", "jsdoc");
+        return found;
     }
-    if (!isPython(filePath) || typeof finder?.findPythonAnyReferences !== "function") return null;
+    if (!isPython(filePath) || typeof finder?.findPythonAnyReferences !== "function") return found;
     const after = await finder.findPythonAnyReferences(proposed);
-    if (!after || after.length === 0) return null;
+    if (!after || after.length === 0) return found;
     const before = original ? await finder.findPythonAnyReferences(original) : [];
-    if (before === null) return null; // the old text does not parse: no baseline to compare with
-    const added = firstAddedAny(before, after);
-    return added ? { ...added, language: "python" } : null;
+    if (before === null) return found; // the old text does not parse: no baseline to compare with
+    add(addedAnys(before, after), "python");
+    return found;
+}
+
+/** Every reference `find` reports in `proposed` that `original` does not account for. */
+function addedReferences(
+    find: (filePath: string, text: string, kind: ts.ScriptKind) => AnyReference[],
+    filePath: string, original: string | null, proposed: string, kind: ts.ScriptKind,
+): AnyReference[] {
+    const after = find(filePath, proposed, kind);
+    return after.length === 0 ? [] : addedAnys(original ? find(filePath, original, kind) : [], after);
 }
 
 /** The refusal, naming the place and what to write instead. */

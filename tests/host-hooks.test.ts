@@ -66,8 +66,12 @@ describe("native edits are type-checked without a tool call", () => {
         expect(held.decision).toBe("block");
         expect(held.reason).toContain("src/receipt.ts:2:47 TS2554");
         expect(held.reason).not.toContain("src/cart.ts");
-        // Held once for the same errors: the agent may have a reason to leave them.
-        expect(await s.send("stop", { active: "false" })).toEqual({});
+        // An explanation is no fix: the same errors hold the turn again, and after three holds the user is told instead.
+        expect((await s.send("stop", { active: "true" })).decision).toBe("block");
+        expect((await s.send("stop", { active: "true" })).decision).toBe("block");
+        const told = await s.send("stop", { active: "true" });
+        expect(told.decision).toBeUndefined();
+        expect(told.systemMessage).toContain("src/receipt.ts:2:47 TS2554");
         await s.edit("src/receipt.ts", "price(u) * n", "price(u, n)");
         expect(await s.batch()).toContain("the errors it reported are fixed");
         expect(await s.send("stop", { active: "false" })).toEqual({});
@@ -111,9 +115,12 @@ describe("native edits are type-checked without a tool call", () => {
         const said = await s.batch();
         expect(said).toContain("no new errors");
         expect(said).toContain("did not check the types of price.test.ts");
+        // tsc cannot be skipped for part of a change: no advice to skip it while a file went unchecked.
+        expect(said).toContain("only speaks when one breaks something.");
+        expect(said).not.toContain("do not run tsc");
     });
 
-    it("says once that files of another tsconfig are not checked", async () => {
+    it("names each file of another tsconfig once, also one edited later", async () => {
         const s = await session({
             "tsconfig.json": JSON.stringify({ files: [], references: [{ path: "./packages/a" }] }),
             "packages/a/tsconfig.json": TSCONFIG, "packages/a/src/price.ts": PRICE, "packages/a/src/cart.ts": CART,
@@ -121,6 +128,10 @@ describe("native edits are type-checked without a tool call", () => {
         await s.edit("packages/a/src/price.ts", "return unit;", "return unit + 0;");
         expect(await s.batch()).toContain("did not check the types of price.ts");
         await s.edit("packages/a/src/cart.ts", "* count", "* count * 1");
+        const later = await s.batch();
+        expect(later).toContain("did not check the types of cart.ts");
+        expect(later).not.toContain("price.ts");
+        await s.edit("packages/a/src/price.ts", "return unit + 0;", "return unit + 1;");
         expect(await s.batch()).toBe("");
     });
 
@@ -167,24 +178,48 @@ describe("native edits are type-checked without a tool call", () => {
         expect(fs.readFileSync(s.at("src/cart.ts"), "utf8")).toBe(CART);
     });
 
-    it("a new any is said once and never holds the end of the turn", async () => {
+    it("a new any is an error on every line it is on, and the turn does not end while one stays", async () => {
         const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
         await s.edit("src/price.ts", "unit: number)", "unit: any)");
         const said = await s.batch();
-        expect(said).toContain("weakens types");
+        expect(said).toContain("1 new error(s)");
         expect(said).toContain("src/price.ts:1:34 any");
-        expect(said.match(/src\/price\.ts/g)).toHaveLength(1);
-        expect(await s.send("stop", { active: "false" })).toEqual({});
-        await s.edit("src/price.ts", "return unit;", "return unit + 0;");
-        expect(await s.batch()).not.toContain("weakens");
+        expect(said).toContain("no `any`");
+        // A second any in the same file is its own error, not hidden behind the first.
+        await s.edit("src/price.ts", "    return unit;", "    const copy: any = unit;\n    return copy;");
+        const second = await s.batch();
+        expect(second).toContain("1 new error(s)");
+        expect(second).toContain("const copy: any = unit;");
+        const held = await s.send("stop", { active: "false" });
+        expect(held.decision).toBe("block");
+        expect(String(held.reason).match(/:\d+:\d+ any /g)).toHaveLength(2);
+        await s.edit("src/price.ts", "unit: any)", "unit: number)");
+        await s.edit("src/price.ts", "    const copy: any = unit;\n    return copy;", "    return unit;");
+        expect(await s.batch()).toContain("the errors it reported are fixed");
+        expect(await s.send("stop", { active: "true" })).toEqual({});
     });
 
-    it("does not ask a file that works with any to do without it", async () => {
-        const s = await session({ "app/run.py": "from typing import Any\n\ndef run(config: Any) -> Any:\n    return config\n", "app/clean.py": "def add(a: int) -> int:\n    return a\n" }, "syntax");
+    it("a new suppression is an error too", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        await s.edit("src/price.ts", "    return unit;", "    // @ts-ignore\n    return unit;");
+        const said = await s.batch();
+        expect(said).toContain("suppression");
+        expect(said).toContain("@ts-ignore");
+        expect((await s.send("stop", { active: "false" })).decision).toBe("block");
+    });
+
+    it("a new Any counts in a file that already uses Any, as batch_edit counts it", async () => {
+        // In the A/B of 2026-12-17 an agent answered a type error by widening two types to Any here, and nothing said so.
+        const s = await session({ "app/run.py": "from typing import Any\n\ndef run(config: Any) -> Any:\n    \"\"\"Any config is accepted.\"\"\"\n    return config\n", "app/clean.py": "def add(a: int) -> int:\n    return a\n" }, "syntax");
         await s.edit("app/run.py", "    return config", "    return copy(config)\n\ndef copy(value: Any) -> Any:\n    return value");
-        expect(await s.batch()).toBe("");
+        const said = await s.batch();
+        expect(said).toContain("new error(s)");
+        expect(said).toContain("def copy(value: Any) -> Any:");
         await s.edit("app/clean.py", "def add(a: int)", "from typing import Any\n\ndef add(a: Any)");
-        expect(await s.batch()).toContain("weakens types");
+        expect(await s.batch()).toContain("app/clean.py");
+        // The ones that were there before are not the edit's.
+        await s.edit("app/run.py", "    return value", "    return dict(value)");
+        expect(await s.batch()).not.toContain("new error");
     });
 
     it("a declaration file is checked in well under a second and still reports what it breaks", async () => {
@@ -242,6 +277,62 @@ describe("native edits are type-checked without a tool call", () => {
     });
 });
 
+describe("an edit that adds an any or a suppression is refused before it is written", () => {
+    const refused = (output: Record<string, unknown>) => {
+        const said = output.hookSpecificOutput as { hookEventName: string; permissionDecision: string; permissionDecisionReason: string } | undefined;
+        if (!said) return "";
+        expect(said.hookEventName).toBe("PreToolUse");
+        expect(said.permissionDecision).toBe("deny");
+        return said.permissionDecisionReason;
+    };
+
+    it("refuses each kind, as batch_edit does, and lets the rest through", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/old.ts": "export const loose: any = 1;\n", "app/util.py": "def add(a: int) -> int:\n    return a\n" }, "syntax");
+        const pre = (rel: string, more: Record<string, string>) => s.send("pre", { file: s.at(rel), ...more });
+        const edit = (rel: string, old: string, neu: string) => pre(rel, { tool: "Edit", old, new: neu, all: "" });
+        expect(refused(await edit("src/price.ts", "unit: number)", "unit: any)"))).toContain("src/price.ts:1:34 any");
+        expect(refused(await edit("src/price.ts", "return unit;", "return unit as unknown as number;"))).toContain("double cast");
+        expect(refused(await edit("src/price.ts", "    return unit;", "    // @ts-ignore\n    return unit;"))).toContain("@ts-ignore");
+        expect(refused(await edit("app/util.py", "def add(a: int)", "from typing import Any\n\ndef add(a: Any)"))).toContain("app/util.py");
+        expect(refused(await pre("src/new.ts", { tool: "Write", content: "export const a: any = 1;\nexport const b: any = 2;\n" })).match(/:\d+:\d+ any /g)).toHaveLength(2);
+        // Every one is listed, not just the first.
+        expect(refused(await edit("src/price.ts", "unit: number)", "unit: any, rate: any)")).match(/src\/price\.ts:1:\d+ any/g)).toHaveLength(2);
+        // Allowed: unknown, an edit near an any that was there before, an old_string Claude Code will refuse itself, other files.
+        expect(await edit("src/price.ts", "unit: number)", "unit: unknown)")).toEqual({});
+        expect(await edit("src/old.ts", "= 1;", "= 2;")).toEqual({});
+        expect(await edit("src/price.ts", "not in the file", "x: any")).toEqual({});
+        expect(await pre("notes.md", { tool: "Write", content: "any" })).toEqual({});
+        // Without the tool's name, the fields tell an Edit from a Write.
+        expect(refused(await pre("src/price.ts", { old: "unit: number)", new: "unit: any)" }))).toContain("any");
+        expect(fs.readFileSync(s.at("src/price.ts"), "utf8")).toBe(PRICE);
+    });
+
+    it("refuses a shell command that writes a source file, and nothing else", async () => {
+        const s = await session({ "src/price.ts": PRICE }, "syntax");
+        const shell = (command: string) => s.send("shell", { command });
+        for (const command of [
+            "sed -i 's/number/any/' src/price.ts",
+            "cd src && perl -pi -e 's/a/b/' price.ts",
+            "cat > src/x.ts <<'EOF'\nexport const a = 1;\nEOF",
+            "echo 'export const a: any = 1' >> src/price.ts",
+            "python - <<'EOF'\np='src/price.ts'\ns=open(p,encoding='utf8').read()\nopen(p,'w',encoding='utf8').write(s)\nEOF",
+            "node -e \"require('fs').writeFileSync('src/a.ts', 'x')\"",
+            "Set-Content -Path src\\price.ts -Value $x",
+            "git apply fix.diff",
+        ]) expect(refused(await shell(command)), command).toContain("writes a source file");
+        for (const command of [
+            "npx tsc --noEmit -p . 2>&1 | tail -20",
+            "npx vitest run tests/price.test.ts > out.txt",
+            "sed -n '1,20p' src/price.ts",
+            "grep -rn 'any' src/",
+            "python -m pytest tests/test_util.py",
+            "python - <<'EOF'\nprint(open('src/price.ts').read())\nEOF",
+            "git apply --check fix.diff",
+            "git format-patch -1",
+        ]) expect(await shell(command), command).toEqual({});
+    });
+});
+
 describe("what an agent asked to remember comes back after a compaction", () => {
     it("gives the plan, the notes and the pins at once, and nothing when there are none", async () => {
         const s = await session({ "plan.md": "1. Change quoteCents and its callers.\n", "src/price.ts": PRICE }, "syntax");
@@ -261,12 +352,13 @@ describe("registering the direct hooks", () => {
         const mine = { hooks: [{ type: "command", command: "echo mine" }] };
         const hooks: Record<string, unknown> = { Stop: [mine], PostToolUse: [{ matcher: "Edit|Write|MultiEdit", hooks: [{ type: "command", command: "prettier" }] }] };
         expect(hasDirectHooks(hooks)).toBe(false);
-        expect(mergeDirectHooks(hooks)).toBe(4);
+        expect(mergeDirectHooks(hooks)).toBe(6);
         expect(hasDirectHooks(hooks)).toBe(true);
         expect(mergeDirectHooks(hooks)).toBe(0);
         expect((hooks.Stop as unknown[])[0]).toEqual(mine);
+        expect((hooks.PreToolUse as Array<{ matcher: string }>).map(e => e.matcher)).toEqual(["Edit|Write", "Bash|PowerShell"]);
         const calls = Object.values(hooks).flatMap(entries => (entries as Array<{ hooks: Array<Record<string, unknown>> }>).flatMap(e => e.hooks)).filter(isDirectHook);
-        expect(calls).toHaveLength(4);
+        expect(calls).toHaveLength(6);
         calls[0].timeout = 1;
         expect(hasDirectHooks(hooks)).toBe(false);
         expect(mergeDirectHooks(hooks)).toBe(1);

@@ -108,11 +108,20 @@ async function checkHostHooks(tools) {
     await nativeEdit(price, "unit: number)", "unit: number, count: number)");
     assert.match(said(await hook({ event: "batch" })), /cart\.ts:4:12 TS2554/);
     assert.equal((await hook({ event: "stop", active: "false" })).decision, "block");
+    // An explanation is no fix: the turn is held again while the error stays.
+    assert.equal((await hook({ event: "stop", active: "true" })).decision, "block");
     await nativeEdit(price, "unit: number, count: number)", "unit: number)");
     assert.match(said(await hook({ event: "batch" })), /are fixed/);
-    assert.deepEqual(await hook({ event: "stop", active: "false" }), {});
+    assert.deepEqual(await hook({ event: "stop", active: "true" }), {});
     assert.equal(read(price), source[price]);
-    console.log("PASS  Direct hooks named the broken caller, held the end of the turn once and noticed the fix.");
+    // Zero any: refused before it is written, and so is a shell script that would write the file.
+    const denied = output => output.hookSpecificOutput?.permissionDecision === "deny" ? output.hookSpecificOutput.permissionDecisionReason : "";
+    assert.match(denied(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: any)", all: "" })), / any /);
+    assert.match(denied(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: number) /* x */ // @ts-ignore", all: "" })), /@ts-ignore/);
+    assert.deepEqual(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: unknown)", all: "" }), {});
+    assert.match(denied(await hook({ event: "shell", command: `sed -i 's/number/any/' ${path.basename(price)}` })), /writes a source file/);
+    assert.equal(read(price), source[price]);
+    console.log("PASS  Direct hooks named the broken caller, held the turn while it stayed, noticed the fix, and refused new any, suppressions and shell writes.");
 }
 
 async function verify() {

@@ -99,15 +99,18 @@ export function matchPatch(symbolContent: string, symbolName: string, searchText
 export type PatchLocation =
     /** `search`/`replace`: the patch without the line breaks both texts share at their ends, when only
      *  that keeps it inside the declaration; apply these texts instead of the edit's own. */
-    | { kind: "symbol"; chunk: ParsedChunk; name: string; search?: string; replace?: string }
+    | { kind: "symbol"; chunk: ParsedChunk; name: string; search?: string; replace?: string;
+        /** The text also holds or crosses declarations inside this one, whose own signatures are not compared. */
+        encloses?: boolean }
     | { kind: "top-level"; chunk: ParsedChunk };
 
 /**
  * The innermost declaration holding the patch's unique search_text, under its qualified name,
- * or the file scope when the text lies outside every declaration. Text that runs across a
- * declaration's edge is refused: it would change that declaration without its symbol-level
- * signature checks. Markup, style and JSON have no callable signatures and often repeat
- * selector or key names, so their patches stay file-scope.
+ * or the file scope when the text lies outside every declaration. Text that holds or runs across
+ * declarations edits the innermost declaration holding all of it (`encloses`), or the file scope:
+ * the declarations inside are not compared on their own, so either counts as a signature change.
+ * Markup, style and JSON have no callable signatures and often repeat selector or key names, so
+ * their patches stay file-scope.
  */
 export function locatePatch(file: ParseResult, content: string, search: string | undefined, replace?: string): PatchLocation {
     if (file.language === "unsupported") throw new Error("Unsupported file type for syntax validation.");
@@ -158,21 +161,11 @@ export function locatePatch(file: ParseResult, content: string, search: string |
             }
         }
         const { crossed, enclosed, inner } = found;
-        if (crossed.size > 0) {
-            throw new Error(`search_text runs across ${[...crossed].map(name => `"${name}"`).join(" and ")}. ` +
-                "Patch each declaration on its own (name it as symbol), or narrow the text to one of them.");
-        }
-        if (enclosed.length > 0) {
-            // A declaration inside the text would change without its own signature checks.
-            const outermost = enclosed.filter(i => !enclosed.some(j => j !== i &&
-                file.chunks[j].startIndex <= file.chunks[i].startIndex && file.chunks[i].endIndex <= file.chunks[j].endIndex));
-            const held = outermost.map(i => `"${names[i]}"`).join(" and ");
-            const remedy = 'by name: mode:"replace" (new_code:"" deletes it with its leading comments)';
-            throw new Error(`search_text holds all of ${held} and text around it. ` + (inner >= 0
-                ? `Name the enclosing symbol ("${names[inner]}") to patch this text, or edit ${held} ${remedy}.`
-                : `Edit ${held} ${remedy}, or narrow the text.`));
-        }
-        if (inner >= 0) return { kind: "symbol", chunk: file.chunks[inner], name: names[inner], ...texts };
+        // In the A/B of 2026-12-17 refusing these turned away 5 of the 14 batches Sonnet wrote. Inside a
+        // declaration this is the edit its old remedy, naming the enclosing symbol, made; outside every
+        // declaration a file-scope patch, which edit.ts already checks as a signature change.
+        const structural = crossed.size > 0 || enclosed.length > 0;
+        if (inner >= 0) return { kind: "symbol", chunk: file.chunks[inner], name: names[inner], ...(structural ? { encloses: true } : texts) };
     }
     const startLine = content.slice(0, match.start).split("\n").length;
     return { kind: "top-level", chunk: { symbolName: TOP_LEVEL, nodeType: "top_level", shorthand: "", rawCode: match.text,

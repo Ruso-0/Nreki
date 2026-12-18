@@ -638,6 +638,8 @@ export interface BatchEditOp {
     replace_text?: string;
     /** Assigned during resolution; identifies this target's before/after snapshots within the batch. */
     rawCodeKey?: string;
+    /** Set during resolution: the patch text holds or crosses declarations inside `symbol`, so it counts as a signature change. */
+    encloses?: boolean;
 }
 
 export interface BatchEditResult {
@@ -667,7 +669,11 @@ function spliceAnchoredBatch(content: string, groups: BatchChunk[], fileEol: "\n
     const changes: Array<{ start: number; end: number; replacement: string; name: string }> = [];
     let insertBefore: BatchEditOp | undefined;
     for (const { chunk, edits } of groups) {
-        if (chunk.endIndex > root.endIndex || chunk.symbolName === TOP_LEVEL || root.symbolName === TOP_LEVEL) {
+        if (chunk.symbolName === TOP_LEVEL || root.symbolName === TOP_LEVEL) {
+            const reached = groups.find(group => group.chunk.symbolName !== TOP_LEVEL)?.chunk.symbolName ?? "a declaration";
+            throw new Error(`A file-scope patch reaches into "${reached}", which another edit of this call changes too. Send them in two calls.`);
+        }
+        if (chunk.endIndex > root.endIndex) {
             throw new Error("Overlapping edit ranges cross a declaration boundary.");
         }
         const eol = spliceEol(chunk.rawCode, fileEol);
@@ -848,6 +854,7 @@ export async function batchSemanticEdit(
                         filePatches.push({ chunk: located.chunk, edits: [edit] });
                     } else {
                         edit.symbol = located.name;
+                        if (located.encloses) edit.encloses = true;
                         if (located.search !== undefined && located.replace !== undefined) {
                             edit.search_text = located.search;
                             edit.replace_text = located.replace;

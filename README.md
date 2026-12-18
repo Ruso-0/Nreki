@@ -141,9 +141,10 @@ If a folder holds a checkout and copies of its files, the parent index can find 
 `nreki init` registers hooks that Claude Code answers by calling the server directly (Claude Code 2.1.118 or later): no new process, and nothing in the context unless there is something to say.
 
 - After each batch of `Edit` or `Write` calls, NREKI type-checks the files on disk against the text they had before, with their importers when an exported signature changed, and names only the new errors. The first message says that silence means "checked", so the agent needs no `tsc` for those files. A file of another tsconfig is named as not checked.
-- When an exported API changed, the whole program is checked before the turn ends, and the turn is held once if an error is left.
+- No `any`, ever. An `Edit` or `Write` that adds an `any` (or `as unknown as T`, a JSDoc `{any}`, Python's `Any`) or a suppression (`@ts-ignore`, `# type: ignore`, `eslint-disable`) is refused before it is written, listing every one. A shell command that writes a source file (`sed -i`, a heredoc, a Python or Node script, `git apply`) is refused too: it would skip these checks.
+- The turn does not end while the session's edits leave an error, an `any`, a suppression or a weaker exported type: Stop holds it again each time the errors change. The same errors, unchanged after three holds (or ten holds in one turn), are shown to the user instead, so an agent that cannot fix them does not spend the quota forever. When an exported API changed, the whole program is checked.
 - After a compaction, the plan, the notes and the pinned rules come back at once.
-- In the A/B of 2026-12-17 (Sonnet 5.5, 10 tasks) these checks reported real errors in 4 of the 10 sessions, among them a duplicated type in a `.d.ts` and a missing property, and the agents fixed them in the same session. Those sessions ran `tsc` 15% less often, but with 10 tasks that difference is within the noise (95% interval −29% to +1%).
+- In the A/B of 2026-12-17 (Sonnet 5.5, 10 tasks) these checks caught one mistake the agent had not seen, a duplicated property in a `.d.ts`. Three other reports were steps of a change the agent was still making, or a type error it then hid with `Any`, which is now reported. The sessions ran `tsc` 14% less often, within the noise of 10 tasks (95% interval −31% to 0%).
 - `NREKI_NATIVE_PREFLIGHT=1` still checks a native edit before it is written, and refuses it on error.
 
 ### Token cost

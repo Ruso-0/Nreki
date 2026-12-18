@@ -13,6 +13,14 @@ interface DirectHook { event: string; matcher?: string; timeout: number; input: 
 /** `${…}` is filled in by Claude Code from the hook's payload; a field that is not there arrives empty. */
 const DIRECT_HOOKS: readonly DirectHook[] = [
     {
+        event: "PreToolUse", matcher: "Edit|Write", timeout: 20,
+        input: {
+            event: "pre", session: "${session_id}", tool: "${tool_name}", file: "${tool_input.file_path}",
+            old: "${tool_input.old_string}", new: "${tool_input.new_string}", all: "${tool_input.replace_all}", content: "${tool_input.content}",
+        },
+    },
+    { event: "PreToolUse", matcher: "Bash|PowerShell", timeout: 20, input: { event: "shell", session: "${session_id}", command: "${tool_input.command}" } },
+    {
         event: "PostToolUse", matcher: "Edit|Write|MultiEdit", timeout: 20,
         input: {
             event: "edited", session: "${session_id}", file: "${tool_input.file_path}",
