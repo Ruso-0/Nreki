@@ -21,7 +21,8 @@ registerHooks({
             s = s.replace(marker, code + "\n" + marker);
         }
         if (name === "engine.js") {
-            before("const texts = await Promise.all(batch.map(async ({ file, textFile }) => {", "const fgRead=performance.now();");
+            before(s.includes("const loadWindow = async") ? "if (next >= windowStart + window.length" :
+                "const texts = await Promise.all(batch.map(async ({ file, textFile }) => {", "const fgRead=performance.now();");
             before("live = batch.flatMap(", "fgTrace.read+=performance.now()-fgRead;");
             before("await runRegexOverBatches(source, flags, nextBatch,", "const fgScan=performance.now();");
             const end = s.indexOf("return results;", s.indexOf("const fgScan="));

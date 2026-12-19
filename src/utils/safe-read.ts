@@ -61,7 +61,14 @@ export class ReadChecks {
     async unchanged(root: string, file: string, prior: fs.BigIntStats): Promise<boolean> {
         const where = locate(root, file);
         if (!where || isSensitivePath(where.rel) || prior.ino === 0n) return false;
-        for (const folder of where.folders) if (await this.folder(folder)) return false;
+        // Whole-second dates on both fields are common on coarse filesystems.
+        // Reopen rather than trusting two writes in the same clock tick.
+        if (prior.ctimeNs % 1_000_000_000n === 0n && prior.mtimeNs % 1_000_000_000n === 0n) return false;
+        for (const folder of where.folders) {
+            if (this.approved.has(folder)) continue;
+            if (await this.folder(folder)) return false;
+            this.approved.add(folder);
+        }
         try {
             const now = await fs.promises.lstat(file, { bigint: true });
             return now.isFile() && now.dev === prior.dev && now.ino === prior.ino &&
@@ -71,6 +78,7 @@ export class ReadChecks {
         } catch { return false; }
     }
 
+    private readonly approved = new Set<string>();
     private readonly folders = new Map<string, Promise<SkipReason | null>>();
     private readonly realRoots = new Map<string, Promise<string | null>>();
 

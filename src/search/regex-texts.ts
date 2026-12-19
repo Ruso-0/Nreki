@@ -1,5 +1,5 @@
 import type { BigIntStats } from "node:fs";
-import type { ReadChecks } from "../utils/safe-read.js";
+
 
 interface Entry { text: string; opened: BigIntStats; textFile: boolean }
 
@@ -21,20 +21,39 @@ export class RegexTexts {
         }
     }
 
+    revision = 0;
+
+    invalidate(file: string): void {
+        this.revision++;
+        this.drop(file);
+    }
+
     clear(): void {
+        this.revision++;
         this.entries.clear();
         this.units = 0;
     }
 
-    /** A previous read can prove absence only. Positive candidates always
-     * pass the full open/identity/size gate again, including nonindexed text. */
-    async excludes(
-        root: string, file: string, textFile: boolean, checks: ReadChecks,
-        candidate: (text: string) => boolean,
-    ): Promise<boolean> {
-        const prior = this.entries.get(file);
-        if (!prior || prior.textFile !== textFile || candidate(prior.text)) return false;
-        return await checks.unchanged(root, file, prior.opened) && this.entries.get(file) === prior;
+    /** Only cached negatives may skip an open, and only after a fresh stat.
+     * Bound both CPU work and speculative I/O. On cold or dense queries the
+     * window is one batch. Adjacent batches share an I/O round for sparse hits. */
+    plan(
+        files: readonly { file: string; textFile: boolean }[], start: number,
+        candidate: ((text: string) => boolean) | null,
+    ): Array<BigIntStats | undefined> {
+        const negatives: Array<BigIntStats | undefined> = [];
+        let reads = 0;
+        for (let i = start; i < files.length && i < start + 512; i++) {
+            const { file, textFile } = files[i];
+            const prior = candidate && this.entries.get(file);
+            const absent = prior && prior.textFile === textFile && !candidate(prior.text);
+            if (!absent && ++reads > 64) {
+                negatives.length -= negatives.length % 64;
+                break;
+            }
+            negatives.push(absent ? prior.opened : undefined);
+        }
+        return negatives;
     }
 
     keep(file: string, textFile: boolean, text: string, opened: BigIntStats | undefined): void {

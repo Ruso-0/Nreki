@@ -355,6 +355,7 @@ export class NrekiEngine {
         // Limpieza.ts) reaches the watcher under both spellings, and each
         // became a row: the old one froze with stale text for the session.
         const file = path.isAbsolute(filePath) ? onDiskCaseUnder(this.getProjectRoot(), filePath) : filePath;
+        this.regexTexts.invalidate(file);
         const filters = this.config.watchPaths.map(root => new ProjectFilter(root, this.config.ignorePaths));
         if (!filters.some(filter => filter.allowsPath(file, false))) {
             if (filters.some(filter => filter.isUnreadable(file))) return this.lostAccess(file);
@@ -1333,7 +1334,6 @@ export class NrekiEngine {
         coverage?: { examined: number; skipped: number; text: number }, textFiles: readonly string[] = [],
     ): Promise<FastGrepHit[]> {
         const cache = this.fgCache;
-        const slotsByFile = cache.slotsByFile();
         const files = this.literalFiles(inScope).map(file => ({ file, textFile: false }))
             .concat(textFiles.map(file => ({ file, textFile: true })));
         const candidate = regexCandidate(source, flags);
@@ -1356,22 +1356,30 @@ export class NrekiEngine {
             for (let k = 0; k < live.length && results.length < limit; k++) {
                 if (found[k].length === 0) continue;
                 const { file, textFile, text } = live[k];
-                results.push(...this.regexHitsOfFile(file, text, found[k], textFile ? [] : slotsByFile.get(file)!, textFile));
+                results.push(...this.regexHitsOfFile(file, text, found[k], textFile ? [] : cache.slotsByFile().get(file) ?? [], textFile));
             }
             return results.length >= limit;
         };
-        const nextBatch = async (): Promise<string[] | null> => {
-            if (next >= files.length) return null;
-            const batch = files.slice(next, next + 64);
-            next += batch.length;
-            const rootOf = (file: string) => roots.find(r => file.startsWith(r + path.sep)) ?? roots.find(r => isInsidePath(r, file));
-            // false = examined, proven negative; null = unreadable; undefined = excluded text.
-            // A pattern without a provable literal takes the entire original scan path.
+        const rootOf = (file: string) => roots.find(r => file.startsWith(r + path.sep)) ?? roots.find(r => isInsidePath(r, file));
+        type Read = string | false | null | undefined;
+        // The I/O window can span several sparse batches. Never speculate beyond
+        // 64 expected opens. Keep the original 64-file *scan* boundary, including
+        // deadlines, early termination, match caps and the reported coverage.
+        let window: Read[] = [];
+        let windowStart = 0;
+        let revision = this.regexTexts.revision;
+        const loadWindow = async (): Promise<void> => {
+            windowStart = next;
+            revision = this.regexTexts.revision;
             opened.clear();
-            const texts = await Promise.all(batch.map(async ({ file, textFile }): Promise<string | false | null | undefined> => {
+            const negatives = this.regexTexts.plan(files, next, candidate);
+            const pending = files.slice(next, next + negatives.length);
+            const readOne = async ({ file, textFile }: typeof pending[number], k: number): Promise<Read> => {
                 const root = !textFile && this.isUnreadable(file) ? undefined : rootOf(file);
                 if (root === undefined) return null;
-                if (candidate && await this.regexTexts.excludes(root, file, textFile, checks, candidate)) return false;
+                // false = examined, proven negative; null = unreadable; undefined = excluded text.
+                const prior = negatives[k];
+                if (prior && await checks.unchanged(root, file, prior)) return false;
                 const read = textFile
                     ? await this.textFiles.read(file, checks, true)
                     : await readAdmittedSource(root, file, checks);
@@ -1379,9 +1387,29 @@ export class NrekiEngine {
                     this.regexTexts.drop(file);
                     return "excluded" in read ? undefined : null;
                 }
-                this.regexTexts.keep(file, textFile, read.text, opened.get(file));
+                if (revision === this.regexTexts.revision) {
+                    this.regexTexts.keep(file, textFile, read.text, opened.get(file));
+                }
                 return candidate && !candidate(read.text) ? false : read.text;
-            }));
+            };
+            // A mass replacement can turn every negative into a real open.
+            // Keep at most 64 file operations in flight even then.
+            window = new Array<Read>(pending.length);
+            let cursor = 0;
+            const consume = async (): Promise<void> => {
+                while (cursor < pending.length) {
+                    const i = cursor++;
+                    window[i] = await readOne(pending[i], i);
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(64, pending.length) }, consume));
+        };
+        const nextBatch = async (): Promise<string[] | null> => {
+            if (next >= files.length) return null;
+            if (next >= windowStart + window.length || revision !== this.regexTexts.revision) await loadWindow();
+            const batch = files.slice(next, next + 64);
+            const texts = window.slice(next - windowStart, next - windowStart + batch.length);
+            next += batch.length;
             live = batch.flatMap((entry, k) => {
                 const text = texts[k];
                 return typeof text === "string" ? [{ ...entry, text }] : [];
@@ -1515,7 +1543,7 @@ export class NrekiEngine {
                 onPolicyChange(file);
                 this.textFiles.onEvent(event, file);
                 if (event === "unlinkDir") this.regexTexts.clear();
-                else this.regexTexts.drop(path.resolve(file));
+                else this.regexTexts.invalidate(path.resolve(file));
             })
             .on("add", (fp: string) => { if (shouldWatchFile(fp)) this.queueIndexing(fp); })
             .on("change", (fp: string) => { if (shouldWatchFile(fp)) this.queueIndexing(fp); })
