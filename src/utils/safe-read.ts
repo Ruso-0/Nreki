@@ -16,6 +16,11 @@ const NO_FOLLOW: number = fs.constants.O_NOFOLLOW ?? 0;
 /** A FIFO put where a source file was must not block the open (POSIX; no effect on regular files). */
 const NO_BLOCK: number = fs.constants.O_NONBLOCK ?? 0;
 
+// Trust only stamps observed outside the filesystem's write window at READ time.
+// A same-tick rewrite can leave every field equal. Waiting before the next query
+// must never turn this ambiguous observation into proof of absence.
+const stableStamps = new WeakSet<fs.BigIntStats>();
+
 /** Why a file the index admitted was not read. */
 export type SkipReason = "outside" | "sensitive" | "link" | "gone" | "not a file" | "too large" | "unreadable";
 
@@ -60,7 +65,7 @@ export class ReadChecks {
     /** A cached negative may skip opening the file only after rechecking its admission and identity. */
     async unchanged(root: string, file: string, prior: fs.BigIntStats): Promise<boolean> {
         const where = locate(root, file);
-        if (!where || isSensitivePath(where.rel) || prior.ino === 0n) return false;
+        if (!where || isSensitivePath(where.rel) || prior.ino === 0n || !stableStamps.has(prior)) return false;
         // Whole-second dates on both fields are common on coarse filesystems.
         // Reopen rather than trusting two writes in the same clock tick.
         if (prior.ctimeNs % 1_000_000_000n === 0n && prior.mtimeNs % 1_000_000_000n === 0n) return false;
@@ -144,6 +149,7 @@ async function readRegularFile(file: string, realRoot: string, maxBytes: number,
         return { skipped: code === "ENOENT" || code === "ENOTDIR" ? "gone" : code === "ELOOP" ? "link" : "unreadable" };
     }
     try {
+        const cutoff = checks.observed ? BigInt(Date.now() - 2000) : undefined;
         const opened = await handle.stat({ bigint: true });
         const elsewhere = await openedElsewhere(handle, file, opened, realRoot);
         if (elsewhere) return { skipped: elsewhere };
@@ -157,7 +163,10 @@ async function readRegularFile(file: string, realRoot: string, maxBytes: number,
             if (bytesRead === 0) break;
             length += bytesRead;
         }
-        if (length === buffer.length) checks.observed?.(file, opened);
+        if (length === buffer.length && checks.observed) {
+            if (cutoff !== undefined && opened.mtimeMs < cutoff && opened.ctimeMs < cutoff) stableStamps.add(opened);
+            checks.observed(file, opened);
+        }
         return { bytes: buffer.subarray(0, length) };
     } catch (err) {
         return { skipped: (err as NodeJS.ErrnoException).code === "ENOENT" ? "gone" : "unreadable" };

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
+import { ReadChecks, readAdmittedSource } from "../src/utils/safe-read.js";
 
 let root: string;
 let engine: NrekiEngine;
@@ -29,7 +30,22 @@ afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 8 });
 });
 
+it("never ages a racy negative into reliable evidence, even after the clock advances", async () => {
+    const name = file("b.ts");
+    const atWrite = fs.statSync(name).ctimeMs;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Math.floor(atWrite));
+    const checks = new ReadChecks();
+    let opened: fs.BigIntStats | undefined;
+    checks.observed = (_, stat) => { opened = stat; };
+    expect(await readAdmittedSource(root, name, checks)).toHaveProperty("text");
+    if (!opened) throw Error("missing handle stamp");
+    // Equal metadata models a same-tick, same-size rewrite on NTFS.
+    clock.mockReturnValue(Math.floor(atWrite) + 5000);
+    expect(await new ReadChecks().unchanged(root, name, opened)).toBe(false);
+});
+
 it("uses stat for negatives, reopens candidates and does a full read for an unconstrained arm", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
     const base = await search();
     expect(base.coverage).toEqual({ examined: 2, skipped: 0, text: 1 });
     const open = vi.spyOn(fs.promises, "open");
