@@ -1,0 +1,311 @@
+{
+  "coverage": {
+    "transcripts": 116,
+    "subagents": 73,
+    "withGrep": 31,
+    "invalidRows": 1,
+    "invalidGrepRows": 0,
+    "copiedGrepEvents": 24,
+    "missingQuery": 0,
+    "missingResult": 0,
+    "unpairedResults": 1,
+    "unrecoveredIds": 0
+  },
+  "distinct": 337,
+  "stats": {
+    "calls": 339,
+    "regex": 146,
+    "errors": 4,
+    "withLocations": 299,
+    "medianGrepChars": 680,
+    "chars": {
+      "all": 31673832,
+      "fast_grep": 452696,
+      "Bash": 13008064,
+      "Read": 10122782
+    },
+    "sameFileRead": {
+      "within1": 103,
+      "within3": 132,
+      "within5": 142,
+      "within10": 150,
+      "ever": 211
+    }
+  },
+  "mcp": {
+    "base": {
+      "calls": 339,
+      "mismatch": 0,
+      "errors": 51,
+      "partial": 0,
+      "regex": {
+        "count": 118,
+        "p50": 155.452,
+        "p95": 355.973
+      },
+      "literal": {
+        "count": 170,
+        "p50": 9.431,
+        "p95": 28.062
+      }
+    },
+    "final": {
+      "calls": 339,
+      "mismatch": 0,
+      "errors": 51,
+      "partial": 0,
+      "regex": {
+        "count": 118,
+        "p50": 24.276,
+        "p95": 73.007
+      },
+      "literal": {
+        "count": 170,
+        "p50": 9.802,
+        "p95": 32.499
+      }
+    }
+  },
+  "handler": {
+    "base": {
+      "mode": "base",
+      "extra": {},
+      "original": {
+        "regex": {
+          "n": 146,
+          "errors": 22,
+          "mismatches": 0,
+          "engineCalls": 131,
+          "p50p95Ms": [
+            153.02,
+            340.501
+          ],
+          "scanned": 124,
+          "scannedP50p95Ms": [
+            157.751,
+            347.495
+          ]
+        },
+        "literal": {
+          "n": 193,
+          "errors": 17,
+          "mismatches": 0,
+          "engineCalls": 338,
+          "p50p95Ms": [
+            6.715,
+            27.677
+          ],
+          "scanned": 175,
+          "scannedP50p95Ms": [
+            7.012,
+            28.794
+          ]
+        }
+      },
+      "expanded": {
+        "regex": {
+          "n": 121,
+          "errors": 2,
+          "mismatches": 0,
+          "engineCalls": 125,
+          "p50p95Ms": [
+            271.907,
+            404.983
+          ],
+          "scanned": 119,
+          "scannedP50p95Ms": [
+            274.081,
+            507.365
+          ]
+        },
+        "literal": {
+          "n": 132,
+          "errors": 1,
+          "mismatches": 0,
+          "engineCalls": 267,
+          "p50p95Ms": [
+            7.049,
+            38.464
+          ],
+          "scanned": 131,
+          "scannedP50p95Ms": [
+            7.141,
+            38.464
+          ]
+        }
+      },
+      "all": {
+        "regex": {
+          "n": 267,
+          "errors": 24,
+          "mismatches": 0,
+          "engineCalls": 256,
+          "p50p95Ms": [
+            194.637,
+            361.48
+          ],
+          "scanned": 243,
+          "scannedP50p95Ms": [
+            249.378,
+            404.983
+          ]
+        },
+        "literal": {
+          "n": 325,
+          "errors": 18,
+          "mismatches": 0,
+          "engineCalls": 605,
+          "p50p95Ms": [
+            6.826,
+            32.748
+          ],
+          "scanned": 306,
+          "scannedP50p95Ms": [
+            7.049,
+            33.037
+          ]
+        }
+      }
+    },
+    "final": {
+      "mode": "check",
+      "extra": {},
+      "original": {
+        "regex": {
+          "n": 146,
+          "errors": 22,
+          "mismatches": 0,
+          "engineCalls": 131,
+          "p50p95Ms": [
+            16.771,
+            69.616
+          ],
+          "scanned": 124,
+          "scannedP50p95Ms": [
+            19.636,
+            70.151
+          ]
+        },
+        "literal": {
+          "n": 193,
+          "errors": 17,
+          "mismatches": 0,
+          "engineCalls": 338,
+          "p50p95Ms": [
+            6.439,
+            26.171
+          ],
+          "scanned": 175,
+          "scannedP50p95Ms": [
+            6.734,
+            27.066
+          ]
+        }
+      },
+      "expanded": {
+        "regex": {
+          "n": 121,
+          "errors": 2,
+          "mismatches": 0,
+          "engineCalls": 125,
+          "p50p95Ms": [
+            41.429,
+            106.5
+          ],
+          "scanned": 119,
+          "scannedP50p95Ms": [
+            41.554,
+            108.974
+          ]
+        },
+        "literal": {
+          "n": 132,
+          "errors": 1,
+          "mismatches": 0,
+          "engineCalls": 267,
+          "p50p95Ms": [
+            6.35,
+            35.131
+          ],
+          "scanned": 131,
+          "scannedP50p95Ms": [
+            6.405,
+            35.131
+          ]
+        }
+      },
+      "all": {
+        "regex": {
+          "n": 267,
+          "errors": 24,
+          "mismatches": 0,
+          "engineCalls": 256,
+          "p50p95Ms": [
+            28.113,
+            90.398
+          ],
+          "scanned": 243,
+          "scannedP50p95Ms": [
+            29.86,
+            91.577
+          ]
+        },
+        "literal": {
+          "n": 325,
+          "errors": 18,
+          "mismatches": 0,
+          "engineCalls": 605,
+          "p50p95Ms": [
+            6.405,
+            29.816
+          ],
+          "scanned": 306,
+          "scannedP50p95Ms": [
+            6.621,
+            30.195
+          ]
+        }
+      }
+    }
+  },
+  "recall": {
+    "files": 534,
+    "indexed": 515,
+    "text": 19,
+    "bytes": 6417525,
+    "regexCalls": 146,
+    "invalid": 2,
+    "unsafe": 0,
+    "lengthRejected": 0,
+    "m": {
+      "plans": 144,
+      "filtered": 144,
+      "fullScan": 0,
+      "pairs": 76896,
+      "discarded": 70607,
+      "verified": 70607,
+      "misses": 0
+    },
+    "im": {
+      "plans": 144,
+      "filtered": 144,
+      "fullScan": 0,
+      "pairs": 76896,
+      "discarded": 69495,
+      "verified": 69495,
+      "misses": 0
+    },
+    "total": {
+      "plans": 288,
+      "filtered": 288,
+      "fullScan": 0,
+      "pairs": 153792,
+      "discarded": 140102,
+      "verified": 140102,
+      "misses": 0
+    },
+    "timeouts": 0,
+    "matchLimits": 0,
+    "otherErrors": 0
+  }
+}

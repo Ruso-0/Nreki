@@ -1,0 +1,82 @@
+backend rust-napi regex native true warmup ms 7991 coverage { examined: 515, skipped: 0, text: 19 } corpus 534 bytes 6384500
+js tri build ms 562 trigrams 62989 candidates 24 true files 23
+query handleFastGrep candidates 24 regex characters 6930 literal characters 9388
+literal {"p50":5.54,"p95":6.186,"n":31,"out":9388,"same":true,"coreP50":2.971}
+tri-lit {"p50":2.733,"p95":3.38,"n":31,"out":9388,"same":true,"coreP50":0.318}
+disk {"p50":128.96,"p95":134.357,"n":21,"out":6930,"same":true,"coreP50":126.852}
+ram {"p50":21.822,"p95":29.857,"n":31,"out":6930,"same":true,"coreP50":19.545}
+ram-order {"p50":17.777,"p95":20.217,"n":31,"out":6930,"same":true,"coreP50":15.537}
+tri {"p50":3.805,"p95":5.017,"n":31,"out":6930,"same":true,"coreP50":1.837}
+query fastGrepRegexOnFiles candidates 1 regex characters 278 literal characters 265
+literal {"p50":2.916,"p95":4.037,"n":31,"out":265,"same":true,"coreP50":2.65}
+tri-lit {"p50":0.291,"p95":0.388,"n":31,"out":265,"same":true,"coreP50":0.095}
+disk {"p50":117.969,"p95":130.301,"n":21,"out":278,"same":true,"coreP50":117.67}
+ram {"p50":18.387,"p95":23.61,"n":31,"out":278,"same":true,"coreP50":18.047}
+ram-order {"p50":15.427,"p95":17.41,"n":31,"out":278,"same":true,"coreP50":15.047}
+tri {"p50":0.639,"p95":0.935,"n":31,"out":278,"same":true,"coreP50":0.485}
+backend js-fallback regex native false warmup ms 1413 coverage { examined: 515, skipped: 0, text: 19 } corpus 534 bytes 6384500
+js tri build ms 698 trigrams 62989 candidates 24 true files 23
+query handleFastGrep candidates 24 regex characters 6930 literal characters 9388
+literal {"p50":5.581,"p95":6.507,"n":31,"out":9388,"same":true,"coreP50":2.981}
+tri-lit {"p50":2.699,"p95":3.305,"n":31,"out":9388,"same":true,"coreP50":0.327}
+disk {"p50":185.493,"p95":234.628,"n":21,"out":6930,"same":true,"coreP50":183.1}
+ram {"p50":54.851,"p95":58.182,"n":31,"out":6930,"same":true,"coreP50":52.491}
+ram-order {"p50":52.66,"p95":54.989,"n":31,"out":6930,"same":true,"coreP50":50.315}
+tri {"p50":34.18,"p95":50.655,"n":31,"out":6930,"same":true,"coreP50":31.498}
+query fastGrepRegexOnFiles candidates 1 regex characters 278 literal characters 265
+literal {"p50":2.509,"p95":2.979,"n":31,"out":265,"same":true,"coreP50":2.326}
+tri-lit {"p50":0.173,"p95":0.253,"n":31,"out":265,"same":true,"coreP50":0.058}
+disk {"p50":173.927,"p95":194.288,"n":21,"out":278,"same":true,"coreP50":173.624}
+ram {"p50":55.079,"p95":62.265,"n":31,"out":278,"same":true,"coreP50":54.736}
+ram-order {"p50":57.734,"p95":73.878,"n":31,"out":278,"same":true,"coreP50":57.427}
+tri {"p50":30.236,"p95":33.196,"n":31,"out":278,"same":true,"coreP50":29.855}
+files=534 build_ms=120.19 keys=46881 bitsets_bytes=3375432 lines_bytes=549648
+us p50/p95 - uncapped literal byte positions + line, no symbol/transport.
+fastGrepRegexOnFiles: hits=2 candidates3/all=1/1 full=277.40/327.60 filter3=0.48/0.79 tri3=3.82/3.95 triAll=3.99/4.51
+handleFastGrep: hits=78 candidates3/all=29/25 full=285.90/337.20 filter3=0.50/0.96 tri3=30.70/34.40 triAll=28.10/29.50
+readAdmittedSource: hits=12 candidates3/all=9/7 full=273.50/486.70 filter3=0.50/0.75 tri3=12.40/15.90 triAll=11.50/13.80
+tombstoneByPath: hits=22 candidates3/all=3/3 full=288.60/375.60 filter3=0.35/0.35 tri3=5.48/6.97 triAll=5.39/6.49
+NrekiEngine: hits=433 candidates3/all=131/131 full=271.10/364.20 filter3=0.72/1.16 tri3=105.30/162.10 triAll=104.40/112.10
+filePath: hits=1077 candidates3/all=122/122 full=276.10/362.50 filter3=0.60/0.84 tri3=133.10/179.10 triAll=132.00/188.30
+return: hits=7320 candidates3/all=472/472 full=582.90/669.30 filter3=0.89/1.43 tri3=577.40/757.90 triAll=573.00/836.70
+qqxNobody34871: hits=0 candidates3/all=0/0 full=249.10/313.40 filter3=0.01/0.02 tri3=0.07/0.07 triAll=0.07/0.07
+rare index + u16 extra_build_ms=167.4 keys=44861 raw_postings_bytes=10434696 u16_bytes=551836
+literal fastGrepRegexOnFiles: rarest=Some(9) combined=0.29/0.30
+literal handleFastGrep: rarest=Some(335) combined=3.36/4.36
+literal readAdmittedSource: rarest=Some(52) combined=0.77/0.79
+literal tombstoneByPath: rarest=Some(36) combined=0.78/0.79
+literal NrekiEngine: rarest=Some(453) combined=8.77/12.65
+literal filePath: rarest=None combined=132.70/192.80
+literal return: rarest=None combined=579.40/782.60
+literal qqxNobody34871: rarest=Some(2) combined=0.14/0.14
+regex fastGrepRegexOnFiles: hits=2 parallel_full=2112.40/2675.10 files_only=116.00/126.70 files_lines=4.60/4.80 rare_lines=0.90/1.00 rare_lines_plus_compile=57.20/61.50
+regex handleFastGrep: hits=51 parallel_full=2150.40/2314.40 files_only=1050.70/1479.20 files_lines=53.10/55.70 rare_lines=25.00/25.50 rare_lines_plus_compile=82.90/113.60
+regex readAdmittedSource: hits=8 parallel_full=2164.80/2478.00 files_only=492.50/536.30 files_lines=16.60/17.20 rare_lines=4.30/4.50 rare_lines_plus_compile=61.80/66.30
+regex tombstoneByPath: hits=18 parallel_full=2237.20/2443.70 files_only=152.30/155.90 files_lines=12.10/12.50 rare_lines=6.50/6.60 rare_lines_plus_compile=61.90/72.10
+regex NrekiEngine: hits=170 parallel_full=2236.40/2471.60 files_only=2973.80/4591.90 files_lines=260.00/406.90 rare_lines=105.80/196.40 rare_lines_plus_compile=166.20/210.80
+unanchored ^.{140,}$ all_files=1236.50/1477.80
+disk CORPUS=534 bytes=6384500 backend=rust-napi
+disk fastGrepRegexOnFiles chars 265 p50_ms 5.249 p95_ms 6.517 bpe_p50_ms 0.153 same true
+disk fastGrepRegexOnFiles\s*\( chars 278 p50_ms 132.377 p95_ms 143.212 bpe_p50_ms 0.125 same true
+disk handleFastGrep chars 9388 p50_ms 10.116 p95_ms 11.197 bpe_p50_ms 2.032 same true
+disk handleFastGrep\s*\( chars 6930 p50_ms 127.687 p95_ms 166.721 bpe_p50_ms 1.617 same true
+tri CORPUS=534 bytes=6384500 backend=rust-napi
+tri fastGrepRegexOnFiles chars 265 p50_ms 1.825 p95_ms 2.521 bpe_p50_ms 0.091 same true
+tri fastGrepRegexOnFiles\s*\( chars 278 p50_ms 2.458 p95_ms 2.882 bpe_p50_ms 0.094 same true
+tri handleFastGrep chars 9388 p50_ms 6.465 p95_ms 7.408 bpe_p50_ms 1.918 same true
+tri handleFastGrep\s*\( chars 6930 p50_ms 6.888 p95_ms 7.840 bpe_p50_ms 1.458 same true
+disk CORPUS=534 bytes=6384500 backend=js-fallback
+disk fastGrepRegexOnFiles chars 265 p50_ms 4.922 p95_ms 5.889 bpe_p50_ms 0.110 same true
+disk fastGrepRegexOnFiles\s*\( chars 278 p50_ms 178.184 p95_ms 205.018 bpe_p50_ms 0.132 same true
+disk handleFastGrep chars 9388 p50_ms 10.857 p95_ms 13.921 bpe_p50_ms 2.081 same true
+disk handleFastGrep\s*\( chars 6930 p50_ms 180.091 p95_ms 211.569 bpe_p50_ms 1.680 same true
+tri CORPUS=534 bytes=6384500 backend=js-fallback
+tri fastGrepRegexOnFiles chars 265 p50_ms 1.923 p95_ms 2.364 bpe_p50_ms 0.101 same true
+tri fastGrepRegexOnFiles\s*\( chars 278 p50_ms 29.735 p95_ms 31.049 bpe_p50_ms 0.138 same true
+tri handleFastGrep chars 9388 p50_ms 6.417 p95_ms 7.648 bpe_p50_ms 1.892 same true
+tri handleFastGrep\s*\( chars 6930 p50_ms 34.798 p95_ms 35.989 bpe_p50_ms 1.694 same true
+pool CORPUS=534 bytes=6384500 backend=js-fallback
+pool fastGrepRegexOnFiles chars 265 p50_ms 1.937 p95_ms 2.549 bpe_p50_ms 0.100 same true
+pool fastGrepRegexOnFiles\s*\( chars 278 p50_ms 2.331 p95_ms 3.082 bpe_p50_ms 0.088 same true
+pool handleFastGrep chars 9388 p50_ms 6.520 p95_ms 8.971 bpe_p50_ms 1.900 same true
+pool handleFastGrep\s*\( chars 6930 p50_ms 7.313 p95_ms 7.698 bpe_p50_ms 1.461 same true
