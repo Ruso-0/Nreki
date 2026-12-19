@@ -7,8 +7,14 @@ const modules = new Map(["engine.js", "utils/token-estimator.js", "middleware/ci
 const start = () => ({ read: 0, scan: 0, token: 0, search: 0, response: 0 });
 globalThis.fgTrace = start();
 globalThis.fgEnd = () => {
-    console.error("FGTRACE " + JSON.stringify(fgTrace));
+    const trace = globalThis.fgTrace;
     globalThis.fgTrace = start();
+    // Let the MCP response flush first. The driver waits for this trace before
+    // its next call. RSS covers the whole server process, including its worker.
+    setImmediate(() => {
+        trace.rssBytes = process.memoryUsage.rss();
+        console.error("FGTRACE " + JSON.stringify(trace));
+    });
 };
 registerHooks({
     load(url, context, next) {
@@ -28,7 +34,16 @@ registerHooks({
             const end = s.indexOf("return results;", s.indexOf("const fgScan="));
             if (end < 0) throw Error("Missing regex return");
             s = s.slice(0, end) + "fgTrace.scan+=performance.now()-fgScan;\n" + s.slice(end);
-            s = s.replace("recordNavigationMetrics(metrics) {", "recordNavigationMetrics(metrics) { fgTrace.search=metrics.searchMs;fgTrace.response=metrics.responseMs;");
+            const marker = "recordNavigationMetrics(metrics) {";
+            if (!s.includes(marker)) throw Error("Navigation metrics changed");
+            s = s.replace(marker, marker + `
+                fgTrace.search = metrics.searchMs;
+                fgTrace.response = metrics.responseMs;
+                const budget = this.regexTexts?.budget;
+                if (budget) {
+                    fgTrace.indexUsedBytes = budget.usedBytes;
+                    fgTrace.indexLimitBytes = budget.limitBytes;
+                }`);
         } else if (name === "utils/token-estimator.js") {
             const marker = "export function estimateTokens(";
             if (!s.includes(marker)) throw Error("Estimator changed");

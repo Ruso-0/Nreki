@@ -21,6 +21,7 @@ async function sample(i, name, rows) {
         env: { ...process.env, NREKI_SEMANTIC: "off", NREKI_NATIVE: "0", NREKI_PROJECT_ROOT: root },
     });
     let err = "";
+    let previousRss;
     server.stderr.on("data", data => { err = (err + data).slice(-8000); });
     async function call(label, args) {
         err = "";
@@ -29,15 +30,30 @@ async function sample(i, name, rows) {
         const total = performance.now() - t;
         const text = result.content[0].text;
         if (result.isError) throw Error(text.slice(0, 120));
+        // Drain even readiness probes so a delayed trace cannot be counted as
+        // the first regex. No extra requests or RSS calls inside the timed span.
+        for (let wait = 0; wait < 100 && !/FGTRACE .*?\n/.test(err); wait++)
+            await new Promise(resolve => setTimeout(resolve, 2));
+        const line = err.match(/FGTRACE (.*?)\n/);
+        assert(line, "Missing server trace");
+        const { read, scan, search, token, rssBytes, indexUsedBytes, indexLimitBytes } = JSON.parse(line[1]);
+        assert(Number.isSafeInteger(rssBytes) && rssBytes > 0, "Invalid server RSS");
+        const rssBeforeBytes = previousRss;
+        previousRss = rssBytes;
         if (!label) return text;
         assert.match(text, /Semantic Fast Grep/);
         assert.doesNotMatch(text, /partial coverage/);
-        for (let wait = 0; wait < 100 && !/FGTRACE .*?\n/.test(err); wait++)
-            await new Promise(resolve => setTimeout(resolve, 2));
-        const { read, scan, search, token } = JSON.parse(err.match(/FGTRACE (.*?)\n/)?.[1] ?? "null");
+        assert(rssBeforeBytes > 0, "Missing RSS after reconciliation");
         assert(search > 0 && (!args.regex || (read > 0 && scan > 0)));
-        rows.push({ label, total, read, scan: scan - read, otherSearch: search - scan, token,
-            rest: total - search - token, chars: text.length });
+        const row = { label, total, read, scan: scan - read, otherSearch: search - scan, token,
+            rest: total - search - token, chars: text.length,
+            rssBeforeBytes, rssAfterBytes: rssBytes, rssDeltaBytes: rssBytes - rssBeforeBytes };
+        if (indexUsedBytes !== undefined || indexLimitBytes !== undefined) {
+            assert(Number.isSafeInteger(indexUsedBytes) && Number.isSafeInteger(indexLimitBytes) &&
+                indexUsedBytes >= 0 && indexUsedBytes <= indexLimitBytes, "Invalid index accounting");
+            Object.assign(row, { indexUsedBytes, indexLimitBytes });
+        }
+        rows.push(row);
         return text;
     }
     try {
