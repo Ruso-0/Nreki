@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import { registerTestResource } from "./test-resource-registry.js";
 
 export interface RegexMatch {
     at: number;
@@ -86,21 +87,12 @@ export function findRegexMatchesInChunk(
 }
 
 /**
- * The worker: compiles the pattern once, then answers each batch of texts with
- * one match list per text (the same rules as findRegexMatchesInChunk).
+ * A search owns its worker until its last batch. The first batch always sets
+ * the pattern, including when the worker just served another search.
  */
 const WORKER_SOURCE = `
-    const { parentPort, workerData } = require("node:worker_threads");
-    const multiline = workerData.multiline;
-    let regex;
-    let compileError;
-    try {
-        regex = multiline
-            ? new RegExp(workerData.source, [...new Set((workerData.flags.replace(/y/g, "") + "gm").split(""))].join(""))
-            : new RegExp(workerData.source, [...new Set((workerData.flags.replace(/[my]/g, "") + "g").split(""))].join(""));
-    } catch (error) {
-        compileError = error instanceof Error ? error.message : String(error);
-    }
+    const { parentPort } = require("node:worker_threads");
+    let multiline, regex;
     /** The matches of one text, or null past 10 000 (an inventory that would be incomplete). */
     function scanText(text) {
         const result = [];
@@ -137,9 +129,13 @@ const WORKER_SOURCE = `
         }
         return result;
     }
-    parentPort.on("message", texts => {
-        if (compileError !== undefined) return parentPort.postMessage({ error: compileError });
+    parentPort.on("message", ({ texts, pattern }) => {
         try {
+            if (pattern) {
+                multiline = pattern.multiline;
+                const flags = multiline ? pattern.flags.replace(/y/g, "") + "gm" : pattern.flags.replace(/[my]/g, "") + "g";
+                regex = new RegExp(pattern.source, [...new Set(flags)].join(""));
+            }
             const matches = [];
             for (const text of texts) {
                 const found = scanText(text);
@@ -153,7 +149,48 @@ const WORKER_SOURCE = `
     });
 `;
 
-/** Execute untrusted patterns away from the MCP event loop with a hard deadline. */
+// Keep one thread warm. Concurrent searches get independent threads as before:
+// a stalled regex cannot delay another search or consume its timeout.
+const IDLE_MS = 60_000;
+let idle: { worker: Worker; timer: NodeJS.Timeout } | undefined;
+
+function takeIdle(): Worker | undefined {
+    const parked = idle;
+    if (!parked) return;
+    idle = undefined;
+    clearTimeout(parked.timer);
+    return parked.worker;
+}
+
+async function closeIdle(): Promise<void> {
+    await takeIdle()?.terminate();
+}
+registerTestResource({ shutdown: closeIdle });
+
+function acquireWorker(): Worker {
+    const parked = takeIdle();
+    if (parked) {
+        parked.ref();
+        return parked;
+    }
+    const worker = new Worker(WORKER_SOURCE, { eval: true, execArgv: [] });
+    // Also handle death between requests, when no batch has listeners.
+    const forget = (): void => { if (idle?.worker === worker) takeIdle(); };
+    worker.once("error", forget);
+    worker.once("exit", forget);
+    return worker;
+}
+
+function parkWorker(worker: Worker): void {
+    if (worker.threadId === -1) return;
+    if (idle) {
+        void worker.terminate();
+        return;
+    }
+    worker.unref();
+    idle = { worker, timer: setTimeout(closeIdle, IDLE_MS).unref() };
+}
+
 /**
  * Run one fast_grep regex over texts that come in batches, in a single worker
  * that never runs on the MCP event loop. `onBatch` gets each batch's matches
@@ -179,31 +216,40 @@ export async function runRegexOverBatches(
             const texts = await nextBatch();
             // A native scan can reach the match limit and return null itself.
             if (Date.now() > deadline) throw new RegexExecutionTimeout();
-            if (texts === null) return;
+            if (texts === null) break;
             if (texts.length === 0) continue;
-            const active = worker ?? (worker = new Worker(WORKER_SOURCE, {
-                eval: true, workerData: { source, flags, multiline: isMultilineRegexPattern(source) },
-            }));
+            const pattern = worker ? undefined : { source, flags, multiline: isMultilineRegexPattern(source) };
+            const active = worker ??= acquireWorker();
+            if (active.threadId === -1) throw new Error("Regex worker exited between batches");
             const result = await new Promise<WorkerResult>((resolve, reject) => {
                 const done = (): void => {
                     clearTimeout(timer);
                     active.off("message", onMessage);
                     active.off("error", onError);
+                    active.off("messageerror", onError);
+                    active.off("exit", onExit);
                 };
                 const onMessage = (r: WorkerResult): void => { done(); resolve(r); };
                 const onError = (error: Error): void => { done(); reject(error); };
-                const timer = setTimeout(() => { done(); reject(new RegexExecutionTimeout()); }, timeoutMs);
+                const onExit = (code: number): void => onError(new Error(`Regex worker exited during batch (code ${code})`));
+                const timer = setTimeout(() => onError(new RegexExecutionTimeout()), timeoutMs);
                 active.on("message", onMessage);
                 active.on("error", onError);
-                active.postMessage(texts);
+                active.on("messageerror", onError);
+                active.on("exit", onExit);
+                try { active.postMessage({ texts, pattern }); }
+                catch (error) { done(); reject(error); }
             });
             if ("error" in result) throw new Error(result.error);
             if (result.truncated) throw new RegexMatchLimitExceeded();
-            if (onBatch(result.matches)) return;
+            if (onBatch(result.matches)) break;
         }
-    } finally {
+    } catch (error) {
+        // Never hand a timed-out thread or an orphaned response to another search.
         if (worker) void worker.terminate();
+        throw error;
     }
+    if (worker) parkWorker(worker);
 }
 
 /** Execute untrusted patterns away from the MCP event loop with a hard deadline (one batch). */
