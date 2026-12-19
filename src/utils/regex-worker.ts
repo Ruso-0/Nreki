@@ -168,11 +168,6 @@ async function closeIdle(): Promise<void> {
 registerTestResource({ shutdown: closeIdle });
 
 function acquireWorker(): Worker {
-    const parked = takeIdle();
-    if (parked) {
-        parked.ref();
-        return parked;
-    }
     const worker = new Worker(WORKER_SOURCE, { eval: true, execArgv: [] });
     // Also handle death between requests, when no batch has listeners.
     const forget = (): void => { if (idle?.worker === worker) takeIdle(); };
@@ -189,6 +184,44 @@ function parkWorker(worker: Worker): void {
     }
     worker.unref();
     idle = { worker, timer: setTimeout(closeIdle, IDLE_MS).unref() };
+}
+
+class WorkerDied extends Error {}
+
+function scanBatch(
+    active: Worker, texts: readonly string[],
+    pattern: { source: string; flags: string; multiline: boolean } | undefined, deadline: number,
+): Promise<WorkerResult> {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new RegexExecutionTimeout();
+    if (active.threadId === -1) throw new WorkerDied("Regex worker exited between batches");
+    return new Promise<WorkerResult>((resolve, reject) => {
+        const done = (): void => {
+            clearTimeout(timer);
+            active.off("message", onMessage);
+            active.off("error", onWorkerError);
+            active.off("messageerror", onError);
+            active.off("exit", onExit);
+        };
+        const onMessage = (r: WorkerResult): void => { done(); resolve(r); };
+        const onError = (error: Error): void => { done(); reject(error); };
+        // An uncaught worker exception terminates its thread. A malformed
+        // response or a normal reply carrying a regex error does not.
+        const onWorkerError = (error: Error): void => onError(new WorkerDied(error.message, { cause: error }));
+        const onExit = (code: number): void => onError(new WorkerDied(`Regex worker exited during batch (code ${code})`));
+        const timer = setTimeout(() => onError(new RegexExecutionTimeout()), remaining);
+        active.on("message", onMessage);
+        active.on("error", onWorkerError);
+        active.on("messageerror", onError);
+        active.on("exit", onExit);
+        try { active.postMessage({ texts, pattern }); }
+        catch (error) {
+            done();
+            const dead = active.threadId === -1 ||
+                (error instanceof Error && "code" in error && error.code === "ERR_WORKER_NOT_RUNNING");
+            reject(dead ? new WorkerDied("Regex worker exited before batch", { cause: error }) : error);
+        }
+    });
 }
 
 /**
@@ -219,27 +252,22 @@ export async function runRegexOverBatches(
             if (texts === null) break;
             if (texts.length === 0) continue;
             const pattern = worker ? undefined : { source, flags, multiline: isMultilineRegexPattern(source) };
-            const active = worker ??= acquireWorker();
-            if (active.threadId === -1) throw new Error("Regex worker exited between batches");
-            const result = await new Promise<WorkerResult>((resolve, reject) => {
-                const done = (): void => {
-                    clearTimeout(timer);
-                    active.off("message", onMessage);
-                    active.off("error", onError);
-                    active.off("messageerror", onError);
-                    active.off("exit", onExit);
-                };
-                const onMessage = (r: WorkerResult): void => { done(); resolve(r); };
-                const onError = (error: Error): void => { done(); reject(error); };
-                const onExit = (code: number): void => onError(new Error(`Regex worker exited during batch (code ${code})`));
-                const timer = setTimeout(() => onError(new RegexExecutionTimeout()), timeoutMs);
-                active.on("message", onMessage);
-                active.on("error", onError);
-                active.on("messageerror", onError);
-                active.on("exit", onExit);
-                try { active.postMessage({ texts, pattern }); }
-                catch (error) { done(); reject(error); }
-            });
+            const batchDeadline = Math.min(deadline, Date.now() + timeoutMs);
+            const parked: Worker | undefined = worker ? undefined : takeIdle();
+            worker ??= parked ?? acquireWorker();
+            if (parked && parked.threadId !== -1) parked.ref();
+            let result: WorkerResult;
+            try {
+                result = await scanBatch(worker, texts, pattern, batchDeadline);
+            } catch (error) {
+                // A parked thread can die before its exit event is delivered.
+                // Retry its first dispatch once, with the original input and budget.
+                if (!parked || !(error instanceof WorkerDied)) throw error;
+                if (Date.now() >= batchDeadline) throw new RegexExecutionTimeout();
+                void parked.terminate();
+                worker = acquireWorker();
+                result = await scanBatch(worker, texts, pattern, batchDeadline);
+            }
             if ("error" in result) throw new Error(result.error);
             if (result.truncated) throw new RegexMatchLimitExceeded();
             if (onBatch(result.matches)) break;
