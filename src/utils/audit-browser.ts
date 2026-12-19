@@ -33,6 +33,8 @@ export interface AuditEvent {
         response?: { status: number; url: string };
         errorText?: string;
         canceled?: boolean;
+        /** Network.webSocketCreated */
+        url?: string;
     };
 }
 

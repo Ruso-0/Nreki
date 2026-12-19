@@ -419,11 +419,15 @@ export async function handleAudit(
     const { engine, kernel, chronos } = deps;
     if (params && (params.url !== undefined || params.path !== undefined)) {
         try {
-            const { auditWebPage } = await import("../web-audit.js");
-            const text = await auditWebPage(engine.getProjectRoot(), params);
-            const tokens = estimateTokens(text);
-            engine.logUsage("nreki_web_audit", tokens, tokens, 0);
-            return { content: [{ type: "text", text }] };
+            const { auditWebPage, resolveAuditTarget } = await import("../web-audit.js");
+            // A URL given as path is a URL, a folder is its index.html, the project folder without one is the repo audit.
+            const target = resolveAuditTarget(engine.getProjectRoot(), params);
+            if (target !== null) {
+                const text = await auditWebPage(engine.getProjectRoot(), target);
+                const tokens = estimateTokens(text);
+                engine.logUsage("nreki_web_audit", tokens, tokens, 0);
+                return { content: [{ type: "text", text }] };
+            }
         } catch (err) {
             return { content: [{ type: "text", text: `Web audit failed: ${(err as Error).message}` }], isError: true };
         }

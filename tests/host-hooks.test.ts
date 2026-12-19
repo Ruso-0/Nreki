@@ -404,6 +404,88 @@ describe("an edit that adds an any or a suppression is refused before it is writ
             "cat src/price.ts > src/price.ts.backup",
         ]) expect(await shell(command), command).toEqual({});
     });
+
+    // Field report 2026-12-19 (Sweegene): an agent's notes update, a python heredoc writing two Markdown files, was refused
+    // because the notes' text named musica.js and menu.js. Two such scripts minutes earlier passed: their text named none.
+    it("judges a script by the file it writes, not by the file names its text mentions", async () => {
+        const s = await session({ "src/price.ts": PRICE }, "syntax");
+        const shell = (command: string) => s.send("shell", { command });
+        const notes = [
+            "cd \"C:/Users/me/.claude/projects/web/memory\" && python - <<'EOF'",
+            "import io",
+            "p = 'musica-inicio.md'",
+            "t = io.open(p, encoding='utf-8').read()",
+            "extra = '''",
+            "**Music on every page.** Every public page loads `musica.js`; the speaker styles moved to menu.css.",
+            "- `dormir()` in menu.js no longer pauses the track. It's resumed on pageshow.",
+            "'''",
+            "if 'Music on every page' not in t:",
+            "    t = t.replace('\\n**Why:**', extra + '\\n**Why:**', 1)",
+            "io.open(p, 'w', encoding='utf-8', newline='\\n').write(t)",
+            "",
+            "p = 'MEMORY.md'",
+            "t = io.open(p, encoding='utf-8').read()",
+            "io.open(p, 'w', encoding='utf-8', newline='\\n').write(t.replace('old.js line', 'src/app.ts line'))",
+            "EOF",
+            "grep -c \"Music on every page\" musica-inicio.md",
+        ].join("\n");
+        for (const command of [
+            notes,
+            "python -c \"open('NOTES.md', 'w').write('see src/app.ts and menu.js')\"",
+            "node -e \"require('fs').writeFileSync('report.json', JSON.stringify({ file: 'src/a.ts' }))\"",
+            "python - <<'EOF'\nfrom pathlib import Path\nPath('docs/notes.md').write_text('# app.ts changes\\n')\nEOF",
+            "python - <<'EOF'\n# Don't touch src/app.ts here: only the changelog.\nopen('CHANGELOG.md', 'a').write('- fix in web/musica.js\\n')\nEOF",
+            "node -e \"// it's the notes, not src/app.ts\nrequire('fs').writeFileSync('NOTES.md', 'see app.ts')\"",
+        ]) expect(await shell(command), command).toEqual({});
+        for (const command of [
+            "python - <<'EOF'\nfrom pathlib import Path\nPath('src/app.ts').write_text('export const a = 1;\\n')\nEOF",
+            "python - <<'EOF'\nimport glob\nfor f in glob.glob('src/**/*.ts', recursive=True):\n    s = open(f).read()\n    open(f, 'w').write(s.replace('number', 'any'))\nEOF",
+            "python - <<'EOF'\nfrom pathlib import Path\nfor f in Path('src').rglob('*.py'):\n    f.write_text(f.read_text().replace('int', 'Any'))\nEOF",
+            "python -c \"import sys; open(sys.argv[1], 'w').write('x')\" src/app.ts",
+            "node -e \"const fs = require('fs'); const out = 'src/' + 'a.ts'; fs.writeFileSync(out, 'x')\"",
+            "node -e \"require('fs').writeFileSync(require('path').join(__dirname, 'src', 'b.ts'), 'x')\"",
+            "python - <<'EOF'\nroot = 'src'\nopen(root + '/c.py', 'w').write('x: Any = 1')\nEOF",
+            // In Python `//` divides: what follows it on the line is code, not a comment.
+            "python - <<'EOF'\nn = 4 // 2; open('src/d.py', 'w').write(str(n))\nEOF",
+        ]) expect(refused(await shell(command)), command).toContain("writes a source file");
+    });
+
+    // Review of the same day: what a script does not spell out must be judged as 14.2.1 did, never more leniently:
+    // sys.argv behind a default, code in another shell's quotes, a rename, a mode in a variable, `+=`, a parameter.
+    it("judges as before every script it cannot follow, and lets through only writes to documents", async () => {
+        const s = await session({ "src/price.ts": PRICE }, "syntax");
+        const shell = (command: string) => s.send("shell", { command });
+        const notes = "open('NOTES.md', 'w').write('x')";
+        for (const command of [
+            "bash -c \"python -c \\\"open('src/a.ts', 'w').write('x')\\\"\"",
+            "bash -c 'python -c \"open(\\\"src/a.ts\\\", \\\"w\\\").write(\\\"x\\\")\"'",
+            "python -c \"open(`\"src/a.ts`\", `\"w`\").write('x')\"",
+            "python -c \"open(\"\"src/a.ts\"\", \"\"w\"\").write('x')\"",
+            "python -c $'open(\\'src/a.ts\\', \\'w\\').write(\\'x\\')'",
+            "python -c \"import sys; p = sys.argv[1] if len(sys.argv) > 1 else 'NOTES.md'; open(p, 'w').write('x')\" src/a.ts",
+            "python - \"$TARGET\" <<'EOF'\nimport sys\np = sys.argv[1] if len(sys.argv) > 1 else 'NOTES.md'\nopen(p, 'w').write('notes on src/a.ts')\nEOF",
+            "node -e \"const out = process.argv[2] ?? 'notes.md'; require('fs').writeFileSync(out, 'x')\" src/a.ts",
+            "OUT=src/a.ts python -c \"import os; open(os.environ.get('OUT', 'NOTES.md'), 'w').write('x')\"",
+            "python - <<'EOF'\nimport os\nopen('src/a.ts.tmp', 'w').write('x')\nos.replace('src/a.ts.tmp', 'src/a.ts')\nEOF",
+            `python - <<'EOF'\n${notes}\nexec("open('src/a.ts', 'w').write('y')")\nEOF`,
+            `python - <<'EOF'\nfrom pathlib import Path\n${notes}\nPath('src/a.ts').open('w').write('y')\nEOF`,
+            `python - <<'EOF'\nimport shutil\n${notes}\nshutil.copy('/tmp/new.ts', 'src/a.ts')\nEOF`,
+            `python - <<'EOF'\nm = 'w'\n${notes}\nopen('src/a.ts', m).write('y')\nEOF`,
+            "python - <<'EOF'\np = 'NOTES.md'\np += '.ts'\nopen(p, 'w').write('x')\nEOF",
+            "python - <<'EOF'\ndef put(p='NOTES.md'):\n    open(p, 'w').write('x')\nput('src/a.ts')\nEOF",
+            "python -c \"open('src/my file.ts', 'w').write('x')\"",
+            "python -c \"open('fix.sh', 'w').write('sed -i s/a/b/ src/a.ts')\" && bash fix.sh",
+            "@'\nopen('src/a.ts', 'w').write('x')\n'@ | python -",
+        ]) expect(refused(await shell(command)), command).toContain("writes a source file");
+        for (const command of [
+            "@'\nconst fs = require('fs');\nconst file = 'data/galeria.json';\nconsole.log('posters for menu.js');\nfs.writeFileSync(file, JSON.stringify({}));\n'@ | node -",
+            "node -e \"const fs=require('fs');let f='NOTES.md',s=fs.readFileSync(f,'utf8');fs.writeFileSync(f,s+'see app.ts')\"",
+            "python - <<'EOF'\nM = 'C:/notes/'\np = M + 'MEMORY.md'\ns = open(p, encoding='utf-8').read()\nopen(p, 'w', encoding='utf-8').write(s + '- musica.js moved')\nEOF",
+            "python - <<'EOF'\nfrom pathlib import Path\nPath.home().joinpath('notes.md').write_text('see app.ts')\nEOF",
+            // The shell never reads the code it hands to node: `r=>r.ts` is an arrow function, not a redirect.
+            "node -e \"\nconst rows = [{ ts: 1 }];\nconsole.log(rows.map(r=>r.ts));\n\"",
+        ]) expect(await shell(command), command).toEqual({});
+    });
 });
 
 describe("what an agent asked to remember comes back after a compaction", () => {

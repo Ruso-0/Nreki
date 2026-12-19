@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+From a field report of 2026-12-19: a Claude Code session on a static site, with 14.2.1.
+
+- **Page audit: the project folder and an address in `path`.** The description offers "repo, HTML path or url". The project folder as `path` failed with "Cannot operate on workspace root directly", and `path: "http://localhost:8093/"` became `http:\localhost:8093` and "Path not found"; only `url`, which the tool's schema does not list, worked. An http(s) address in `path` is now that address, a folder is its `index.html`, and the project folder without one runs the repo audit. A subfolder without `index.html` gets an error that says what to pass.
+- **Page audit: "Blocked: 11" was the browser, not the page.** Every audit reported 11 or 12 connections "blocked by the audit's network policy (loopback, private or link-local destinations)" without naming any. An empty page got the same count: they were Chrome's own background connections (`www.google.com`, `accounts.google.com`, `update.googleapis.com` and others) refused by the audit's proxy, and none was loopback, private or link-local. The audit now counts only requests the page made and names where they were going. A cross-origin request the audit refuses is listed there, no longer as a failed resource (`net::ERR_BLOCKED_BY_CLIENT`).
+- **Shell hook: a script that writes notes is not a source write.** A python heredoc that wrote two Markdown notes was refused because the notes' text named `musica.js`; two similar scripts had passed minutes earlier because their text named no code file. A script now passes when every file it writes is a document or data file it spells out: `open('NOTES.md', 'w')`, `p = 'notes.md'`, `path.join(dir, 'report.json')`, `M + 'MEMORY.md'`. Anything the hook cannot follow is judged exactly as in 14.2.1, where a source file named anywhere in the command counts. That covers a file from `sys.argv` or the environment behind a default, a loop, a function parameter, `+=`, a mode in a variable, `os.replace`, `shutil`, `subprocess`, `exec`, `Path.open`, code inside another shell's quotes, and a quote it cannot close. Across 731 inline scripts from real sessions, it lets through 41 that 14.2.1 refused, all of them writing Markdown, JSON, HTML, CSS or patches, and refuses none that 14.2.1 let through.
+- **Shell hook: holes that 14.2.1 already had.** These source writes were let through and are now refused:
+  - a mode quoted for another shell (`\"w\"`, `` `"w`" ``, `""w""`, `$'…'`);
+  - `open()` whose file is a call (`os.environ.get(…)`);
+  - code piped in from a PowerShell here-string (`@'…'@ | python -`).
+
+  The code a command hands to an interpreter is no longer read as shell: `r=>r.ts` in a multi-line `node -e` was taken for a redirect to `r.ts`. That also uncovers a `cat > script.mjs` that a multi-line quote used to hide.
+- **JavaScript without a tsconfig: a concrete element's property is not a typo.** `audio.error` on the `HTMLElement` that `getElementById` returns was reported as a new error, TS2551 "Did you mean 'onerror'?", while `audio.load()` and `audio.volume` on the same type (TS2339) were not, as intended for untyped JavaScript. TS2551 on a generic DOM type (`HTMLElement`, `Element`, `Event` and the like) is now skipped when a concrete element or event in lib.dom has that property. A real typo, such as `document.body.hiden`, is still an error.
+
 ## [14.2.1] - 2026-12-18
 
 **Upgrade.** For a project installation, run `npx nreki@14.2.1 init --project` in that project. For a user installation, run `npx nreki@14.2.1 init --global`. Restart the editors and agent sessions that use NREKI. 14.2.0 was tagged on GitHub but not published to npm, because two tests failed on macOS; 14.2.1 contains all of 14.2.0.

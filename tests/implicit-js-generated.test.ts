@@ -98,6 +98,35 @@ describe("implicit JS diagnostics for static sites", () => {
         expect(missing.errorText).toContain("TS2304");
     });
 
+    // Field report 2026-12-19 (Sweegene): `pista.error` on getElementById's HTMLElement was told as a new error (TS2551,
+    // "Did you mean 'onerror'?"), while `pista.load()` on the same line and `pista.volume` (TS2339) were not. `error` is
+    // a property of the <audio> it really is: TypeScript only sees the generic type.
+    it("does not call a concrete element's property on a generic DOM type a typo, and still catches real typos", async () => {
+        const original = "const pista = document.getElementById('musica-fondo');\nconst boton = document.querySelector('.musica');\n";
+        const file = write("musica.js", original);
+        const kernel = new NrekiKernel();
+        kernel.boot(root, "file");
+        const preview = (addition: string) => kernel.previewAtomicBatch([{ targetFile: file, proposedContent: original + addition, baseContent: original }]);
+        for (const source of [
+            "if (pista.error) pista.load();\n",
+            "pista.volume = .3;\n",
+            "if (!boton.hidden) boton.focus();\n",
+        ]) {
+            const check = await preview(source);
+            expect(check.safe, source + (check.errorText ?? "")).toBe(true);
+        }
+        for (const source of [
+            "document.body.hiden = true;\n",
+            "'musica'.toUppercase();\n",
+            "pista.addEventListner('error', () => {});\n",
+            "addEventListener('pointerdown', e => { if (e.pointerTyp) return; });\n",
+        ]) {
+            const check = await preview(source);
+            expect(check.safe, source).toBe(false);
+            expect(check.errorText, source).toContain("TS2551");
+        }
+    });
+
     it("checks a direct JS importer in the same preview and respects explicit checkJs:false", async () => {
         const before = "export function item(id, kind) { return id + kind; }\n";
         const targetFile = write("item.js", before);

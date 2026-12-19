@@ -230,12 +230,21 @@ export interface EgressProxy {
     url: string;
     /** Connections refused so far. */
     blocked: () => number;
+    /** The destinations refused so far, as "host:port" (host lowercase, without brackets). */
+    refused: () => ReadonlySet<string>;
     close: () => Promise<void>;
 }
 
 /** Start the proxy on a loopback port. */
 export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLookup = systemLookup): Promise<EgressProxy> {
     let blocked = 0;
+    const refused = new Set<string>();
+    /** A host the audit did not approve is refused but not counted (NOT_APPROVED). */
+    const refuse = (host: string, port: number, reason: string): void => {
+        if (reason === NOT_APPROVED) return;
+        blocked++;
+        refused.add(`${stripBrackets(host)}:${port}`);
+    };
     const sockets = new Set<net.Socket>();
     const track = (s: net.Socket): void => {
         sockets.add(s);
@@ -256,7 +265,7 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
             const port = Number(target.port || 80);
             const vetted = await vetDestination(policy, target.hostname, port, lookup);
             if ("denied" in vetted) {
-                if (vetted.denied !== NOT_APPROVED) blocked++;
+                refuse(target.hostname, port, vetted.denied);
                 res.writeHead(403, { "Content-Type": "text/plain" }).end("Blocked by the NREKI audit network policy.");
                 return;
             }
@@ -301,7 +310,7 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
             }
             const vetted = await vetDestination(policy, host, port, lookup);
             if ("denied" in vetted) {
-                if (vetted.denied !== NOT_APPROVED) blocked++;
+                refuse(host, port, vetted.denied);
                 client.end("HTTP/1.1 403 Forbidden\r\n\r\n");
                 return;
             }
@@ -324,8 +333,11 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
     });
 
     // A WebSocket upgrade sent as a plain request: Chromium tunnels them with CONNECT.
-    server.on("upgrade", (_req: http.IncomingMessage, socket: net.Socket) => {
-        blocked++;
+    server.on("upgrade", (req: http.IncomingMessage, socket: net.Socket) => {
+        let target: URL | null = null;
+        try { target = new URL(req.url ?? ""); } catch { /* counted below without a destination */ }
+        if (target) refuse(target.hostname, Number(target.port || 80), "plain WebSocket upgrade");
+        else blocked++;
         socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
     });
     server.on("connection", track);
@@ -338,6 +350,7 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
     return {
         url: `http://127.0.0.1:${port}`,
         blocked: () => blocked,
+        refused: () => refused,
         close: async () => {
             for (const s of sockets) s.destroy();
             await new Promise<void>(resolve => server.close(() => resolve()));

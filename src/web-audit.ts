@@ -1,4 +1,7 @@
+import { existsSync, statSync } from "node:fs";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { safePath } from "./utils/path-jail.js";
 import { type AuditEvent, findAuditBrowser, withAuditBrowser } from "./utils/audit-browser.js";
 import { auditLayout } from "./utils/audit-layout.js";
 import { withAuditTarget } from "./utils/audit-target.js";
@@ -113,6 +116,54 @@ export interface WebAuditOptions {
     viewports?: number[];
 }
 
+/**
+ * What an audit call names (field report 2026-12-19): an http(s) URL passed as `path` is that URL (it used to be read
+ * as a file path, `http:\localhost:8093`), a folder is its index.html, and the project folder without one means the
+ * repo audit (null). Anything else is left to withAuditTarget's checks.
+ */
+export function resolveAuditTarget(root: string, target: WebAuditOptions): WebAuditOptions | null {
+    if (target.url !== undefined || target.path === undefined) return target;
+    const raw = target.path.trim();
+    if (/^https?:\/\//i.test(raw)) return { ...target, path: undefined, url: raw };
+    const isRoot = path.relative(path.resolve(root), path.resolve(root, raw)) === "";
+    let folder: string | null = isRoot ? path.resolve(root) : null;
+    if (!isRoot) {
+        const jailed = safePath(root, raw);
+        try { folder = statSync(jailed).isDirectory() ? jailed : null; } catch { folder = null; }
+    }
+    if (folder === null) return target;
+    const index = path.join(folder, "index.html");
+    if (existsSync(index)) return { ...target, path: index };
+    if (isRoot) return null;
+    throw new Error(`${raw} is a folder without index.html: give an .html file or an http(s) URL, or no path for the repo audit.`);
+}
+
+/** "host:port" of a URL as the egress proxy names a destination, default ports filled in; null without a host. */
+function destinationOf(raw: string): string | null {
+    try {
+        const u = new URL(raw);
+        if (!u.hostname) return null;
+        return `${stripBrackets(u.hostname)}:${u.port || (u.protocol === "https:" || u.protocol === "wss:" ? "443" : "80")}`;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The page's own requests the audit did not let through, by destination. The browser's background connections
+ * (updates, sign-in, clock: about ten per run, whatever the page) are refused as well, but they are not the page's and
+ * were the whole "Blocked: 11" of the field report 2026-12-19: they are never counted.
+ */
+function blockedLine(blocked: readonly string[], pageDestinations: ReadonlySet<string>, refused: ReadonlySet<string>): string[] {
+    const destinations = new Set(blocked.map(destinationOf).filter((d): d is string => d !== null));
+    for (const d of refused) if (pageDestinations.has(d)) destinations.add(d);
+    const count = Math.max(blocked.length, destinations.size);
+    if (count === 0) return [];
+    const shown = [...destinations].slice(0, 5).join(", ") + (destinations.size > 5 ? ", …" : "");
+    return [`Blocked by the audit's network policy, not checked: ${count} page request(s)${shown ? " to " + shown : ""}`];
+}
+
+
 export async function auditWebPage(root: string, target: WebAuditOptions): Promise<string> {
     const allowExternalFonts = target.allow_external_fonts === true;
     const viewports = resolveViewports(target.viewports);
@@ -122,6 +173,15 @@ export async function auditWebPage(root: string, target: WebAuditOptions): Promi
         const loaded = new Set<string>();
         const requests = new Map<string, string>();
         const blockedByIsolationFonts = new Set<string>();
+        // Requests the page made and the audit refused: they are not failures of the page.
+        const deniedByPolicy = new Set<string>(), pageDestinations = new Set<string>();
+        const blockedPage: string[] = [];
+        let refusedNow = (): ReadonlySet<string> => new Set<string>();
+        const isBlocked = (raw: string): boolean => {
+            if (deniedByPolicy.has(raw)) return true;
+            const destination = destinationOf(raw);
+            return destination !== null && refusedNow().has(destination);
+        };
         const consoleErrors: string[] = [], resourceErrors: string[] = [];
         let consoleCount = 0, resourceCount = 0, blockedFontCount = 0, lastActivity = 0;
         function onEvent({ method, params }: AuditEvent): void {
@@ -129,16 +189,27 @@ export async function auditWebPage(root: string, target: WebAuditOptions): Promi
             if (method.startsWith("Network.")) lastActivity = Date.now();
             if (params.requestId && method === "Network.requestWillBeSent" && params.request) {
                 requests.set(params.requestId, params.request.url);
+                const destination = destinationOf(params.request.url);
+                if (destination) pageDestinations.add(destination);
+            }
+            if (method === "Network.webSocketCreated" && params.url) {
+                const destination = destinationOf(params.url);
+                if (destination) pageDestinations.add(destination);
             }
             if (method === "Network.responseReceived" && params.response && params.response.status >= 400) {
-                resourceCount++;
-                if (resourceErrors.length < 8) resourceErrors.push(params.response.status + " " + displayUrl(params.response.url));
+                if (isBlocked(params.response.url)) blockedPage.push(params.response.url);
+                else {
+                    resourceCount++;
+                    if (resourceErrors.length < 8) resourceErrors.push(params.response.status + " " + displayUrl(params.response.url));
+                }
             }
             if (params.requestId && (method === "Network.loadingFailed" || method === "Network.loadingFinished")) {
                 const reqUrl = requests.get(params.requestId) ?? "";
                 if (method === "Network.loadingFailed" && !params.canceled) {
                     if (reqUrl && blockedByIsolationFonts.has(reqUrl)) {
                         blockedFontCount++;
+                    } else if (reqUrl && isBlocked(reqUrl)) {
+                        blockedPage.push(reqUrl);
                     } else {
                         resourceCount++;
                         if (resourceErrors.length < 8) {
@@ -174,6 +245,7 @@ export async function auditWebPage(root: string, target: WebAuditOptions): Promi
             allowPrivate: !localTarget && privateAuditsEnabled(),
             publicHosts: host => fontHosts.has(host),
         }));
+        refusedNow = egress.refused;
         const requestPolicy = localTarget
             ? (request: string, resourceType?: string): boolean => {
                 const ok = isAuditRequestAllowed(url, request, { allowExternalFonts, resourceType });
@@ -182,6 +254,8 @@ export async function auditWebPage(root: string, target: WebAuditOptions): Promi
                 }
                 if (!ok && !allowExternalFonts && isExternalFontRequest(request, resourceType)) {
                     blockedByIsolationFonts.add(request);
+                } else if (!ok) {
+                    deniedByPolicy.add(request);
                 }
                 return ok;
             }
@@ -244,9 +318,7 @@ export async function auditWebPage(root: string, target: WebAuditOptions): Promi
                 ...(blockedFontCount > 0
                     ? [`External fonts skipped (local isolation): ${blockedFontCount} (pass allow_external_fonts:true to load HTTPS web fonts)`]
                     : []),
-                ...(egress.blocked() > 0
-                    ? [`Blocked by the audit's network policy (loopback, private or link-local destinations): ${egress.blocked()}`]
-                    : []),
+                ...blockedLine(blockedPage, pageDestinations, egress.refused()),
                 ...layoutReports,
             ].join("\n");
         }, requestPolicy, { proxyServer: egress.url }); } finally {

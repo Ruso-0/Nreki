@@ -315,6 +315,9 @@ function diagnosticSite(sf: ts.SourceFile, pos: number): DiagnosticSite {
     return { owners: owners.join("."), shape: shape.join("."), anonymousText };
 }
 
+/** Member names of lib.dom's concrete element and event interfaces, by lib.dom's source file (programs share it). */
+const domMembersOf = new WeakMap<ts.SourceFile, ReadonlySet<string>>();
+
 /** One error of the baseline, findable by either key (see getDiagnostics). */
 interface BaselineEntry {
     /** File, owner chain (anonymous scopes by label and place), code, message. */
@@ -1146,12 +1149,19 @@ export class TsCompilerWrapper {
             code === 2448 || code === 2454 || // Used before declaration / assignment
             code === 2554 || code === 2555 || code === 2556 || // Wrong number of arguments
             code === 2588 || // Cannot assign to constant
-            code === 2451 || code === 2300 || // Duplicate / redeclared identifier
-            code === 2551 // Property does not exist — Did you mean?
+            code === 2451 || code === 2300 // Duplicate / redeclared identifier
         ) {
             return true;
         }
         const msg = ts.flattenDiagnosticMessageText(diag.messageText, " ");
+        if (code === 2551) {
+            // Property does not exist — Did you mean? A typo, unless the type is the generic one the DOM hands out
+            // (getElementById: HTMLElement; querySelector: Element; an event: Event) and the property belongs to a
+            // concrete element or event: `audio.error` on HTMLElement is not a typo of `onerror` (field report 2026-12-19).
+            const m = /^Property '([^']+)' does not exist on type '(?:HTML|SVG|MathML)?Element(?: \| null)?'|^Property '([^']+)' does not exist on type '(?:Node|ChildNode|ParentNode|EventTarget|Event|UIEvent)(?: \| null)?'/.exec(msg);
+            const name = m?.[1] ?? m?.[2];
+            return name === undefined || !this.concreteDomMember(name);
+        }
         if (code === 2349 || code === 2350 || code === 2351) {
             return !/\btype '(?:never|\{\}|object|unknown|Function)'/.test(msg);
         }
@@ -1165,6 +1175,24 @@ export class TsCompilerWrapper {
             return !!specifier && !this.host.fileExists(path.resolve(path.dirname(file.fileName), specifier));
         }
         return false;
+    }
+
+    /** Whether a concrete element or event interface of lib.dom declares `name` (HTMLMediaElement's `error`, …). */
+    private concreteDomMember(name: string): boolean {
+        const lib = this.builderProgram?.getProgram().getSourceFiles().find(sf => /[\\/]lib\.dom\.d\.ts$/.test(sf.fileName));
+        if (!lib) return false;
+        let names = domMembersOf.get(lib);
+        if (!names) {
+            const found = new Set<string>();
+            for (const statement of lib.statements) {
+                if (!ts.isInterfaceDeclaration(statement) || !/^(?:HTML|SVG|MathML)\w*Element$|^\w+Event$/.test(statement.name.text)) continue;
+                for (const member of statement.members) {
+                    if (member.name && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) found.add(member.name.text);
+                }
+            }
+            domMembersOf.set(lib, names = found);
+        }
+        return names.has(name);
     }
 
     public getBaselineErrorCount(): number {

@@ -418,20 +418,332 @@ const SHELL_WRITES: readonly RegExp[] = [
     /\bgit\s+apply\b(?![^|;&\n]*--(?:check|stat|numstat|summary))/,
     /(?:^|[\s;&|(])patch\s+(?:-\S+\s+)*-p\d/,
 ];
-/** An inline script (python, node, …) that writes files; it counts when it names a source file. */
-const SCRIPT_RUN = /\b(?:python(?:3(?:\.\d+)?)?|py|node|deno|bun|ruby)(?:\.exe)?\b[^\n]*?(?:\s(?:-[ce]|--eval)\s|\s-\s*<<|<<-?\s*['"]?\w+)/;
-const SCRIPT_WRITE = /\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['"](?:[wax+]|r[b]?\+)|\.write_text\s*\(|\.write_bytes\s*\(|\b(?:(?:write|append)File(?:Sync)?|createWriteStream)\s*\(|\bFile\.write\s*\(/;
+/** An interpreter that runs inline code; not the `py` of `fix.py`. */
+const INTERPRETER = String.raw`(?<![\w.-])(?:python(?:3(?:\.\d+)?)?|py|node|deno|bun|ruby)(?:\.exe)?\b`;
+/** An inline script: code after `-c`/`-e`/`--eval`, in a heredoc, or piped in (PowerShell `@'…'@ | node -`). */
+const SCRIPT_RUN = new RegExp(INTERPRETER + String.raw`[^\n]*?(?:\s(?:-[ce]|--eval)\s|\s-\s*<<|<<-?\s*['"]?\w+)|\|\s*` + INTERPRETER
+    + String.raw`(?![^\n|;&]*\s-m\s)(?:\s+-[-\w]+(?:[= ][\w.]+)?)*(?:\s+-)?\s*(?:$|[\n;&|)])`);
+/**
+ * A file write in a script. The file may be a call (`open(os.path.join(d, 'a.ts'), 'w')`), and the mode may be quoted
+ * as \"w\", `"w`" or ""w"" inside another shell's quotes.
+ */
+const SCRIPT_WRITE = /\bopen\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*,\s*(?:mode\s*=\s*)?(?:\\|`)?['"]{1,2}(?:[wax+]|r[b]?\+)|\.write_text\s*\(|\.write_bytes\s*\(|\b(?:(?:write|append)File(?:Sync)?|createWriteStream)\s*\(|\bFile\.write\s*\(/;
+/** Ways a script changes files besides the writes it is judged by, or runs other code: a script with any is judged as before. */
+const OTHER_EFFECTS = new RegExp([
+    String.raw`\b(?:shutil|subprocess|child_process|fileinput|tempfile|FileIO|FileUtils|importlib|runpy)\b`,
+    String.raw`\bos\s*\.\s*(?:renames?|replace|link|symlink|system|popen|exec\w*|spawn\w*)\b`,
+    String.raw`(?<![\w$.])(?:exec|eval|compile|__import__|globals|system)\s*\(`,
+    String.raw`\b(?:rename|copyFile|cp|symlink|link|outputFile|writeTextFile)(?:Sync)?\s*\(|\.(?:rename|symlink_to|hardlink_to)\s*\(`,
+    String.raw`\bnew\s+Function\b|\bvm\s*\.\s*run|\bDeno\s*\.\s*(?:run|Command)\b|\bBun\s*\.\s*(?:write|spawn)|\bIO\s*\.\s*(?:binwrite|write)\b|\$\s*\u0000`,
+].join("|"));
+/** One literal that names a source file or a glob of them: no space, a source extension at its end. */
+const SOURCE_PATH = new RegExp(String.raw`^[^\s'"\`|;&<>]*` + SOURCE + "$");
+/** A file name with a source extension at its end, spaces allowed. */
+const SOURCE_NAME = new RegExp(SOURCE + "$");
+/** A document or data file, which none of NREKI's checks read: what a notes or report script writes. */
+const DOC_NAME = /\.(?:md|markdown|txt|rst|adoc|json|jsonc|jsonl|ndjson|csv|tsv|html?|css|scss|xml|svg|ya?ml|toml|ini|cfg|conf|log|diff|patch|lock|tex|bib|srt|vtt)$/i;
+/** Calls whose value is the file their last argument names: Path(d, 'a.md'), path.join(d, 'a.md'), p.with_suffix('.md'). */
+const PATH_CALL = /(?:^|\.)(?:Path|PurePath|PosixPath|WindowsPath|join|joinpath|resolve|abspath|normpath|realpath|expanduser|with_name|with_suffix)$/;
+/** Where a literal stood in a script's code (see scriptCode). */
+const LITERAL_MARK = /\u0000(\d+)\u0000/g;
+
+/** An inline script's code without comments, each string literal replaced by \0<index>\0, the literals' text, and its language. */
+interface ScriptCode { skeleton: string; literals: string[]; unterminated: boolean; js: boolean }
+
+/** A piece of code a command runs inline: in JavaScript or not, and shell code when no interpreter runs it (`bash -c`). */
+interface ScriptBody { code: string; js: boolean; shell: boolean }
+
+/**
+ * The code a command runs inline (a heredoc or PowerShell here-string fed to an interpreter, a `-c`/`-e`/`--eval`
+ * argument); the command without any of it (`rest`); and the command without what interpreters run (`shell`), which
+ * is all the shell itself reads. With no inline code found, the whole command is the code.
+ */
+function scriptBodies(command: string): { bodies: ScriptBody[]; rest: string; shell: string } {
+    const bodies: ScriptBody[] = [];
+    let rest = command, shell = command;
+    const blank = (text: string, from: number, to: number): string => text.slice(0, from) + " ".repeat(to - from) + text.slice(to);
+    const add = (code: string, from: number, to: number, runner: string | undefined): void => {
+        rest = blank(rest, from, to);
+        if (runner !== undefined) shell = blank(shell, from, to);
+        bodies.push({ code, js: runner !== undefined && /^(?:node|deno|bun)/.test(runner), shell: runner === undefined });
+    };
+    const runnerIn = (text: string): string | undefined => [...text.matchAll(new RegExp(INTERPRETER, "g"))].pop()?.[0];
+    for (const m of command.matchAll(/<<-?[ \t]*(['"]?)([\w-]+)\1[^\n]*\n([\s\S]*?)\n[ \t]*\2[ \t]*(?:\n|$)/g)) {
+        const start = m.index + m[0].indexOf("\n") + 1;
+        // A heredoc is code when its line feeds it to an interpreter; `cat > notes.md <<EOF` writes text.
+        const runner = runnerIn(command.slice(command.lastIndexOf("\n", m.index) + 1, start));
+        if (runner !== undefined) add(m[3], start, start + m[3].length, runner);
+        else rest = blank(rest, start, start + m[3].length);
+    }
+    for (const m of command.matchAll(/@(['"])\r?\n([\s\S]*?)\r?\n\1@/g)) {
+        const start = m.index + m[0].indexOf("\n") + 1;
+        const runner = new RegExp(String.raw`^[ \t]*\|[ \t]*(` + INTERPRETER + ")").exec(command.slice(m.index + m[0].length))?.[1];
+        if (runner !== undefined) add(m[2], start, start + m[2].length, runner);
+        else rest = blank(rest, start, start + m[2].length);
+    }
+    for (const m of command.matchAll(/\s(?:-[ce]|--eval)\s+(?:"((?:\\[\s\S]|[^"\\])*)"|'([^']*)')/g)) {
+        const raw = m[1] !== undefined ? m[1] : m[2];
+        const end = m.index + m[0].length - 1;
+        const code = m[1] !== undefined ? m[1].replace(/\\(["\\$`])/g, "$1") : raw;
+        // The program the flag belongs to: `python3 -X utf8 -c`, not a `node` earlier on the line before `bash -c`.
+        const runner = new RegExp("(" + INTERPRETER + String.raw`)(?:\s+-[-\w]+(?:[= ][\w.]+)?)*$`).exec(command.slice(0, m.index))?.[1];
+        add(code, end - raw.length, end, runner);
+    }
+    if (bodies.length > 0) return { bodies, rest, shell };
+    const js = /\b(?:node|deno|bun)(?:\.exe)?\b/.test(command) && !/\b(?:python(?:3(?:\.\d+)?)?|py|ruby)(?:\.exe)?\b/.test(command);
+    return { bodies: [{ code: rest, js, shell: true }], rest: "", shell };
+}
+
+/**
+ * Python, JavaScript, Ruby and shell quoting: '…', "…", `…`, '''…''' and """…""". Comments are dropped: `//` and block
+ * comments in JavaScript, `#` ones otherwise (in Python `//` divides: `n // 2; open('a.py', 'w')` is code). A quote left
+ * open means the code was not read the way it runs.
+ */
+function scriptCode(code: string, js: boolean): ScriptCode {
+    const literals: string[] = [];
+    let skeleton = "", unterminated = false;
+    for (let i = 0; i < code.length;) {
+        const c = code[i];
+        if (js && c === "/" && code[i + 1] === "*") {
+            const end = code.indexOf("*/", i + 2);
+            i = end < 0 ? code.length : end + 2;
+        } else if (js ? c === "/" && code[i + 1] === "/" : c === "#") {
+            const end = code.indexOf("\n", i);
+            i = end < 0 ? code.length : end;
+        } else if (c === "'" || c === "\"" || c === "`") {
+            const quote = c !== "`" && code.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+            let j = i + quote.length;
+            // A one-line quote ends at its line: an unclosed one never swallows the rest of the script.
+            while (j < code.length && !code.startsWith(quote, j) && (quote.length === 3 || c === "`" || code[j] !== "\n")) {
+                j += code[j] === "\\" ? 2 : 1;
+            }
+            const closed = code.startsWith(quote, j);
+            if (!closed) unterminated = true;
+            literals.push(code.slice(i + quote.length, Math.min(j, code.length)));
+            skeleton += `\u0000${literals.length - 1}\u0000`;
+            i = closed ? j + quote.length : j;
+        } else {
+            skeleton += c;
+            i++;
+        }
+    }
+    return { skeleton, literals, unterminated, js };
+}
+
+/** The top-level arguments of the call whose argument list starts at `start`, just after its "(". */
+function callArgs(skeleton: string, start: number): string[] {
+    const end = closingParen(skeleton, start);
+    const args: string[] = [];
+    let depth = 0, from = start;
+    for (let i = start; i < end; i++) {
+        const c = skeleton[i];
+        if (c === "(" || c === "[" || c === "{") depth++;
+        else if (c === ")" || c === "]" || c === "}") depth--;
+        else if (c === "," && depth === 0) {
+            args.push(skeleton.slice(from, i).trim());
+            from = i + 1;
+        }
+    }
+    args.push(skeleton.slice(from, end).trim());
+    return args;
+}
+
+/** The index of the ")" that closes the argument list starting at `start`, or the end of the code. */
+function closingParen(skeleton: string, start: number): number {
+    let depth = 0;
+    for (let i = start; i < skeleton.length; i++) {
+        const c = skeleton[i];
+        if (c === "(" || c === "[" || c === "{") depth++;
+        else if (c === ")" || c === "]" || c === "}") {
+            if (depth === 0) return i;
+            depth--;
+        }
+    }
+    return skeleton.length;
+}
+
+/** The expression a method is called on: `Path('a.ts')` in `Path('a.ts').write_text(…)`. */
+function receiverBefore(skeleton: string, dot: number): string {
+    let depth = 0, i = dot - 1;
+    for (; i >= 0; i--) {
+        const c = skeleton[i];
+        if (c === ")" || c === "]") depth++;
+        else if (c === "(" || c === "[") {
+            if (depth === 0) break;
+            depth--;
+        } else if (depth === 0 && !/[\w$.\u0000]/.test(c)) break;
+    }
+    return skeleton.slice(i + 1, dot).trim();
+}
+
+/**
+ * The target of each file write in a script: open(…, 'w'), Path(…).open('w'), writeFileSync(…), Path(…).write_text(…).
+ * null stands for a write the code does not spell out: a mode in a variable, a call left open, Path.replace(…).
+ */
+function writeTargets(code: ScriptCode): Array<string | null> {
+    const { skeleton } = code;
+    const literal = (expr: string | undefined): string | null => {
+        const m = /^[rbuf]{0,2}\u0000(\d+)\u0000$/i.exec(expr?.trim() ?? "");
+        return m ? code.literals[Number(m[1])] : null;
+    };
+    const closed = (start: number): boolean => closingParen(skeleton, start) < skeleton.length;
+    const targets: Array<string | null> = [];
+    for (const m of skeleton.matchAll(/\bopen(?:Sync)?\s*\(/g)) {
+        const start = m.index + m[0].length;
+        if (!closed(start)) {
+            targets.push(null);
+            continue;
+        }
+        const args = callArgs(skeleton, start);
+        const named = args.find(a => /^mode\s*=/.test(a));
+        const mode = named !== undefined ? named.replace(/^mode\s*=\s*/, "") : args[1] !== undefined && !/^\w+\s*=/.test(args[1]) ? args[1] : undefined;
+        const first = literal(args[0]);
+        if (skeleton[m.index - 1] === "." && mode === undefined && first !== null && /^[rwxabtU+]{1,4}$/.test(first)) {
+            // Path(…).open('w'): the mode comes first, and the file is what the method is called on.
+            if (/[wax+]/.test(first)) targets.push(receiverBefore(skeleton, m.index - 1));
+        } else if (mode !== undefined) {
+            const text = literal(mode);
+            if (text === null) targets.push(null);
+            else if (/[wax+]/.test(text)) targets.push(args[0]);
+        }
+    }
+    for (const m of skeleton.matchAll(/\b(?:(?:write|append)File(?:Sync)?|createWriteStream|File\.write)\s*\(/g)) {
+        const start = m.index + m[0].length;
+        targets.push(closed(start) ? callArgs(skeleton, start)[0] : null);
+    }
+    for (const m of skeleton.matchAll(/\.write_(?:text|bytes)\s*\(/g)) targets.push(receiverBefore(skeleton, m.index));
+    // Path.replace(target) moves a file over another one; str.replace always takes two arguments.
+    for (const m of skeleton.matchAll(/\.replace\s*\(/g)) {
+        const start = m.index + m[0].length;
+        if (!closed(start) || callArgs(skeleton, start).length < 2) targets.push(null);
+    }
+    return targets;
+}
+
+/** The index of the bracket that opens the one closing `expr`, or -1. */
+function openingParen(expr: string): number {
+    let depth = 0;
+    for (let i = expr.length - 1; i >= 0; i--) {
+        const c = expr[i];
+        if (c === ")" || c === "]" || c === "}") depth++;
+        else if (c === "(" || c === "[" || c === "{") {
+            depth--;
+            if (depth === 0) return i;
+        }
+    }
+    return -1;
+}
+
+/** `expr` without what its brackets hold (`Path(a, b) / x` → `Path() / x`); null when they do not balance. */
+function topLevel(expr: string): string | null {
+    let depth = 0, out = "";
+    for (const c of expr) {
+        if (c === "(" || c === "[" || c === "{") {
+            if (depth === 0) out += c;
+            depth++;
+        } else if (c === ")" || c === "]" || c === "}") {
+            depth--;
+            if (depth < 0) return null;
+            if (depth === 0) out += c;
+        } else if (depth === 0) out += c;
+    }
+    return depth === 0 ? out : null;
+}
+
+/**
+ * Whether a write's target is a source file: true; false for a document or data file the script spells out; null when
+ * it does not spell out one file (`argv[1] if … else 'a.md'`, a loop variable, a call it cannot follow).
+ */
+function targetIsSource(target: string | null, code: ScriptCode, depth = 0): boolean | null {
+    if (target === null) return null;
+    let expr = target.trim();
+    const keepsName = /\.(?:resolve|absolute|expanduser)\s*\(\s*\)$/;
+    for (let m = keepsName.exec(expr); m; m = keepsName.exec(expr)) expr = expr.slice(0, m.index).trim();
+    if ([...expr.matchAll(LITERAL_MARK)].some(m => SOURCE_PATH.test(code.literals[Number(m[1])].trim()))) return true;
+    const top = topLevel(expr);
+    // A choice of values (`?:`, `??`, `or`, `if … else`) or any operator but + and / does not name one file.
+    if (top === null || /[^\w$.\s\u0000+/()[\]{}]/.test(top) || /\b(?:if|else|or|and|not|in|is|lambda|await|yield|new|typeof)\b/.test(top)) return null;
+    const literal = /(?:^|[\s+/])[rbuf]{0,2}\u0000(\d+)\u0000$/i.exec(expr);
+    if (literal) {
+        const name = code.literals[Number(literal[1])].trim();
+        return SOURCE_NAME.test(name) ? true : DOC_NAME.test(name) ? false : null;
+    }
+    if (expr.endsWith(")")) {
+        const open = openingParen(expr);
+        const before = expr.slice(0, Math.max(open, 0)).trimEnd();
+        const callee = /[\w$.]*$/.exec(before)?.[0] ?? "";
+        const args = callArgs(expr, open + 1);
+        // A path call is the file its last argument names; plain brackets hold one value.
+        const follows = callee !== "" ? PATH_CALL.test(callee) : args.length === 1 && (before === "" || /[\s+/]$/.test(before));
+        return open >= 0 && follows ? targetIsSource(args[args.length - 1], code, depth) : null;
+    }
+    const name = /(?:^|[\s+/])([A-Za-z_$][\w$]*)$/.exec(expr)?.[1];
+    const values = name !== undefined && depth < 2 ? plainValues(name, code) : null;
+    if (values === null) return null;
+    let verdict: boolean | null = false;
+    for (const value of values) {
+        const v = targetIsSource(value, code, depth + 1);
+        if (v === true) return true;
+        if (v === null) verdict = null;
+    }
+    return verdict;
+}
+
+/**
+ * The values a script gives `name`, when it gives them only by plain assignment (`p = 'notes.md'`, `const p = …`) and
+ * uses the name only to reach that file: open(p), readFileSync(p), Path(p), p.read_text(), print(p). null for anything
+ * else (a loop, a parameter, `as`, `+=`, a tuple, another use), where the name may hold a file the script does not spell out.
+ */
+function plainValues(name: string, code: ScriptCode): string[] | null {
+    const n = name.replace(/\$/g, "\\$");
+    const count = (source: string): number => [...code.skeleton.matchAll(new RegExp(source, "g"))].length;
+    // In JavaScript `let p = 'a.md', s = …` declares two names.
+    const values = [...code.skeleton.matchAll(new RegExp(String.raw`(?:^|[;\n{])[ \t]*(?:(?:const|let|var)\s+)?${n}[ \t]*=(?![=>])([^\n;]*)`, "g"))]
+        .map(m => code.js ? callArgs(m[1], 0)[0] : m[1]);
+    const uses = count(String.raw`\b(?:open(?:Sync)?|(?:read|write|append)File(?:Sync)?|create(?:Read|Write)Stream|exists(?:Sync)?|isfile|Path|File\.(?:read|write))\s*\(\s*${n}\s*[,)]`)
+        + count(String.raw`(?<![\w$.])${n}\s*\.\s*(?:read_text|read_bytes|write_text|write_bytes|exists|is_file|open)\s*\(`)
+        + count(String.raw`\b(?:print|console\.log)\s*\((?:[^()\n]*?,)?\s*${n}\s*[,)]`);
+    return values.length > 0 && values.length + uses === count(String.raw`(?<![\w$.])${n}(?![\w$])`) ? values : null;
+}
+
+/**
+ * Whether an inline script writes a source file. One whose every write goes to a document or data file it spells out
+ * (`open('NOTES.md', 'w')`, `p = 'notes.md'`, `path.join(dir, 'report.json')`) does not, whatever its text says: notes
+ * that mention `musica.js` are notes. Anything it cannot follow (a target it does not spell out, a loop, sys.argv, code
+ * inside a string, a rename or a subprocess, another shell's quoting) is judged as before: a source file named anywhere
+ * in the command counts.
+ */
+function scriptWritesSource(command: string): boolean {
+    const asBefore = new RegExp(SOURCE).test(command);
+    const { bodies, rest } = scriptBodies(command);
+    // A write outside the code it found: a script in a form it cannot read. A source file the rest of the command
+    // names (an argument, a test run) cannot reach a write whose file is spelled out, so it does not count here.
+    if (SCRIPT_WRITE.test(rest)) return asBefore;
+    let writes = 0;
+    for (const body of bodies) {
+        const code = scriptCode(body.code, body.js);
+        if (code.unterminated || OTHER_EFFECTS.test(code.skeleton) || code.literals.some(t => SCRIPT_WRITE.test(t))) return asBefore;
+        // Shell code (`bash -c '…'`, or a command whose script it could not find) passes its words to programs it runs.
+        if (body.shell && new RegExp(SOURCE).test(code.skeleton)) return asBefore;
+        for (const target of writeTargets(code)) {
+            const verdict = targetIsSource(target, code);
+            if (verdict !== false) return verdict ?? asBefore;
+            writes++;
+        }
+    }
+    return writes > 0 ? false : asBefore;
+}
 
 /** Before a Bash or PowerShell command: refuse one that writes a source file, which Edit, Write and batch_edit check. */
 function refuseShellWrite(args: Record<string, unknown>): HookOutput {
     const command = text(args.command);
-    // A quoted search for 'git apply' is data. The same is true of separators in a sed
-    // expression and spaces in a quoted path. Inspect actual script bodies separately.
-    const words = command.replace(/'[^'\n]*'|"(?:\\[^\n]|[^"\\\n])*"/g, quoted =>
-        quoted.replace(/[ |;&<>\t]/g, "_"));
+    // A quoted search for 'git apply' is data. The same is true of separators in a sed expression, spaces in a quoted
+    // path and `r=>r.ts` in the code an interpreter runs, which the shell never reads. Script bodies are judged apart.
+    const shellText = new RegExp(INTERPRETER).test(command) ? scriptBodies(command).shell : command;
+    const words = shellText.replace(/'[^'\n]*'|"(?:\\[^\n]|[^"\\\n])*"/g, quoted => quoted.replace(/[ |;&<>\t]/g, "_"));
     const nested = /\b(?:bash|zsh|sh|pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-(?:[il]*c|command)\s/i.test(command);
     const writes = SHELL_WRITES.some(re => re.test(words) || (nested && re.test(command)))
-        || ((SCRIPT_RUN.test(words) || (nested && SCRIPT_RUN.test(command))) && SCRIPT_WRITE.test(command) && new RegExp(SOURCE).test(command));
+        || ((SCRIPT_RUN.test(words) || (nested && SCRIPT_RUN.test(command))) && SCRIPT_WRITE.test(command) && scriptWritesSource(command));
     if (!writes) return {};
     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason:
         "NREKI refused this command: it writes a source file from the shell, which skips the checks for `any`, suppressions and types. " +
