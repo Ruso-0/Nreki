@@ -1,0 +1,44 @@
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+const repo = path.resolve(process.argv[2] ?? process.cwd());
+const from = name => path.join(import.meta.dirname, name);
+const source = name => path.join(repo, name);
+for (const f of ['dist/index.js', 'dist/engine.js', 'src', 'tests', 'scripts',
+    'node_modules/@modelcontextprotocol/sdk', 'crates/nreki-core/src/scan.rs']) {
+    if (!existsSync(source(f))) throw Error('Falta ' + source(f));
+}
+const lab = mkdtempSync(path.join(tmpdir(), 'nreki-medicion-'));
+console.log('Carpeta de trabajo', lab);
+const target = name => path.join(lab, name);
+mkdirSync(target('src'));
+mkdirSync(target('corpus'));
+for (const f of ['src', 'tests', 'scripts']) {
+    cpSync(source(f), target(path.join('corpus', f)), { recursive: true, dereference: false });
+}
+for (const f of ['study.mjs', 'mcp.mjs', 'measure.mjs', 'wrapper.mjs',
+    'Cargo.toml', 'Cargo.lock', 'src/main.rs']) {
+    copyFileSync(from(f), target(f));
+}
+copyFileSync(source('crates/nreki-core/src/scan.rs'), target('src/scan.rs'));
+function run(program, args, capture) {
+    const child = spawnSync(program, args, {
+        cwd: repo, env: { ...process.env, NREKI_SEMANTIC: 'off' },
+        encoding: 'utf8', stdio: capture ? ['ignore','pipe','inherit'] : 'inherit',
+    });
+    if (child.error) throw child.error;
+    if (child.status !== 0) throw Error('Fallo en ' + program + ' ' + args[0]);
+    if (capture) {
+        writeFileSync(target(capture), child.stdout);
+        console.log(child.stdout);
+    }
+}
+run(process.execPath, [target('measure.mjs'), lab]);
+run('cargo', ['run', '--release', '--locked', '--offline', '--manifest-path',
+    target('Cargo.toml'), '--', target('texts.bin')], 'rust-512.txt');
+run(process.execPath, [target('mcp.mjs')]);
+run(process.execPath, [target('mcp.mjs'), '--js']);
+console.log('Mediciones listas en', lab);
+

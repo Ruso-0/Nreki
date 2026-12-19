@@ -1,0 +1,16 @@
+backend js-fallback regex native false warmup ms 2382 coverage { examined: 515, skipped: 0, text: 19 } corpus 534 bytes 6384500
+js tri build ms 1131 trigrams 62989 candidates 24 true files 23
+query handleFastGrep candidates 24 regex characters 6930 literal characters 9388
+literal {"p50":9.868,"p95":15.155,"n":31,"out":9388,"same":true,"coreP50":4.483}
+tri-lit {"p50":5.051,"p95":7.504,"n":31,"out":9388,"same":true,"coreP50":0.488}
+disk {"p50":237.946,"p95":413.802,"n":21,"out":6930,"same":true,"coreP50":233.264}
+ram {"p50":101.352,"p95":148.668,"n":31,"out":6930,"same":true,"coreP50":97.155}
+ram-order {"p50":94.68,"p95":102.067,"n":31,"out":6930,"same":true,"coreP50":90.572}
+tri {"p50":58.265,"p95":61.61,"n":31,"out":6930,"same":true,"coreP50":54.168}
+query fastGrepRegexOnFiles candidates 1 regex characters 278 literal characters 265
+literal {"p50":3.968,"p95":5.194,"n":31,"out":265,"same":true,"coreP50":3.538}
+tri-lit {"p50":0.468,"p95":2.315,"n":31,"out":265,"same":true,"coreP50":0.155}
+disk {"p50":223.623,"p95":234.851,"n":21,"out":278,"same":true,"coreP50":223.134}
+ram {"p50":96.303,"p95":111.254,"n":31,"out":278,"same":true,"coreP50":95.829}
+ram-order {"p50":98.623,"p95":104.796,"n":31,"out":278,"same":true,"coreP50":98.19}
+tri {"p50":50.909,"p95":54.955,"n":31,"out":278,"same":true,"coreP50":50.324}

@@ -1,0 +1,10 @@
+disk CORPUS=534 bytes=6384500 backend=rust-napi
+disk fastGrepRegexOnFiles chars 265 p50_ms 7.754 p95_ms 9.210 bpe_p50_ms 0.208 same true
+disk fastGrepRegexOnFiles\s*\( chars 278 p50_ms 164.999 p95_ms 175.299 bpe_p50_ms 0.221 same true
+disk handleFastGrep chars 9388 p50_ms 16.717 p95_ms 17.291 bpe_p50_ms 3.839 same true
+disk handleFastGrep\s*\( chars 6930 p50_ms 174.023 p95_ms 344.104 bpe_p50_ms 3.073 same true
+tri CORPUS=534 bytes=6384500 backend=rust-napi
+tri fastGrepRegexOnFiles chars 265 p50_ms 3.844 p95_ms 4.664 bpe_p50_ms 0.178 same true
+tri fastGrepRegexOnFiles\s*\( chars 278 p50_ms 4.765 p95_ms 6.091 bpe_p50_ms 0.172 same true
+tri handleFastGrep chars 9388 p50_ms 12.549 p95_ms 13.655 bpe_p50_ms 3.712 same true
+tri handleFastGrep\s*\( chars 6930 p50_ms 13.383 p95_ms 14.874 bpe_p50_ms 2.796 same true

@@ -1,0 +1,16 @@
+backend rust-napi regex native true warmup ms 14306 coverage { examined: 515, skipped: 0, text: 19 } corpus 534 bytes 6384500
+js tri build ms 1271 trigrams 62989 candidates 24 true files 23
+query handleFastGrep candidates 24 regex characters 6930 literal characters 9388
+literal {"p50":9.243,"p95":10.858,"n":31,"out":9388,"same":true,"coreP50":4.343}
+tri-lit {"p50":5.025,"p95":7.39,"n":31,"out":9388,"same":true,"coreP50":0.444}
+disk {"p50":335.367,"p95":397.707,"n":21,"out":6930,"same":true,"coreP50":331.638}
+ram {"p50":42.535,"p95":45.978,"n":31,"out":6930,"same":true,"coreP50":38.784}
+ram-order {"p50":38.833,"p95":44.912,"n":31,"out":6930,"same":true,"coreP50":34.964}
+tri {"p50":8.501,"p95":15.482,"n":31,"out":6930,"same":true,"coreP50":4.56}
+query fastGrepRegexOnFiles candidates 1 regex characters 278 literal characters 265
+literal {"p50":3.893,"p95":5.26,"n":31,"out":265,"same":true,"coreP50":3.502}
+tri-lit {"p50":0.472,"p95":8.496,"n":31,"out":265,"same":true,"coreP50":0.134}
+disk {"p50":308.474,"p95":335.838,"n":21,"out":278,"same":true,"coreP50":307.975}
+ram {"p50":37.968,"p95":43.061,"n":31,"out":278,"same":true,"coreP50":37.481}
+ram-order {"p50":34.982,"p95":36.856,"n":31,"out":278,"same":true,"coreP50":34.533}
+tri {"p50":1.36,"p95":1.705,"n":31,"out":278,"same":true,"coreP50":1.022}

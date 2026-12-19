@@ -1,0 +1,25 @@
+files=534 build_ms=140.52 keys=46881 bitsets_bytes=3375432 lines_bytes=549648
+us p50/p95 - uncapped literal byte positions + line, no symbol/transport.
+fastGrepRegexOnFiles: hits=2 candidates3/all=1/1 full=278.90/359.90 filter3=0.63/0.95 tri3=4.04/5.37 triAll=4.31/6.17
+handleFastGrep: hits=78 candidates3/all=29/25 full=286.40/339.00 filter3=0.53/0.59 tri3=41.40/60.30 triAll=32.90/42.80
+readAdmittedSource: hits=12 candidates3/all=9/7 full=269.10/332.10 filter3=0.50/1.00 tri3=20.90/21.70 triAll=16.90/18.10
+tombstoneByPath: hits=22 candidates3/all=3/3 full=288.00/337.60 filter3=0.35/0.35 tri3=5.91/7.74 triAll=5.78/8.73
+NrekiEngine: hits=433 candidates3/all=131/131 full=294.20/398.90 filter3=0.84/1.59 tri3=101.80/109.30 triAll=102.60/163.50
+filePath: hits=1077 candidates3/all=122/122 full=273.40/325.70 filter3=0.56/0.81 tri3=130.30/137.90 triAll=130.90/162.40
+return: hits=7320 candidates3/all=472/472 full=749.70/940.30 filter3=0.90/1.74 tri3=609.70/896.80 triAll=568.80/784.40
+qqxNobody34871: hits=0 candidates3/all=0/0 full=239.90/328.10 filter3=0.01/0.02 tri3=0.07/0.07 triAll=0.07/0.07
+rare index + u16 extra_build_ms=178.8 keys=44861 raw_postings_bytes=10434696 u16_bytes=551836
+literal fastGrepRegexOnFiles: rarest=Some(9) combined=0.29/0.38
+literal handleFastGrep: rarest=Some(335) combined=3.38/5.89
+literal readAdmittedSource: rarest=Some(52) combined=0.73/0.74
+literal tombstoneByPath: rarest=Some(36) combined=0.78/0.79
+literal NrekiEngine: rarest=Some(453) combined=9.46/14.77
+literal filePath: rarest=None combined=130.80/197.30
+literal return: rarest=None combined=578.90/835.50
+literal qqxNobody34871: rarest=Some(2) combined=0.16/0.21
+regex fastGrepRegexOnFiles: hits=2 parallel_full=2375.30/2927.90 files_only=111.40/134.80 files_lines=4.70/4.80 rare_lines=0.90/1.00 rare_lines_plus_compile=56.80/60.70
+regex handleFastGrep: hits=51 parallel_full=2426.00/2852.30 files_only=1037.80/1169.00 files_lines=53.20/55.10 rare_lines=24.40/24.80 rare_lines_plus_compile=80.80/111.80
+regex readAdmittedSource: hits=8 parallel_full=2298.80/2723.40 files_only=492.70/573.10 files_lines=15.80/16.40 rare_lines=4.00/4.10 rare_lines_plus_compile=63.10/79.60
+regex tombstoneByPath: hits=18 parallel_full=2237.00/2582.80 files_only=150.50/154.70 files_lines=11.00/11.50 rare_lines=6.20/6.50 rare_lines_plus_compile=62.10/66.40
+regex NrekiEngine: hits=170 parallel_full=2202.60/2348.50 files_only=2893.70/4089.80 files_lines=195.40/253.80 rare_lines=95.20/136.60 rare_lines_plus_compile=156.10/275.30
+unanchored ^.{140,}$ all_files=1265.10/1509.20

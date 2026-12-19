@@ -1,0 +1,15 @@
+disk CORPUS=534 bytes=6384500 backend=js-fallback
+disk fastGrepRegexOnFiles chars 265 p50_ms 4.529 p95_ms 5.319 bpe_p50_ms 0.117 same true
+disk fastGrepRegexOnFiles\s*\( chars 278 p50_ms 172.661 p95_ms 186.381 bpe_p50_ms 0.133 same true
+disk handleFastGrep chars 9388 p50_ms 9.358 p95_ms 9.881 bpe_p50_ms 1.941 same true
+disk handleFastGrep\s*\( chars 6930 p50_ms 170.805 p95_ms 182.090 bpe_p50_ms 1.686 same true
+tri CORPUS=534 bytes=6384500 backend=js-fallback
+tri fastGrepRegexOnFiles chars 265 p50_ms 1.918 p95_ms 2.720 bpe_p50_ms 0.108 same true
+tri fastGrepRegexOnFiles\s*\( chars 278 p50_ms 29.059 p95_ms 32.855 bpe_p50_ms 0.132 same true
+tri handleFastGrep chars 9388 p50_ms 6.683 p95_ms 8.405 bpe_p50_ms 1.975 same true
+tri handleFastGrep\s*\( chars 6930 p50_ms 34.368 p95_ms 36.088 bpe_p50_ms 1.729 same true
+pool CORPUS=534 bytes=6384500 backend=js-fallback
+pool fastGrepRegexOnFiles chars 265 p50_ms 1.860 p95_ms 2.786 bpe_p50_ms 0.098 same true
+pool fastGrepRegexOnFiles\s*\( chars 278 p50_ms 2.490 p95_ms 3.033 bpe_p50_ms 0.089 same true
+pool handleFastGrep chars 9388 p50_ms 6.866 p95_ms 8.787 bpe_p50_ms 1.910 same true
+pool handleFastGrep\s*\( chars 6930 p50_ms 7.538 p95_ms 9.054 bpe_p50_ms 1.441 same true
