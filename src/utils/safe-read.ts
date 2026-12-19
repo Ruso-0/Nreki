@@ -54,6 +54,23 @@ function locate(root: string, file: string): { rel: string; folders: string[] } 
  * read at the same time or not) and each root's real path, under which a file opened must lie.
  */
 export class ReadChecks {
+    /** Optional observation of the handle that actually supplied the bytes (never a later path stat). */
+    observed?: (file: string, opened: fs.BigIntStats) => void;
+
+    /** A cached negative may skip opening the file only after rechecking its admission and identity. */
+    async unchanged(root: string, file: string, prior: fs.BigIntStats): Promise<boolean> {
+        const where = locate(root, file);
+        if (!where || isSensitivePath(where.rel) || prior.ino === 0n) return false;
+        for (const folder of where.folders) if (await this.folder(folder)) return false;
+        try {
+            const now = await fs.promises.lstat(file, { bigint: true });
+            return now.isFile() && now.dev === prior.dev && now.ino === prior.ino &&
+                now.size === prior.size && now.mtimeNs === prior.mtimeNs &&
+                now.ctimeNs === prior.ctimeNs && now.birthtimeNs === prior.birthtimeNs &&
+                now.mode === prior.mode && now.uid === prior.uid && now.gid === prior.gid;
+        } catch { return false; }
+    }
+
     private readonly folders = new Map<string, Promise<SkipReason | null>>();
     private readonly realRoots = new Map<string, Promise<string | null>>();
 
@@ -95,7 +112,7 @@ export async function readAdmittedBytes(
     if (isSensitivePath(where.rel)) return { skipped: "sensitive" };
     for (const why of await Promise.all(where.folders.map(dir => checks.folder(dir)))) if (why) return { skipped: why };
     const realRoot = await checks.realRoot(root);
-    return realRoot === null ? { skipped: "unreadable" } : readRegularFile(file, realRoot, maxBytes);
+    return realRoot === null ? { skipped: "unreadable" } : readRegularFile(file, realRoot, maxBytes, checks);
 }
 
 /** The text of `file` read by readAdmittedBytes, as UTF-8 with its BOM stripped (as readSource). */
@@ -110,7 +127,7 @@ export async function readAdmittedSource(
 
 /** The file the path names, if it is a regular file within the size limit (never through a final link). */
 /** The file the path names, if it is a regular file within the size limit (never through a final link). */
-async function readRegularFile(file: string, realRoot: string, maxBytes: number): Promise<{ bytes: Buffer } | { skipped: SkipReason }> {
+async function readRegularFile(file: string, realRoot: string, maxBytes: number, checks: ReadChecks): Promise<{ bytes: Buffer } | { skipped: SkipReason }> {
     let handle: fs.promises.FileHandle;
     try {
         handle = await fs.promises.open(file, fs.constants.O_RDONLY | NO_FOLLOW | NO_BLOCK);
@@ -132,6 +149,7 @@ async function readRegularFile(file: string, realRoot: string, maxBytes: number)
             if (bytesRead === 0) break;
             length += bytesRead;
         }
+        if (length === buffer.length) checks.observed?.(file, opened);
         return { bytes: buffer.subarray(0, length) };
     } catch (err) {
         return { skipped: (err as NodeJS.ErrnoException).code === "ENOENT" ? "gone" : "unreadable" };
