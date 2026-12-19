@@ -31,11 +31,22 @@ function getEncoder(): import("tiktoken").Tiktoken | null {
     }
 }
 
+// A handler records usage, then the middleware measures the same response. Share only
+// the last exact BPE result until the next event-loop turn. A rewritten/capped reply
+// has a different key and is measured afresh. Never remember an approximate fallback.
+let lastCount: { text: string; count: number } | undefined;
+
 export function estimateTokens(text: string, _isCode: boolean = true): number {
+    if (lastCount?.text === text) return lastCount.count;
     const enc = getEncoder();
     if (enc) {
         try {
-            return enc.encode_ordinary(text).length;
+            const count = enc.encode_ordinary(text).length;
+            if (text.length <= 65_536) {
+                if (!lastCount) setImmediate(() => { lastCount = undefined; }).unref();
+                lastCount = { text, count };
+            }
+            return count;
         } catch {
             // fall through to heuristic
         }
