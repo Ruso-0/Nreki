@@ -62,6 +62,7 @@
   "author": "Jherson Eddie Tintaya Holguin (https://github.com/Ruso-0)",
   "license": "Apache-2.0",
   "dependencies": {
+    "@eslint-community/regexpp": "^4.12.4",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@typescript-eslint/parser": "^8.74.0",
     "chokidar": "^4.0.3",
