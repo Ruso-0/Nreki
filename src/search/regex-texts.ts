@@ -1,22 +1,50 @@
 import type { BigIntStats } from "node:fs";
 
+/** Account retained payloads per engine. RSS also includes V8, thread stacks,
+ * temporary buffers and the existing parser, database and symbol cache. */
+export class GrepBudget {
+    readonly limitBytes: number;
+    private used = 0;
 
-interface Entry { text: string; opened: BigIntStats; textFile: boolean }
+    constructor(setting = process.env.NREKI_FASTGREP_INDEX_MB) {
+        const mb = setting?.trim() ? Number(setting) : NaN;
+        const bytes = Math.floor(mb * 1024 * 1024);
+        this.limitBytes = Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 128 * 1024 * 1024;
+    }
+
+    get usedBytes(): number { return this.used; }
+
+    reserve(bytes: number): boolean {
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.limitBytes - this.used) return false;
+        this.used += bytes;
+        return true;
+    }
+
+    release(bytes: number): void {
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.used) throw Error("Invalid grep budget release");
+        this.used -= bytes;
+    }
+}
+
+interface Entry { text: string; opened: BigIntStats; textFile: boolean; bytes: number }
 
 // The literal cache follows index revisions. A regex also sees changes *before*
 // a watcher event. Keep this bounded evidence separate so a regex can neither
 // warm a stale literal result nor cause a subsequent literal to forget its text.
-const MAX_UNITS = 32 * 1024 * 1024;
-const MAX_FILES = 32_768;
+// Charge two bytes per code unit plus a conservative allowance for map entries,
+// object headers, the stamp (including BigInts and dates) and the path.
+const ENTRY_BYTES = 1536;
 
 export class RegexTexts {
     private readonly entries = new Map<string, Entry>();
-    private units = 0;
+    private bytes = 0;
+    constructor(readonly budget = new GrepBudget()) {}
 
     drop(file: string): void {
         const old = this.entries.get(file);
         if (old) {
-            this.units -= old.text.length;
+            this.budget.release(old.bytes);
+            this.bytes -= old.bytes;
             this.entries.delete(file);
         }
     }
@@ -31,7 +59,8 @@ export class RegexTexts {
     clear(): void {
         this.revision++;
         this.entries.clear();
-        this.units = 0;
+        this.budget.release(this.bytes);
+        this.bytes = 0;
     }
 
     /** Only cached negatives may skip an open, and only after a fresh stat.
@@ -58,8 +87,9 @@ export class RegexTexts {
 
     keep(file: string, textFile: boolean, text: string, opened: BigIntStats | undefined): void {
         this.drop(file);
-        if (!opened || this.entries.size >= MAX_FILES || this.units + text.length > MAX_UNITS) return;
-        this.entries.set(file, { textFile, text, opened });
-        this.units += text.length;
+        const bytes = ENTRY_BYTES + 2 * (file.length + text.length);
+        if (!opened || !this.budget.reserve(bytes)) return;
+        this.entries.set(file, { textFile, text, opened, bytes });
+        this.bytes += bytes;
     }
 }
