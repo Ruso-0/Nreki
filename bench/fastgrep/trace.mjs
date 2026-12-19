@@ -1,0 +1,42 @@
+// Preload for the sequential MCP benchmark only. Observe the same boundaries in both builds.
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+const main = pathToFileURL(process.argv[1]).href;
+const modules = new Map(["engine.js", "utils/token-estimator.js", "middleware/circuit-breaker.js"]
+    .map(name => [new URL(name, main).href, name]));
+const start = () => ({ read: 0, scan: 0, token: 0, search: 0, response: 0 });
+globalThis.fgTrace = start();
+globalThis.fgEnd = () => {
+    console.error("FGTRACE " + JSON.stringify(fgTrace));
+    globalThis.fgTrace = start();
+};
+registerHooks({
+    load(url, context, next) {
+        const r = next(url, context);
+        const name = modules.get(url);
+        if (!name) return r;
+        let s = r.source.toString();
+        function before(marker, code) {
+            if (!s.includes(marker)) throw Error("Trace point missing in " + name + ": " + marker);
+            s = s.replace(marker, code + "\n" + marker);
+        }
+        if (name === "engine.js") {
+            before("const texts = await Promise.all(batch.map(async ({ file, textFile }) => {", "const fgRead=performance.now();");
+            before("live = batch.flatMap(", "fgTrace.read+=performance.now()-fgRead;");
+            before("await runRegexOverBatches(source, flags, nextBatch,", "const fgScan=performance.now();");
+            const end = s.indexOf("return results;", s.indexOf("const fgScan="));
+            if (end < 0) throw Error("Missing regex return");
+            s = s.slice(0, end) + "fgTrace.scan+=performance.now()-fgScan;\n" + s.slice(end);
+            s = s.replace("recordNavigationMetrics(metrics) {", "recordNavigationMetrics(metrics) { fgTrace.search=metrics.searchMs;fgTrace.response=metrics.responseMs;");
+        } else if (name === "utils/token-estimator.js") {
+            const marker = "export function estimateTokens(";
+            if (!s.includes(marker)) throw Error("Estimator changed");
+            s = s.replace(marker, "export function estimateTokens(...a){const t=performance.now();try{return count(...a)}finally{fgTrace.token+=performance.now()-t}} function count(");
+        } else {
+            const marker = "recordCall(toolAction, startedAt, response);";
+            if (!s.includes(marker)) throw Error("Missing middleware");
+            s = s.replace(marker, marker + " fgEnd();");
+        }
+        return { ...r, source: s };
+    },
+});
