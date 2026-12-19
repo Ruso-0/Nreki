@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Faster `fast_grep` searches.** The JS path reuses a regex worker and exact token counts. A conservative filter skips scans only when required text is absent. Cached negatives require fresh identity and admission checks. Files modified within two seconds of the original read are reopened, even if their size and timestamps still match. Set `NREKI_FASTGREP_INDEX_MB` to control retained search data per engine (128 MiB by default, 0 to disable). This is a storage budget, not an RSS limit.
+- **Optional symbol ranges.** Pass `symbol_ranges: true` to append inclusive `[Lstart-Lend]` locations to individual matches in named indexed symbols. Default responses stay unchanged. The option adds 25 tokens to the serialized navigation tool definition in our local `o200k_base` measurement. Actual session overhead depends on the client.
+
 From a field report of 2026-12-19: a Claude Code session on a static site, with 14.2.1.
 
 - **Page audit: the project folder and an address in `path`.** The description offers "repo, HTML path or url". The project folder as `path` failed with "Cannot operate on workspace root directly", and `path: "http://localhost:8093/"` became `http:\localhost:8093` and "Path not found"; only `url`, which the tool's schema does not list, worked. An http(s) address in `path` is now that address, a folder is its `index.html`, and the project folder without one runs the repo audit. A subfolder without `index.html` gets an error that says what to pass.
