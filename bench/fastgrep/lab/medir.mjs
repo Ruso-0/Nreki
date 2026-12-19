@@ -41,4 +41,3 @@ run('cargo', ['run', '--release', '--locked', '--offline', '--manifest-path',
 run(process.execPath, [target('mcp.mjs')]);
 run(process.execPath, [target('mcp.mjs'), '--js']);
 console.log('Mediciones listas en', lab);
-

@@ -23,4 +23,3 @@ regex readAdmittedSource: hits=8 parallel_full=7549.60/9504.40 files_only=962.00
 regex tombstoneByPath: hits=18 parallel_full=7542.90/9229.80 files_only=303.50/588.60 files_lines=22.60/33.60 rare_lines=12.10/13.90 rare_lines_plus_compile=142.50/239.60
 regex NrekiEngine: hits=170 parallel_full=9378.90/16530.80 files_only=6528.70/11632.00 files_lines=412.50/582.20 rare_lines=201.50/263.50 rare_lines_plus_compile=321.30/472.90
 unanchored ^.{140,}$ all_files=4930.80/7075.10
-

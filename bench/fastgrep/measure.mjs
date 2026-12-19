@@ -7,15 +7,13 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const local = path.resolve(".nreki/fgv2");
 const root = fs.readFileSync(path.join(local, "root.txt"), "utf8").trim();
-const [name, repetitions = "30"] = process.argv.slice(2);
-assert.match(name, /^[\w-]+$/);
+const [variant = "both", repetitions = "30"] = process.argv.slice(2);
+assert(["base", "final", "both"].includes(variant));
 const n = Number(repetitions);
 assert(Number.isInteger(n) && n > 0);
-const dist = name === "base" ? path.join(local, "reference/dist") : path.resolve("dist");
-const rows = [];
 const regex = { query: "handleFastGrep\\s*\\(", regex: true };
-const summary = {};
-async function sample(i) {
+async function sample(i, name, rows) {
+    const dist = name === "base" ? path.join(local, "reference/dist") : path.resolve("dist");
     const client = new Client({ name: "fgv2", version: "1" });
     const server = new StdioClientTransport({
         command: process.execPath, cwd: root, stderr: "pipe",
@@ -44,7 +42,7 @@ async function sample(i) {
     }
     try {
         await client.connect(server);
-        // First regex after reconciliation. No speculative regex, text or worker warm-up.
+        // First regex after reconciliation. A literal probes readiness without warming regex.
         for (let k = 0; k < 15; k++) {
             const text = await call(null, { query: "export", limit: 1 });
             if (text.includes("Semantic Fast Grep") && !text.includes("partial coverage")) break;
@@ -52,7 +50,8 @@ async function sample(i) {
             await new Promise(resolve => setTimeout(resolve, 200));
         }
         const first = await call("cold", regex);
-        if (i === 0) {
+        assert(first.includes(":: handleFastGrep (L"), "Missing TypeScript symbols in the benchmark index");
+        if (i === n - 1) {
             for (let j = 0; j < n; j++) {
                 assert.equal(await call("warm", regex), first);
                 await call("literal", { query: "handleFastGrep" });
@@ -64,17 +63,25 @@ async function sample(i) {
         throw e;
     } finally { await client.close(); }
 }
+const variants = variant === "both" ? ["base", "final"] : [variant];
+const byVersion = new Map(variants.map(key => [key, []]));
 for (let i = 0; i < n; i++) {
-    await sample(i);
-    fs.writeFileSync(path.join(local, name + ".samples.json"), JSON.stringify(rows));
-}
-for (const label of new Set(rows.map(r => r.label))) {
-    const group = rows.filter(r => r.label === label);
-    const stats = summary[label] = { n: group.length };
-    for (const key of Object.keys(group[0]).slice(1)) {
-        const values = group.map(r => r[key]).sort((a,b) => a-b);
-        stats[key] = [0.5, 0.95].map(p => +values[Math.ceil(p * values.length) - 1].toFixed(3));
+    for (const name of (i % 2 ? [...variants].reverse() : variants)) {
+        const rows = byVersion.get(name);
+        await sample(i, name, rows);
+        fs.writeFileSync(path.join(local, name + ".samples.json"), JSON.stringify(rows));
     }
 }
-console.log(JSON.stringify(summary));
-fs.writeFileSync(path.join(local, name + ".summary.json"), JSON.stringify(summary, null, 2) + "\n");
+for (const [name, rows] of byVersion) {
+    const summary = {};
+    for (const label of new Set(rows.map(r => r.label))) {
+        const group = rows.filter(r => r.label === label);
+        const stats = summary[label] = { n: group.length };
+        for (const key of Object.keys(group[0]).slice(1)) {
+            const values = group.map(r => r[key]).sort((a,b) => a-b);
+            stats[key] = [0.5, 0.95].map(p => +values[Math.ceil(p * values.length) - 1].toFixed(3));
+        }
+    }
+    console.log(name, JSON.stringify(summary));
+    fs.writeFileSync(path.join(local, name + ".summary.json"), JSON.stringify(summary, null, 2) + "\n");
+}
