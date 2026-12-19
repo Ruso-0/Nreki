@@ -1273,6 +1273,7 @@ server.registerTool(
             context_lines: z.number().int().min(0).max(10).optional(),
             ignore_case: z.boolean().optional(),
             regex: z.boolean().optional(),
+            symbol_ranges: z.boolean().optional().describe("fast_grep: append [Lstart-Lend] for named symbols."),
             group_by: z.enum(["match", "file", "count", "value"]).optional(),
             terms: z.array(z.string()).optional(),
             limit: z.number().optional(),
@@ -1289,6 +1290,7 @@ server.registerTool(
             max_nodes: optNum(a.max_nodes), token_budget: optNum(a.token_budget), offset: optNum(a.offset), revision: optStr(a.revision),
             glob: args.glob, context_lines: args.context_lines ?? optNum(a.context) ?? optNum(a["-C"]),
             ignore_case: args.ignore_case, regex: optBool(a.regex), group_by: optStr(a.group_by),
+            symbol_ranges: args.symbol_ranges,
             terms: args.terms,
         };
         return wrapWithCircuitBreaker(

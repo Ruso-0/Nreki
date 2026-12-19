@@ -1665,6 +1665,15 @@ async function completeFastGrep(
             let scanPos = match.at;
             if (scanPos === -1) continue;
 
+            // Off by default. Only named, ungrouped, indexed chunks have a useful span.
+            // An LF terminating the chunk does not make the next line part of it.
+            let range = "";
+            if (params.symbol_ranges && !groupBy && chunk.symbol_name && !chunk.text_file) {
+                let end = chunk.start_line;
+                for (let at = chunk.raw_code.indexOf("\n"); at !== -1 && at + 1 < chunk.raw_code.length;
+                    at = chunk.raw_code.indexOf("\n", at + 1)) end++;
+                range = " [L" + chunk.start_line + "-L" + end + "]";
+            }
             let currentLineOffset = 0;
             let currentLineStart = 0;
             let nextNl = chunk.raw_code.indexOf("\n");
@@ -1713,7 +1722,7 @@ async function completeFastGrep(
                     if (isMultiLine) {
                         fileHits.push({
                             relPath, line: exactLine,
-                            text: `${relPath} :: ${symName} (L${exactLine}) [match spans multiple lines]: ${multiLineSnippet}`,
+                            text: `${relPath} :: ${symName} (L${exactLine}) [match spans multiple lines]: ${multiLineSnippet}${range}`,
                         });
                     } else {
                         const lineEnd = nextNl !== -1 ? nextNl : chunk.raw_code.length;
@@ -1724,7 +1733,7 @@ async function completeFastGrep(
                             : chunk.raw_code.substring(currentLineStart, lineEnd).trim().slice(0, 160);
                         fileHits.push({
                             relPath, line: exactLine, context,
-                            text: `${relPath} :: ${symName} (L${exactLine}): ${context}`,
+                            text: `${relPath} :: ${symName} (L${exactLine}): ${context}${range}`,
                         });
                     }
                 }

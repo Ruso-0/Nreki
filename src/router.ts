@@ -99,6 +99,8 @@ export interface NavigateParams {
     ignore_case?: boolean;
     /** fast_grep: interpret query as a regular expression. */
     regex?: boolean;
+    /** Append the inclusive line span of a named containing symbol on fast_grep hits. */
+    symbol_ranges?: boolean;
     /** fast_grep: aggregate hits across the full index by matched value ("match"), file ("file"), or count only ("count"). */
     group_by?: string;
     /** context: strings the caller would grep for (an array, or one string separated by `|`). */
