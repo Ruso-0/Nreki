@@ -4,11 +4,11 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { readCorpus } from "./extract.mjs";
 
 const local = path.resolve(".nreki/fgv2");
 const root = readFileSync(path.join(local, "root.txt"), "utf8").trim();
-const calls = readFileSync(path.join(local, "queries.jsonl"), "utf8").trimEnd()
-    .split("\n").map(line => JSON.parse(line)).filter(q => q.regex === true);
+const calls = readCorpus(local).filter(({ args }) => args.regex === true);
 if (!calls.length) throw Error("No regex calls in corpus");
 process.env.NREKI_NATIVE = "0";
 process.env.NREKI_SEMANTIC = "off";
@@ -43,21 +43,23 @@ try {
 if (corpus.size !== 534) throw Error("Expected 534 admitted files in the pinned fixture, got " + corpus.size);
 const texts = [...corpus.values()];
 const counts = () => ({ plans: 0, filtered: 0, fullScan: 0, pairs: 0, discarded: 0, verified: 0, misses: 0 });
-const summary = {
-    files: corpus.size, indexed, text: corpus.size - indexed, bytes: texts.reduce((n, t) => n + Buffer.byteLength(t), 0),
-    regexCalls: calls.length, invalid: 0, unsafe: 0, lengthRejected: 0,
+const counters = () => ({
+    regexCalls: 0, invalid: 0, unsafe: 0, lengthRejected: 0,
     m: counts(), im: counts(), total: counts(), timeouts: 0, matchLimits: 0, otherErrors: 0,
-};
-for (const { query } of calls) {
-    if (typeof query !== "string" || query.length < 2 || query.length > 400) { summary.lengthRejected++; continue; }
-    if (hasCatastrophicBacktracking(query)) { summary.unsafe++; continue; }
+});
+const bySource = { claude: counters(), codex: counters() };
+for (const { args: { query }, source: origin } of calls) {
+    const group = bySource[origin];
+    group.regexCalls++;
+    if (typeof query !== "string" || query.length < 2 || query.length > 400) { group.lengthRejected++; continue; }
+    if (hasCatastrophicBacktracking(query)) { group.unsafe++; continue; }
     let patterns;
     try { patterns = [new RegExp(query, "m"), new RegExp(query, "im")]; }
-    catch { summary.invalid++; continue; }
+    catch { group.invalid++; continue; }
     for (const { source, flags } of patterns) {
         const candidate = regexCandidate(source, flags);
         const discarded = candidate ? texts.filter(t => !candidate(t)) : [];
-        const stats = summary[flags];
+        const stats = group[flags];
         stats.plans++;
         stats[candidate ? "filtered" : "fullScan"]++;
         stats.pairs += texts.length;
@@ -77,13 +79,21 @@ for (const { query } of calls) {
                 return false;
             }, 1500);
         } catch (err) {
-            if (err instanceof RegexExecutionTimeout) summary.timeouts++;
-            else if (err instanceof RegexMatchLimitExceeded) summary.matchLimits++;
-            else summary.otherErrors++;
+            if (err instanceof RegexExecutionTimeout) group.timeouts++;
+            else if (err instanceof RegexMatchLimitExceeded) group.matchLimits++;
+            else group.otherErrors++;
         }
     }
 }
-for (const key of Object.keys(summary.total)) summary.total[key] = summary.m[key] + summary.im[key];
+const summary = { files: corpus.size, indexed, text: corpus.size - indexed,
+    bytes: texts.reduce((n, t) => n + Buffer.byteLength(t), 0), ...counters(), bySource };
+for (const group of Object.values(bySource)) {
+    for (const key of Object.keys(group.total)) group.total[key] = group.m[key] + group.im[key];
+    for (const [key, value] of Object.entries(group)) {
+        if (typeof value === "number") summary[key] += value;
+        else for (const metric of Object.keys(value)) summary[key][metric] += value[metric];
+    }
+}
 console.log(JSON.stringify(summary));
 const { discarded, verified, misses, plans } = summary.total;
 if (!plans || !discarded || discarded !== verified || misses || summary.timeouts || summary.matchLimits || summary.otherErrors) {

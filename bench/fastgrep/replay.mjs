@@ -17,7 +17,8 @@ for (const flag of switches) {
     extra[m[1]] = m[2] === "true";
 }
 const local = path.resolve(".nreki/fgv2");
-const dist = mode === "base" ? path.join(local, "reference/dist") : path.resolve("dist");
+// Private calls can request inclusive ranges. The first compatible reference is ac0d3a3.
+const dist = mode === "base" ? path.join(local, "phase1/dist") : path.resolve("dist");
 const root = readFileSync(path.join(local, "root.txt"), "utf8").trim();
 const input = readFileSync(path.join(local, "queries.jsonl"), "utf8");
 const digest = createHash("sha256").update(root).update("\0").update(input).digest("hex");
