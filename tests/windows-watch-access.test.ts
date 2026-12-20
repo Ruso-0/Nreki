@@ -1,0 +1,117 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { it, expect, vi } from "vitest";
+import { ProjectFilter } from "../src/utils/project-filter.js";
+import { NrekiEngine } from "../src/engine.js";
+import { WindowsWatcher } from "../src/engine/windows-watcher.js";
+import { once } from "node:events";
+import chokidar from "chokidar";
+
+it.each(["linux", "darwin"])("keeps the chokidar backend on %s", async platform => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "watch-backend-"));
+    const engine = new NrekiEngine({ watchPaths: [root], dbPath: ":memory:" });
+    const start = vi.spyOn(chokidar, "watch");
+    try {
+        const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+        let ready: Promise<void>;
+        try {
+            Object.defineProperty(process, "platform", { value: platform });
+            ready = engine.startWatcher();
+        } finally {
+            Object.defineProperty(process, "platform", original);
+        }
+        await ready;
+        expect(start).toHaveBeenCalledWith([root], expect.objectContaining({
+            persistent: true, ignoreInitial: true, followSymlinks: false,
+        }));
+    } finally {
+        start.mockRestore();
+        engine.shutdown();
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    }
+});
+
+it("reconciles a whole burst of writes, creates and renames after a missing filename", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "watch-burst-")));
+    const count = 1024;
+    const mirror = new Map<string, string>();
+    const expected = new Map<string, string>();
+    const file = (stem: string, i: number) => path.join(root, stem + i + ".ts");
+    for (let i = 0; i < count; i++) {
+        mirror.set(file("edit", i), "old");
+        mirror.set(file("old", i), "move" + i);
+    }
+    for (const [name, value] of mirror) fs.writeFileSync(name, value);
+    const watcher = new WindowsWatcher([root], () => false);
+    try {
+        await once(watcher, "ready");
+        const handle = watcher["folders"].get(root)!.handle;
+        // No named notifications can rescue the test. Deliver only the kernel's
+        // overflow signal through the very listener used in production.
+        handle.close();
+        watcher.on("all", (event, name) => {
+            if (event === "unlink") mirror.delete(name);
+            if (event === "change" || event === "add") mirror.set(name, fs.readFileSync(name, "utf8"));
+        });
+        for (let i = 0; i < count; i++) {
+            fs.writeFileSync(file("edit", i), "edited" + i);
+            fs.writeFileSync(file("new", i), "added" + i);
+            fs.renameSync(file("old", i), file("moved", i));
+            expected.set(file("edit", i), "edited" + i);
+            expected.set(file("new", i), "added" + i);
+            expected.set(file("moved", i), "move" + i);
+        }
+        handle.emit("change", "rename", "");
+        await vi.waitFor(() => expect(watcher["running"]).toBe(false), { timeout: 10_000 });
+        expect(mirror).toEqual(expected);
+    } finally {
+        await watcher.close();
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    }
+}, 30_000);
+
+it.skipIf(process.platform !== "win32")("does not recheck every sibling on a last-access notification", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "grep-watch-"));
+    const dir = path.join(root, "src", "cases");
+    fs.mkdirSync(dir, { recursive: true });
+    const old = Math.floor(Date.now() / 1000) - 10800;
+    const file = path.join(dir, "one.md");
+    const other = path.join(dir, "other.md");
+    for (const name of [file, other, ...Array.from({ length: 254 }, (_, i) => path.join(dir, i + ".md"))]) {
+        fs.writeFileSync(name, "before\n");
+        fs.utimesSync(name, old, old);
+    }
+    const engine = new NrekiEngine({ watchPaths: [root], dbPath: ":memory:" });
+    try {
+        await engine.startWatcher();
+        const filter = vi.spyOn(ProjectFilter.prototype, "allowsPath");
+        let observed = false;
+        engine["watcher"]!.on("raw", (_event, name) => { if (name === "one.md") observed = true; });
+        // Set only the access time, even on hosts with automatic NTFS updates disabled.
+        for (let i = 0; i < 6; i++) {
+            await new Promise(resolve => setTimeout(resolve, 60));
+            fs.utimesSync(file, old + 3600 + i, old);
+        }
+        await vi.waitFor(() => expect(observed).toBe(true));
+        await new Promise(resolve => setTimeout(resolve, 300));
+        expect(filter.mock.calls.filter(([f]) => path.basename(f) === "other.md").length).toBe(0);
+        filter.mockRestore();
+
+        const search = async (token: string) => (await engine.fastGrep(token, 10, { text: true })).map(h => h.path);
+        expect(await search("changed")).toEqual([]);
+        fs.writeFileSync(file, "changed\n");
+        await vi.waitFor(async () => expect(await search("changed")).toContain(file));
+        const added = path.join(dir, "child");
+        fs.mkdirSync(added);
+        const nested = path.join(added, "nested.md");
+        fs.writeFileSync(nested, "nested-marker\n");
+        await vi.waitFor(async () => expect(await search("nested-marker")).toContain(nested));
+        fs.renameSync(nested, path.join(added, "moved.md"));
+        await vi.waitFor(async () => expect(await search("nested-marker")).toEqual([path.join(added, "moved.md")]));
+    } finally {
+        vi.restoreAllMocks();
+        engine.shutdown();
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    }
+}, 15_000);

@@ -13,7 +13,9 @@
 
 import fs from "fs";
 import path from "path";
-import chokidar, { type FSWatcher } from "chokidar";
+import chokidar, { type FSWatcherEventMap } from "chokidar";
+import type { EventEmitter } from "node:events";
+import { WindowsWatcher } from "./engine/windows-watcher.js";
 import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, listImmediateNestedGitRepos, ProjectFilter } from "./utils/project-filter.js";
 
 import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
@@ -155,7 +157,7 @@ export class NrekiEngine {
     private indexer!: IndexPipeline;
     private searcher!: SearchEngine;
 
-    private watcher: FSWatcher | null = null;
+    private watcher: (EventEmitter<FSWatcherEventMap> & { close(): Promise<void> }) | null = null;
     private watcherReady: Promise<void> | null = null;
     private config: Required<EngineConfig>;
     private indexingQueue = new Set<string>();
@@ -1461,13 +1463,15 @@ export class NrekiEngine {
             });
         };
 
-        this.watcher = chokidar.watch(this.config.watchPaths, {
-            ignored: ignoredMatcher,
-            persistent: true,
-            ignoreInitial: true, // prevent race with handler bootstrap
-            // A symlink must not pull files from outside the project into the index.
-            followSymlinks: false,
-        });
+        const directoryWatch = process.platform === "win32" && !/^(true|1)$/i.test(process.env.CHOKIDAR_USEPOLLING ?? "");
+        this.watcher = directoryWatch ? new WindowsWatcher(this.config.watchPaths, ignoredMatcher)
+            : chokidar.watch(this.config.watchPaths, {
+                ignored: ignoredMatcher,
+                persistent: true,
+                ignoreInitial: true, // prevent race with handler bootstrap
+                // A symlink must not pull files from outside the project into the index.
+                followSymlinks: false,
+            });
 
         this.watcherReady = new Promise((resolve, reject) => {
             this.watcher!.once("ready", () => {
