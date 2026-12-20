@@ -21,6 +21,15 @@ function compile(name, revision) {
 }
 const ref = compile("reference", "d8a4f5f");
 compile("phase1", "ac0d3a3");
+const phase1b = compile("phase1b", "746a5b3");
+// A local addon changes the default path. Use the same binary in both
+// exports when measuring those revisions on a machine with an addon.
+const { addonFileName } = await import("../../dist/native/accelerator.js");
+const addon = path.join("crates", "nreki-core", addonFileName());
+if (existsSync(addon)) {
+    git("diff", "--exit-code", "d8a4f5f", "746a5b3", "--", "crates", "src/native");
+    for (const dir of [ref, phase1b]) cpSync(addon, path.join(dir, addon));
+}
 const root = mkdtempSync(path.join(tmpdir(), "fgv2-corpus-"));
 for (const dir of ["src", "tests", "scripts"]) cpSync(path.join(ref, dir), path.join(root, dir), { recursive: true });
 writeFileSync(path.join(local, "root.txt"), root);
