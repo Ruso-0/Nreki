@@ -668,6 +668,8 @@ export class NrekiDB {
       );
 
       -- Indexes for common queries
+      -- Case-only renames: seek the folded key and return the original spellings in path order.
+      CREATE INDEX IF NOT EXISTS idx_files_folded_path ON files(lower(path), path);
       CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
       CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage_log(timestamp);
 
