@@ -48,6 +48,41 @@ it.skipIf(process.platform !== "win32")("only suppresses notifications covered b
     }
 });
 
+it.skipIf(process.platform !== "win32")("keeps edits, additions and deletions between publication and the first watcher stamp", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "watch-early-")));
+    const edited = path.join(root, "edited.ts");
+    const removed = path.join(root, "removed.ts");
+    fs.writeFileSync(edited, "export const oldName = 1;");
+    fs.writeFileSync(removed, "export const deleted = 1;");
+    const engine = new NrekiEngine({ watchPaths: [root], dbPath: ":memory:" });
+    try {
+        await engine.ensureIndexed();
+        const ready = engine.startWatcher();
+        await yieldToIO();
+        const watcher = engine["watcher"];
+        if (!(watcher instanceof WindowsWatcher)) throw Error("Expected Windows directory watcher");
+        const folder = watcher["folders"].get(root)!;
+        expect(folder.entries.size).toBe(0);
+        folder.handle.close();
+        fs.writeFileSync(edited, "export const newName = 2;");
+        fs.writeFileSync(path.join(root, "created.ts"), "export const created = 3;");
+        fs.unlinkSync(removed);
+        folder.handle.emit("change", "change", "edited.ts");
+        folder.handle.emit("change", "rename", "created.ts");
+        folder.handle.emit("change", "rename", "removed.ts");
+        await ready;
+        await vi.waitFor(() => {
+            expect(engine.fgCache.symbols).toContain("newName");
+            expect(engine.fgCache.symbols).toContain("created");
+            expect(engine.fgCache.symbols).not.toContain("oldName");
+            expect(engine.fgCache.slotsByFile().has(removed)).toBe(false);
+        });
+    } finally {
+        engine.shutdown();
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    }
+});
+
 it.each(["linux", "darwin"])("keeps the chokidar backend on %s", async platform => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "watch-backend-"));
     const engine = new NrekiEngine({ watchPaths: [root], dbPath: ":memory:" });

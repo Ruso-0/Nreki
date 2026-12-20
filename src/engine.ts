@@ -43,7 +43,7 @@ import { runRegexOverBatches, type RegexMatch } from "./utils/regex-worker.js";
 import { nativeRegexScan } from "./native/accelerator.js";
 
 // ─── Sub-pipelines (v8.5 decomposition) ──────────────────────────────
-import { IndexPipeline, newIndexProgress, type IndexFileOptions, type IndexFileResult } from "./engine/indexer.js";
+import { IndexPipeline, newIndexProgress, statKeyOf, type IndexFileOptions, type IndexFileResult } from "./engine/indexer.js";
 import { partialNavigation, type PartialQuery } from "./engine/partial-navigation.js";
 import {
     auxiliaryStage, beforeDeadline, DEPENDENCY_GRAPH, navigationScope, navigationStage, VOYAGE_RERANK, type NavigationMetrics,
@@ -1464,7 +1464,18 @@ export class NrekiEngine {
         };
 
         const directoryWatch = process.platform === "win32" && !/^(true|1)$/i.test(process.env.CHOKIDAR_USEPOLLING ?? "");
-        this.watcher = directoryWatch ? new WindowsWatcher(this.config.watchPaths, ignoredMatcher)
+        const differsFromIndex = (file: string, stat?: fs.Stats): boolean => {
+            if (!this.initialized || !shouldWatchFile(file)) return false;
+            if (!stat || !shouldProcess(file, stat.size).process) return this.fgCache.slotsByFile().has(file);
+            // Same fast path and same-tick protection as the indexer. A recently
+            // written file has no trusted stat key and needs a content check.
+            if (this.db.fileUnchangedByStat(file, stat.mtimeMs, stat.size, statKeyOf(stat))) return false;
+            try {
+                safePath(this.getProjectRoot(), file);
+                return this.db.fileNeedsUpdate(file, readSource(file));
+            } catch { return true; }
+        };
+        this.watcher = directoryWatch ? new WindowsWatcher(this.config.watchPaths, ignoredMatcher, differsFromIndex)
             : chokidar.watch(this.config.watchPaths, {
                 ignored: ignoredMatcher,
                 persistent: true,

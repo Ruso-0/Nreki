@@ -24,7 +24,11 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
     private closed = false;
     private running = true;
 
-    constructor(private readonly roots: string[], private readonly ignored: (file: string, stat?: fs.Stats) => boolean) {
+    constructor(
+        private readonly roots: string[],
+        private readonly ignored: (file: string, stat?: fs.Stats) => boolean,
+        private readonly differsFromIndex?: (file: string, stat?: fs.Stats) => boolean,
+    ) {
         super();
         void this.initialize().catch(error => this.fail(error));
     }
@@ -99,6 +103,8 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
         try { stat = fs.lstatSync(file, { throwIfNoEntry: false }); }
         catch { stat = undefined; }
         if (!stat || stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) {
+            // A file can disappear after indexing but before the first readdir.
+            if (!before && !scan && !stat && this.differsFromIndex?.(file)) this.notify("unlink", file);
             this.remove(dir, folder, name);
             return;
         }
@@ -140,6 +146,11 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
         if (before === "dir") this.remove(dir, folder, name);
         folder.entries.set(name, next);
         if (!initial) this.notify(before && before !== "dir" ? "change" : "add", file);
+        // The watcher and the index walk concurrently. The first stamp covers
+        // an earlier notice only if the index hasn't already published older bytes.
+        else if (this.pending.get(dir)?.has(name) && this.differsFromIndex?.(file, stat)) {
+            this.notify("change", file);
+        }
     }
 
     private remove(dir: string, folder: Folder, name: string): void {
