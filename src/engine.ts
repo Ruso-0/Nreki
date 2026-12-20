@@ -41,7 +41,7 @@ import { runRegexOverBatches, type RegexMatch } from "./utils/regex-worker.js";
 import { nativeRegexScan } from "./native/accelerator.js";
 
 // ─── Sub-pipelines (v8.5 decomposition) ──────────────────────────────
-import { IndexPipeline, newIndexProgress, type IndexFileOptions } from "./engine/indexer.js";
+import { IndexPipeline, newIndexProgress, type IndexFileOptions, type IndexFileResult } from "./engine/indexer.js";
 import { partialNavigation, type PartialQuery } from "./engine/partial-navigation.js";
 import {
     auxiliaryStage, beforeDeadline, DEPENDENCY_GRAPH, navigationScope, navigationStage, VOYAGE_RERANK, type NavigationMetrics,
@@ -363,7 +363,7 @@ export class NrekiEngine {
                 this.fgCache.tombstoneByPath(twin);
             }
         }
-        let result: ParseResult | null;
+        let result: IndexFileResult;
         try {
             result = await this.indexer.indexFile(file, options);
         } catch (error) {
@@ -371,6 +371,14 @@ export class NrekiEngine {
             throw error;
         }
         this.indexer.unreadable.delete(path.resolve(file));
+        if (result && "unchanged" in result) {
+            // A restored permission or a large index reopened before reconciliation
+            // can leave a verified SQLite row without its corresponding RAM slots.
+            if (!this.fgCache.confirmUnchanged(file, result.text)) {
+                this.fgCache.appendChunks(this.db.exportChunksByPath(file));
+            }
+            return null;
+        }
         // Incremental fgCache update: tombstone old slots of
         // this path, append fresh chunks. Avoids O(N) full
         // repopulate per file.

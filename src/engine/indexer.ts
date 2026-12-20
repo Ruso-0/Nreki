@@ -46,6 +46,9 @@ export interface IndexFileOptions {
     verifyContent?: boolean;
 }
 
+/** null removes the file. An unchanged row can keep its published grep slots. */
+export type IndexFileResult = ParseResult | null | { unchanged: true; text?: string };
+
 export const newIndexProgress = () => ({
     walkMs: 0, reconcileMs: 0, parseCount: 0, filesIndexed: 0, filesVerified: 0,
     totalFiles: null as number | null, filesSkippedGitignore: 0, unreadable: 0,
@@ -69,7 +72,7 @@ export class IndexPipeline {
         private retrySave: () => void,
     ) {}
 
-    async indexFile(filePath: string, options: IndexFileOptions = {}): Promise<ParseResult | null> {
+    async indexFile(filePath: string, options: IndexFileOptions = {}): Promise<IndexFileResult> {
         await this.initCore();
         try {
             if (!this.isIndexable(filePath)) {
@@ -81,16 +84,18 @@ export class IndexPipeline {
                 this.db.clearChunks(filePath);
                 return null;
             }
-            if (!options.verifyContent && this.db.fileUnchangedByStat(filePath, stat.mtimeMs, stat.size, statKeyOf(stat))) return null;
+            if (!options.verifyContent && this.db.fileUnchangedByStat(filePath, stat.mtimeMs, stat.size, statKeyOf(stat))) {
+                return { unchanged: true };
+            }
             const content = readSource(filePath);
             const statKey = storedStatKey(stat);
+            if (!this.db.fileNeedsUpdate(filePath, content)) {
+                this.db.touchFileStat(filePath, stat.mtimeMs, stat.size, statKey);
+                return { unchanged: true, text: content };
+            }
             const ext = path.extname(filePath).toLowerCase();
             if (!this.parser.isSupported(ext)) {
                 return await this.indexPlaintextFallback(filePath, content, ext, stat.mtimeMs, stat.size, statKey);
-            }
-            if (!this.db.fileNeedsUpdate(filePath, content)) {
-                this.db.touchFileStat(filePath, stat.mtimeMs, stat.size, statKey);
-                return null;
             }
             return await this.indexAstChunks(filePath, content, stat.mtimeMs, stat.size, statKey);
         } catch (error) {
@@ -120,12 +125,7 @@ export class IndexPipeline {
         mtimeMs: number = 0,
         size: number = -1,
         statKey: string = "",
-    ): Promise<ParseResult | null> {
-        if (!this.db.fileNeedsUpdate(filePath, content)) {
-            this.db.touchFileStat(filePath, mtimeMs, size, statKey);
-            return null;
-        }
-
+    ): Promise<ParseResult> {
         const lines = content.split("\n");
         const lineCount = lines.length;
         const preview = lines
@@ -443,7 +443,7 @@ export class IndexPipeline {
                 this.publishVerified([file]);
                 this.verified.add(file);
                 this.progress.filesVerified++;
-                if (result && result.chunks.length > 0) indexed++;
+                if (result && "chunks" in result && result.chunks.length > 0) indexed++;
                 else skipped++;
             } catch (err) {
                 await this.initCore();

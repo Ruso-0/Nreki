@@ -21,8 +21,9 @@ export class FastGrepRAMCache {
     public version = 0;
     /** Bumped when slot indexes move or every slot is replaced (compact, clear, populate). */
     private generation = 0;
-    /** Bumped per file when its slots change; a read of its text across the change is dropped. */
-    private revisions = new Map<string, number>();
+    /** Only files being read need a ticket. Dropping it invalidates outstanding reads. */
+    private readonly reads = new Map<string, number>();
+    private nextRevision = 0;
     /**
      * Literal fast_grep reads each file's physical text (14.1). A text is kept until its file's
      * slots change, with the slots that still slice it out (`holders`, see keepText).
@@ -52,7 +53,9 @@ export class FastGrepRAMCache {
 
     /** The state a read of `file`'s text must still find to be kept (see keepText). */
     readTicket(file: string): { file: string; revision: number; generation: number } {
-        return { file, revision: this.revisions.get(file) ?? 0, generation: this.generation };
+        let revision = this.reads.get(file);
+        if (revision === undefined) this.reads.set(file, revision = ++this.nextRevision);
+        return { file, revision, generation: this.generation };
     }
 
     /**
@@ -63,7 +66,8 @@ export class FastGrepRAMCache {
      * edit, reindex or reload landed while it was in flight.
      */
     keepText(ticket: { file: string; revision: number; generation: number }, text: string): { text: string; holders: number[] } | null {
-        if (ticket.generation !== this.generation || ticket.revision !== (this.revisions.get(ticket.file) ?? 0)) return null;
+        if (ticket.generation !== this.generation || ticket.revision !== this.reads.get(ticket.file)) return null;
+        this.reads.delete(ticket.file);
         const entry = { text, holders: this.holdersOf(ticket.file, text), generation: this.generation };
         this.texts.set(ticket.file, entry);
         return entry;
@@ -94,12 +98,23 @@ export class FastGrepRAMCache {
 
     /** `file`'s slots changed: its kept text no longer matches them. */
     private touch(file: string): void {
-        this.revisions.set(file, (this.revisions.get(file) ?? 0) + 1);
+        this.reads.delete(file);
         this.texts.delete(file);
+    }
+
+    /** A literal read may have caught a transient edit before the source reverted
+     * to the indexed bytes. Reject that read while keeping current texts and slots. */
+    confirmUnchanged(file: string, text?: string): boolean {
+        if (!this.liveSlots.has(file) && !this.emptySlots.has(file)) return false;
+        this.reads.delete(file);
+        const kept = this.texts.get(file);
+        if (kept && text !== undefined && kept.text !== text) this.texts.delete(file);
+        return true;
     }
 
     /** Every slot was replaced or moved. */
     private replaced(dropTexts: boolean): void {
+        this.reads.clear();
         this.liveSlots.clear();
         this.emptySlots.clear();
         for (let i = 0; i < this.size; i++) this.indexSlot(i);
