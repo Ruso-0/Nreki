@@ -6,7 +6,38 @@ Las referencias de código de las secciones 2 a 13 corresponden a la base `d8a4f
 
 ## 1. Auditoría y resultado de Fase 1
 
-**Estado medido.** La ruta JS funciona y conserva la respuesta por defecto. La regex fija de referencia bajó de 242,784 a 30,375 ms p50 por MCP. El objetivo estricto de menos de 30 ms quedó pendiente por 0,375 ms. La mediana de las consultas regex reales que buscaron y devolvieron una respuesta sin error fue 24,276 ms. No se inició Fase 2. El ahorro económico todavía requiere un A/B con tareas no vistas.
+### Revisión de Fase 1
+
+La comparación controlada usa la misma raíz de 534 archivos de `d8a4f5f` y la misma gramática instalada para ambas versiones. Los comandos figuran en [el protocolo](../../bench/fastgrep/README.md). Las cifras de esta revisión son mediciones locales salvo indicación expresa.
+
+- **H1, regresión confirmada.** La prueba `never ages a racy negative` de `tests/regex-fresh.test.ts` falló en `ac0d3a3` por aceptar una marca ambigua y pasó con `fd8cab1`. El lector registra como reutilizable sólo una identidad tomada del mismo descriptor cuyos mtime y ctime eran anteriores al comienzo de la observación por más de dos segundos. El mero paso del tiempo no valida una lectura ambigua. Con `node node_modules/tsx/dist/cli.mjs <ruta>/racy.mts 2000 0` obtuve 0 negativos obsoletos entre 2.000 reescrituras en C y otros 0 de 2.000 en D. La marca mtime coincidió en 121 y 1.318 casos respectivamente.
+- **H2, falso positivo confirmado.** Con `node bench/fastgrep/measure.mjs both 30` la regex caliente sí alcanza el objetivo de Fase 1. El resultado previo de 30,375 ms bajo carga no justifica dar la meta por fallida.
+- **H3, retiro la conclusión de regresión general.** En `node bench/fastgrep/mcp-corpus.mjs --legacy` las 190 consultas literales con búsqueda válida pasaron de 3,924 a 3,639 ms p50. El p95 pasó de 11,408 a 11,846 ms. En Codex, sobre sólo 14 búsquedas, el p50 pasó de 5,576 a 6,222 ms. Una pasada heterogénea no demuestra una mejora uniforme.
+- **H4, riesgo confirmado.** `NREKI_FASTGREP_INDEX_MB` regula las reservas por motor. Un valor de cero impide retener entradas. El valor predeterminado de 128 MiB y la imputación de 1.536 bytes por entrada más dos bytes por unidad de texto y ruta son decisiones de diseño. `tests/grep-budget.test.ts` comprueba el límite, la invalidación y la devolución de reservas. Medimos el RSS aparte porque el proceso contiene también el parser, el servidor, los workers y memoria temporal.
+- **H5, hueco confirmado.** `node bench/fastgrep/extract.mjs` leyó 118 JSONL de Claude y 114 de Codex. En Claude recuperó 357 llamadas tras excluir 28 copias. En Codex identificó 16 eventos MCP completados en tres hilos, uno copiado, y 15 llamadas literales únicas por identificador. Las 39 llamadas en 10 sesiones indicadas en la revisión quedan sin verificar. Los programas que invocan herramientas en bucles, las menciones en texto y las respuestas incrustadas no se contabilizan como eventos adicionales. No se infiere la tasa de Read de Codex. Los dos orígenes suman 372 solicitudes con 364 combinaciones de argumentos.
+- **H6, omisión confirmada.** La sección sin publicar de `CHANGELOG.md` recoge los rangos optativos, el ajuste de rendimiento y el límite. `node bench/fastgrep/schema.mjs` midió 252 tokens para la definición JSON completa de navegación y un incremento de 25 al incluir `symbol_ranges` con `o200k_base`. El dato de 26 tokens por sesión no se reprodujo. El costo facturado depende del cliente.
+- **H7, riesgo reproducido.** `tests/regex-worker-persistent.test.ts` mata un worker reutilizado en el primer envío. Se repite sólo ese lote una vez con el plazo original. Se comprueban también la doble muerte, el vencimiento, la compilación inválida, el exceso de coincidencias y el aislamiento de solicitudes.
+
+**Medido con JS y sin suite ni laboratorio simultáneos.** En el i7-13620H había aplicaciones de escritorio, el IDE y un hilo persistente de Bun perteneciente a CapCut con actividad en segundo plano. Se acotó la afinidad del proceso propio a CPU 0–11 de 16 mediante `[System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity=[intptr]4095` en PowerShell. No se modificaron las demás aplicaciones. [240 muestras](../../bench/fastgrep/results/phase1b.csv) y [resumen por etapa, memoria y orígenes](../../bench/fastgrep/results/phase1b.json). Cada pareja indica p50 / p95, 30 muestras de cada versión.
+
+| Medición | Base histórica | Fase 1 corregida |
+|---|---:|---:|
+| Regex fría, ms | 114,463 / 125,247 | 99,887 / 107,345 |
+| Regex caliente, ms | 100,662 / 108,829 | 12,674 / 16,479 |
+| Regex selectiva caliente, ms | 98,458 / 103,693 | 8,826 / 11,176 |
+| Literal caliente, ms | 6,598 / 7,106 | 5,276 / 6,239 |
+| Admisión y lectura de la regex caliente, ms | 60,124 / 66,021 | 8,308 / 11,711 |
+| Worker y símbolos, ms | 34,899 / 36,390 | 1,748 / 2,301 |
+| Resto del motor, ms | 1,317 / 1,567 | 0,117 / 0,213 |
+| Conteo, ms | 2,192 / 2,333 | 1,041 / 1,213 |
+| Resto y transporte, ms | 1,719 / 2,104 | 1,595 / 1,875 |
+| RSS tras la regex caliente, bytes | 377.942.016 / 406.097.920 | 377.335.808 / 406.990.848 |
+
+La reserva contabilizada en caliente fue de 13.614.154 bytes. Los percentiles de RSS de proceso incluyen el costo del recolector y no aíslan el índice. `node bench/fastgrep/mcp-corpus.mjs` dio 372/372 respuestas idénticas a `ac0d3a3`, incluidos 52 errores iguales. Con `--legacy`, 370/370 respuestas compatibles con `d8a4f5f` también coincidieron. Se excluyeron sólo en esta segunda comparación las dos solicitudes explícitas de rangos. `node bench/fastgrep/recall.mjs` verificó los 151.220 descartes de 165.540 pares sin pérdidas (155 patrones válidos de Claude en ambos modos, dos inválidos y ninguna regex en Codex). Compilación, lint y tipos de pruebas pasaron. `NREKI_NATIVE=0` y `node node_modules/vitest/vitest.mjs run` dieron 2.909 pruebas aprobadas y 14 omitidas.
+
+### Registro histórico anterior a la revisión
+
+Los resultados siguientes se conservan para auditoría. Las conclusiones de rendimiento y de regresión quedan sustituidas por H2 y H3.
 
 ### Recorrido de una consulta
 
@@ -69,7 +100,7 @@ Los percentiles se calculan desde cada muestra y no son aditivos. Los [240 regis
 | Regex por MCP sobre instantánea | JS con worker reutilizado 2,331 y 7,313 ms. Addon 2,458 y 6,888 ms | Mismos dos patrones, de más a menos selectivo. Se hicieron 21 repeticiones por serie en el protocolo del laboratorio, con literales elegidos a mano y sin `stat` por consulta. |
 | Conteo del literal de 9.388 caracteres | 2,081 ms de mediana en la base JS | Se confirmó el costo de varios ms, no exactamente 3,7. |
 
-**Decisión.** Tras los dos intentos se detiene la optimización. El costo dominante sigue siendo la comprobación y lectura. Para Fase 2 conviene aislar el beneficio de un índice sobre `snapshot` y medir aparte el suelo de `fresh`. Mantener el contrato actual mientras se valida. [Comandos y protocolo](../../bench/fastgrep/README.md).
+**Decisión revisada.** H2 y H3 sustituyen la interpretación original. Se habilita la Fase 2 tras las comprobaciones anteriores. [Comandos y protocolo](../../bench/fastgrep/README.md).
 
 ## 2. Arquitectura de destino
 

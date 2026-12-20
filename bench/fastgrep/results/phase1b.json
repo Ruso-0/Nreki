@@ -1,0 +1,792 @@
+{
+  "base": {
+    "cold": {
+      "n": 30,
+      "total": [
+        114.463,
+        125.247
+      ],
+      "read": [
+        66.099,
+        73.453
+      ],
+      "scan": [
+        39.457,
+        41.898
+      ],
+      "otherSearch": [
+        2.411,
+        2.59
+      ],
+      "token": [
+        2.899,
+        3.003
+      ],
+      "rest": [
+        3.52,
+        3.844
+      ],
+      "chars": [
+        6930,
+        6930
+      ],
+      "rssBeforeBytes": [
+        269361152,
+        275689472
+      ],
+      "rssAfterBytes": [
+        302211072,
+        304824320
+      ],
+      "rssDeltaBytes": [
+        32112640,
+        35028992
+      ]
+    },
+    "warm": {
+      "n": 30,
+      "total": [
+        100.662,
+        108.829
+      ],
+      "read": [
+        60.124,
+        66.021
+      ],
+      "scan": [
+        34.899,
+        36.39
+      ],
+      "otherSearch": [
+        1.317,
+        1.567
+      ],
+      "token": [
+        2.192,
+        2.333
+      ],
+      "rest": [
+        1.719,
+        2.104
+      ],
+      "chars": [
+        6930,
+        6930
+      ],
+      "rssBeforeBytes": [
+        378683392,
+        402550784
+      ],
+      "rssAfterBytes": [
+        377942016,
+        406097920
+      ],
+      "rssDeltaBytes": [
+        3149824,
+        11382784
+      ]
+    },
+    "literal": {
+      "n": 30,
+      "total": [
+        6.598,
+        7.106
+      ],
+      "read": [
+        0,
+        0
+      ],
+      "scan": [
+        0,
+        0
+      ],
+      "otherSearch": [
+        2.232,
+        2.614
+      ],
+      "token": [
+        2.654,
+        2.865
+      ],
+      "rest": [
+        1.656,
+        1.971
+      ],
+      "chars": [
+        9388,
+        9388
+      ],
+      "rssBeforeBytes": [
+        377942016,
+        406097920
+      ],
+      "rssAfterBytes": [
+        377794560,
+        406097920
+      ],
+      "rssDeltaBytes": [
+        4096,
+        327680
+      ]
+    },
+    "rare": {
+      "n": 30,
+      "total": [
+        98.458,
+        103.693
+      ],
+      "read": [
+        60.748,
+        65.294
+      ],
+      "scan": [
+        34.447,
+        36.352
+      ],
+      "otherSearch": [
+        1.264,
+        1.705
+      ],
+      "token": [
+        0.186,
+        0.211
+      ],
+      "rest": [
+        1.49,
+        1.93
+      ],
+      "chars": [
+        278,
+        278
+      ],
+      "rssBeforeBytes": [
+        377794560,
+        406097920
+      ],
+      "rssAfterBytes": [
+        378724352,
+        402784256
+      ],
+      "rssDeltaBytes": [
+        5038080,
+        23306240
+      ]
+    }
+  },
+  "corrected": {
+    "cold": {
+      "n": 30,
+      "total": [
+        99.887,
+        107.345
+      ],
+      "read": [
+        68.985,
+        76.55
+      ],
+      "scan": [
+        23.816,
+        25.676
+      ],
+      "otherSearch": [
+        1.76,
+        2.045
+      ],
+      "token": [
+        1.724,
+        1.949
+      ],
+      "rest": [
+        3.446,
+        4.063
+      ],
+      "chars": [
+        6930,
+        6930
+      ],
+      "rssBeforeBytes": [
+        269697024,
+        275828736
+      ],
+      "rssAfterBytes": [
+        299376640,
+        301010944
+      ],
+      "rssDeltaBytes": [
+        29618176,
+        31420416
+      ],
+      "indexUsedBytes": [
+        13614154,
+        13614154
+      ],
+      "indexLimitBytes": [
+        134217728,
+        134217728
+      ]
+    },
+    "warm": {
+      "n": 30,
+      "total": [
+        12.674,
+        16.479
+      ],
+      "read": [
+        8.308,
+        11.711
+      ],
+      "scan": [
+        1.748,
+        2.301
+      ],
+      "otherSearch": [
+        0.117,
+        0.213
+      ],
+      "token": [
+        1.041,
+        1.213
+      ],
+      "rest": [
+        1.595,
+        1.875
+      ],
+      "chars": [
+        6930,
+        6930
+      ],
+      "rssBeforeBytes": [
+        377065472,
+        404643840
+      ],
+      "rssAfterBytes": [
+        377335808,
+        406990848
+      ],
+      "rssDeltaBytes": [
+        1392640,
+        6299648
+      ],
+      "indexUsedBytes": [
+        13614154,
+        13614154
+      ],
+      "indexLimitBytes": [
+        134217728,
+        134217728
+      ]
+    },
+    "literal": {
+      "n": 30,
+      "total": [
+        5.276,
+        6.239
+      ],
+      "read": [
+        0,
+        0
+      ],
+      "scan": [
+        0,
+        0
+      ],
+      "otherSearch": [
+        2.224,
+        2.934
+      ],
+      "token": [
+        1.368,
+        1.602
+      ],
+      "rest": [
+        1.549,
+        2.184
+      ],
+      "chars": [
+        9388,
+        9388
+      ],
+      "rssBeforeBytes": [
+        377335808,
+        406990848
+      ],
+      "rssAfterBytes": [
+        377401344,
+        405823488
+      ],
+      "rssDeltaBytes": [
+        16384,
+        1282048
+      ],
+      "indexUsedBytes": [
+        13614154,
+        13614154
+      ],
+      "indexLimitBytes": [
+        134217728,
+        134217728
+      ]
+    },
+    "rare": {
+      "n": 30,
+      "total": [
+        8.826,
+        11.176
+      ],
+      "read": [
+        6.576,
+        8.093
+      ],
+      "scan": [
+        0.464,
+        0.629
+      ],
+      "otherSearch": [
+        0.121,
+        0.221
+      ],
+      "token": [
+        0.095,
+        0.125
+      ],
+      "rest": [
+        1.313,
+        1.817
+      ],
+      "chars": [
+        278,
+        278
+      ],
+      "rssBeforeBytes": [
+        377401344,
+        405823488
+      ],
+      "rssAfterBytes": [
+        377790464,
+        406515712
+      ],
+      "rssDeltaBytes": [
+        487424,
+        3768320
+      ],
+      "indexUsedBytes": [
+        13614154,
+        13614154
+      ],
+      "indexLimitBytes": [
+        134217728,
+        134217728
+      ]
+    }
+  },
+  "perSource": {
+    "claude": {
+      "coverage": {
+        "transcripts": 118,
+        "subagents": 74,
+        "withGrep": 32,
+        "invalidRows": 1,
+        "invalidGrepRows": 0,
+        "copiedGrepEvents": 28,
+        "missingQuery": 0,
+        "missingResult": 0,
+        "unpairedResults": 1,
+        "execWrappers": 0,
+        "completedMcp": 0,
+        "functionCalls": 0,
+        "legacyEvents": 0,
+        "unrecoveredIds": 0
+      },
+      "all": {
+        "calls": 357,
+        "regex": 157,
+        "errors": 4,
+        "withLocations": 315,
+        "medianGrepChars": 697,
+        "chars": {
+          "all": 31899255,
+          "fast_grep": 476671,
+          "Bash": 13008064,
+          "Read": 10232451
+        },
+        "anyRead": {
+          "within1": 126,
+          "within3": 222,
+          "within5": 259,
+          "within10": 301,
+          "ever": 335
+        },
+        "sameFileRead": {
+          "within1": 106,
+          "within3": 138,
+          "within5": 149,
+          "within10": 158,
+          "ever": 219
+        }
+      }
+    },
+    "codex": {
+      "coverage": {
+        "transcripts": 114,
+        "subagents": 0,
+        "withGrep": 2,
+        "invalidRows": 0,
+        "invalidGrepRows": 0,
+        "copiedGrepEvents": 1,
+        "missingQuery": 0,
+        "missingResult": 0,
+        "unpairedResults": 0,
+        "execWrappers": 5,
+        "completedMcp": 16,
+        "functionCalls": 0,
+        "legacyEvents": 0,
+        "unrecoveredIds": 0
+      },
+      "all": {
+        "calls": 15,
+        "regex": 0,
+        "errors": 0,
+        "withLocations": 12,
+        "medianGrepChars": 835,
+        "chars": {
+          "all": null,
+          "fast_grep": 10636,
+          "Bash": null,
+          "Read": null
+        },
+        "anyRead": null,
+        "sameFileRead": null
+      }
+    }
+  },
+  "recall": {
+    "files": 534,
+    "indexed": 515,
+    "text": 19,
+    "bytes": 6417525,
+    "regexCalls": 157,
+    "invalid": 2,
+    "unsafe": 0,
+    "lengthRejected": 0,
+    "m": {
+      "plans": 155,
+      "filtered": 155,
+      "fullScan": 0,
+      "pairs": 82770,
+      "discarded": 76193,
+      "verified": 76193,
+      "misses": 0
+    },
+    "im": {
+      "plans": 155,
+      "filtered": 155,
+      "fullScan": 0,
+      "pairs": 82770,
+      "discarded": 75027,
+      "verified": 75027,
+      "misses": 0
+    },
+    "total": {
+      "plans": 310,
+      "filtered": 310,
+      "fullScan": 0,
+      "pairs": 165540,
+      "discarded": 151220,
+      "verified": 151220,
+      "misses": 0
+    },
+    "timeouts": 0,
+    "matchLimits": 0,
+    "otherErrors": 0,
+    "bySource": {
+      "claude": {
+        "regexCalls": 157,
+        "invalid": 2,
+        "unsafe": 0,
+        "lengthRejected": 0,
+        "m": {
+          "plans": 155,
+          "filtered": 155,
+          "fullScan": 0,
+          "pairs": 82770,
+          "discarded": 76193,
+          "verified": 76193,
+          "misses": 0
+        },
+        "im": {
+          "plans": 155,
+          "filtered": 155,
+          "fullScan": 0,
+          "pairs": 82770,
+          "discarded": 75027,
+          "verified": 75027,
+          "misses": 0
+        },
+        "total": {
+          "plans": 310,
+          "filtered": 310,
+          "fullScan": 0,
+          "pairs": 165540,
+          "discarded": 151220,
+          "verified": 151220,
+          "misses": 0
+        },
+        "timeouts": 0,
+        "matchLimits": 0,
+        "otherErrors": 0
+      },
+      "codex": {
+        "regexCalls": 0,
+        "invalid": 0,
+        "unsafe": 0,
+        "lengthRejected": 0,
+        "m": {
+          "plans": 0,
+          "filtered": 0,
+          "fullScan": 0,
+          "pairs": 0,
+          "discarded": 0,
+          "verified": 0,
+          "misses": 0
+        },
+        "im": {
+          "plans": 0,
+          "filtered": 0,
+          "fullScan": 0,
+          "pairs": 0,
+          "discarded": 0,
+          "verified": 0,
+          "misses": 0
+        },
+        "total": {
+          "plans": 0,
+          "filtered": 0,
+          "fullScan": 0,
+          "pairs": 0,
+          "discarded": 0,
+          "verified": 0,
+          "misses": 0
+        },
+        "timeouts": 0,
+        "matchLimits": 0,
+        "otherErrors": 0
+      }
+    }
+  },
+  "mcp": {
+    "base": {
+      "calls": 372,
+      "excluded": 0,
+      "mismatch": 0,
+      "errors": 52,
+      "partial": 0,
+      "regex": {
+        "count": 129,
+        "p50": 9.124,
+        "p95": 27.263
+      },
+      "literal": {
+        "count": 191,
+        "p50": 3.598,
+        "p95": 11.411
+      },
+      "bySource": {
+        "claude": {
+          "calls": 357,
+          "excluded": 0,
+          "mismatch": 0,
+          "errors": 51,
+          "partial": 0,
+          "regex": {
+            "count": 129,
+            "p50": 9.124,
+            "p95": 27.263
+          },
+          "literal": {
+            "count": 177,
+            "p50": 3.525,
+            "p95": 11.606
+          }
+        },
+        "codex": {
+          "calls": 15,
+          "excluded": 0,
+          "mismatch": 0,
+          "errors": 1,
+          "partial": 0,
+          "regex": {
+            "count": 0,
+            "p50": null,
+            "p95": null
+          },
+          "literal": {
+            "count": 14,
+            "p50": 5.507,
+            "p95": 6.721
+          }
+        }
+      }
+    },
+    "final": {
+      "calls": 372,
+      "excluded": 0,
+      "mismatch": 0,
+      "errors": 52,
+      "partial": 0,
+      "regex": {
+        "count": 129,
+        "p50": 8.889,
+        "p95": 27.96
+      },
+      "literal": {
+        "count": 191,
+        "p50": 3.593,
+        "p95": 10.965
+      },
+      "bySource": {
+        "claude": {
+          "calls": 357,
+          "excluded": 0,
+          "mismatch": 0,
+          "errors": 51,
+          "partial": 0,
+          "regex": {
+            "count": 129,
+            "p50": 8.889,
+            "p95": 27.96
+          },
+          "literal": {
+            "count": 177,
+            "p50": 3.523,
+            "p95": 11.386
+          }
+        },
+        "codex": {
+          "calls": 15,
+          "excluded": 0,
+          "mismatch": 0,
+          "errors": 1,
+          "partial": 0,
+          "regex": {
+            "count": 0,
+            "p50": null,
+            "p95": null
+          },
+          "literal": {
+            "count": 14,
+            "p50": 5.366,
+            "p95": 7.216
+          }
+        }
+      }
+    }
+  },
+  "legacy": {
+    "base": {
+      "calls": 370,
+      "excluded": 2,
+      "mismatch": 0,
+      "errors": 52,
+      "partial": 0,
+      "regex": {
+        "count": 128,
+        "p50": 58.711,
+        "p95": 109.675
+      },
+      "literal": {
+        "count": 190,
+        "p50": 3.924,
+        "p95": 11.408
+      },
+      "bySource": {
+        "claude": {
+          "calls": 355,
+          "excluded": 2,
+          "mismatch": 0,
+          "errors": 51,
+          "partial": 0,
+          "regex": {
+            "count": 128,
+            "p50": 58.711,
+            "p95": 109.675
+          },
+          "literal": {
+            "count": 176,
+            "p50": 3.794,
+            "p95": 11.624
+          }
+        },
+        "codex": {
+          "calls": 15,
+          "excluded": 0,
+          "mismatch": 0,
+          "errors": 1,
+          "partial": 0,
+          "regex": {
+            "count": 0,
+            "p50": null,
+            "p95": null
+          },
+          "literal": {
+            "count": 14,
+            "p50": 5.576,
+            "p95": 7.259
+          }
+        }
+      }
+    },
+    "final": {
+      "calls": 370,
+      "excluded": 2,
+      "mismatch": 0,
+      "errors": 52,
+      "partial": 0,
+      "regex": {
+        "count": 128,
+        "p50": 8.996,
+        "p95": 29.181
+      },
+      "literal": {
+        "count": 190,
+        "p50": 3.639,
+        "p95": 11.846
+      },
+      "bySource": {
+        "claude": {
+          "calls": 355,
+          "excluded": 2,
+          "mismatch": 0,
+          "errors": 51,
+          "partial": 0,
+          "regex": {
+            "count": 128,
+            "p50": 8.996,
+            "p95": 29.181
+          },
+          "literal": {
+            "count": 176,
+            "p50": 3.54,
+            "p95": 12.031
+          }
+        },
+        "codex": {
+          "calls": 15,
+          "excluded": 0,
+          "mismatch": 0,
+          "errors": 1,
+          "partial": 0,
+          "regex": {
+            "count": 0,
+            "p50": null,
+            "p95": null
+          },
+          "literal": {
+            "count": 14,
+            "p50": 6.222,
+            "p95": 8.042
+          }
+        }
+      }
+    }
+  }
+}
