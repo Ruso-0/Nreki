@@ -81,10 +81,15 @@ async function serverDriver(f, mode, label) {
     const dir = mode === "base" ? path.join(local, "reference") : mode === "phase1b" ? path.join(local, "phase1b") : ".";
     const entry = path.resolve(dir, "dist/index.js");
     requireThat(fs.existsSync(entry), "Compile the selected server first");
-    const env = { ...process.env, NODE_OPTIONS: "", NODE_PATH: "", NREKI_PROJECT_ROOT: f.root,
-        FG_LATENCY_EDIT: f.edit, FG_QUERY: f.query, FG_EDIT: editMode,
+    // A key saved by init enables Voyage even without environment variables.
+    // Start from a fresh profile and inherit only OS plumbing. Leave product
+    // defaults unset. candidate-trace also blocks outbound requests at preload.
+    const profile = fs.mkdtempSync(path.join(local, "empty-profile-"));
+    const system = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "ComSpec"]
+        .filter(k => process.env[k]).map(k => [k, process.env[k]]));
+    const env = { ...system, USERPROFILE: profile, HOME: profile, NREKI_TRUST_DIR: profile,
+        NREKI_PROJECT_ROOT: f.root, FG_LATENCY_EDIT: f.edit, FG_QUERY: f.query, FG_EDIT: editMode,
         FG_LOG: path.join(local, label + ".jsonl") };
-    for (const key of ["NREKI_FASTGREP_INDEX_MB", "NREKI_NATIVE", "NREKI_SEMANTIC", "NREKI_VOYAGE_API_KEY"]) delete env[key];
     const client = new Client({ name: "fg-latency", version: "1" });
     const server = new StdioClientTransport({
         command: process.execPath, cwd: f.root, stderr: "pipe",
@@ -119,6 +124,7 @@ async function serverDriver(f, mode, label) {
         const connectMs = performance.now() - start;
         const ready = await control("ready");
         requireThat(ready.backend === expectedBackend, "Different backend from the working tree");
+        requireThat(ready.semantic === "off" && ready.networkAttempts === 0, "Expected an offline server");
         const startupMs = performance.now() - start;
         const collected = await control("gc");
         return { control, ready: { ...ready, connectMs, startupMs, collected },
@@ -133,6 +139,7 @@ async function serverDriver(f, mode, label) {
                 for (let tries = 0; !traces.length && tries < 500; tries++) await delay(2);
                 requireThat(traces.length === 1, "Missing or ambiguous timing trace");
                 const trace = traces.shift();
+                requireThat(trace.networkAttempts === 0, "Outbound request blocked");
                 const text = response.content[0]?.text ?? "";
                 const before = rss;
                 rss = trace.rssBytes;

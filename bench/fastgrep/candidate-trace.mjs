@@ -3,8 +3,23 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { registerHooks } from "node:module";
+import { Socket } from "node:net";
 import { pathToFileURL } from "node:url";
 import { isMainThread } from "node:worker_threads";
+
+// Only the disposable stdio process and its workers import this module.
+// Fail closed even if a later server release discovers another credential.
+let networkAttempts = 0;
+function offline() {
+    networkAttempts++;
+    throw Error("The local benchmark cannot make network requests");
+}
+Socket.prototype.connect = offline;
+globalThis.fetch = offline;
+if (process.env.NREKI_VOYAGE_API_KEY || process.env.VOYAGE_API_KEY ||
+    !process.env.NREKI_TRUST_DIR || process.env.NREKI_TRUST_DIR !== process.env.USERPROFILE) {
+    throw Error("Expected an isolated benchmark profile");
+}
 
 // Older workers inherit --import. Never install the hook or look up the
 // server entry point in a worker (an eval worker need not have argv[1]).
@@ -103,6 +118,8 @@ if (isMainThread) globalThis.fgLatency = {
             await engine.ensureIndexed();
             if (engine.backgroundIndexPromise) await engine.backgroundIndexPromise;
             extra.ensureIndexedMs = performance.now() - start;
+            extra.semantic = engine.navigationVoyageState();
+            extra.networkAttempts = networkAttempts;
             if (!engine.hasFreshIndex() || !engine.hasIndexedFiles() || !engine.getIndexProgress().filesVerified) throw Error("Index not ready");
         } else if (op === "cold") {
             // Preserve the reconciled symbol index and watcher. Reset the
@@ -159,6 +176,7 @@ if (isMainThread) globalThis.fgLatency = {
     },
     finish() {
         const row = trace;
+        row.networkAttempts = networkAttempts;
         if (marker) Object.assign(row, activity);
         trace = blank();
         // Do not measure RSS until the tool response is on its way.

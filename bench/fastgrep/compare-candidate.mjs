@@ -29,6 +29,7 @@ for (const repo of repos.split(",")) {
     const ref = groups[0][0];
     for (const group of groups) for (const r of group) {
         assert.equal(r.ready.backend, ref.ready.backend);
+        assert(r.ready.semantic === "off" && r.ready.networkAttempts === 0, "Unverified offline run");
         assert.equal(r.editMode ?? "external", ref.editMode ?? "external");
         assert.equal(r.revisionTested, group[0].revisionTested);
         for (const key of ["runtime", "cpu", "seedHash", "fixtureHash", "files", "fixtureBytes"]) {
