@@ -28,24 +28,26 @@ export class FastGrepRAMCache {
      * slots change, with the slots that still slice it out (`holders`, see keepText).
      */
     private texts = new Map<string, { text: string; holders: number[]; generation: number }>();
-    private slotIndex: { version: number; slots: Map<string, number[]> } | null = null;
+    private readonly liveSlots = new Map<string, number[]>();
+    // A chunk can be empty without being a tombstone. It must be removed with
+    // its path, but must not affect search order or appear in slotsByFile().
+    private readonly emptySlots = new Map<string, number[]>();
 
     get size(): number {
         return this.rawCodes.length;
     }
 
-    /** Live slots of each file, in cache order. */
+    /** Live view in cache order. Readers must not modify it. */
     slotsByFile(): Map<string, number[]> {
-        if (this.slotIndex?.version === this.version) return this.slotIndex.slots;
-        const slots = new Map<string, number[]>();
-        for (let i = 0; i < this.size; i++) {
-            if (this.rawCodes[i].length === 0) continue; // dead slot
-            const list = slots.get(this.paths[i]);
-            if (list) list.push(i);
-            else slots.set(this.paths[i], [i]);
-        }
-        this.slotIndex = { version: this.version, slots };
-        return slots;
+        return this.liveSlots;
+    }
+
+    private indexSlot(i: number): void {
+        const slots = this.rawCodes[i] ? this.liveSlots : this.emptySlots;
+        const file = this.paths[i];
+        const list = slots.get(file);
+        if (list) list.push(i);
+        else slots.set(file, [i]);
     }
 
     /** The state a read of `file`'s text must still find to be kept (see keepText). */
@@ -98,6 +100,9 @@ export class FastGrepRAMCache {
 
     /** Every slot was replaced or moved. */
     private replaced(dropTexts: boolean): void {
+        this.liveSlots.clear();
+        this.emptySlots.clear();
+        for (let i = 0; i < this.size; i++) this.indexSlot(i);
         this.generation++;
         this.version++;
         if (dropTexts) this.texts.clear();
@@ -192,6 +197,7 @@ export class FastGrepRAMCache {
             this.symbols.push(row[2]);
             this.rawCodes.push(row[4]);
             this.lineMaps.push(this.buildLineMap(row[4]));
+            this.indexSlot(slot);
         }
 
         this.chunkIds = newChunkIds;
@@ -202,36 +208,30 @@ export class FastGrepRAMCache {
         this.version++;
     }
 
-    /**
-     * Mark all slots whose path === filePath as tombstones.
-     * Slots remain in arrays (no compaction) but are zeroed
-     * so they no longer match queries.
-     *
-     * Idempotent: re-tombstoning the same path is O(N) but
-     * touches nothing (paths[i] is already "").
-     *
-     * Cost: zero allocations. The empty Uint32Array is a module-level
-     * singleton; "" is V8's interned EmptyString.
-     */
+    /** Visit only this file's slots. Even a missing file invalidates in-flight reads. */
     tombstoneByPath(filePath: string): void {
         if (filePath === "") return;
-        let matches = 0;
-        for (let i = 0; i < this.size; i++) {
-            if (this.paths[i] === filePath) {
-                this.rawCodes[i] = "";
-                this.paths[i] = "";
-                this.symbols[i] = "";
-                this.lineMaps[i] = EMPTY_U32;
-                this.startLines[i] = 0;
-                this.startIndexes[i] = 0;
-                this.endIndexes[i] = 0;
-                this.chunkIds[i] = 0;
-                matches++;
-            }
-        }
-        this.tombstoneCount += matches;
+        this.removeSlots(this.liveSlots, filePath);
+        this.removeSlots(this.emptySlots, filePath);
         this.touch(filePath);
         this.version++;
+    }
+
+    private removeSlots(index: Map<string, number[]>, file: string): void {
+        const slots = index.get(file);
+        if (!slots) return;
+        index.delete(file);
+        for (const i of slots) {
+            this.rawCodes[i] = "";
+            this.paths[i] = "";
+            this.symbols[i] = "";
+            this.lineMaps[i] = EMPTY_U32;
+            this.startLines[i] = 0;
+            this.startIndexes[i] = 0;
+            this.endIndexes[i] = 0;
+            this.chunkIds[i] = 0;
+        }
+        this.tombstoneCount += slots.length;
     }
 
     tombstoneRatio(): number {
