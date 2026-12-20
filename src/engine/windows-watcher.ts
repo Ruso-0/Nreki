@@ -1,12 +1,16 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { setImmediate as yieldToIO } from "node:timers/promises";
+import { setImmediate as yieldToIO, setTimeout as delay } from "node:timers/promises";
 import type { FSWatcherEventMap } from "chokidar";
 import { onDiskCase } from "../utils/path-case.js";
 
 type FileStamp = { ino: number; size: number; mtime: number; ctime: number; atime: number; seenThrough: number };
-type Folder = { handle: fs.FSWatcher; entries: Map<string, FileStamp | "dir"> };
+type Folder = {
+    handle: fs.FSWatcher;
+    entries: Map<string, FileStamp | "dir">;
+    overflow?: { first: number; last: number };
+};
 type Event = "add" | "change" | "unlink" | "addDir" | "unlinkDir";
 
 /**
@@ -64,7 +68,13 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
                 let batch = this.pending.get(dir);
                 if (!batch) this.pending.set(dir, batch = new Map());
                 // A missing filename (including buffer overflow) requires reconciliation.
-                batch.set(name && name !== "." && name !== ".." && path.basename(name) === name ? name : "", ++this.sequence);
+                if (name && name !== "." && name !== ".." && path.basename(name) === name) {
+                    batch.set(name, ++this.sequence);
+                } else {
+                    const now = performance.now();
+                    folder.overflow ??= { first: now, last: now };
+                    folder.overflow.last = now;
+                }
                 this.schedule();
             });
         } catch (error) {
@@ -121,7 +131,7 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
             before.mtime === next.mtime && before.ctime === next.ctime && (scan || before.atime !== next.atime)) {
             // A change with identical timestamps can still be a same-tick write.
             // Only discard a named event when access time alone changed.
-            before.atime = next.atime;
+            if (before.atime !== next.atime) folder.entries.set(name, next);
             return;
         }
         if (this.ignored(file, stat)) {
@@ -182,27 +192,43 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
 
     private async drain(): Promise<void> {
         await yieldToIO();
-        for (const [dir, names] of this.pending) {
-            this.pending.delete(dir);
+        let wait = Infinity;
+        for (const dir of [...this.pending.keys()]) {
+            const names = this.pending.get(dir);
             const folder = this.folders.get(dir);
-            if (!folder) continue;
+            if (!names || !folder) continue;
+            // NTFS can report many overflows in one burst. Let the directory
+            // settle, but put a bound on the wait even under sustained writes.
+            if (folder.overflow) {
+                const { first, last } = folder.overflow;
+                const remaining = Math.min(last + 80, first + 400) - performance.now();
+                if (remaining > 0) {
+                    wait = Math.min(wait, remaining);
+                    continue;
+                }
+            }
+            const rescan = !!folder.overflow;
+            folder.overflow = undefined;
+            this.pending.delete(dir);
             let stat: fs.Stats | undefined;
             try { stat = fs.lstatSync(dir, { throwIfNoEntry: false }); }
             catch { continue; }
             if (!stat?.isDirectory() || this.ignored(dir, stat)) continue;
-            if (names.has("")) await this.scan(dir, folder, false);
             let i = 0;
             for (const [name, queued] of names) {
                 if (++i % 128 === 0) await yieldToIO();
                 if (this.folders.get(dir) !== folder) break;
-                if (!name) continue;
                 // A scan already sampled this entry after the notification arrived.
                 // A later named event still requires check(), even for equal stats.
                 const stamp = folder.entries.get(name);
                 if (stamp && stamp !== "dir" && stamp.seenThrough >= queued) continue;
                 await this.check(dir, folder, name, false);
             }
+            // Check named events against the old stamps before a scan can
+            // consume the atime change and make them look like same-tick edits.
+            if (rescan && this.folders.get(dir) === folder) await this.scan(dir, folder, false);
         }
+        if (Number.isFinite(wait) && !this.closed) await delay(wait);
     }
 
     async close(): Promise<void> {

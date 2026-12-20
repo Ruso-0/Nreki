@@ -107,6 +107,39 @@ it.each(["linux", "darwin"])("keeps the chokidar backend on %s", async platform 
     }
 });
 
+it("coalesces overflow signals and consumes named access notices covered by that scan", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "watch-rescan-")));
+    const file = path.join(root, "a.ts");
+    fs.writeFileSync(file, "before");
+    const watcher = new WindowsWatcher([root], () => false);
+    try {
+        await once(watcher, "ready");
+        const folder = watcher["folders"].get(root)!;
+        folder.handle.close();
+        const before = folder.entries.get("a.ts");
+        if (!before || before === "dir") throw Error("Missing file stamp");
+        before.atime -= 3600000;
+        const changed = vi.fn();
+        watcher.on("change", changed);
+        const reads = vi.spyOn(fs.promises, "readdir");
+        for (let i = 0; i < 6; ++i) {
+            folder.handle.emit("change", "rename", "");
+            if (!i) folder.handle.emit("change", "change", "a.ts");
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        fs.writeFileSync(path.join(root, "late.ts"), "after");
+        folder.handle.emit("change", "rename", "");
+        await vi.waitFor(() => expect(watcher["running"]).toBe(false));
+        expect(folder.entries.has("late.ts")).toBe(true);
+        expect(changed).not.toHaveBeenCalled();
+        expect(reads.mock.calls.filter(([dir]) => dir === root)).toHaveLength(1);
+    } finally {
+        vi.restoreAllMocks();
+        await watcher.close();
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    }
+});
+
 it("reconciles a whole burst of writes, creates and renames after a missing filename", async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "watch-burst-")));
     const count = 1024;
