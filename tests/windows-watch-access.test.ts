@@ -6,7 +6,47 @@ import { ProjectFilter } from "../src/utils/project-filter.js";
 import { NrekiEngine } from "../src/engine.js";
 import { WindowsWatcher } from "../src/engine/windows-watcher.js";
 import { once } from "node:events";
+import { setImmediate as yieldToIO } from "node:timers/promises";
 import chokidar from "chokidar";
+
+it.skipIf(process.platform !== "win32")("only suppresses notifications covered by the initial file stamp", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "watch-order-")));
+    const names = Array.from({ length: 384 }, (_, i) => i + ".ts");
+    for (const name of names) fs.writeFileSync(path.join(root, name), "export const a = 1;");
+    const engine = new NrekiEngine({ watchPaths: [root], dbPath: ":memory:" });
+    try {
+        await engine.ensureIndexed();
+        const index = vi.spyOn(engine, "indexFile");
+        const ready = engine.startWatcher();
+        // attach() has subscribed but scan() has not yet received the directory listing.
+        await yieldToIO();
+        const watcher = engine["watcher"];
+        if (!(watcher instanceof WindowsWatcher)) throw Error("Expected Windows directory watcher");
+        const folder = watcher["folders"].get(root)!;
+        expect(folder.entries.size).toBe(0);
+        folder.handle.close();
+        for (const name of names) folder.handle.emit("change", "change", name);
+        await ready;
+        await vi.waitFor(() => expect(watcher["running"]).toBe(false));
+        expect(index).not.toHaveBeenCalled();
+
+        // Model a real same-tick edit: the sampled stat looks exactly like the new
+        // stat. A later event must still cause a content check, even in one tick.
+        const file = path.join(root, names[0]);
+        fs.writeFileSync(file, "export const b = 2;");
+        const stat = fs.lstatSync(file);
+        const stamp = folder.entries.get(names[0]);
+        if (!stamp || stamp === "dir") throw Error("Missing file stamp");
+        Object.assign(stamp, { atime: stat.atimeMs, mtime: stat.mtimeMs, ctime: stat.ctimeMs });
+        folder.handle.emit("change", "change", names[0]);
+        await vi.waitFor(() => expect(index).toHaveBeenCalledWith(file, { verifyContent: true }));
+        await vi.waitFor(() => expect(engine.fgCache.rawCodes.some(s => s.includes("const b = 2"))).toBe(true));
+    } finally {
+        vi.restoreAllMocks();
+        engine.shutdown();
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    }
+});
 
 it.each(["linux", "darwin"])("keeps the chokidar backend on %s", async platform => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "watch-backend-"));

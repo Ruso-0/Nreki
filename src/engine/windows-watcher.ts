@@ -5,7 +5,7 @@ import { setImmediate as yieldToIO } from "node:timers/promises";
 import type { FSWatcherEventMap } from "chokidar";
 import { onDiskCase } from "../utils/path-case.js";
 
-type FileStamp = { ino: number; size: number; mtime: number; ctime: number; atime: number };
+type FileStamp = { ino: number; size: number; mtime: number; ctime: number; atime: number; seenThrough: number };
 type Folder = { handle: fs.FSWatcher; entries: Map<string, FileStamp | "dir"> };
 type Event = "add" | "change" | "unlink" | "addDir" | "unlinkDir";
 
@@ -16,7 +16,10 @@ type Event = "add" | "change" | "unlink" | "addDir" | "unlinkDir";
  */
 export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
     private readonly folders = new Map<string, Folder>();
-    private readonly pending = new Map<string, Set<string>>();
+    // Order by delivery, not wall-clock time. Two callbacks and an lstat can
+    // all fall in one clock tick. A later callback supersedes an earlier one.
+    private sequence = 0;
+    private readonly pending = new Map<string, Map<string, number>>();
     private readonly policies = new Map<string, Buffer>();
     private closed = false;
     private running = true;
@@ -55,9 +58,9 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
                 if (this.closed || this.folders.get(dir)?.handle !== handle) return;
                 this.emit("raw", event, name ?? "", { watchedPath: dir });
                 let batch = this.pending.get(dir);
-                if (!batch) this.pending.set(dir, batch = new Set());
+                if (!batch) this.pending.set(dir, batch = new Map());
                 // A missing filename (including buffer overflow) requires reconciliation.
-                batch.add(name && name !== "." && name !== ".." && path.basename(name) === name ? name : "");
+                batch.set(name && name !== "." && name !== ".." && path.basename(name) === name ? name : "", ++this.sequence);
                 this.schedule();
             });
         } catch (error) {
@@ -106,7 +109,8 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
             folder.entries.set(name, "dir");
             return this.attach(file, initial);
         }
-        const next = { ino: stat.ino, size: stat.size, mtime: stat.mtimeMs, ctime: stat.ctimeMs, atime: stat.atimeMs };
+        const next = { ino: stat.ino, size: stat.size, mtime: stat.mtimeMs, ctime: stat.ctimeMs,
+            atime: stat.atimeMs, seenThrough: this.sequence };
         if (name !== ".gitignore" && before && before !== "dir" && before.ino === next.ino && before.size === next.size &&
             before.mtime === next.mtime && before.ctime === next.ctime && (scan || before.atime !== next.atime)) {
             // A change with identical timestamps can still be a same-tick write.
@@ -177,10 +181,15 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
             if (!stat?.isDirectory() || this.ignored(dir, stat)) continue;
             if (names.has("")) await this.scan(dir, folder, false);
             let i = 0;
-            for (const name of names) {
+            for (const [name, queued] of names) {
                 if (++i % 128 === 0) await yieldToIO();
                 if (this.folders.get(dir) !== folder) break;
-                if (name) await this.check(dir, folder, name, false);
+                if (!name) continue;
+                // A scan already sampled this entry after the notification arrived.
+                // A later named event still requires check(), even for equal stats.
+                const stamp = folder.entries.get(name);
+                if (stamp && stamp !== "dir" && stamp.seenThrough >= queued) continue;
+                await this.check(dir, folder, name, false);
             }
         }
     }
