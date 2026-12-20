@@ -1,6 +1,6 @@
 // Loaded only by candidate.mjs in its disposable stdio server. No instrumentation
 // or additional MCP endpoint is installed in a normal NREKI process.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -13,7 +13,9 @@ const files = new Map(["index.js", "utils/regex-worker.js", "utils/token-estimat
     .map(name => [new URL(name, main).href, name]));
 const blank = () => ({ searchMs: 0, listMs: 0, readMs: 0, verifyMs: 0, tokenMs: 0,
     calls: 0, mentionCalls: 0, navMs: 0, examined: 0, skipped: 0, partial: false });
-let trace = blank(), engine;
+let trace = blank(), engine, original, marker;
+const counters = () => ({ graphResets: 0, indexCalls: 0, saves: 0, saveMs: 0 });
+let activity = counters();
 function memory() {
     const budget = engine?.regexTexts?.budget;
     return { rssBytes: process.memoryUsage.rss(), indexUsedBytes: budget?.usedBytes ?? 0,
@@ -24,7 +26,13 @@ function observe(obj, method, key) {
     if (typeof fn !== "function") throw Error("Missing benchmark method " + method);
     obj[method] = async function (...args) {
         const t = performance.now(), row = trace, verified = row.verifyMs;
-        try { return await fn.apply(this, args); }
+        try {
+            const result = await fn.apply(this, args);
+            if (method === "fastGrep" && marker && args[1] === 400 && args[2]?.ignoreCase) {
+                row.seenMarker = result.some(hit => hit.source?.includes(marker));
+            }
+            return result;
+        }
         finally {
             row[key] += performance.now() - t - (key === "readMs" ? row.verifyMs - verified : 0);
             if (method === "fastGrep") {
@@ -45,6 +53,20 @@ function attach(instance) {
         trace.partial = m.partial;
         return metrics(m);
     };
+    // Count work from the start of each edit through the response, including
+    // duplicate watcher callbacks. Keep these methods synchronous.
+    for (const [target, method, field] of [[engine, "resetGraph", "graphResets"],
+        [engine, "indexFile", "indexCalls"], [engine.db, "saveLocked", "saves"]]) {
+        const originalFn = target[method];
+        if (typeof originalFn !== "function") throw Error("Missing counter " + method);
+        target[method] = function (...args) {
+            activity[field]++;
+            if (field !== "saves") return originalFn.apply(this, args);
+            const start = performance.now();
+            try { return originalFn.apply(this, args); }
+            finally { activity.saveMs += performance.now() - start; }
+        };
+    }
     observe(engine, "fastGrep", "searchMs");
     observe(engine.textFiles, "list", "listMs");
     observe(engine, "eachIndexedText", "readMs");
@@ -62,7 +84,7 @@ if (isMainThread && process.env.FG_LOG) {
     },5000).unref();
 }
 if (isMainThread) globalThis.fgLatency = {
-    async control(op, instance) {
+    async control(op, instance, nextMarker) {
         if (!engine) attach(instance);
         if (instance !== engine) throw Error("Workspace changed");
         const t = performance.now();
@@ -91,6 +113,14 @@ if (isMainThread) globalThis.fgLatency = {
             engine.literalOrder = null;
             engine.textFiles.setLive(true);
             await this.closeIdle?.();
+        } else if (op === "plan") {
+            marker = nextMarker;
+            activity = counters();
+            if (process.env.FG_EDIT === "internal") {
+                original ??= readFileSync(process.env.FG_LATENCY_EDIT, "utf8");
+                engine.expectInternalEdit(process.env.FG_LATENCY_EDIT,
+                    original + "\n// " + process.env.FG_QUERY + " " + marker + "\n");
+            }
         } else if (op === "edit") {
             await engine.indexFile(process.env.FG_LATENCY_EDIT, { verifyContent: true });
         } else if (op === "gc") {
@@ -129,6 +159,7 @@ if (isMainThread) globalThis.fgLatency = {
     },
     finish() {
         const row = trace;
+        if (marker) Object.assign(row, activity);
         trace = blank();
         // Do not measure RSS until the tool response is on its way.
         setImmediate(() => console.error("FG_LATENCY " + JSON.stringify({ ...row, ...memory() })));
@@ -147,8 +178,9 @@ if (isMainThread) registerHooks({
         };
         if (name === "index.js") {
             const register = 'server.registerTool("nreki_navigate",';
-            replace(register, 'server.registerTool("latency_control", { inputSchema: z.object({ op: z.enum(["ready","cold","reset","edit","gc"]) }) }, ' +
-                '({op}) => globalThis.fgLatency.control(op, currentWorkspace.deps.engine));\n' + register);
+            replace(register, 'server.registerTool("latency_control", { inputSchema: z.object({ ' +
+                'op: z.enum(["ready","cold","reset","plan","edit","gc"]), marker: z.string().optional() }) }, ' +
+                '({op,marker}) => globalThis.fgLatency.control(op, currentWorkspace.deps.engine, marker));\n' + register);
         } else if (name === "utils/regex-worker.js") {
             replace("export async function runRegexOverBatches(",
                 "export function runRegexOverBatches(...args) { return globalThis.fgLatency.regex(originalBatches, ...args); }\n" +

@@ -28,6 +28,10 @@ const expectedBackend = nativeBackend();
 const local = fs.realpathSync(".nreki/fgv2");
 const timeout = 90_000;
 const tag = process.env.FG_RUN ?? "release1b";
+// Optional paired control for non-structural NREKI edits. The default
+// remains an external write racing the watcher's own indexFile call.
+const editMode = process.env.FG_EDIT ?? "external";
+if (!["external", "internal"].includes(editMode)) throw Error("Invalid edit mode");
 if (!/^[a-z0-9-]+$/.test(tag)) throw Error("Invalid run label");
 const count = Number(process.argv[4] ?? "30");
 class BenchmarkError extends Error {}
@@ -78,12 +82,13 @@ async function serverDriver(f, mode, label) {
     const entry = path.resolve(dir, "dist/index.js");
     requireThat(fs.existsSync(entry), "Compile the selected server first");
     const env = { ...process.env, NODE_OPTIONS: "", NODE_PATH: "", NREKI_PROJECT_ROOT: f.root,
-        FG_LATENCY_EDIT: f.edit, FG_LOG: path.join(local, label + ".jsonl") };
+        FG_LATENCY_EDIT: f.edit, FG_QUERY: f.query, FG_EDIT: editMode,
+        FG_LOG: path.join(local, label + ".jsonl") };
     for (const key of ["NREKI_FASTGREP_INDEX_MB", "NREKI_NATIVE", "NREKI_SEMANTIC", "NREKI_VOYAGE_API_KEY"]) delete env[key];
     const client = new Client({ name: "fg-latency", version: "1" });
     const server = new StdioClientTransport({
         command: process.execPath, cwd: f.root, stderr: "pipe",
-        args: ["--expose-gc", ...(process.env.FG_CPU_PROF ? ["--cpu-prof", "--cpu-prof-dir=" + local] : []),
+        args: ["--expose-gc", ...(process.env.FG_CPU_PROF ? ["--cpu-prof", "--cpu-prof-interval=5000", "--cpu-prof-dir=" + local] : []),
             "--import", pathToFileURL(path.join(import.meta.dirname, "candidate-trace.mjs")).href, entry],
         env,
     });
@@ -101,8 +106,8 @@ async function serverDriver(f, mode, label) {
         }
     };
     let rss;
-    async function control(op) {
-        const result = await rpc("latency_control", { op });
+    async function control(op, marker) {
+        const result = await rpc("latency_control", { op, marker });
         requireThat(!result.isError, "Server control failed during " + op);
         const info = JSON.parse(result.content[0].text);
         rss = info.rssBytes;
@@ -191,7 +196,7 @@ async function measure(repo, mode) {
     const seedHash = createHash("sha256").update(fs.readFileSync(seed)).digest("hex");
     const revisionTested = mode === "base" ? "d8a4f5f" : mode === "phase1b" ? "746a5b3"
         : execFileSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
-    const report = { repo, mode, seedHash, revisionTested, repetitions: count, phases, files: f.files.length, runtime: process.version,
+    const report = { repo, mode, editMode, seedHash, revisionTested, repetitions: count, phases, files: f.files.length, runtime: process.version,
         revision: f.revision, fixtureHash: f.hash, fixtureBytes: f.bytes,
         platform: process.platform, cpu: os.cpus()[0].model, complete: false, summary: {}, samples: {} };
     const save = () => fs.writeFileSync(output, JSON.stringify(report) + "\n");
@@ -231,6 +236,7 @@ async function measure(repo, mode) {
                     let marker, edit;
                     if (phase === "edit") {
                         marker = "FGV2_LATENCY_" + kind + "_" + String(i).padStart(5, "0");
+                        await driver.control("plan", marker);
                         const t = performance.now();
                         f.change(marker);
                         const writeMs = performance.now() - t;
@@ -238,7 +244,7 @@ async function measure(repo, mode) {
                         edit = { writeMs, indexFileMs: info?.elapsedMs ?? 0, editBarrierMs: performance.now() - t };
                     }
                     const row = await driver.call(kind, probe(kind), marker);
-                    if (marker && kind === "context") row.unseen = row.mentions !== report.mentions + 1;
+                    if (marker && kind === "context") row.unseen = row.mentions !== report.mentions + 1 || !row.seenMarker;
                     if (phase === "cold" && !report.firstSearch) report.firstSearch = { kind, ...row };
                     if (edit) Object.assign(row, edit, { editToResponseMs: edit.editBarrierMs + row.totalMs });
                     rows.push(row);
