@@ -12,6 +12,7 @@ type Folder = {
     overflow?: { first: number; last: number };
 };
 type Event = "add" | "change" | "unlink" | "addDir" | "unlinkDir";
+type ConfirmContent = (file: string, stat: fs.Stats) => boolean;
 
 /**
  * ReadDirectoryChangesW supplies the affected child. Watching every file as
@@ -32,6 +33,7 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
         private readonly roots: string[],
         private readonly ignored: (file: string, stat?: fs.Stats) => boolean,
         private readonly differsFromIndex?: (file: string, stat?: fs.Stats) => boolean,
+        private readonly confirmIn?: (dir: string) => ConfirmContent,
     ) {
         super();
         void this.initialize().catch(error => this.fail(error));
@@ -106,7 +108,8 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
         for (const name of removed) this.remove(dir, folder, name);
     }
 
-    private async check(dir: string, folder: Folder, name: string, initial: boolean, scan = false): Promise<void> {
+    private async check(dir: string, folder: Folder, name: string, initial: boolean, scan = false,
+        confirmed?: ConfirmContent): Promise<void> {
         const file = path.join(dir, name);
         const before = folder.entries.get(name);
         let stat: fs.Stats | undefined;
@@ -128,11 +131,14 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
         const next = { ino: stat.ino, size: stat.size, mtime: stat.mtimeMs, ctime: stat.ctimeMs,
             atime: stat.atimeMs, seenThrough: this.sequence };
         if (name !== ".gitignore" && before && before !== "dir" && before.ino === next.ino && before.size === next.size &&
-            before.mtime === next.mtime && before.ctime === next.ctime && (scan || before.atime !== next.atime)) {
-            // A change with identical timestamps can still be a same-tick write.
-            // Only discard a named event when access time alone changed.
-            if (before.atime !== next.atime) folder.entries.set(name, next);
-            return;
+            before.mtime === next.mtime && before.ctime === next.ctime) {
+            if (before.atime !== next.atime) {
+                folder.entries.set(name, next);
+                return;
+            }
+            // Equal stamps can hide a same-tick edit. Check the actual content
+            // before dropping a named notification, even during reconciliation.
+            if (scan || confirmed?.(file, stat)) return;
         }
         if (this.ignored(file, stat)) {
             this.remove(dir, folder, name);
@@ -215,14 +221,22 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
             catch { continue; }
             if (!stat?.isDirectory() || this.ignored(dir, stat)) continue;
             let i = 0;
+            let confirm: ConfirmContent | undefined;
+            const confirmed: ConfirmContent = (file, stat) => {
+                confirm ??= this.confirmIn?.(dir);
+                return confirm?.(file, stat) ?? false;
+            };
             for (const [name, queued] of names) {
-                if (++i % 128 === 0) await yieldToIO();
+                if (++i % 128 === 0) {
+                    await yieldToIO();
+                    confirm = undefined;
+                }
                 if (this.folders.get(dir) !== folder) break;
                 // A scan already sampled this entry after the notification arrived.
                 // A later named event still requires check(), even for equal stats.
                 const stamp = folder.entries.get(name);
                 if (stamp && stamp !== "dir" && stamp.seenThrough >= queued) continue;
-                await this.check(dir, folder, name, false);
+                await this.check(dir, folder, name, false, false, confirmed);
             }
             // Check named events against the old stamps before a scan can
             // consume the atime change and make them look like same-tick edits.

@@ -174,6 +174,13 @@ export class ProjectFilter {
             this.allowsChild(path.join(parent, entry.name), entry.isDirectory());
     }
 
+    /** One batch of direct children already lstat'ed as regular files by the
+     * directory watcher. Never carry the parent decision into a later batch. */
+    regularFilesIn(dir: string): (file: string) => boolean {
+        const admitted = this.allowsPath(dir, true);
+        return file => admitted && path.dirname(file) === dir && this.allowsChild(file, false);
+    }
+
     private allowsChild(file: string, directory: boolean): boolean {
         const base = path.basename(file);
         const relative = slash(path.relative(this.root, file));

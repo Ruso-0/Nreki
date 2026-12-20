@@ -1475,7 +1475,23 @@ export class NrekiEngine {
                 return this.db.fileNeedsUpdate(file, readSource(file));
             } catch { return true; }
         };
-        this.watcher = directoryWatch ? new WindowsWatcher(this.config.watchPaths, ignoredMatcher, differsFromIndex)
+        const confirmIn = (dir: string) => {
+            const checks = filters.map(filter => filter.regularFilesIn(dir));
+            return (file: string, stat: fs.Stats): boolean => {
+                // A duplicate after the first stamp still needs a read. Only fast-path
+                // published files, leaving internal write tickets and recovery alone.
+                if (!this.initialized || !this.indexer.verified.has(file) || this.isUnreadable(file) ||
+                    !shouldProcess(file, stat.size).process || !checks.some(check => check(file))) return false;
+                const key = this.normalizeInternalPath(file);
+                if (this.expectedInternalHashes.has(key) || this.lastInternalAck.has(key)) return false;
+                try {
+                    if (safePath(this.getProjectRoot(), file) !== file) return false;
+                    const text = readSource(file);
+                    return !this.db.fileNeedsUpdate(file, text) && this.fgCache.confirmUnchanged(file, text);
+                } catch { return false; }
+            };
+        };
+        this.watcher = directoryWatch ? new WindowsWatcher(this.config.watchPaths, ignoredMatcher, differsFromIndex, confirmIn)
             : chokidar.watch(this.config.watchPaths, {
                 ignored: ignoredMatcher,
                 persistent: true,

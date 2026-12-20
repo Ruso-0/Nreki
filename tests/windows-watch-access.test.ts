@@ -83,6 +83,38 @@ it.skipIf(process.platform !== "win32")("keeps edits, additions and deletions be
     }
 });
 
+it.skipIf(process.platform !== "win32")("checks a directory once per burst without reindexing identical files", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "watch-admit-")));
+    const parent = path.join(root, "src");
+    const dir = path.join(parent, "cases");
+    fs.mkdirSync(dir, { recursive: true });
+    const names = Array.from({ length: 96 }, (_, i) => i + ".ts");
+    for (const name of names) fs.writeFileSync(path.join(dir, name), "export const a = 1;");
+    fs.writeFileSync(path.join(parent, ".gitignore"), "cases/hidden.ts\n");
+    fs.writeFileSync(path.join(dir, "hidden.ts"), "export const hidden = 1;");
+    const engine = new NrekiEngine({ watchPaths: [root], dbPath: ":memory:" });
+    try {
+        await engine.ensureIndexed();
+        await engine.startWatcher();
+        const watcher = engine["watcher"];
+        if (!(watcher instanceof WindowsWatcher)) throw Error("Expected Windows directory watcher");
+        const folder = watcher["folders"].get(dir)!;
+        folder.handle.close();
+        const index = vi.spyOn(engine, "indexFile");
+        const stat = vi.spyOn(fs, "lstatSync");
+        for (const name of [...names, "hidden.ts"]) folder.handle.emit("change", "change", name);
+        await vi.waitFor(() => expect(watcher["running"]).toBe(false));
+        expect(stat.mock.calls.filter(([file]) => file === parent).length).toBeLessThanOrEqual(4);
+        expect(index).not.toHaveBeenCalled();
+        expect(folder.entries.has("hidden.ts")).toBe(false);
+        expect(engine.fgCache.symbols).not.toContain("hidden");
+    } finally {
+        vi.restoreAllMocks();
+        engine.shutdown();
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+    }
+});
+
 it.each(["linux", "darwin"])("keeps the chokidar backend on %s", async platform => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "watch-backend-"));
     const engine = new NrekiEngine({ watchPaths: [root], dbPath: ":memory:" });
