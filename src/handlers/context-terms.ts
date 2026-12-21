@@ -16,6 +16,7 @@ import type { ChunkRecord } from "../database.js";
 import type { McpToolResponse, RouterDependencies } from "../router.js";
 import { splitPassages } from "../search/keyword-index.js";
 import { visibleEngramsForFile } from "../utils/engram-identity.js";
+import { auxiliaryStage, TEXT_FILES } from "../utils/navigation-timing.js";
 import { estimateTokens } from "../utils/token-estimator.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
@@ -37,6 +38,17 @@ const PATH_MATCH = 0.15;
 /** Best path prior (src/): scores stay comparable between words and exact text. */
 const TOP_PATH_PRIOR = 1.35;
 const EXACT_SCAN_MS = 600;
+/** A document says what the code does: it comes after the code that does it. */
+const PROSE = /\.(?:mdx?|markdown|txt|rst|adoc)$/i;
+const PROSE_PRIOR = 0.3;
+/** How long an answer waits for the text files: once read, a project of 3,900 takes 10 ms. */
+const TEXT_FILES_MS = 300;
+
+/** A text file as one row without a symbol, and which of the terms it holds. */
+interface TextRow {
+    row: ChunkRecord;
+    holds: boolean[];
+}
 
 interface Excerpt {
     file: string;
@@ -55,14 +67,50 @@ interface Excerpt {
     leads?: true;
 }
 
-/** `ruc` is form.ruc and customer_ruc, not constructor: a short word has to stand on its own. */
-function exactMatcher(term: string): (text: string) => boolean {
+/**
+ * `ruc` is form.ruc and customer_ruc, not constructor: a short word has to stand on its own.
+ * `folded` is the text in lowercase, for a caller that looks for several terms in it.
+ */
+function exactMatcher(term: string): (text: string, folded?: string) => boolean {
+    const low = term.toLowerCase();
     if (/^[\p{L}\d]{1,4}$/u.test(term)) {
         const word = new RegExp(`(?<![\\p{L}\\d])${term}(?![\\p{L}\\d])`, "iu");
-        return text => word.test(text);
+        return (text, folded) => (folded === undefined || folded.includes(low)) && word.test(text);
     }
-    const folded = term.toLowerCase();
-    return text => text.toLowerCase().includes(folded);
+    return (text, folded) => (folded ?? text.toLowerCase()).includes(low);
+}
+
+/**
+ * Which terms a whole file holds, in its text or as its name (`agentes.yaml`, `config/agentes.yaml`).
+ * The case of the text is folded once: a project can have megabytes of text files.
+ */
+function fileSearch(terms: string[]): (file: string, text: string) => boolean[] {
+    const tests = terms.map(term => ({
+        matches: exactMatcher(term),
+        name: path.sep + term.replace(/^\.?[\\/]+/, "").replace(/[\\/]/g, path.sep).toLowerCase(),
+    }));
+    return (file, text) => {
+        const folded = text.toLowerCase(), place = file.toLowerCase();
+        return tests.map(t => t.matches(text, folded) || place.endsWith(t.name));
+    };
+}
+
+/** The project's text files that hold some term. Their negative ids never name an indexed row. */
+async function textRows(
+    engine: NrekiEngine, search: ReturnType<typeof fileSearch>, accepts: (file: string) => boolean, late: () => boolean,
+): Promise<TextRow[]> {
+    const rows: TextRow[] = [];
+    await engine.eachTextFile(accepts, (file, text) => {
+        const holds = search(file, text);
+        if (holds.includes(true)) {
+            rows.push({ holds, row: {
+                id: -1 - rows.length, path: file, shorthand: "", raw_code: text, node_type: "text", symbol_name: "",
+                start_line: 1, end_line: text.split("\n").length, start_index: 0, end_index: text.length,
+            } });
+        }
+        return late();
+    });
+    return rows;
 }
 
 /** Terms arrive as an array, or as one string with `|` or line breaks from clients without the schema. */
@@ -80,10 +128,13 @@ export function listsIssues(task: string): boolean {
     return /^(?:[^\n]{0,300}\n\s*)?1[.)]\s/.test(task.trim()) || (task.length <= 200 && !task.includes("\n") && /[;,]/.test(task));
 }
 
+/** `texts`: the files that are not code and hold some term (SQL, YAML, components NREKI does not parse, documents). */
 async function rankExcerpts(
     engine: NrekiEngine, root: string, issues: string[], separate: boolean, terms: string[], accepts: (file: string) => boolean,
+    texts: TextRow[],
 ): Promise<{ ranked: Excerpt[]; absent: string[] }> {
     const index = await engine.passageIndex(accepts);
+    texts = texts.filter(t => accepts(t.row.path));
     const found = new Map<string, Excerpt>();
     const passages = new Map<number, ReturnType<typeof splitPassages>>();
     const cut = (row: ChunkRecord) => {
@@ -124,35 +175,53 @@ async function rankExcerpts(
 
     // BM25 splits `new Date(` into common words. As exact text it names a few lines.
     const absent: string[] = [];
-    const weights: number[] = [];
+    // Text files have weights of their own, so that they never change how the code ranks.
+    const weights: number[] = [], textWeights: number[] = [];
     const common = Math.max(60, Math.floor(index.total * 0.08));
     const started = performance.now();
-    for (const term of terms) {
+    /** Gives a term's weight to the passages of a row that hold it; false when none does. */
+    const add = (row: ChunkRecord, matches: (text: string) => boolean, weight: number): boolean => {
+        const hits = cut(row).flatMap((part, i) => matches(part.text) ? at(row, i) ?? [] : []);
+        for (const excerpt of hits) excerpt.exact += weight;
+        return hits.length > 0;
+    };
+    for (const [i, term] of terms.entries()) {
         if (performance.now() - started > EXACT_SCAN_MS) break;
         const matches = exactMatcher(term);
         const { rows, total } = index.holding(term, common, matches);
-        if (total === 0) {
+        const holders = texts.filter(t => t.holds[i]);
+        const all = total + holders.length;
+        if (all === 0) {
             absent.push(term);
             continue;
         }
-        const weight = Math.log(1 + index.total / total) / Math.log(1 + index.total);
-        weights.push(weight);
-        for (const row of rows) {
-            // A class repeats the text of its methods, which are rows of their own.
-            if (row.node_type === "class" && rows.some(o => o !== row && o.path === row.path && o.start_line >= row.start_line && o.end_line <= row.end_line)) continue;
-            cut(row).forEach((part, i) => {
-                if (!matches(part.text)) return;
-                const excerpt = at(row, i);
-                if (excerpt) excerpt.exact += weight;
-            });
+        if (total > 0) {
+            const weight = Math.log(1 + index.total / total) / Math.log(1 + index.total);
+            weights.push(weight);
+            for (const row of rows) {
+                // A class repeats the text of its methods, which are rows of their own.
+                if (row.node_type === "class" && rows.some(o => o !== row && o.path === row.path && o.start_line >= row.start_line && o.end_line <= row.end_line)) continue;
+                add(row, matches, weight);
+            }
+        }
+        const size = index.total + texts.length;
+        const weight = Math.log(1 + size / all) / Math.log(1 + size);
+        textWeights.push(weight);
+        if (all <= common) for (const { row } of holders) {
+            if (add(row, matches, weight)) continue;
+            // Only its name holds the term: its first lines stand for it.
+            const start = at(row, 0);
+            if (start) start.exact += weight;
         }
     }
-    const strongest = weights.sort((a, b) => b - a).slice(0, 3).reduce((sum, w) => sum + w, 0) || 1;
+    const top = (list: number[]) => list.sort((a, b) => b - a).slice(0, 3).reduce((sum, w) => sum + w, 0) || 1;
+    const strongest = top(weights), strongestInText = top(textWeights);
     const pathTerms = terms.filter(t => /^[\w./-]+$/.test(t)).map(t => t.toLowerCase());
     for (const e of found.values()) {
-        const prior = engine.pathPrior(e.file, e.row.node_type) / TOP_PATH_PRIOR;
+        const text = e.row.node_type === "text";
+        const prior = engine.pathPrior(e.file, e.row.node_type) / TOP_PATH_PRIOR * (text && PROSE.test(e.rel) ? PROSE_PRIOR : 1);
         const named = pathTerms.some(t => e.rel.toLowerCase().includes(t)) ? PATH_MATCH : 0;
-        e.score = e.words + (Math.min(1, e.exact / strongest) + named) * prior;
+        e.score = e.words + (Math.min(1, e.exact / (text ? strongestInText : strongest)) + named) * prior;
     }
     const ranked = [...found.values()].sort((a, b) => b.score - a.score || (a.last - a.first) - (b.last - b.first));
     const inPath = (term: string) => ranked.some(e => e.rel.toLowerCase().includes(term.toLowerCase()));
@@ -190,13 +259,13 @@ const holds = (outer: Excerpt, inner: Excerpt): boolean =>
 
 /** The first name a passage declares: a handler inside a component says more than the component. */
 function placeName(e: Excerpt): string {
-    if (e.whole) return e.name;
+    if (e.whole || PROSE.test(e.rel)) return e.name;
     return /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s*\*?\s*|def\s+|fn\s+|func\s+|(?:const|let|var)\s+(?:mut\s+)?)(?:\[\s*)?([\w$]+)/m.exec(e.code)?.[1] || e.name;
 }
 
 export async function contextForTerms(
     deps: RouterDependencies, task: string, issues: string[], terms: string[], accepts: (file: string) => boolean,
-    read: (rel: string) => string | null, editHint: string, tokenBudget?: number,
+    readCode: (rel: string) => string | null, editHint: string, tokenBudget?: number,
 ): Promise<McpToolResponse | null> {
     const { engine } = deps;
     const root = engine.getProjectRoot();
@@ -206,7 +275,22 @@ export async function contextForTerms(
     // A caller that states a budget wants that much: the excerpts take two thirds, the places to look the rest.
     const codeTokens = tokenBudget === undefined ? CODE_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.66);
     const listTokens = tokenBudget === undefined ? LIST_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.34);
-    let { ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, accepts);
+    const search = fileSearch(terms);
+    const texts = await auxiliaryStage(TEXT_FILES, late => textRows(engine, search, accepts, late), null, undefined, TEXT_FILES_MS);
+    const textOf = new Map(texts?.map(t => [path.relative(root, t.row.path).replace(/\\/g, "/"), t]));
+    const read = (rel: string): string | null => textOf.get(rel)?.row.raw_code ?? readCode(rel);
+    /** The file says something else on disk by now: its chunks, or its text, are the current ones after this. */
+    const refreshed = async (e: Excerpt, source: string | null): Promise<boolean> => {
+        const text = textOf.get(e.rel);
+        if (!text) return await engine.refreshFileChunksIfStale(e.file, source) !== null;
+        const now = await engine.currentText(e.file);
+        if (now === source) return false;
+        sources.set(e.rel, now);
+        text.row.raw_code = now ?? "";
+        text.holds = search(e.file, text.row.raw_code);
+        return true;
+    };
+    let { ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, accepts, texts ?? []);
     let chosen: Excerpt[] = [];
     const small = (e: Excerpt): Excerpt | null => {
         const source = read(e.rel)?.replace(/\r\n/g, "\n").trimEnd();
@@ -222,10 +306,10 @@ export async function contextForTerms(
             if (sources.has(e.rel)) continue;
             const source = read(e.rel);
             sources.set(e.rel, source);
-            if (await engine.refreshFileChunksIfStale(e.file, source) !== null) changed = true;
+            if (await refreshed(e, source)) changed = true;
         }
         if (!changed && [...sources.values()].every(s => s !== null)) break;
-        ({ ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null));
+        ({ ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null, texts ?? []));
         chosen = choose(ranked, codeTokens, small);
     }
     const linesOf = new Map<string, string[]>();
@@ -294,7 +378,7 @@ export async function contextForTerms(
     const render = (shownRows: string[]) => [
         `\`\`\`\n${blocks.join("\n\n")}\n\`\`\``,
         ...(shownRows.length ? [`more candidates, best first:\n${shownRows.join("\n")}`] : []),
-        ...(absent.length ? [`not in the indexed code: ${absent.join(", ")}`] : []),
+        ...(absent.length ? [`not in the ${texts ? "project's code or text files" : "indexed code"}: ${absent.join(", ")}`] : []),
         ...(hint ? [hint] : []),
     ].join("\n");
     let text = render(rows);

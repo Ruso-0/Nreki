@@ -197,6 +197,12 @@ export class ProjectTextFiles {
         }
     }
 
+    /** Reads ahead, while the watcher runs, the texts it keeps: the first search finds them in RAM. */
+    async load(checks: ReadChecks): Promise<void> {
+        const files = await this.list();
+        await this.eachText(files, checks, () => !this.live || this.keptLength > KEPT_TEXT_BUDGET * 0.95);
+    }
+
     private filtersFor(): ProjectFilter[] {
         return this.filters ??= this.newFilters();
     }

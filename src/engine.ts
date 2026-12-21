@@ -1048,6 +1048,24 @@ export class NrekiEngine {
         return this.db.pathBoost(file, nodeType);
     }
 
+    /** Each of the project's text files (search/text-files.ts) that `accepts` admits, with its text; `visit` returns true to stop. */
+    async eachTextFile(accepts: (file: string) => boolean, visit: (file: string, text: string) => boolean): Promise<void> {
+        const files = (await this.textFiles.list()).filter(accepts);
+        await this.textFiles.eachText(files, new ReadChecks(), (file, text) => text !== null && visit(file, text));
+    }
+
+    /** Reads the text files before the first search for them, once an index being checked is ready. */
+    async loadTextFiles(): Promise<void> {
+        await this.backgroundIndexPromise;
+        if (!this.closed) await this.textFiles.load(new ReadChecks());
+    }
+
+    /** A text file as it is on disk now, or null when it can no longer be read under the project's rules. */
+    async currentText(file: string): Promise<string | null> {
+        const read = await this.textFiles.read(file, new ReadChecks(), true);
+        return "text" in read ? read.text : null;
+    }
+
     /**
      * Re-index a finalist file on demand when live disk bytes already read by the caller
      * differ from the SQLite snapshot (for example during Chokidar's debounce window).

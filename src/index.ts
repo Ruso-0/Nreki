@@ -683,7 +683,11 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
 
             const watcherReady = engine.startWatcher();
             watcherReady.then(
-                () => logger.info("File watcher started (reactive mode)."),
+                () => {
+                    logger.info("File watcher started (reactive mode).");
+                    // From here its events keep them current: the first question finds them read.
+                    engine.loadTextFiles().catch((err: Error) => logger.warn(`Text files not read ahead: ${err.message}`));
+                },
                 (err: Error) => logger.error(`File watcher failed (non-fatal): ${err.message}`),
             );
 
