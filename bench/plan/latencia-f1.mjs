@@ -91,6 +91,7 @@ async function engineWorker(base, mode) {
     const root = process.cwd();
     const e = new NrekiEngine({ dbPath: path.join(root, '.nreki.db'), watchPaths: [root] });
     const run = c => handleContext({ action: 'context', ...c }, { engine: e });
+    if (mode === 'memoria') assert.equal(typeof global.gc, 'function', 'Usa node --expose-gc');
     const start = now();
     await e.initialize();
     const opened = now();
@@ -115,6 +116,17 @@ async function engineWorker(base, mode) {
         if (close) {
             e.shutdown();
             process.disconnect();
+            return;
+        }
+        if (mode === 'memoria') {
+            // Keep only the digest across the event-loop turn. Sample in the worker,
+            // before IPC or logging, never in the latency runs.
+            const hash = checked(await run(c));
+            await new Promise(resolve => setImmediate(resolve));
+            const before = process.memoryUsage();
+            global.gc();
+            const after = process.memoryUsage();
+            process.send({ data: { before, after }, hash });
             return;
         }
         if (stages && !reset) reset = profile(e, root);
@@ -196,11 +208,16 @@ async function mcp(base, observe, options, config) {
 
 export async function measureF1(config) {
     const [mode, id, control, count = '30', starts = '6'] = process.argv.slice(3);
-    assert(['rapido', 'frio', 'completo'].includes(mode) && /^[\w-]+$/.test(id ?? '') && control,
-        'f1 rapido|frio|completo <id> <worktree-control> [repeticiones] [arranques]');
+    assert(['rapido', 'frio', 'completo', 'memoria'].includes(mode) && /^[\w-]+$/.test(id ?? '') && control,
+        'f1 rapido|frio|completo|memoria <id> <worktree-control> [repeticiones] [arranques]');
     const n = Number(count), attempts = Number(starts);
     assert([n, attempts].every(x => Number.isSafeInteger(x) && x > 0));
     const { repo, cases, fingerprint, pairs } = config;
+    if (mode === 'memoria') {
+        assert.equal(typeof global.gc, 'function', 'Usa node --expose-gc');
+        assert.equal(Object.keys(cases).length, 6);
+        assert(n * 6 >= 1000, 'Al menos 1000 consultas por versión');
+    }
     const builds = [fs.realpathSync(control), repo];
     assert.notEqual(builds[0], builds[1]);
     const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
@@ -315,6 +332,57 @@ export async function measureF1(config) {
             equal(motor);
             console.log('Parejas en frío', j + 1, '/', attempts);
         }
+    }
+    if (mode === 'memoria') {
+        const workers = [], series = [[], []];
+        restore();
+        try {
+            for (const base of builds) workers.push(await engineProcess(base, mode, options));
+            for (let j = 0; j < n; j++) {
+                for (const [key, query] of Object.entries(cases)) {
+                    const results = [];
+                    for (const i of order(j)) {
+                        results[i] = await workers[i].call(query);
+                        series[i].push({ key, ...results[i].data });
+                    }
+                    equal(results);
+                }
+                if ((j + 1) % 30 === 0) console.log(counters.compared, 'parejas');
+            }
+        } finally {
+            for (const worker of workers) await worker.close();
+        }
+        assert.equal(fingerprint(root), sha256);
+        const fields = ['rss', 'heapUsed', 'external', 'arrayBuffers', 'heapTotal'];
+        const mib = bytes => bytes / 2 ** 20;
+        const rows = fields.map(field => {
+            const [before, after] = series.map(xs => pairs(xs.map(x => mib(x.after[field]))));
+            const deltaPct = before.map((v, i) => v ? round(100 * (after[i] / v - 1)) : null);
+            return { field, before, after, deltaPct };
+        });
+        const blocks = [];
+        for (let first = 0; first < counters.compared; first += 180) {
+            for (const [i, xs] of series.entries()) {
+                const batch = xs.slice(first, first + 180);
+                const means = fields.map(field => round(mib(batch.reduce((s, x) => s + x.after[field], 0) / batch.length)));
+                blocks.push([first + 1, first + batch.length, i ? 'F1' : 'control', ...means]);
+            }
+        }
+        const summary = { ...meta, ...counters, rows, fields, blocks };
+        fs.writeFileSync(path.join(dir, 'muestras.json'), JSON.stringify(series) + '\n');
+        fs.writeFileSync(path.join(dir, 'resumen.json'), JSON.stringify(summary, null, 2) + '\n');
+        const md = ['Medias en MiB después de global.gc() en cada consulta. arrayBuffers está incluido en external.', '',
+            '| Desde | Hasta | Versión | ' + fields.join(' | ') + ' |',
+            '|---:|---:|---|---:|---:|---:|---:|---:|', ...blocks.map(row => '| ' + row.join(' | ') + ' |'),
+            '', '| MiB | p50 control | p50 F1 | Δ % | p95 control | p95 F1 | Δ % |',
+            '|---|---:|---:|---:|---:|---:|---:|',
+            ...rows.map(({ field, before, after, deltaPct }) => '| ' + [field,
+                ...[0, 1].flatMap(i => [before[i], after[i], deltaPct[i]])].join(' | ') + ' |'),
+            '', counters.mismatches + ' diferencias de JSON en ' + counters.compared + ' parejas.', ''].join('\n');
+        fs.writeFileSync(path.join(dir, 'tabla.md'), md);
+        console.log(md);
+        if (counters.mismatches) process.exitCode = 1;
+        return;
     }
     if (mode !== 'frio') await hot('motor');
     if (mode === 'completo') await hot('mcp');
