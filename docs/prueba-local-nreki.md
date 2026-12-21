@@ -1,8 +1,8 @@
-# Prueba local de NREKI 14.2.1
+# Prueba local de NREKI 14.3.0
 
 Abre PowerShell en la raíz de una copia del repositorio con las dependencias instaladas. Ejecuta los bloques en la misma ventana. Los comandos usan la compilación local de `dist/index.js` y carpetas temporales. Para esta prueba no necesitas volver a registrar NREKI en tus proyectos ni cambiar la configuración global.
 
-Para actualizar una instalación publicada a 14.2.1, elige el ámbito que ya usas. Ejecuta `npx nreki@14.2.1 init --project` en cada proyecto o `npx nreki@14.2.1 init --global` si la instalación es de usuario. Reinicia los editores y las sesiones de los agentes para cargar los ganchos actualizados. Este paso es independiente de la prueba local.
+Para actualizar una instalación publicada a 14.3.0, elige el ámbito que ya usas. Ejecuta `npx nreki@14.3.0 init --project` en cada proyecto o `npx nreki@14.3.0 init --global` si la instalación es de usuario. Reinicia los editores y las sesiones de los agentes para cargar los ganchos actualizados. Este paso es independiente de la prueba local.
 
 ## 1. Verificar el servidor sin gastar en modelos
 

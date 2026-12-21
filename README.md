@@ -11,17 +11,23 @@
 
 **NREKI checks `edit` and `batch_edit` in memory before writing files.** Use `nreki_code` with `batch_edit` to change a signature and its callers together. A validation error rejects the batch. Read the `[Validated]` footer for the checks performed and the work left to run.
 
-## What's new in 14.2.1
+## What's new in 14.3.0
 
-- [Claude Code hooks](#native-edits-in-claude-code) check for unsafe types and suppressions before native writes, then check the resulting changes together for type errors. They need an active NREKI server.
-- `batch_edit` accepts unique patches that span declarations. Changes to a concrete type, an exported member or a parameter are checked individually. An existing `any` elsewhere cannot excuse a new one.
-- On macOS, a nested Git checkout under a path with two names (`/var` and `/private/var`) is routed to its own workspace, not the parent one. 14.2.0 was tagged on GitHub but never published to npm, because these tests failed on macOS; 14.2.1 contains all of it.
-- SQLite's `quick_check(1)` checks the index for structural damage when it opens and before merging a replacement found on disk. If a replacement fails verification, this session stops saving it. The next open attempts recovery. Project memory lives separately in `.nreki/memory.sqlite`.
+- On Windows, files left unread for an hour no longer stall startup and the first searches. In the TypeScript compiler repository (42,334 files), a normal start takes 40 % less time. Two writes of the same size in one clock tick are no longer taken for one; before, the index kept the first version until the file changed again.
+- `fast_grep` reuses its regex worker and skips files that lack text the pattern requires. In the same repository a warm regex search takes 28 % less time, and 20 % less right after an edit. Pass `symbol_ranges: true` to add the enclosing symbol's lines (`[Lstart-Lend]`) to matches inside named symbols. `NREKI_FASTGREP_INDEX_MB` sets how much search data each project keeps (128 MiB by default, 0 turns it off).
+- The page audit accepts the project folder, a folder with an `index.html` or an http(s) address in `path`, and reports only the requests the page made, naming where they were going. The shell hook lets a script through when every file it writes is a document or data file it names. In JavaScript without a tsconfig, a property of a concrete DOM element is no longer reported as a typo (TS2551).
 
-**Upgrade in the same scope you already use.** Run `npx nreki@14.2.1 init --project` in each project installation or `npx nreki@14.2.1 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
+**Upgrade in the same scope you already use.** Run `npx nreki@14.3.0 init --project` in each project installation or `npx nreki@14.3.0 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
 
 <details>
 <summary>Earlier releases</summary>
+
+**v14.2 — Checks for native Claude Code edits, patches across declarations and index recovery.**
+
+- [Claude Code hooks](#native-edits-in-claude-code) check for unsafe types and suppressions before native writes, then check the resulting changes together for type errors. They need an active NREKI server.
+- `batch_edit` accepts unique patches that span declarations. Changes to a concrete type, an exported member or a parameter are checked individually. An existing `any` elsewhere cannot excuse a new one.
+- SQLite's `quick_check(1)` checks the index for structural damage when it opens and before merging a replacement found on disk. If a replacement fails verification, this session stops saving it. The next open attempts recovery. Project memory lives separately in `.nreki/memory.sqlite`.
+- 14.2.1: on macOS, a nested Git checkout under a path with two names (`/var` and `/private/var`) is routed to its own workspace, not the parent one.
 
 **v14.0 — Memory in its own file, an operating-system index lock, Rust, and a `batch_edit` that reads the patch.**
 
