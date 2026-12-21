@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- **`context` with `terms` also reads the text files NREKI does not index.** It looked only in the indexed code, so it never named a migration in `.sql`, a rule in `.yaml` or a page in `.vue`, and it listed their text as "not in the indexed code". In 2,208 public fixes, 7 % change a file of that kind. Those files are searched as `fast_grep` already did, and also by their name: under the same rules, never indexed, saved or sent to Voyage. The ranking of code does not change, and a document comes after the code that does what it says. The server reads them ahead in the background. An answer waits for them 300 ms at most, and says so when it goes on without them.
+- **A file that Git tracks is the project's own.** Git ignores `.gitignore` for a file it already tracks; NREKI did not, and it also skipped every folder named `build` or `coverage`. JSONata's `src/jsonata.js` (the whole library) and prettier's `scripts/build/` could not be found. NREKI now reads the list of tracked files from `.git/index`, without running Git, and indexes the ones those rules hid. Still left out, tracked or not: secrets, dot-folders, `node_modules`, `dist`, `__pycache__`, lockfiles and minified files. When Git's index cannot be read (its version 4, SHA-256 repositories), the rules decide alone, as before.
+- **"Do not touch" works for any extension.** `context` respected "do not touch `auth.ts`" for a list of extensions that lacked `.rs`, `.sql` and others.
+
 ## [14.3.0] - 2026-12-21
 
 **Upgrade.** For a project installation, run `npx nreki@14.3.0 init --project` in that project. For a user installation, run `npx nreki@14.3.0 init --global`. Restart the editors and agent sessions that use NREKI.
