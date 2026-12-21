@@ -18,6 +18,44 @@ node bench/fastgrep/schema.mjs
 
 El servidor mide el RSS del proceso con `process.memoryUsage.rss()` al enviar cada respuesta. Se espera la traza antes de la siguiente consulta. El primer valor previo corresponde a la última sonda de reconciliación. `rssDeltaBytes` es la diferencia por llamada y puede ser negativa por recolección de basura. `indexUsedBytes` mide las reservas del buscador, incluidas estimaciones para los objetos JS. `indexLimitBytes` corresponde al límite del motor. La referencia antigua carece de ambas métricas. El límite no incluye el servidor base ni el espacio temporal que necesita verificar una consulta. Para medir la sobrecarga de cada campo del esquema, `schema.mjs` compara el JSON serializado de la herramienta antes y después de omitir únicamente esa propiedad.
 
+## G5 · TypeScript después del arreglo de Windows
+
+Ejecutar en Windows con corriente y sin otros bancos, compilaciones ni suites en paralelo. Usar Node 24, las dependencias ya instaladas y las gramáticas locales. Los programas de preparación, creación de copias, medición MCP y comprobación del corpus reservan `.nreki/fgv2/MIDIENDO.lock` de forma exclusiva. Si la máquina pierde la alimentación externa, la medición se interrumpe. Un cerrojo que queda tras matar el proceso exige verificar antes quién lo creó. Los informes con nombres ya usados se conservan. Al repetir, cambiar las etiquetas `FG_RUN` y emplear las nuevas en la comparación.
+
+`prepare.mjs --g5` compila en directorios separados la base `26c5973`, la referencia compatible con rangos `405d177` y la entrega previa de 1b `90b9f22`. Las tres incluyen `ade52a4`. El brazo `candidate` usa el `dist` recién compilado de la rama actual. Lanzar la preparación original sin `--g5` si todavía falta el corpus de equivalencia de 534 archivos. Las llamadas de MCP necesitan también el corpus privado de consultas ya extraído.
+
+```powershell
+$env:NREKI_NATIVE = $null
+$env:FG_EDIT = $null
+$env:FG_AGENT = "Astra"
+node node_modules/typescript/bin/tsc
+node bench/fastgrep/prepare.mjs --g5
+# Crear la copia una sola vez. Se puede reutilizar una copia pública con la misma huella.
+node bench/fastgrep/fixtures.mjs public
+node --test bench/fastgrep/candidate-fixture.test.mjs bench/fastgrep/compare-candidate.test.mjs
+node bench/fastgrep/recall.mjs --g5
+node bench/fastgrep/mcp-corpus.mjs --g5
+node bench/fastgrep/mcp-corpus.mjs --g5 --legacy
+
+$env:FG_ACCESS = "fresh"
+$env:FG_RUN = "g5a"
+node bench/fastgrep/candidate.mjs public base,candidate 15
+$env:FG_RUN = "g5b"
+node bench/fastgrep/candidate.mjs public candidate,base 15
+node bench/fastgrep/compare-candidate.mjs g5a,g5b candidate public
+
+$env:FG_ACCESS = "stale"
+$env:FG_RUN = "g5stress"
+node bench/fastgrep/candidate.mjs public base,candidate 3 cold
+node bench/fastgrep/compare-candidate.mjs g5stress candidate public
+```
+
+La primera vez, la base firma una semilla específica de esa ruta y huella. Cada arranque obtiene un perfil nuevo con la misma copia de `g5-trust.key`, sin claves de API, con red bloqueada y modo semántico apagado. Se verifican la firma a través de la apertura normal del servidor, el número de archivos, la ausencia de cuarentena y de nuevos análisis sintácticos. Conservar juntos la clave local y la semilla. No publicar claves, consultas, perfiles ni registros privados.
+
+Antes de cada arranque medido se verifica el contenido, se copia la semilla y se fija el último acceso de todos los archivos, preservando `mtime`. El estado `fresh` usa la hora actual. El estrés `stale` retrocede tres horas. La primera ronda fría de cada proceso se registra en `firstRound` y queda fuera de las muestras estables. Los CSV por PID registran CPU y `Process V2\IO Other Operations/sec` desde la conexión MCP. Las horas de cada consulta y del proceso son milisegundos desde la época Unix.
+
+La comparación exige al menos 30 muestras estables por brazo y celda, agrupadas entre procesos. Usa rango más próximo para p50 y p95. Cada p50 de la candidata debe ser como máximo 1,10 veces el de la base. El p95, la primera ronda y el estrés se informan aparte. Los fallos o arranques incompletos impiden aprobar el bloque. Para cada tipo, E es el exceso de `listMs + readMs` de la primera ronda sobre la mediana fría estable de su proceso. S es el máximo de los tres excesos. Los informes anteriores a G5 conservan su definición histórica y se comparan por separado.
+
 ## Consultas privadas
 
 Usar exclusivamente con transcripciones propias. Sin transcripciones todavía se pueden medir las consultas públicas y ejecutar las pruebas generadas. Mantener las salidas privadas en el directorio ignorado `.nreki/fgv2/`.
