@@ -16,7 +16,7 @@ function offline() {
 }
 Socket.prototype.connect = offline;
 globalThis.fetch = offline;
-if (process.env.NREKI_VOYAGE_API_KEY || process.env.VOYAGE_API_KEY ||
+if (process.env.NREKI_VOYAGE_API_KEY || process.env.VOYAGE_API_KEY || process.env.NREKI_SEMANTIC !== "off" ||
     !process.env.NREKI_TRUST_DIR || process.env.NREKI_TRUST_DIR !== process.env.USERPROFILE) {
     throw Error("Expected an isolated benchmark profile");
 }
@@ -120,13 +120,14 @@ if (isMainThread) globalThis.fgLatency = {
             extra.ensureIndexedMs = performance.now() - start;
             extra.semantic = engine.navigationVoyageState();
             extra.networkAttempts = networkAttempts;
+            extra.indexed = engine.db.getFileCount();
+            extra.parsed = engine.getIndexProgress().parseCount;
             if (!engine.hasFreshIndex() || !engine.hasIndexedFiles() || !engine.getIndexProgress().filesVerified) throw Error("Index not ready");
         } else if (op === "cold") {
             // Preserve the reconciled symbol index and watcher. Reset the
             // text corpus, file lists, worker and acceleration structures.
             engine.regexTexts?.clear();
             engine.fgCache.texts.clear();
-            engine.fgCache.slotIndex = null;
             engine.literalOrder = null;
             engine.textFiles.setLive(true);
             await this.closeIdle?.();

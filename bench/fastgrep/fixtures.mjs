@@ -7,7 +7,10 @@ import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, walkProjectFiles, ProjectFilter } f
 import { ProjectTextFiles, decodeText } from "../../dist/search/text-files.js";
 import { shouldProcess } from "../../dist/utils/file-filter.js";
 import { createHash } from "node:crypto";
-const local = path.resolve(".nreki/fgv2");
+import { reserveMachine } from "./candidate-session.mjs";
+import { checkPower } from "./candidate-windows.mjs";
+const local = fs.realpathSync(".nreki/fgv2");
+const release = reserveMachine(local);
 const specs = {
     nreki: [path.join(local, "phase1b"), "physicalLinePreview", "src/handlers/navigate.ts"],
     nova: ["D:/Nova", "unsupported_feature_summary", "crates/db/src/query.rs"],
@@ -15,6 +18,7 @@ const specs = {
 };
 for (const [repo,[source, query, edit]] of Object.entries(specs)) {
     if (process.argv[2] && process.argv[2] !== repo) continue;
+    checkPower();
     const base = fs.realpathSync(source);
     const revision = repo === "nreki" ? "746a5b3" : execFileSync("git", ["-C", base, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     if (repo === "public" && revision !== "fa381208a351c8293d38ea796aed80374e92b87a") throw Error("Different public revision");
@@ -51,3 +55,4 @@ for (const [repo,[source, query, edit]] of Object.entries(specs)) {
     fs.writeFileSync(path.join(local,repo+".fixture.json"),JSON.stringify({...result,root,files,query,edit}));
     console.log(result);
 }
+release();

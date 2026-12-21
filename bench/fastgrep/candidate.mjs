@@ -1,4 +1,4 @@
-// node bench/fastgrep/candidate.mjs nreki,nova,public base,phase1b 30 [cold,warm,edit]
+// node bench/fastgrep/candidate.mjs public base,candidate 30 [cold,warm,edit]
 // The first two arguments also accept "all". Results are local, per fixture
 // and variant. Run serially without tests, compilers or other benchmarks.
 //
@@ -12,8 +12,10 @@
 // and transport. searchMs spans engine.fastGrep, including listMs, planning,
 // batch preparation (readMs) and regex verification (verifyMs). Literal readMs
 // includes verification. RSS covers the entire server.
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { location } from "./candidate-builds.mjs";
+import { isolatedEnv, reserveMachine } from "./candidate-session.mjs";
+import { installSeed, quarantined, setAccess, verifyFixture } from "./candidate-fixture.mjs";
+import { checkPower, startIOSampler } from "./candidate-windows.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,10 +25,10 @@ import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-const { nativeBackend } = await import("../../dist/native/accelerator.js");
-const expectedBackend = nativeBackend();
 const local = fs.realpathSync(".nreki/fgv2");
 const timeout = 90_000;
+const access = process.env.FG_ACCESS ?? "fresh";
+if (!["fresh", "stale"].includes(access)) throw Error("Invalid FG_ACCESS");
 const tag = process.env.FG_RUN ?? "release1b";
 // Optional paired control for non-structural NREKI edits. The default
 // remains an external write racing the watcher's own indexFile call.
@@ -77,18 +79,10 @@ function fixture(repo) {
     };
 }
 
-async function serverDriver(f, mode, label) {
-    const dir = mode === "base" ? path.join(local, "reference") : mode === "phase1b" ? path.join(local, "phase1b") : ".";
-    const entry = path.resolve(dir, "dist/index.js");
+async function serverDriver(f, mode, label, report, seeding = false) {
+    const { entry } = location(local, mode);
     requireThat(fs.existsSync(entry), "Compile the selected server first");
-    // A key saved by init enables Voyage even without environment variables.
-    // Start from a fresh profile and inherit only OS plumbing. Leave product
-    // defaults unset. candidate-trace also blocks outbound requests at preload.
-    const profile = fs.mkdtempSync(path.join(local, "empty-profile-"));
-    const system = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "ComSpec"]
-        .filter(k => process.env[k]).map(k => [k, process.env[k]]));
-    const env = { ...system, USERPROFILE: profile, HOME: profile, NREKI_TRUST_DIR: profile,
-        NREKI_PROJECT_ROOT: f.root, FG_LATENCY_EDIT: f.edit, FG_QUERY: f.query, FG_EDIT: editMode,
+    const env = { ...isolatedEnv(local, f.root), FG_LATENCY_EDIT: f.edit, FG_QUERY: f.query, FG_EDIT: editMode,
         FG_LOG: path.join(local, label + ".jsonl") };
     const client = new Client({ name: "fg-latency", version: "1" });
     const server = new StdioClientTransport({
@@ -98,12 +92,18 @@ async function serverDriver(f, mode, label) {
         env,
     });
     const traces = [];
+    let sampler;
+    const close = async () => {
+        try { if (sampler) report.io = await sampler(); }
+        finally { await client.close(); }
+    };
     createInterface({ input: server.stderr }).on("line", line => {
         if (line.startsWith("FG_LATENCY ")) traces.push(JSON.parse(line.slice(11)));
     });
     const rpc = async (name, args) => {
+        sampler?.assertRunning();
         const step = args.op ?? (args.action === "context" ? "context" : args.regex ? "regex" : "literal");
-        const ms = step === "ready" ? 300000 : timeout;
+        const ms = step === "ready" ? 900000 : timeout;
         try { return await client.callTool({ name, arguments: args }, undefined, { timeout: ms, maxTotalTimeout: ms }); }
         catch (err) {
             const code = typeof err.code === "number" ? err.code : "transport";
@@ -119,23 +119,34 @@ async function serverDriver(f, mode, label) {
         return info;
     }
     try {
+        report.powerOnline = checkPower();
+        report.aging = setAccess(f, seeding ? "fresh" : access);
+        report.spawnAt = Date.now();
         const start = performance.now();
         await client.connect(server, { timeout });
         const connectMs = performance.now() - start;
+        report.pid = server.pid;
+        sampler = await startIOSampler(server.pid, path.join(local, label + ".counters.csv"));
         const ready = await control("ready");
+        report.readyAt = Date.now();
         requireThat(ready.backend === expectedBackend, "Different backend from the working tree");
         requireThat(ready.semantic === "off" && ready.networkAttempts === 0, "Expected an offline server");
         const startupMs = performance.now() - start;
-        const collected = await control("gc");
-        return { control, ready: { ...ready, connectMs, startupMs, collected },
-            close: () => client.close(),
+        report.ready = { ...ready, connectMs, startupMs };
+        report.quarantined = quarantined(f.root);
+        requireThat(!report.quarantined, "Server quarantined its database");
+        if (!seeding) requireThat(ready.parsed === 0 && ready.indexed === report.seed.indexed,
+            "Server rebuilt or changed the seeded index");
+        return { control, ready: report.ready, close,
             async call(kind, query, marker) {
                 const context = kind === "context";
                 const args = context ? { action: "context", query, project_root: f.root }
                     : { action: "fast_grep", query, regex: kind === "regex", project_root: f.root };
+                const startedAt = Date.now();
                 const start = performance.now();
                 const response = await rpc("nreki_navigate", args);
                 const totalMs = performance.now() - start;
+                const endedAt = Date.now();
                 for (let tries = 0; !traces.length && tries < 500; tries++) await delay(2);
                 requireThat(traces.length === 1, "Missing or ambiguous timing trace");
                 const trace = traces.shift();
@@ -144,7 +155,7 @@ async function serverDriver(f, mode, label) {
                 const before = rss;
                 rss = trace.rssBytes;
                 const mentions = context ? Number(text.match(/\(any case\): (\d+) line/)?.[1] ?? 0) : 0;
-                return { ...trace, totalMs, rssBeforeBytes: before, mentions,
+                return { ...trace, startedAt, endedAt, totalMs, rssBeforeBytes: before, mentions,
                     bytes: Buffer.byteLength(text), unseen: !!marker && !context && !text.includes(marker),
                     error: !!response.isError, abridged: context && /partial coverage/i.test(text),
                     auxiliaryOmitted: /Left out to stay within the time budget/i.test(text),
@@ -155,7 +166,7 @@ async function serverDriver(f, mode, label) {
             },
         };
     } catch (err) {
-        await client.close();
+        await close();
         throw err;
     }
 }
@@ -178,54 +189,61 @@ async function measure(repo, mode) {
     const output = path.join(local, label + ".json");
     requireThat(!fs.existsSync(output), "Pick a fresh FG_RUN label to preserve previous runs");
     const kinds = ["regex","literal","context"];
-    const manifest = path.join(f.root, ".nreki.db");
-    // All builds get the same seed. A read pass also avoids first-access
-    // timestamps (and their Windows watcher traffic) favouring a later build.
-    const hash = createHash("sha256");
-    for (const rel of f.files) {
-        const name = path.join(f.root,rel);
-        requireThat(path.relative(f.root, name).replaceAll("\\","/") === rel && !rel.startsWith("../"), "Invalid input");
-        hash.update(rel).update("\0").update(fs.readFileSync(name)).update("\0");
-    }
-    requireThat(hash.digest("hex") === f.hash, "Data changed since fixture preparation");
-    // The SQLite manifest contains absolute names, so never reuse it for
-    // another directory even if its content digest is identical.
-    if (!fs.existsSync(manifest)) {
-        const initial = await serverDriver(f, "base", label + "-seed");
-        await initial.close();
-    }
-    const seed = path.join(local, "seed-" + path.basename(f.root) + "-" + f.hash + ".db");
-    requireThat(fs.lstatSync(manifest).isFile() && fs.lstatSync(manifest).nlink === 1 &&
-        fs.statSync(manifest).size > 0, "Expected an existing regular fixture database");
-    if (!fs.existsSync(seed)) fs.copyFileSync(manifest, seed, fs.constants.COPYFILE_EXCL);
-    requireThat(fs.lstatSync(seed).isFile() && fs.lstatSync(seed).nlink === 1, "Invalid seed");
-    fs.copyFileSync(seed, manifest);
-    const seedHash = createHash("sha256").update(fs.readFileSync(seed)).digest("hex");
-    const revisionTested = mode === "base" ? "d8a4f5f" : mode === "phase1b" ? "746a5b3"
-        : execFileSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
-    const report = { repo, mode, editMode, seedHash, revisionTested, repetitions: count, phases, files: f.files.length, runtime: process.version,
+    const revisionTested = location(local, mode).revision;
+    const report = { schema: "g5", repo, mode, access, editMode, revisionTested,
+        repetitions: count, phases, files: f.files.length, runtime: process.version,
         revision: f.revision, fixtureHash: f.hash, fixtureBytes: f.bytes,
-        platform: process.platform, cpu: os.cpus()[0].model, complete: false, summary: {}, samples: {} };
+        platform: process.platform, cpu: os.cpus()[0].model, complete: false,
+        failures: [], firstRound: {}, summary: {}, samples: {} };
     const save = () => fs.writeFileSync(output, JSON.stringify(report) + "\n");
+    let step = { phase: "start" };
+    const checkSample = row => requireThat(!row.error && !row.partial && !row.empty && !row.unseen &&
+        row.calls > 0 && (step.kind !== "context" || row.mentionCalls > 0), "Incomplete request");
     const probe = kind => kind === "context" ? 'rename "' + f.query + '"'
         : kind === "literal" ? f.query : f.query + "[a-zA-Z0-9_]*";
     console.log(JSON.stringify({ repo, mode, status: "starting" }));
-    const driver = await serverDriver(f, mode, label);
-    report.ready = driver.ready;
+    let driver;
     let prime = true;
     const onExit = () => {
         try { f.restore(); }
         catch { console.error("Could not restore the disposable edit target"); process.exitCode = 1; }
     };
     process.on("exit", onExit);
+    save();
     try {
+        verifyFixture(f);
+        report.seed = await installSeed(local, f, async () => {
+            const seed = {};
+            const initial = await serverDriver(f, "base", label + "-seed", seed, true);
+            await initial.close();
+            checkPower();
+            fs.writeFileSync(path.join(local, label + "-seed.json"), JSON.stringify(seed) + "\n", { flag: "wx" });
+            return initial.ready;
+        });
+        report.seedHash = report.seed.seedHash;
+        driver = await serverDriver(f, mode, label, report);
+        save();
+        // An extra cold round per launch. It is never part of the stable n.
+        for (const kind of kinds) {
+            step = { phase: "first", kind, index: 0 };
+            await driver.control("cold");
+            const row = await driver.call(kind, probe(kind));
+            report.firstRound[kind] = row;
+            save();
+            checkSample(row);
+        }
+        console.log(JSON.stringify({ repo, mode, access, startupMs: report.ready.startupMs,
+            first: kinds.map(k => report.firstRound[k].totalMs) }));
+        step = { phase: "gc" };
+        report.ready.collected = await driver.control("gc");
         for (const phase of phases) {
             if (phase !== "cold" && prime) {
                 const t = performance.now();
                 for (const kind of kinds) {
+                    step = { phase: "prime", kind };
                     const row = await driver.call(kind, probe(kind));
                     if (kind === "context") report.mentions = row.mentions;
-                    requireThat(!row.error && !row.partial && !row.empty, "Incomplete priming request");
+                    checkSample(row);
                     await driver.control("reset");
                 }
                 report.primeMs = performance.now() - t;
@@ -234,6 +252,7 @@ async function measure(repo, mode) {
             for (let i = 0; i < count; i++) {
                 const offset = i % kinds.length;
                 for (const kind of [...kinds.slice(offset), ...kinds.slice(0,offset)]) {
+                    step = { phase, kind, index: i };
                     const key = phase + "_" + kind;
                     const rows = report.samples[key] ??= [];
                     if (phase === "cold") {
@@ -252,11 +271,10 @@ async function measure(repo, mode) {
                     }
                     const row = await driver.call(kind, probe(kind), marker);
                     if (marker && kind === "context") row.unseen = row.mentions !== report.mentions + 1 || !row.seenMarker;
-                    if (phase === "cold" && !report.firstSearch) report.firstSearch = { kind, ...row };
                     if (edit) Object.assign(row, edit, { editToResponseMs: edit.editBarrierMs + row.totalMs });
                     rows.push(row);
                     save();
-                    requireThat(!row.error && !row.partial && !row.empty && !row.unseen, "Incomplete " + key + " sample " + (i + 1));
+                    checkSample(row);
                 }
                 if (process.env.FG_LATENCY_PROGRESS || i === 0 || (i + 1) % 5 === 0 || i + 1 === count) {
                     for (const kind of kinds) {
@@ -270,21 +288,39 @@ async function measure(repo, mode) {
             }
             if (phase === "warm" && driver.control) report.collected = await driver.control("gc");
         }
-        report.complete = true;
+        step = { phase: "finish" };
+    } catch (err) {
+        report.failures.push({ ...step, reason: failureReason(err) });
     } finally {
-        save();
-        try { await driver.close?.(); } finally {
+        // An RPC timeout must survive even when shutdown/restore also fails.
+        try { await driver?.close(); }
+        catch (err) { report.failures.push({ phase: "shutdown", reason: failureReason(err) }); }
+        try {
             f.restore();
             process.off("exit", onExit);
-        }
+            verifyFixture(f);
+            report.powerAfter = checkPower();
+            report.quarantined = quarantined(f.root);
+            requireThat(!report.quarantined, "Database quarantined");
+        } catch (err) { report.failures.push({ phase: "restore", reason: failureReason(err) }); }
+        report.complete = !report.failures.length;
+        save();
     }
-    // A marker can also be outside the tool's output limit. Report it
-    // separately so it cannot be mistaken for evidence of a stale answer.
-    const totals = Object.fromEntries(["error", "empty", "partial", "unseen"].map(key =>
-        [key, Object.values(report.summary).reduce((sum, s) => sum + s[key], 0)]));
-    console.log(JSON.stringify({ repo, mode, complete: true, ...totals }));
+    console.log(JSON.stringify({ repo, mode, complete: report.complete, failures: report.failures, io: report.io }));
+    if (!report.complete) throw new BenchmarkError("Failed launch, see " + label);
 }
 
+function failureReason(err) {
+    // Never put a query, a project path or a full MCP response into the report.
+    if (err instanceof BenchmarkError) return err.message;
+    if (/PowerOnline|battery/i.test(err.message)) return "Power lost or unknown";
+    if (/Process V2/.test(err.message)) return "IO sampling failed";
+    return err.code ?? "Benchmark interrupted";
+}
+
+const release = reserveMachine(local);
+const { nativeBackend } = await import("../../dist/native/accelerator.js");
+const expectedBackend = nativeBackend();
 run: for (const repo of repos) for (const mode of modes) {
     try { await measure(repo, mode); }
     catch (err) {
@@ -296,3 +332,4 @@ run: for (const repo of repos) for (const mode of modes) {
         break run;
     }
 }
+release();
