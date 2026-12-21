@@ -2,6 +2,7 @@
 // a disposable project. A path referring to a different root must stay rejected.
 // --reference <checkout> selects the compiled server, never the project data.
 // --legacy runs a separate comparison for servers before symbol_ranges.
+// --g5 uses the rebased builds but keeps the original d8a4f5f project data.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,15 +11,25 @@ import { parseArgs } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { readCorpus } from "./extract.mjs";
+import { builds } from "./candidate-builds.mjs";
+import { isolatedEnv, reserveMachine } from "./candidate-session.mjs";
+import { checkPower } from "./candidate-windows.mjs";
 
-const local = path.resolve(".nreki/fgv2");
-const { values: { reference, legacy } } = parseArgs({ options: {
+const local = fs.realpathSync(".nreki/fgv2");
+const { values: { reference, legacy, g5 } } = parseArgs({ options: {
     reference: { type: "string" },
     legacy: { type: "boolean", default: false },
+    g5: { type: "boolean", default: false },
 } });
-const base = path.resolve(reference ?? path.join(local, legacy ? "reference" : "phase1"), "dist/index.js");
+assert(!(g5 && reference), "--g5 selects its own reference");
+const release = reserveMachine(local);
+const build = g5 ? builds[legacy ? "base" : "phase1"].dir : (legacy ? "reference" : "phase1");
+const base = path.resolve(reference ?? path.join(local, build), "dist/index.js");
+const preload = new URL("./candidate-trace.mjs", import.meta.url).href;
 assert(fs.existsSync(base), "Compile the reference checkout first");
+assert.notEqual(fs.realpathSync(base), fs.realpathSync("dist/index.js"), "Reference is the candidate");
 const corpus = readCorpus(local);
+if (g5) assert.equal(corpus.length, 372, "Expected the complete G5 corpus");
 const excluded = legacy ? corpus.filter(q => q.args.symbol_ranges === true) : [];
 const queries = legacy ? corpus.filter(q => q.args.symbol_ranges !== true) : corpus;
 assert(queries.length > 0, "No compatible requests to compare");
@@ -46,15 +57,27 @@ for (const mode of ["base", "final"]) {
         fs.cpSync(path.join(local, "reference", dir), path.join(root, dir), { recursive: true });
     }
     const entry = mode === "base" ? base : path.resolve("dist/index.js");
+    checkPower();
     const client = new Client({ name: "fgv2-replay", version: "1.0" });
     const transport = new StdioClientTransport({
-        cwd: root, command: process.execPath, args: [entry], stderr: "ignore",
-        env: { ...process.env, NREKI_PROJECT_ROOT: root, NREKI_NATIVE: "0", NREKI_SEMANTIC: "off" },
+        cwd: root, command: process.execPath, args: ["--import", preload, entry], stderr: "ignore",
+        env: { ...isolatedEnv(local, root), NREKI_NATIVE: "0" },
     });
     const rows = [];
     const grep = args => client.callTool({ name: "nreki_navigate", arguments: args });
+    const checkIsolation = async () => {
+        const response = await client.callTool({ name: "latency_control", arguments: { op: "ready" } });
+        assert(!response.isError, "Cannot verify server isolation");
+        const { semantic, networkAttempts, backend } = JSON.parse(response.content[0].text);
+        assert.equal(semantic, "off");
+        assert.equal(networkAttempts, 0);
+        assert.equal(backend, "js-fallback");
+        return { semantic, networkAttempts, backend };
+    };
+    let isolation;
     try {
         await client.connect(transport);
+        await checkIsolation();
         for (let retry = 0; retry < 15; retry++) {
             const probe = await grep({ action: "fast_grep", query: "handleFastGrep", regex: true });
             if (probe.content[0].text.includes("Semantic Fast Grep")) {
@@ -79,6 +102,7 @@ for (const mode of ["base", "final"]) {
             const result = await grep({ action: "fast_grep", query: "fastGrepRegexOnFiles", symbol_ranges: true });
             assert.match(result.content[0].text, /\[L\d+-L\d+\]/, "Range was not routed");
         }
+        isolation = await checkIsolation();
     } finally {
         await client.close();
     }
@@ -86,7 +110,7 @@ for (const mode of ["base", "final"]) {
     const saved = path.join(scratch, mode);
     assert(fs.realpathSync(root) === root && path.dirname(saved) === scratch && !fs.existsSync(saved));
     fs.renameSync(root, saved);
-    report[mode] = { ...summarize(rows), bySource: {
+    report[mode] = { ...summarize(rows), ...isolation, bySource: {
         claude: summarize(rows.filter(r => r.source === "claude"), "claude"),
         codex: summarize(rows.filter(r => r.source === "codex"), "codex"),
     } };
@@ -96,5 +120,7 @@ for (const mode of ["base", "final"]) {
         process.exitCode = 1;
     }
 }
-const file = legacy ? "mcp-corpus-legacy.json" : "mcp-corpus.json";
+checkPower();
+const file = (g5 ? "g5-" : "") + (legacy ? "mcp-corpus-legacy.json" : "mcp-corpus.json");
 fs.writeFileSync(path.join(local, file), JSON.stringify(report, null, 2) + "\n");
+release();
