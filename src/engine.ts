@@ -32,7 +32,7 @@ import { escapeRegExp } from "./utils/imports.js";
 import { safePath } from "./utils/path-jail.js";
 import { caseInsensitiveFs, onDiskCase, onDiskCaseUnder } from "./utils/path-case.js";
 import {
-    BRIDGE_GUARD_MAX_FILES, generateDependencyGraph, getOrGenerateRepoMap, withSpectralTopology,
+    BRIDGE_GUARD_MAX_FILES, generateDependencyGraph, refreshDependencyGraph, getOrGenerateRepoMap, withSpectralTopology,
     type RepoMap, type DependencyGraph,
 } from "./repo-map.js";
 import { logger } from "./utils/logger.js";
@@ -200,7 +200,20 @@ export class NrekiEngine {
 
     get graphMs(): number { return this.lastGraphMs; }
 
-    private resetGraph(): void {
+    // Batch notifications already track which edits were external. Ticketed
+    // writes retain the graph until the edit handler sees an import change.
+    private readonly watcherReindex: IndexFileOptions = { verifyContent: true };
+    private pendingGraph: { prior: DependencyGraph; files: Set<string> } | null = null;
+
+    private resetGraph(files?: readonly string[]): void {
+        const prior = this.cachedGraph ?? this.pendingGraph?.prior;
+        if (prior && files?.length && files.length <= 64) {
+            const dirty = new Set(this.pendingGraph?.files);
+            for (const file of files) dirty.add(file);
+            this.pendingGraph = dirty.size <= 64 ? { prior, files: dirty } : null;
+        } else {
+            this.pendingGraph = null;
+        }
         this.graphVersion++;
         this.cachedGraph = null;
         this.graphBuild = null;
@@ -290,9 +303,9 @@ export class NrekiEngine {
         }, (file, imported, current) => {
             // A peer revision verified against the disk keeps this index fresh.
             if (!current) this.indexReconciled = false;
+            this.resetGraph(current ? [file] : undefined);
             if (!imported) return;
             if (!this.isUnreadable(file)) this.fgCache.appendChunks(this.db.exportChunksByPath(file));
-            this.resetGraph();
         });
         await this.parser.initialize();
         if (this.closed || indexSession !== this.indexSession) {
@@ -364,6 +377,7 @@ export class NrekiEngine {
             if (filters.some(filter => filter.isUnreadable(file))) return this.lostAccess(file);
             this.db.clearChunks(file);
             this.fgCache.tombstoneByPath(file);
+            this.resetGraph();
             return null;
         }
         if (caseInsensitiveFs()) {
@@ -377,9 +391,10 @@ export class NrekiEngine {
             result = await this.indexer.indexFile(file, options);
         } catch (error) {
             if (isPermissionError(error)) return this.lostAccess(file);
+            this.resetGraph();
             throw error;
         }
-        this.indexer.unreadable.delete(path.resolve(file));
+        if (this.indexer.unreadable.delete(path.resolve(file))) this.resetGraph();
         if (result && "unchanged" in result) {
             // A restored permission or a large index reopened before reconciliation
             // can leave a verified SQLite row without its corresponding RAM slots.
@@ -394,6 +409,7 @@ export class NrekiEngine {
         this.fgCache.tombstoneByPath(file);
         const rows = this.db.exportChunksByPath(file);
         this.fgCache.appendChunks(rows);
+        if (options !== this.watcherReindex) this.resetGraph([file]);
         return result;
     }
 
@@ -461,6 +477,7 @@ export class NrekiEngine {
 
     /** The file exists but cannot be read: its rows stay in SQLite and stop being served. */
     private lostAccess(file: string): null {
+        this.resetGraph();
         this.indexer.unreadable.add(path.resolve(file));
         this.fgCache.tombstoneByPath(file);
         return null;
@@ -910,6 +927,7 @@ export class NrekiEngine {
         const result = await getOrGenerateRepoMap(this.getProjectRoot(), this.parser, forceRefresh, this.config, this.db.unchangedHashes());
         if (result.map.graph && version === this.graphVersion) {
             this.cachedGraph = result.map.graph;
+            this.pendingGraph = null;
         }
         return result;
     }
@@ -920,9 +938,15 @@ export class NrekiEngine {
         if (this.graphBuild) return this.graphBuild;
         const version = this.graphVersion;
         const started = performance.now();
-        this.graphBuild = generateDependencyGraph(this.getProjectRoot(), this.config).then(graph => {
+        const pending = this.pendingGraph;
+        const build = pending
+            ? refreshDependencyGraph(this.getProjectRoot(), this.config, pending.prior, pending.files)
+            : generateDependencyGraph(this.getProjectRoot(), this.config);
+        this.graphBuild = build.then(graph => {
+            if (!this.closed && this.graphVersion !== version) return this.getDependencyGraph();
             if (this.graphVersion === version) {
                 this.cachedGraph = graph;
+                this.pendingGraph = null;
                 this.lastGraphMs = Math.round(performance.now() - started);
                 logger.info(JSON.stringify({ stage: "dependencyGraph", graphMs: this.lastGraphMs, files: graph.tiers.size }));
             }
@@ -993,8 +1017,8 @@ export class NrekiEngine {
         }
     }
 
-    public invalidateCachedGraph(): void {
-        this.resetGraph();
+    public invalidateCachedGraph(files?: readonly string[]): void {
+        this.resetGraph(files);
         logger.info("Topology cache invalidated due to structural changes.");
     }
 
@@ -1076,7 +1100,6 @@ export class NrekiEngine {
         const before = this.db.getChunksByPath(file);
         await this.indexFile(file, { verifyContent: true });
         if (!this.closed) this.scheduleSave();
-        this.resetGraph();
         return { before, after: diskSource === null ? [] : this.db.getChunksByPath(file) };
     }
 
@@ -1628,7 +1651,7 @@ export class NrekiEngine {
                 }
                 try {
                     // A change event: compare content even if the stat looks unchanged.
-                    const res = await this.indexFile(filePath, { verifyContent: true });
+                    const res = await this.indexFile(filePath, this.watcherReindex);
                     if (res || diskContent === null) madeChanges = true;
                 } catch (err) {
                     logger.error(
@@ -1645,7 +1668,7 @@ export class NrekiEngine {
                 this.scheduleSave();
                 if (this.indexReconciled) void this.vectors?.sync();
                 if (externalTopologyChange) {
-                    this.resetGraph();
+                    this.resetGraph(externalBatch);
                     logger.info("Topology cache invalidated by Watcher (external modification).");
                 }
             }

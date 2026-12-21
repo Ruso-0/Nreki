@@ -593,7 +593,7 @@ export async function handleEdit(
         {
             const healerActed = useKernel && kernelResult?.healedFiles && kernelResult.healedFiles.length > 0;
             if (result.topologyChanged || healerActed) {
-                engine.invalidateCachedGraph();
+                engine.invalidateCachedGraph(healerActed ? undefined : [resolvedPath]);
             }
         }
 
@@ -1031,7 +1031,7 @@ export async function handleBatchEdit(
         {
             const healerActed = useKernel && batchKernelResult?.healedFiles && batchKernelResult.healedFiles.length > 0;
             if (result.topologyChanged || healerActed) {
-                engine.invalidateCachedGraph();
+                engine.invalidateCachedGraph(healerActed || !result.vfs ? undefined : [...result.vfs.keys()]);
             }
         }
 

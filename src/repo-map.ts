@@ -18,6 +18,7 @@ import { extractWebImports } from "./utils/web-graph.js";
 import { discoverRustCrates, rustImportResolver, rustModuleFacts, type RustCrate } from "./utils/rust-modules.js";
 import { rustCharLiteralClose, rustRawStringClose } from "./utils/rust-lexer.js";
 import { readSource } from "./utils/read-source.js";
+import { readAdmittedSource } from "./utils/safe-read.js";
 import { escapeRegExp } from "./utils/imports.js";
 import { signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
@@ -714,11 +715,6 @@ export async function buildDependencyGraph(
     allFiles: string[],
     options: GraphOptions = {},
 ): Promise<DependencyGraph> {
-    const isPyPath = (f: string): boolean => f.endsWith(".py") || f.endsWith(".pyi");
-    const pyFiles = allFiles.filter(isPyPath);
-    const nonPyFiles = allFiles.filter(f => !isPyPath(f) && !f.endsWith(".rs"));
-    const lookup = buildFastLookup(nonPyFiles);
-    const pyLookup = buildFastLookup(pyFiles);
     const importedBy = new Map<string, Set<string>>();
     const inDegree = new Map<string, number>();
 
@@ -737,6 +733,19 @@ export async function buildDependencyGraph(
         inDegree.set(target, (inDegree.get(target) || 0) + 1);
     };
 
+    await resolveGraphImports(entries, allFiles, options, addEdge);
+    return rankGraph(allFiles, importedBy, inDegree, options);
+}
+
+async function resolveGraphImports(
+    entries: RepoMapEntry[], allFiles: string[], options: GraphOptions,
+    addEdge: (target: string, importer: string) => void,
+): Promise<void> {
+    const isPyPath = (f: string): boolean => f.endsWith(".py") || f.endsWith(".pyi");
+    const pyFiles = entries.some(e => isPyPath(e.filePath)) ? allFiles.filter(isPyPath) : [];
+    const needsAliases = entries.some(e => !isPyPath(e.filePath) && !e.filePath.endsWith(".go") && !e.filePath.endsWith(".rs"));
+    const lookup = buildFastLookup(needsAliases ? allFiles.filter(f => !isPyPath(f) && !f.endsWith(".rs")) : []);
+    const pyLookup = buildFastLookup(pyFiles);
     const resolveGo = goImportResolver(allFiles, options.goModules ?? []);
     const resolvePython = pythonSuffixResolver(pyFiles);
     const resolveRust = rustImportResolver(allFiles.filter(f => f.endsWith(".rs")), options.rustCrates ?? [],
@@ -787,6 +796,11 @@ export async function buildDependencyGraph(
         }
     }
 
+}
+
+async function rankGraph(
+    allFiles: string[], importedBy: Map<string, Set<string>>, inDegree: Map<string, number>, options: GraphOptions,
+): Promise<DependencyGraph> {
     // PageRank classification (recursive importance, not naive inDegree)
     const steps = pageRankSteps(allFiles, importedBy);
     let iteration = steps.next();
@@ -987,6 +1001,68 @@ export async function generateRepoMap(
 /** Extract just lexical imports for navigation; signatures are required only for map output. */
 export async function generateDependencyGraph(projectRoot: string, config: MapConfig = {}): Promise<DependencyGraph> {
     return (await collectRepoMap(projectRoot, await walkFiles(projectRoot, config))).graph;
+}
+
+/** Re-resolve just the changed importers. Renames, additions and removals can
+ * change aliases throughout the tree. Rust exports affect other importers, too.
+ * In those cases, or with a sparse persisted map, do the normal full walk. */
+export async function refreshDependencyGraph(
+    projectRoot: string, config: MapConfig, prior: DependencyGraph, changed: ReadonlySet<string>,
+): Promise<DependencyGraph> {
+    const rebuild = () => generateDependencyGraph(projectRoot, config);
+    if (prior.tiers.size !== prior.importedBy.size || prior.tiers.size !== prior.inDegree.size) return rebuild();
+    const filter = new ProjectFilter(projectRoot, config.ignorePaths);
+    const importers = new Set<string>();
+    const edits: RepoMapEntry[] = [];
+    for (const changedPath of changed) {
+        const file = path.resolve(projectRoot, changedPath);
+        const filePath = path.relative(projectRoot, file).replace(/\\/g, "/");
+        const ext = path.extname(file).toLowerCase();
+        if (!prior.inDegree.has(filePath) || ext === ".rs" || !filter.allowsPath(file, false)) return rebuild();
+        const read = await readAdmittedSource(projectRoot, file);
+        if (!("text" in read) || !shouldProcess(file, Buffer.byteLength(read.text)).process) return rebuild();
+        const imports = extractImports(read.text, ext);
+        const graphImports = ext === ".py" || ext === ".pyi"
+            ? extractPythonGraphImports(read.text).filter(i => !imports.includes(i))
+            : [];
+        importers.add(filePath);
+        edits.push({ filePath, exports: [], signatures: [], lineCount: 0, imports, graphImports });
+    }
+
+    const allFiles = [...prior.inDegree.keys()];
+    const options = { navigationOnly: true, goModules: edits.some(e => e.filePath.endsWith(".go"))
+        ? findGoModules(projectRoot, allFiles) : [] };
+    const additions = new Map<string, Set<string>>();
+    await resolveGraphImports(edits, allFiles, options, (target, importer) => {
+        if (target === importer) return;
+        const set = additions.get(target) ?? new Set<string>();
+        set.add(importer);
+        additions.set(target, set);
+    });
+
+    // Never mutate a graph that a concurrent navigation may still be reading.
+    // Keep the original importer order to preserve PageRank ties and consumers.
+    const delta = new Map<string, Set<string>>();
+    for (const [target, old] of prior.importedBy) {
+        const incoming = additions.get(target);
+        if (!old.size && !incoming) continue;
+        let next: Set<string> | undefined;
+        for (const src of old) {
+            if (importers.has(src) && !incoming?.has(src)) (next ??= new Set(old)).delete(src);
+        }
+        if (incoming) for (const src of incoming) {
+            if (!old.has(src)) (next ??= new Set(old)).add(src);
+        }
+        if (next) delta.set(target, new Set([...next].sort(stableCompare)));
+    }
+    if (!delta.size) return prior;
+    const importedBy = new Map(prior.importedBy);
+    const inDegree = new Map(prior.inDegree);
+    for (const [target, sources] of delta) {
+        importedBy.set(target, sources);
+        inDegree.set(target, sources.size);
+    }
+    return rankGraph(allFiles, importedBy, inDegree, options);
 }
 
 async function collectRepoMap(projectRoot: string, files: MapFile[], parser?: ASTParser): Promise<RepoMap & { graph: DependencyGraph }> {

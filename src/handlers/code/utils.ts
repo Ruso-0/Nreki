@@ -50,7 +50,7 @@ export async function handleUndo(
         // hologram shadows and LSP overlays, or later edits validate against the
         // undone code (brain-split).
         deps.engine.expectInternalEdit(resolvedPath, content.charCodeAt(0) === 0xfeff ? content.slice(1) : content);
-        deps.engine.invalidateCachedGraph();
+        deps.engine.invalidateCachedGraph([resolvedPath]);
         if (deps.kernel?.isBooted()) {
             try {
                 await deps.kernel.notifyExternalChange([resolvedPath]);

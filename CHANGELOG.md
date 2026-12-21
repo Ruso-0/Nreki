@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- **Faster `context` queries.** NREKI reuses whole-file token counts for unchanged content and scans verified `fast_grep` chunks for exact terms. The caches share the search memory budget. Incomplete or oversized indexes fall back to SQL.
+- **Faster first lookup.** Small projects can reopen a signed local keyword index after connecting. If its signature, project, version or indexed content differs, NREKI rebuilds it from the database.
+- **Faster navigation after edits.** For edits to existing files, NREKI updates the affected imports and reuses the dependency graph when the edges stay the same. Changes that can affect resolution across the project still trigger a full rebuild.
+
 ## [14.3.0] - 2026-12-21
 
 **Upgrade.** For a project installation, run `npx nreki@14.3.0 init --project` in that project. For a user installation, run `npx nreki@14.3.0 init --global`. Restart the editors and agent sessions that use NREKI.
