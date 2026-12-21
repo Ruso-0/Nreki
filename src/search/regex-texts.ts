@@ -14,8 +14,14 @@ export class GrepBudget {
 
     get usedBytes(): number { return this.used; }
 
-    reserve(bytes: number): boolean {
-        if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.limitBytes - this.used) return false;
+    dropFolded?: () => void;
+    dropTokens?: () => void;
+
+    reserve(bytes: number, kind: "folded" | "tokens" | "text" = "text"): boolean {
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.limitBytes) return false;
+        if (kind !== "folded" && bytes > this.limitBytes - this.used) this.dropFolded?.();
+        if (kind === "text" && bytes > this.limitBytes - this.used) this.dropTokens?.();
+        if (bytes > this.limitBytes - this.used) return false;
         this.used += bytes;
         return true;
     }

@@ -1888,7 +1888,30 @@ export class NrekiDB {
     ): { rows: ChunkRecord[]; total: number } {
         const ids = (this.db.exec("SELECT id, raw_code FROM chunks WHERE instr(lower(raw_code), lower(?)) > 0", [text])[0]?.values ?? [])
             .filter(([id, code]) => accepts(Number(id)) && matches(String(code))).map(([id]) => Number(id));
+        return this.chunksForHits(ids, limit);
+    }
+
+    /** Both exact scans use the same cutoff and SQL row order. */
+    chunksForHits(ids: number[], limit: number): { rows: ChunkRecord[]; total: number } {
         return { rows: ids.length > limit ? [] : [...this.fetchChunksBatch(ids).values()], total: ids.length };
+    }
+
+    /** Check the entire id -> body mapping once per pair of DB/slot revisions.
+     * Counts alone can conceal a replacement or an incomplete peer merge.
+     * Non-monotone slots and embedded NULs take the conservative SQL path.
+     */
+    matchesChunkSlots(ids: Uint32Array, texts: readonly string[]): boolean {
+        if (ids.length !== texts.length) return false;
+        const stmt = this.db.prepare("SELECT id, raw_code, instr(raw_code, char(0)) FROM chunks ORDER BY id");
+        try {
+            for (let i = 0; i < ids.length; i++) {
+                if (!ids[i]) continue;
+                if (!stmt.step()) return false;
+                const [id, body, nul] = stmt.get();
+                if (id !== ids[i] || body !== texts[i] || nul !== 0) return false;
+            }
+            return !stmt.step();
+        } finally { stmt.free(); }
     }
 
     chunkCount(): number {

@@ -1,0 +1,64 @@
+import type { ChunkRecord, NrekiDB } from "../database.js";
+import type { FastGrepRAMCache } from "./fastgrep-cache.js";
+import type { GrepBudget } from "./regex-texts.js";
+
+// SQLite lower() changes ASCII only. Do not let JS fold accents or expand U+0130.
+function asciiLower(s: string): string {
+    return /[^\x00-\x7f]/.test(s) ? s.replace(/[A-Z]/g, c => c.toLowerCase()) : s.toLowerCase();
+}
+
+/** Optional index over the existing fast_grep slots, scoped to one engine.
+ * A single-term scan lets the caller retain its deadline between terms.
+ * Do not reuse BM25 passages: imports and parts of long declarations are absent.
+ */
+export class ExactChunks {
+    private folded: string[] | undefined;
+    private bytes = 0;
+    private generation = -1;
+    private version = -1;
+
+    constructor(private readonly cache: FastGrepRAMCache, private readonly budget: GrepBudget) {
+        budget.dropFolded = () => this.clear();
+    }
+
+    clear(): void {
+        this.folded = undefined;
+        this.budget.release(this.bytes);
+        this.bytes = 0;
+        this.generation = -1;
+    }
+
+    private prepare(db: NrekiDB): string[] | undefined {
+        const cache = this.cache;
+        if (this.version === cache.version && this.generation === db.chunkGeneration) return this.folded;
+        this.clear();
+        this.version = cache.version;
+        this.generation = db.chunkGeneration;
+        if (!cache.size || cache.size - cache.tombstoneCount !== db.chunkCount()) return;
+        // Count conservatively before allocating. A large or incomplete corpus
+        // stays on SQL, without building a second copy just to check coverage.
+        let bytes = 64 + 64 * cache.size;
+        for (const text of cache.rawCodes) {
+            bytes += 2 * text.length;
+            if (bytes > this.budget.limitBytes - this.budget.usedBytes) return;
+        }
+        if (!db.matchesChunkSlots(cache.chunkIds, cache.rawCodes)) return;
+        if (!this.budget.reserve(bytes, "folded")) return;
+        this.bytes = bytes;
+        this.folded = cache.rawCodes.map(asciiLower);
+        return this.folded;
+    }
+
+    find(db: NrekiDB, text: string, limit: number, accepts: (id: number) => boolean,
+        matches: (code: string) => boolean): { rows: ChunkRecord[]; total: number } {
+        const folded = text && !/[\0\uD800-\uDFFF]/u.test(text) ? this.prepare(db) : undefined;
+        if (!folded) return db.chunksContaining(text, limit, accepts, matches);
+        const needle = asciiLower(text);
+        const { chunkIds, rawCodes } = this.cache;
+        const ids: number[] = [];
+        for (let i = 0; i < folded.length; i++) {
+            if (folded[i].includes(needle) && accepts(chunkIds[i]) && matches(rawCodes[i])) ids.push(chunkIds[i]);
+        }
+        return db.chunksForHits(ids, limit);
+    }
+}

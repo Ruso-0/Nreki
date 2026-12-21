@@ -37,6 +37,7 @@ import {
 } from "./repo-map.js";
 import { logger } from "./utils/logger.js";
 import { FastGrepRAMCache } from "./search/fastgrep-cache.js";
+import { ExactChunks } from "./search/exact-chunks.js";
 import { ProjectTextFiles } from "./search/text-files.js";
 import { regexCandidate } from "./search/regex-prefilter.js";
 import { RegexTexts } from "./search/regex-texts.js";
@@ -148,6 +149,7 @@ export class NrekiEngine {
     public readonly fgCache = new FastGrepRAMCache();
     private readonly regexTexts = new RegexTexts();
     readonly fileTokens = new WholeFileTokens(this.regexTexts.budget);
+    private readonly exactChunks = new ExactChunks(this.fgCache, this.regexTexts.budget);
     /** The project's text files NREKI does not index, which fast_grep searches too (search/text-files.ts). */
     private readonly textFiles: ProjectTextFiles;
     private lastNavigation?: NavigationMetrics;
@@ -1040,7 +1042,7 @@ export class NrekiEngine {
         return {
             total: this.db.chunkCount(),
             byWords: (query, limit) => this.db.searchPassages(query, limit, accepts),
-            holding: (text, limit, matches) => this.db.chunksContaining(text, limit, accepts, matches),
+            holding: (text, limit, matches) => this.exactChunks.find(this.db, text, limit, accepts, matches),
         };
     }
 
@@ -1782,6 +1784,7 @@ export class NrekiEngine {
     /** Shutdown engine: stop watcher and close database. */
     shutdown(): void {
         this.fileTokens.clear();
+        this.exactChunks.clear();
         if (this.closed) return;
         this.closed = true;
         this.resetGraph();

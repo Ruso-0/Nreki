@@ -209,10 +209,13 @@ export async function contextForTerms(
     let { ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, accepts);
     let chosen: Excerpt[] = [];
     const small = (e: Excerpt): Excerpt | null => {
-        const source = read(e.rel)?.replace(/\r\n/g, "\n").trimEnd();
+        const source = read(e.rel)?.trimEnd();
         if (!source) return null;
-        const last = source.split("\n").length;
-        return last <= SHORT_FILE_LINES ? { ...e, first: 1, last, code: source, name: "", whole: true } : null;
+        let last = 1;
+        for (let pos = source.indexOf("\n"); pos !== -1; pos = source.indexOf("\n", pos + 1)) {
+            if (++last > SHORT_FILE_LINES) return null;
+        }
+        return { ...e, first: 1, last, code: source.replace(/\r\n/g, "\n"), name: "", whole: true };
     };
     // The index may be behind the disk for a moment. Files shown are compared with it, and ranked again once if one changed.
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -228,17 +231,25 @@ export async function contextForTerms(
         ({ ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null));
         chosen = choose(ranked, codeTokens, small);
     }
-    const linesOf = new Map<string, string[]>();
     /** The excerpt as whole lines of the current file, or nothing when the file says something else there. */
     const current = (e: Excerpt): Excerpt[] => {
-        let lines = linesOf.get(e.rel);
-        if (!lines) {
-            const source = sources.get(e.rel) ?? read(e.rel);
-            if (source === null) return [];
-            sources.set(e.rel, source);
-            linesOf.set(e.rel, lines = source.replace(/\r\n/g, "\n").split("\n"));
+        const source = sources.get(e.rel) ?? read(e.rel);
+        if (source === null) return [];
+        sources.set(e.rel, source);
+        // Only normalize the requested lines. Splitting an entire CRLF file
+        // would allocate a temporary copy and an array per source per query.
+        let start = 0, end = -1;
+        for (let line = 1; line <= e.last; line++) {
+            if (line === e.first) start = end + 1;
+            end = source.indexOf("\n", end + 1);
+            if (end === -1) {
+                if (line < e.first) return [];
+                end = source.length;
+                break;
+            }
         }
-        const shown = lines.slice(e.first - 1, e.last).join("\n");
+        if (end < source.length && source[end - 1] === "\r") end--;
+        const shown = source.slice(start, end).replace(/\r\n/g, "\n");
         if (!shown.includes(e.code)) return [];
         // A symbol can start after its indentation: with it, the text can be patched as shown. Not a minified line.
         return [shown.length <= e.code.length + 400 ? { ...e, code: shown } : e];

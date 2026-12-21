@@ -18,7 +18,9 @@ import type { GrepBudget } from "../search/regex-texts.js";
 export class WholeFileTokens {
     private readonly counts = new Map<string, number>();
     private static readonly ENTRY = 256; // digest + estimated Map/key overhead
-    constructor(private readonly budget: GrepBudget) {}
+    constructor(private readonly budget: GrepBudget) {
+        budget.dropTokens = () => this.clear();
+    }
 
     count(text: string, form: "original" | "lf" | "lf-trimmed"): number {
         // Caller supplies the actual string used for selection, after normalization.
@@ -34,7 +36,7 @@ export class WholeFileTokens {
         let count: number;
         try { count = enc.encode_ordinary(text).length; }
         catch { return Math.ceil(text.length / 3.5); } // Never persist a heuristic as an exact count.
-        if (this.counts.size >= 2048 || !this.budget.reserve(WholeFileTokens.ENTRY)) {
+        if (this.counts.size >= 2048 || !this.budget.reserve(WholeFileTokens.ENTRY, "tokens")) {
             const first = this.counts.keys().next();
             if (first.done) return count;
             this.counts.delete(first.value);

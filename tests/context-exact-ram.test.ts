@@ -1,0 +1,120 @@
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { NrekiDB } from "../src/database.js";
+import { NrekiEngine } from "../src/engine.js";
+import { ExactChunks } from "../src/search/exact-chunks.js";
+import { FastGrepRAMCache } from "../src/search/fastgrep-cache.js";
+import { GrepBudget } from "../src/search/regex-texts.js";
+
+describe("context exact prefilter agrees with SQLite", () => {
+    let root: string, db: NrekiDB, cache: FastGrepRAMCache, a: string, b: string;
+    const yes = () => true;
+    const insert = (file: string, text: string) =>
+        db.insertChunk(file, "fn", text, "function", 1, 3, 0, text.length, "foo");
+    beforeEach(async () => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), "context-exact-"));
+        a = path.join(root, "a.ts");
+        b = path.join(root, "b.ts");
+        db = new NrekiDB(path.join(root, ".nreki.db"), root);
+        await db.initialize();
+        insert(a, "import { Foo } from '東京';\r\nconst área = 'Ä İ K 🧭';\r\n");
+        insert(b, "function FOO() { return 'ä İstanbul'; }\n");
+        cache = new FastGrepRAMCache();
+        cache.populateFromDatabase(db);
+    });
+    afterEach(() => {
+        db.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    it("preserves case folding, row order, scope, matcher, ties and frequent-term cutoff", () => {
+        const ram = new ExactChunks(cache, new GrepBudget());
+        const fallback = vi.spyOn(db, "chunksContaining");
+        for (const term of ["foo", "FOO", "ä", "Ä", "área", "İ", "k", "K", "東京", "🧭", "\r\n", "\n", "import", "missing"]) {
+            for (const limit of [0, 1, 10]) {
+                for (const accepts of [yes, db.chunkScope(file => file !== a)]) {
+                    const matches = (code: string) => term !== "FOO" || /(?<![\p{L}\d])FOO(?![\p{L}\d])/u.test(code);
+                    const expected = db.chunksContaining(term, limit, accepts, matches);
+                    fallback.mockClear();
+                    expect(ram.find(db, term, limit, accepts, matches)).toEqual(expected);
+                    expect(fallback).not.toHaveBeenCalled();
+                }
+            }
+        }
+    });
+
+    it("revalidates after partial coverage, same-size replacement, compaction, and budget pressure", () => {
+        const budget = new GrepBudget("1");
+        const ram = new ExactChunks(cache, budget);
+        const query = (s: string) => ram.find(db, s, 10, yes, yes).total;
+        const sql = vi.spyOn(db, "chunksContaining");
+        expect(query("foo")).toBe(2);
+        expect(sql).not.toHaveBeenCalled();
+        cache.tombstoneByPath(a);
+        expect(query("foo")).toBe(2);
+        expect(sql).toHaveBeenCalledOnce();
+        cache.populateFromDatabase(db);
+        db.clearChunks(a);
+        insert(a, "export const replacement = 42");
+        expect(query("replacement")).toBe(1);
+        expect(sql).toHaveBeenCalledTimes(2);
+        cache.tombstoneByPath(a);
+        cache.appendChunks(db.exportChunksByPath(a));
+        expect(query("foo")).toBe(1);
+        cache.compact();
+        expect(query("replacement")).toBe(1);
+        expect(budget.usedBytes).toBeGreaterThan(0);
+        expect(budget.reserve(budget.limitBytes)).toBe(true);
+        expect(query("replacement")).toBe(1);
+        expect(sql).toHaveBeenCalledTimes(3);
+        expect(budget.usedBytes).toBe(budget.limitBytes);
+    });
+
+    it("observes edits, a rename, deletion and the merge of another engine", async () => {
+        db.close();
+        const file = path.join(root, "real.ts");
+        const make = () => new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, "shared.db") });
+        const one = make();
+        const lookup = async (s: string) => {
+            const index = await one.passageIndex(yes);
+            const result = index.holding(s, 10, yes);
+            expect(result).toEqual(one["db"].chunksContaining(s, 10, yes, yes));
+            return result.total;
+        };
+        try {
+            fs.writeFileSync(file, "export const FirstValue = 1;\n");
+            await one.ensureIndexed();
+            one["db"].save();
+            expect(await lookup("FirstValue")).toBeGreaterThan(0);
+            const program = `
+                import { NrekiEngine } from "./src/engine.ts";
+                import fs from "node:fs";
+                import path from "node:path";
+                const root = process.argv[1];
+                const two = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, "shared.db") });
+                try {
+                    await two.ensureIndexed();
+                    const file = path.join(root, "real.ts");
+                    fs.writeFileSync(file, "export const SecondValue = 22;\\n");
+                    await two.indexFile(file);
+                } finally { two.shutdown(); }
+            `;
+            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", program, root], {
+                cwd: new URL("../", import.meta.url), stdio: "pipe",
+                env: { ...process.env, NREKI_SEMANTIC: "off", NREKI_VOYAGE_API_KEY: "", VOYAGE_API_KEY: "" },
+            });
+            one["db"].save();
+            expect(await lookup("FirstValue")).toBe(0);
+            expect(await lookup("SecondValue")).toBeGreaterThan(0);
+            fs.renameSync(file, b);
+            await one.indexDirectory(root);
+            expect((await one.passageIndex(yes)).holding("SecondValue", 10, yes).rows[0].path).toBe(b);
+            fs.unlinkSync(b);
+            await one.indexDirectory(root);
+            expect(await lookup("SecondValue")).toBe(0);
+        } finally { one.shutdown(); }
+    }, 20_000);
+});
