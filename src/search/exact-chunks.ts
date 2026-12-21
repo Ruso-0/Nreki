@@ -42,7 +42,7 @@ export class ExactChunks {
             bytes += 2 * text.length;
             if (bytes > this.budget.limitBytes - this.budget.usedBytes) return;
         }
-        if (!db.matchesChunkSlots(cache.chunkIds, cache.rawCodes)) return;
+        if (!db.matchesChunkSlots(cache)) return;
         if (!this.budget.reserve(bytes, "folded")) return;
         this.bytes = bytes;
         this.folded = cache.rawCodes.map(asciiLower);

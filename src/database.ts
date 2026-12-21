@@ -28,6 +28,7 @@ import type { StoredEngram } from "./utils/engram-identity.js";
 
 // ─── Motores de Búsqueda (Segregación de Dominio) ───
 import { KeywordIndex, PASSAGE_INDEX_CHARS, splitPassages } from "./search/keyword-index.js";
+import type { FastGrepRAMCache } from "./search/fastgrep-cache.js";
 import { MAX_KEYWORD_ROWS, readKeywords, writeKeywords, type KeywordIdentity } from "./search/keyword-snapshot.js";
 import { embeddingHash, embeddingInput } from "./search/embedding-input.js";
 import { isPermissionError, ProjectFilter } from "./utils/project-filter.js";
@@ -167,6 +168,7 @@ export class NrekiDB {
     private projectRoot: string | null;
     /** Bumped on every chunk insert/delete: cheap staleness check for RAM caches (vector index). */
     private _chunkGeneration = 0;
+    private verifiedSlots?: { generation: number; version: number; cache: WeakRef<FastGrepRAMCache> };
     private savedChunkGeneration = 0;
     /** A re-read file's stat row changed (`touchFileStat`) since the last save. */
     private statsTouched = false;
@@ -1847,19 +1849,14 @@ export class NrekiDB {
         try {
             stmt.bind(ids);
             while (stmt.step()) {
-                const row = stmt.getAsObject() as Record<string, number | string>;
-                result.set(row.id as number, {
-                    id: row.id as number,
-                    path: row.path as string,
-                    shorthand: row.shorthand as string,
-                    raw_code: bodies?.get(row.id as number) ?? row.raw_code as string,
-                    node_type: row.node_type as string,
-                    start_line: row.start_line as number,
-                    end_line: row.end_line as number,
-                    start_index: (row.start_index as number) ?? 0,
-                    end_index: (row.end_index as number) ?? 0,
-                    symbol_name: (row.symbol_name as string) ?? "",
-                    qualified_name: (row.qualified_name as string) ?? "",
+                // sql.js getAsObject decodes all column names on every row.
+                const [id, file, shorthand, code, type, start, end, from, to, symbol, qualified] = stmt.get();
+                result.set(id as number, {
+                    id: id as number, path: file as string, shorthand: shorthand as string,
+                    raw_code: bodies?.get(id as number) ?? (code as string),
+                    node_type: type as string, start_line: start as number, end_line: end as number,
+                    start_index: (from as number) ?? 0, end_index: (to as number) ?? 0,
+                    symbol_name: (symbol as string) ?? "", qualified_name: (qualified as string) ?? "",
                 });
             }
         } finally {
@@ -1939,13 +1936,35 @@ export class NrekiDB {
         return results.slice(0, limit);
     }
 
+    /** Share the verified exact-search bodies with BM25 without caching result rows. */
+    private passageBodies(ids: number[]): Map<number, string> | undefined {
+        const checked = this.verifiedSlots;
+        if (!checked || checked.generation !== this._chunkGeneration) return;
+        const cache = checked.cache.deref();
+        if (!cache || cache.version !== checked.version) return;
+        const { chunkIds, rawCodes } = cache;
+        const bodies = new Map<number, string>();
+        for (const id of ids) {
+            let lo = 0, hi = chunkIds.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (chunkIds[mid] < id) lo = mid + 1;
+                else hi = mid;
+            }
+            if (chunkIds[lo] !== id) return;
+            bodies.set(id, rawCodes[lo]);
+        }
+        return bodies;
+    }
+
     /** The passages of long functions that match best, each on its own (context with `terms`). */
     searchPassages(
         queryText: string, limit: number, accepts: (id: number) => boolean,
     ): Array<{ row: ChunkRecord; passage: number; score: number }> {
         this.ensureKeywordIndex();
         const found = this.kwIndex.searchPassages(queryText, limit * 2, accepts);
-        const rows = this.fetchChunksBatch([...new Set(found.map(hit => hit.rowid))]);
+        const ids = [...new Set(found.map(hit => hit.rowid))];
+        const rows = this.fetchChunksBatch(ids, this.passageBodies(ids));
         return found.flatMap(({ rowid, passage, score }) => {
             const row = rows.get(rowid);
             return row ? [{ row, passage, score: score * this.getPathBoost(row.path, row.node_type) }] : [];
@@ -1970,7 +1989,9 @@ export class NrekiDB {
      * Counts alone can conceal a replacement or an incomplete peer merge.
      * Non-monotone slots and embedded NULs take the conservative SQL path.
      */
-    matchesChunkSlots(ids: Uint32Array, texts: readonly string[]): boolean {
+    matchesChunkSlots(cache: FastGrepRAMCache): boolean {
+        this.verifiedSlots = undefined;
+        const { chunkIds: ids, rawCodes: texts } = cache;
         if (ids.length !== texts.length) return false;
         const stmt = this.db.prepare("SELECT id, raw_code, instr(raw_code, char(0)) FROM chunks ORDER BY id");
         try {
@@ -1980,7 +2001,13 @@ export class NrekiDB {
                 const [id, body, nul] = stmt.get();
                 if (id !== ids[i] || body !== texts[i] || nul !== 0) return false;
             }
-            return !stmt.step();
+            if (stmt.step()) return false;
+            // Without holes the verified ids are strictly increasing. The DB
+            // must not keep a dropped cache or a second copy of its texts alive.
+            if (!cache.tombstoneCount) this.verifiedSlots = {
+                generation: this._chunkGeneration, version: cache.version, cache: new WeakRef(cache),
+            };
+            return true;
         } finally { stmt.free(); }
     }
 

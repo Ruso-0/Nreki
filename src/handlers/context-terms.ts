@@ -211,8 +211,13 @@ export async function contextForTerms(
     const listTokens = tokenBudget === undefined ? LIST_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.34);
     let { ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, accepts);
     let chosen: Excerpt[] = [];
-    const small = (e: Excerpt): Excerpt | null => {
-        const source = read(e.rel)?.trimEnd();
+    const small = (e: Excerpt, preview?: Map<string, string>): Excerpt | null => {
+        const raw = read(e.rel);
+        if (preview && (!preview.size || preview.has(e.rel))) {
+            if (raw === null) preview.delete(e.rel);
+            else preview.set(e.rel, raw);
+        }
+        const source = raw?.trimEnd();
         if (!source) return null;
         let last = 1;
         for (let pos = source.indexOf("\n"); pos !== -1; pos = source.indexOf("\n", pos + 1)) {
@@ -222,11 +227,15 @@ export async function contextForTerms(
     };
     // The index may be behind the disk for a moment. Files shown are compared with it, and ranked again once if one changed.
     for (let attempt = 0; attempt < 2; attempt++) {
-        chosen = choose(ranked, codeTokens, small);
+        // Reuse at most one admitted read between synchronous selection and
+        // the first disk check. Never use it after an await or a new ranking.
+        const preview = new Map<string, string>();
+        chosen = choose(ranked, codeTokens, e => small(e, preview));
         let changed = false;
         for (const e of chosen) {
             if (sources.has(e.rel)) continue;
-            const source = read(e.rel);
+            const source = preview.get(e.rel) ?? read(e.rel);
+            preview.clear();
             sources.set(e.rel, source);
             if (await engine.refreshFileChunksIfStale(e.file, source) !== null) changed = true;
         }
