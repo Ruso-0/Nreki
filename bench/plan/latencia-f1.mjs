@@ -123,7 +123,8 @@ async function engineWorker(base, mode) {
         const result = await run(c);
         const elapsed = now() - begin;
         if (mode === 'cold') Object.assign(data, { init: opened - start, reconcile: reconciled - opened,
-            lexical, first: elapsed, total: reconciled - start + elapsed });
+            lexical, first: elapsed, total: reconciled - start + elapsed,
+            restored: !!e.db.restoredGeneration });
         else if (!stages) Object.assign(data, { elapsed, rss: rms() });
         process.send({ data, hash: checked(result) });
     });
@@ -279,7 +280,13 @@ export async function measureF1(config) {
                 const worker = await engineProcess(base, 'cold', options);
                 try {
                     motor[i] = await worker.call(cases.three);
-                    for (const [k, ms] of Object.entries(motor[i].data)) record(i, 'frio.' + k, ms);
+                    if (i === 1 && meta.snapshotBytes) {
+                        assert(motor[i].data.restored, 'Instantánea presente pero no restaurada');
+                        meta.restauraciones = (meta.restauraciones ?? 0) + 1;
+                    }
+                    for (const [k, ms] of Object.entries(motor[i].data)) {
+                        if (k !== 'restored') record(i, 'frio.' + k, ms);
+                    }
                 } finally { await worker.close(); }
                 for (const phase of ['inmediato', 'indice', 'pasivo']) {
                     restore();

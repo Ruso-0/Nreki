@@ -7,6 +7,7 @@
  */
 
 import { codeTokenize } from "../utils/code-tokenizer.js";
+import { Postings, type FrozenKeywords } from "./keyword-snapshot.js";
 import { PorterStemmer } from "../utils/porter-stemmer.js";
 
 /** Documents of one row: r, r + ROW_SPAN, r + 2·ROW_SPAN… one per passage of a long body. */
@@ -14,11 +15,15 @@ const ROW_SPAN = 2 ** 32;
 
 export class KeywordIndex {
     /** Map from term → Map<document, TF> - unified inverted index + term frequency */
-    private invertedIndex = new Map<string, Map<number, number>>();
+    private invertedIndex = new Postings(data => {
+        const docs = new Map<number, number>();
+        for (let i = 0; i < data.length; i += 2) docs.set(data[i], data[i + 1]);
+        return docs;
+    });
     /** Map from bigram → Set of document rowids (for phrase search) */
-    private bigramIndex = new Map<string, Set<number>>();
+    private bigramIndex = new Postings(data => new Set(data));
     /** Map from rowid → tokenized terms (for delete and avgDocLen) */
-    private docTerms = new Map<number, { terms: string[]; file: string }>();
+    private docTerms = new Map<number, { terms: string[] | { length: number; packed: string }; file: string }>();
     /** Total number of documents */
     private docCount = 0;
     /** Running total of all term counts (for O(1) avgDocLen) */
@@ -85,6 +90,37 @@ export class KeywordIndex {
 
     /** Stem cache — deterministic function, no reason to recompute. */
     private stemCache = new Map<string, string>();
+
+    freeze(): FrozenKeywords | null {
+        // Skip oversized corpora before allocating a second representation.
+        if (this.totalTerms > 1_500_000 || this.docCount > 32_768) return null;
+        return {
+            rowCount: this.rowCount,
+            documents: Array.from(this.docTerms, ([doc, { file, terms }]) =>
+                [doc, file, Array.isArray(terms) ? terms.join(" ") : terms.packed, terms.length]),
+            passages: [...this.passagesOf],
+            frequencies: [...this.rowFrequency],
+            words: this.invertedIndex.freeze(),
+            bigrams: this.bigramIndex.freeze(),
+        };
+    }
+
+    static restore(snapshot: FrozenKeywords): KeywordIndex {
+        const index = new KeywordIndex();
+        for (const [doc, file, packed, length] of snapshot.documents) {
+            // BM25 needs only the token count. Unpack terms only for deletions.
+            index.docTerms.set(doc, { file, terms: { packed, length } });
+            index.totalTerms += length;
+        }
+        index.rowCount = snapshot.rowCount;
+        index.docCount = index.docTerms.size;
+        index.updateAvgDocLen();
+        index.passagesOf = new Map(snapshot.passages);
+        index.rowFrequency = new Map(snapshot.frequencies);
+        index.invertedIndex.restore(snapshot.words);
+        index.bigramIndex.restore(snapshot.bigrams);
+        return index;
+    }
 
     private stem(word: string): string {
         if (word.length <= 2) return word;
@@ -165,8 +201,10 @@ export class KeywordIndex {
     }
 
     private deleteTerms(doc: number, distinct: Set<string>): void {
-        const terms = this.docTerms.get(doc)?.terms;
-        if (!terms) return;
+        const stored = this.docTerms.get(doc)?.terms;
+        if (!stored) return;
+        // Tokenization emits ASCII terms without spaces.
+        const terms = Array.isArray(stored) ? stored : stored.packed ? stored.packed.split(" ") : [];
 
         for (const term of terms) {
             distinct.add(term);

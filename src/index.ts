@@ -691,7 +691,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
             // search after a reload does not answer "Index pending" while status
             // already shows full coverage. A cold project still indexes on first use.
             void engine.initialize().then(() => {
-                if (!closed && engine.hasIndexedFiles()) engine.ensureIndexedBackground();
+                if (!closed && engine.hasIndexedFiles()) engine.ensureIndexedBackground(true);
             }).catch((err: Error) => logger.warn(`Index reconciliation at startup skipped: ${err.message}`));
 
             if (nrekiMode === "hologram" && kernel) {

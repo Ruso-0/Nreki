@@ -568,12 +568,18 @@ export class NrekiEngine {
         await beforeDeadline(this.ensureIndexed(), scope.deadline);
     }
 
-    ensureIndexedBackground(): boolean {
+    ensureIndexedBackground(prewarm = false): boolean {
         if (this.backgroundIndexPromise || this.indexReconciled) return false;
         const session = this.indexSession;
         this.backgroundIndexPromise = this.ensureIndexed()
-            .then(() => {
+            .then(async () => {
                 logger.info("Background index reconciled with disk.");
+                // Only after connecting and reconciling. Avoid speculative work on huge
+                // trees. A concurrent lookup joins the same sliced build.
+                if (prewarm && !this.closed && session === this.indexSession && this.db.chunkCount() <= 8192) {
+                    await this.db.prepareKeywordIndex();
+                    logger.info("Background keyword index ready.");
+                }
             })
             .catch((err) => {
                 logger.error(`Background indexing failed: ${(err as Error).message}`);

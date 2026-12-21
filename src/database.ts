@@ -28,6 +28,7 @@ import type { StoredEngram } from "./utils/engram-identity.js";
 
 // ─── Motores de Búsqueda (Segregación de Dominio) ───
 import { KeywordIndex, PASSAGE_INDEX_CHARS, splitPassages } from "./search/keyword-index.js";
+import { MAX_KEYWORD_ROWS, readKeywords, writeKeywords, type KeywordIdentity } from "./search/keyword-snapshot.js";
 import { embeddingHash, embeddingInput } from "./search/embedding-input.js";
 import { isPermissionError, ProjectFilter } from "./utils/project-filter.js";
 import { readSource } from "./utils/read-source.js";
@@ -159,6 +160,8 @@ export class NrekiDB {
      * persisted, so the rebuilt index equals the one built during indexing).
      */
     private kwIndexLoaded = false;
+    private keywordRequested = false;
+    private restoredGeneration: string | null = null;
     private keywordBuild: Promise<void> | null = null;
     /** Absolute project root; path boosts are computed relative to it. */
     private projectRoot: string | null;
@@ -741,7 +744,62 @@ export class NrekiDB {
      * Keyset pages leave no open SQLite cursor across yields or an intervening DB export: each
      * page is read whole, then indexed row by row, yielding after KEYWORD_SLICE_MS of work.
      */
+    private keywordFile(): string {
+        return stateFileFor(this.dbPath, "index-lock").replace(/index-lock\.sqlite$/i, "keyword.snapshot");
+    }
+
+    private keywordIdentity(): KeywordIdentity | null {
+        const generation = this.getMetadata("keyword_generation");
+        const owner = this.getMetadata("owner_db_id");
+        const schema = this.getMetadata("parser_schema_version");
+        if (!this.projectRoot || !generation || !owner || !schema ||
+            this._chunkGeneration !== this.savedChunkGeneration || this.noSaveReason !== null) return null;
+        const count = this.chunkCount();
+        if (!count || count > MAX_KEYWORD_ROWS) return null;
+        // Hash the ordered id -> lexical inputs map, not just file mtimes or
+        // a process-local counter. A stale peer DB may reuse the same ids.
+        const digest = crypto.createHash("sha256");
+        let last = 0;
+        for (;;) {
+            const rows = this.db.exec("SELECT id,path,shorthand,raw_code,node_type,symbol_name,context_comment FROM chunks WHERE id > ? ORDER BY id LIMIT 256", [last])[0]?.values;
+            if (!rows) break;
+            for (const row of rows) {
+                last = Number(row[0]);
+                digest.update(crypto.createHash("sha256").update(JSON.stringify(row)).digest());
+            }
+        }
+        return { root: this.projectRoot, owner, schema, generation, rows: digest.digest("hex") };
+    }
+
+    private restoreKeywords(): boolean {
+        if (!this.projectRoot || this.dbPath === ":memory:" || this.closed) return false;
+        try {
+            const file = this.keywordFile();
+            if (!fs.existsSync(file)) return false;
+            const identity = this.keywordIdentity();
+            if (!identity) return false;
+            const frozen = readKeywords(file, identity);
+            if (!frozen) return false;
+            this.kwIndex = KeywordIndex.restore(frozen);
+            this.kwIndexLoaded = true;
+            this.restoredGeneration = identity.generation;
+            return true;
+        } catch { return false; } // The sliced SQL build is authoritative.
+    }
+
+    private saveKeywords(): void {
+        if (!this.projectRoot || !this.keywordRequested || !this.kwIndexLoaded) return;
+        try {
+            if (this.restoredGeneration === this.getMetadata("keyword_generation")) return;
+            const identity = this.keywordIdentity();
+            if (!identity) return;
+            const snapshot = this.kwIndex.freeze();
+            if (snapshot) writeKeywords(this.keywordFile(), identity, snapshot);
+        } catch { /* An optional accelerator must not fail a database save. */ }
+    }
+
     private *keywordPages(): Generator<void> {
+        if (this.restoreKeywords()) return;
         const index = new KeywordIndex();
         const generation = this.chunkGeneration;
         const stale = () => this.closed || this.kwIndexLoaded || generation !== this.chunkGeneration;
@@ -771,6 +829,7 @@ export class NrekiDB {
     }
 
     async prepareKeywordIndex(): Promise<void> {
+        this.keywordRequested = true;
         if (this.kwIndexLoaded) return;
         this.keywordBuild ??= (async () => {
             while (!this.kwIndexLoaded && !this.closed) {
@@ -1091,6 +1150,12 @@ export class NrekiDB {
             const pages = Number(this.db.exec("PRAGMA page_count")[0]?.values[0]?.[0] ?? 0);
             if (free >= 256 && free * 4 >= pages) this.db.run("VACUUM");
         } catch { /* best-effort compaction */ }
+        // Persist a fresh generation alongside changed rows. Unlike the RAM
+        // chunk counter this survives reopens and cannot collide across writers.
+        if (this.projectRoot && (this.savedChunkGeneration !== this._chunkGeneration ||
+            (this.keywordRequested && !this.getMetadata("keyword_generation")))) {
+            this.setMetadata("keyword_generation", crypto.randomUUID());
+        }
         const data = this.db.export(); // written as is: no Buffer copy of the whole image
         // Random suffix prevents collision between concurrent
         // MCP processes (Cursor + Claude Code terminal) writing the same DB.
@@ -1105,6 +1170,7 @@ export class NrekiDB {
         this.writtenSinceSave.clear();
         this.savedChunkGeneration = this._chunkGeneration;
         this.statsTouched = false;
+        if (this.closing) this.saveKeywords();
     }
 
     /**
