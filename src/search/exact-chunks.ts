@@ -56,9 +56,16 @@ export class ExactChunks {
         const needle = asciiLower(text);
         const { chunkIds, rawCodes } = this.cache;
         const ids: number[] = [];
+        const bodies = new Map<number, string>();
         for (let i = 0; i < folded.length; i++) {
-            if (folded[i].includes(needle) && accepts(chunkIds[i]) && matches(rawCodes[i])) ids.push(chunkIds[i]);
+            const id = chunkIds[i];
+            if (!folded[i].includes(needle) || !accepts(id) || !matches(rawCodes[i])) continue;
+            ids.push(id);
+            if (ids.length <= limit) bodies.set(id, rawCodes[i]);
         }
-        return db.chunksForHits(ids, limit);
+        // The callbacks can invalidate a revision. Only reuse verified bodies
+        // for this call, never cache rows or bypass SQL metadata and ordering.
+        const current = this.folded === folded && this.version === this.cache.version && this.generation === db.chunkGeneration;
+        return db.chunksForHits(ids, limit, current ? bodies : undefined);
     }
 }

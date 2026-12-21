@@ -62,7 +62,10 @@ function exactMatcher(term: string): (text: string) => boolean {
         return text => word.test(text);
     }
     const folded = term.toLowerCase();
-    return text => text.toLowerCase().includes(folded);
+    // A literal ASCII hit survives Unicode lowercasing. Keep the full
+    // comparison on a miss and for context-sensitive non-ASCII terms.
+    const ascii = /^[\x00-\x7f]+$/.test(term);
+    return text => (ascii && text.includes(term)) || text.toLowerCase().includes(folded);
 }
 
 /** Terms arrive as an array, or as one string with `|` or line breaks from clients without the schema. */

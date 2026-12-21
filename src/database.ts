@@ -1832,12 +1832,16 @@ export class NrekiDB {
      * Batch-fetch full chunk data for an array of chunk IDs. Single SQL query.
      * Used by all search methods to hydrate final results without N+1 queries.
      */
-    private fetchChunksBatch(ids: number[]): Map<number, ChunkRecord> {
+    private fetchChunksBatch(ids: number[], verified?: ReadonlyMap<number, string>): Map<number, ChunkRecord> {
         const result = new Map<number, ChunkRecord>();
         if (ids.length === 0) return result;
         const placeholders = ids.map(() => "?").join(",");
+        // Keep SQLite's row selection and order. Skip only the body when every
+        // requested id has already been verified against this revision.
+        const bodies = verified && ids.every(id => verified.has(id)) ? verified : undefined;
+        const codeColumn = bodies ? "NULL AS raw_code" : "raw_code";
         const stmt = this.db.prepare(
-            `SELECT id, path, shorthand, raw_code, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name
+            `SELECT id, path, shorthand, ${codeColumn}, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name
              FROM chunks WHERE id IN (${placeholders})`,
         );
         try {
@@ -1848,7 +1852,7 @@ export class NrekiDB {
                     id: row.id as number,
                     path: row.path as string,
                     shorthand: row.shorthand as string,
-                    raw_code: row.raw_code as string,
+                    raw_code: bodies?.get(row.id as number) ?? row.raw_code as string,
                     node_type: row.node_type as string,
                     start_line: row.start_line as number,
                     end_line: row.end_line as number,
@@ -1958,8 +1962,8 @@ export class NrekiDB {
     }
 
     /** Both exact scans use the same cutoff and SQL row order. */
-    chunksForHits(ids: number[], limit: number): { rows: ChunkRecord[]; total: number } {
-        return { rows: ids.length > limit ? [] : [...this.fetchChunksBatch(ids).values()], total: ids.length };
+    chunksForHits(ids: number[], limit: number, verified?: ReadonlyMap<number, string>): { rows: ChunkRecord[]; total: number } {
+        return { rows: ids.length > limit ? [] : [...this.fetchChunksBatch(ids, verified).values()], total: ids.length };
     }
 
     /** Check the entire id -> body mapping once per pair of DB/slot revisions.
