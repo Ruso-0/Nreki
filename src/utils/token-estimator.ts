@@ -11,6 +11,43 @@
  */
 
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
+import type { GrepBudget } from "../search/regex-texts.js";
+
+/** Numeric counts only. Never use a path/mtime as proof that code is still readable. */
+export class WholeFileTokens {
+    private readonly counts = new Map<string, number>();
+    private static readonly ENTRY = 256; // digest + estimated Map/key overhead
+    constructor(private readonly budget: GrepBudget) {}
+
+    count(text: string, form: "original" | "lf" | "lf-trimmed"): number {
+        // Caller supplies the actual string used for selection, after normalization.
+        const enc = getEncoder();
+        if (!enc || this.budget.limitBytes < WholeFileTokens.ENTRY) return estimateTokens(text);
+        const key = "o200k_base:" + form + ":" + createHash("sha256").update(text, "utf16le").digest("base64");
+        const hit = this.counts.get(key);
+        if (hit !== undefined) {
+            this.counts.delete(key);
+            this.counts.set(key, hit);
+            return hit;
+        }
+        let count: number;
+        try { count = enc.encode_ordinary(text).length; }
+        catch { return Math.ceil(text.length / 3.5); } // Never persist a heuristic as an exact count.
+        if (this.counts.size >= 2048 || !this.budget.reserve(WholeFileTokens.ENTRY)) {
+            const first = this.counts.keys().next();
+            if (first.done) return count;
+            this.counts.delete(first.value);
+        }
+        this.counts.set(key, count);
+        return count;
+    }
+
+    clear(): void {
+        this.budget.release(this.counts.size * WholeFileTokens.ENTRY);
+        this.counts.clear();
+    }
+}
 
 let _encoder: import("tiktoken").Tiktoken | null = null;
 let _encoderInitAttempted = false;

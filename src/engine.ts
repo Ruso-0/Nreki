@@ -21,7 +21,7 @@ import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, li
 import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
 import type { EngramRevision, MemoryChange, MemoryKey, MemoryWrite, TidyResult } from "./memory-store.js";
 import type { StoredEngram } from "./utils/engram-identity.js";
-import { estimateTokens } from "./utils/token-estimator.js";
+import { estimateTokens, WholeFileTokens } from "./utils/token-estimator.js";
 import { ASTParser, type ParseResult } from "./parser.js";
 import { Compressor, type CompressionResult } from "./compressor.js";
 import { AdvancedCompressor, type CompressionLevel, type AdvancedCompressionResult } from "./compressor.js";
@@ -147,6 +147,7 @@ class SessionTracker {
 export class NrekiEngine {
     public readonly fgCache = new FastGrepRAMCache();
     private readonly regexTexts = new RegexTexts();
+    readonly fileTokens = new WholeFileTokens(this.regexTexts.budget);
     /** The project's text files NREKI does not index, which fast_grep searches too (search/text-files.ts). */
     private readonly textFiles: ProjectTextFiles;
     private lastNavigation?: NavigationMetrics;
@@ -1780,6 +1781,7 @@ export class NrekiEngine {
 
     /** Shutdown engine: stop watcher and close database. */
     shutdown(): void {
+        this.fileTokens.clear();
         if (this.closed) return;
         this.closed = true;
         this.resetGraph();

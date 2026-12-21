@@ -1430,7 +1430,7 @@ async function completeContext(
             }
         } catch { /* graph unavailable: no importer line */ }
         const fileText = source?.replace(/\r\n/g, "\n") ?? null;
-        const fileTokens = fileText === null ? 0 : estimateTokens(fileText);
+        const fileTokens = fileText === null ? 0 : engine.fileTokens.count(fileText, "lf");
         if (fileText !== null && !countedRawFiles.has(file)) {
             countedRawFiles.add(file);
             rawFilesTokens += fileTokens;
@@ -1441,14 +1441,15 @@ async function completeContext(
         const secondaryOnly = items.every(p => p.via === "search" && !primarySearch.has(rel));
         if (searchLed && fileText !== null) {
             const body = fileText.trimEnd();
+            const bodyTokens = body === fileText ? fileTokens : engine.fileTokens.count(body, "lf-trimmed");
             const lines = body.split("\n").length;
             const header = `// ${rel} (whole file, ${lines}L)${importers}${engramComments(notes)}`;
-            const cost = estimateTokens(header) + estimateTokens(body) + 2;
+            const cost = estimateTokens(header) + bodyTokens + 2;
             const maxItemLines = items.reduce((max, p) => Math.max(max, p.chunk.end_line - p.chunk.start_line + 1), 0);
             const dominantEpicenter = isEpicenter && maxItemLines >= lines * 0.85;
             const wholeLimit = dominantEpicenter ? PRIMARY_WHOLE_FILE_LINES : secondaryOnly ? SECONDARY_WHOLE_FILE_LINES : WHOLE_FILE_LINES;
             const wholeTokLimit = dominantEpicenter ? PRIMARY_WHOLE_FILE_TOKENS : WHOLE_FILE_TOKENS;
-            if (lines <= wholeLimit && estimateTokens(body) <= wholeTokLimit &&
+            if (lines <= wholeLimit && bodyTokens <= wholeTokLimit &&
                 (used + cost <= budget || (nBlocks === 0 && !strict))) {
                 used += cost;
                 addBlock(`${header}\n${body}`);

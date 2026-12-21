@@ -1,5 +1,6 @@
 // F0. Adaptación del medir.mjs del 21-12-2026. No ejecutar en paralelo con otro banco.
 // node bench/plan/latencia.mjs {30 6 | 20 0 perfil lf | 200 0 transporte | tabla}
+// node bench/plan/latencia.mjs f1 rapido|frio|completo <id> <worktree-control> [30] [6]
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -24,7 +25,11 @@ const sdk = part => import('@modelcontextprotocol/sdk/' + part + '.js');
 const tool = 'nreki_navigate';
 const clientInfo = { name: 'context-local-audit', version: '1.0.0' };
 
-if (process.argv[2] === 'eco') {
+if (process.argv[2] === 'f1') {
+    const { measureF1 } = await import('./latencia-f1.mjs');
+    const audit = path.resolve(process.env.F0_DIR, '../auditoria-context-20261221/master.json');
+    await measureF1({ repo, clientInfo, tool, pairs, fingerprint, cases: read(audit).cases });
+} else if (process.argv[2] === 'eco') {
     await echoServer();
 } else {
     assert(process.env.F0_DIR, 'Indica F0_DIR');
