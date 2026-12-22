@@ -207,8 +207,18 @@ export class ProjectTextFiles {
         return this.filters ??= this.newFilters();
     }
 
-    private newFilters(): ProjectFilter[] {
-        return this.roots.map(root => new ProjectFilter(root, this.ignorePaths, { dotFolders: TEXT_DOT_FOLDERS }));
+    private newFilters(tracked?: boolean): ProjectFilter[] {
+        return this.roots.map(root => new ProjectFilter(root, this.ignorePaths, { dotFolders: TEXT_DOT_FOLDERS, tracked }));
+    }
+
+    /**
+     * Tells the files, code or text, that are read only while Git tracks them, under the rules of this moment. The
+     * text files' rules admit every file that the index's own do. For one use: it keeps what it learns of folders.
+     */
+    dependsOnGit(): (file: string) => boolean {
+        const whenTracked = this.newFilters(true), otherwise = this.newFilters(false);
+        return file => this.textName(file) && whenTracked.some((filter, i) =>
+            !otherwise[i].allowsPath(file, false, true) && filter.allowsPath(file, false, true));
     }
 
     /** Every root walked for the text files (with no watcher, under rules read afresh). */

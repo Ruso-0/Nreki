@@ -1643,8 +1643,12 @@ export class NrekiEngine {
             });
 
         // .git is outside the source watcher (and can be in a linked checkout).
-        // Check the index alone. Ordinary lookups need no extra filesystem work.
-        const gitChecks = filters.flatMap(filter => GitIndex.around(filter.root)?.membershipCheck() ?? []);
+        // Check the index alone. Ordinary lookups need no extra filesystem work. The commits of every day change
+        // no rule: checking a project of 42,000 files again after each `git add` left `context` 38 s without its index.
+        const gitChecks = filters.flatMap(filter => GitIndex.around(filter.root)?.membershipCheck(() => {
+            const dependsOnGit = this.textFiles.dependsOnGit();
+            return name => dependsOnGit(path.join(filter.root, name));
+        }) ?? []);
         const watcher = this.watcher;
         this.watcherReady = new Promise((resolve, reject) => {
             watcher.once("ready", () => {

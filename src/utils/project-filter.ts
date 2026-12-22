@@ -141,10 +141,16 @@ export class ProjectFilter {
     private directoryCache = new Map<string, boolean>();
     /** undefined until a rule would leave something out. */
     private gitIndex: GitIndex | null | undefined;
-    constructor(root: string, ignorePaths: string[] = DEFAULT_IGNORE, options: { dotFolders?: ReadonlySet<string> } = {}) {
+    /** Every path counts as tracked, or none does, whatever Git's index says. */
+    private readonly tracked: boolean | undefined;
+    constructor(
+        root: string, ignorePaths: string[] = DEFAULT_IGNORE,
+        options: { dotFolders?: ReadonlySet<string>; tracked?: boolean } = {},
+    ) {
         this.root = path.resolve(root);
         this.custom = picomatch(ignorePaths);
         this.dotFolders = options.dotFolders ?? new Set();
+        this.tracked = options.tracked;
     }
 
     /** The rules in force for entries of `dir`, or null when an ignore file on the way cannot be read. */
@@ -227,6 +233,7 @@ export class ProjectFilter {
 
     /** git tracks this file, or something below this folder. */
     private isTracked(relative: string, directory: boolean): boolean {
+        if (this.tracked !== undefined) return this.tracked;
         if (this.gitIndex === undefined) this.gitIndex = GitIndex.around(this.root);
         return this.gitIndex?.tracks(relative, directory) ?? false;
     }

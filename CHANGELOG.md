@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- **Live Git changes update search results.** The watcher checks the Git index once a second. Staging or untracking an ignored file refreshes both code and text results, even if the working tree is unchanged. Generated files in `build` and `coverage` stay out unless Git tracks them individually.
+- **Live Git changes update search results.** The watcher checks the Git index once a second. Staging or untracking an ignored file refreshes both code and text results, even if the working tree is unchanged. An ordinary `git add` or commit changes nothing that NREKI reads, so it checks nothing again. Generated files in `build` and `coverage` stay out unless Git tracks them individually.
 - **`context` masks sensitive settings in inline maps.** Quoted values with spaces, punctuation or escaped quotes are masked through the end of the value.
 
 - **`context` with `terms` also reads the text files NREKI does not index.** It looked only in the indexed code, so it never named a migration in `.sql`, a rule in `.yaml` or a page in `.vue`, and it listed their text as "not in the indexed code". In 2,208 public fixes, 7 % change a file of that kind. Those files are searched as `fast_grep` already did, and also by their name: under the same rules, never indexed, saved or sent to Voyage. The ranking of code does not change, and a document comes after the code that does what it says. The server reads them ahead in the background. An answer waits for them 300 ms at most, and says so when it goes on without them. Keys, passwords and credentials in URLs beside the lines that were asked for are shown as `<redacted>`.

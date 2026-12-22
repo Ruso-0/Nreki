@@ -84,18 +84,23 @@ export class GitIndex {
     }
 
     /** Git can stage or untrack an ignored file without touching the working tree.
-     * Rewriting the same set of paths (e.g. git status) changes no admission rule. */
-    membershipCheck(): () => boolean {
+     * Rewriting the same set of paths (e.g. git status) changes no admission rule, and neither does a name that is
+     * read, or left out, whether Git tracks it or not: `rules` is asked on each change which names depend on it. */
+    membershipCheck(rules: () => (relative: string) => boolean): () => boolean {
         let previous = readTracked(this.file);
         const prefix = fold(this.prefix);
-        const added = (a: Tracked, b: Tracked) => {
-            for (const file of a.files) if (file.startsWith(prefix) && !b.files.has(file)) return true;
-            return false;
-        };
         return () => {
             const before = previous;
             previous = readTracked(this.file, before);
-            return before !== previous && (added(previous, before) || added(before, previous));
+            if (before === previous) return false;
+            let matters: ((relative: string) => boolean) | undefined;
+            const added = (a: Tracked, b: Tracked) => {
+                for (const file of a.files) {
+                    if (file.startsWith(prefix) && !b.files.has(file) && (matters ??= rules())(file.slice(prefix.length))) return true;
+                }
+                return false;
+            };
+            return added(previous, before) || added(before, previous);
         };
     }
 }

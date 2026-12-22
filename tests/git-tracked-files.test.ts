@@ -151,7 +151,10 @@ describe("files git tracks are read whatever .gitignore names", () => {
         const root = folder();
         write(root, { "app/a.ts": code("one"), "other/b.ts": code("two") });
         git(root, "init", "-q");
-        const changed = GitIndex.around(path.join(root, "app"))!.membershipCheck();
+        const changed = GitIndex.around(path.join(root, "app"))!.membershipCheck(() => name => name !== "ordinary.ts");
+        write(root, { "app/ordinary.ts": code("ordinary") });
+        git(root, "add", "app/ordinary.ts");
+        expect(changed()).toBe(false);
         git(root, "add", "other/b.ts");
         expect(changed()).toBe(false);
         git(root, "add", "app/a.ts");
@@ -196,6 +199,35 @@ describe("files git tracks are read whatever .gitignore names", () => {
         expect(result.content[0].text).toContain("src/b.gen.ts");
         expect(result.content[0].text).toContain("db/b.sql");
         expect(result.content[0].text).not.toMatch(/a\.gen\.ts|a\.sql/);
+    });
+
+    it("checks the project again only when a file staged or untracked was read, or left out, because of Git", async () => {
+        const root = folder();
+        write(root, { ".gitignore": "*.gen.ts\n", "src/a.ts": code("one"), "src/hidden.gen.ts": code("hidden") });
+        git(root, "init", "-q");
+        git(root, "add", "-A");
+        const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
+        cleanups.push(() => engine.shutdown());
+        await engine.ensureIndexed();
+        await engine.startWatcher();
+        const restarted = vi.spyOn(engine, "startWatcher");
+        const oneLook = () => new Promise(resolve => setTimeout(resolve, 1500));
+        // The commits of every day: new files, settings, a lockfile, an image, and one that is not tracked any more.
+        write(root, {
+            "src/b.ts": code("two"), "docs/c.md": "three\n", ".github/ci.yml": "on: push\n", "package-lock.json": "{}\n", "build/icon.png": "png",
+        });
+        git(root, "add", "-A");
+        await oneLook();
+        git(root, "rm", "-q", "--cached", "src/a.ts");
+        await oneLook();
+        expect(restarted).not.toHaveBeenCalled();
+        expect(engine.hasFreshIndex()).toBe(true);
+        git(root, "add", "-f", "src/hidden.gen.ts");
+        await vi.waitFor(async () => {
+            expect(restarted).toHaveBeenCalled();
+            expect(engine.hasFreshIndex()).toBe(true);
+            expect((await engine.fastGrep("hidden", 20)).map(hit => path.basename(hit.path))).toContain("hidden.gen.ts");
+        }, { timeout: 8000 });
     });
 
     it("keeps top-level routes and requested Git-tracked text in the same answer with LF and CRLF", async () => {
