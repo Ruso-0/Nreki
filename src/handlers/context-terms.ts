@@ -81,15 +81,28 @@ function exactMatcher(term: string): (text: string, folded?: string) => boolean 
     return (text, folded) => (folded ?? text.toLowerCase()).includes(low);
 }
 
+/** How the path of a file that the term names ends, in lowercase: `\doc\date.md` for `./doc/date.md`. */
+const pathEnding = (term: string): string => path.sep + term.replace(/^\.?[\\/]+/, "").replace(/[\\/]/g, path.sep).toLowerCase();
+
+/** The files that each term names. */
+function filesNamed(terms: string[], files: string[]): Map<string, string[]> {
+    const endings = terms.map(term => ({ term, ending: pathEnding(term) }));
+    const names = new Set(endings.map(e => path.basename(e.ending)));
+    const found = new Map<string, string[]>();
+    for (const file of files) {
+        const place = file.toLowerCase();
+        if (!names.has(place.slice(place.lastIndexOf(path.sep) + 1))) continue;
+        for (const { term, ending } of endings) if (place.endsWith(ending)) found.set(term, [...found.get(term) ?? [], file]);
+    }
+    return found;
+}
+
 /**
  * Which terms a whole file holds, in its text or as its name (`agentes.yaml`, `config/agentes.yaml`).
  * The case of the text is folded once: a project can have megabytes of text files.
  */
 function fileSearch(terms: string[]): (file: string, text: string) => boolean[] {
-    const tests = terms.map(term => ({
-        matches: exactMatcher(term),
-        name: path.sep + term.replace(/^\.?[\\/]+/, "").replace(/[\\/]/g, path.sep).toLowerCase(),
-    }));
+    const tests = terms.map(term => ({ matches: exactMatcher(term), name: pathEnding(term) }));
     return (file, text) => {
         const folded = text.toLowerCase(), place = file.toLowerCase();
         return tests.map(t => t.matches(text, folded) || place.endsWith(t.name));
@@ -133,9 +146,10 @@ export function listsIssues(task: string): boolean {
 async function rankExcerpts(
     engine: NrekiEngine, root: string, issues: string[], separate: boolean, terms: string[], accepts: (file: string) => boolean,
     texts: TextRow[],
-): Promise<{ ranked: Excerpt[]; absent: string[] }> {
+): Promise<{ ranked: Excerpt[]; absent: string[]; asked: string[] }> {
     const index = await engine.passageIndex(accepts);
     texts = texts.filter(t => accepts(t.row.path));
+    const byName = filesNamed(terms, [...index.files(), ...texts.map(t => t.row.path)]);
     const found = new Map<string, Excerpt>();
     const passages = new Map<number, ReturnType<typeof splitPassages>>();
     const cut = (row: ChunkRecord) => {
@@ -225,8 +239,13 @@ async function rankExcerpts(
         e.score = e.words + (Math.min(1, e.exact / (text ? strongestInText : strongest)) + named) * prior;
     }
     const ranked = [...found.values()].sort((a, b) => b.score - a.score || (a.last - a.first) - (b.last - b.first));
-    const inPath = (term: string) => ranked.some(e => e.rel.toLowerCase().includes(term.toLowerCase()));
-    return { ranked, absent: absent.filter(term => !inPath(term)) };
+    const inPath = (term: string) => byName.has(term) || ranked.some(e => e.rel.toLowerCase().includes(term.toLowerCase()));
+    // The file with that whole path, or the few whose path ends so: `index.ts` names too many to say anything.
+    const asked = [...byName].flatMap(([term, files]) => {
+        const whole = files.filter(file => file.length === root.length + pathEnding(term).length);
+        return whole.length > 0 ? whole : files.length <= PLACES_PER_FILE ? files : [];
+    });
+    return { ranked, absent: absent.filter(term => !inPath(term)), asked: [...new Set(asked)] };
 }
 
 /** Best first, with a discount for each excerpt a file already has, until the budget is spent. Each issue's lead goes before. */
@@ -291,7 +310,7 @@ export async function contextForTerms(
         text.holds = search(e.file, text.row.raw_code);
         return true;
     };
-    let { ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, accepts, texts ?? []);
+    let { ranked, absent, asked } = await rankExcerpts(engine, root, issues, separate, terms, accepts, texts ?? []);
     let chosen: Excerpt[] = [];
     const small = (e: Excerpt): Excerpt | null => {
         const source = read(e.rel)?.replace(/\r\n/g, "\n").trimEnd();
@@ -310,7 +329,7 @@ export async function contextForTerms(
             if (await refreshed(e, source)) changed = true;
         }
         if (!changed && [...sources.values()].every(s => s !== null)) break;
-        ({ ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null, texts ?? []));
+        ({ ranked, absent, asked } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null, texts ?? []));
         chosen = choose(ranked, codeTokens, small);
     }
     const linesOf = new Map<string, string[]>();
@@ -365,14 +384,25 @@ export async function contextForTerms(
             if (list.length < PLACES_PER_FILE && !list.some(o => holds(o, e) || holds(e, o))) list.push(e);
         } else if (places.size < LIST_FILES) places.set(e.rel, [e]);
     }
+    const line = (rel: string, list: Excerpt[]): string => {
+        const where = list.sort((a, b) => a.first - b.first).map(e => `${placeName(e)} L${e.first}-L${e.last}`.trim()).join(", ");
+        return where ? `${rel}: ${where}` : rel;
+    };
     const rows: string[] = [];
+    const shown = new Set(chosen.map(e => e.rel));
     let listed = 0;
     for (const [rel, list] of places) {
-        const row = `${rel}: ${list.sort((a, b) => a.first - b.first).map(e => `${placeName(e)} L${e.first}-L${e.last}`.trim()).join(", ")}`;
+        const row = line(rel, list);
         const cost = estimateTokens(row) + 1;
         if (listed + cost > listTokens) break;
         listed += cost;
         rows.push(row);
+        shown.add(rel);
+    }
+    // A file asked for by its name is always there: the caller would have to look whether it exists.
+    for (const file of asked) {
+        const rel = path.relative(root, file).replace(/\\/g, "/");
+        if (!shown.has(rel)) rows.push(line(rel, places.get(rel) ?? ranked.filter(e => e.rel === rel).slice(0, 1)));
     }
 
     // No receipt here: in 110 recorded sessions one call used one, and its line came with every answer.
@@ -380,7 +410,7 @@ export async function contextForTerms(
     const render = (shownRows: string[]) => [
         `\`\`\`\n${blocks.join("\n\n")}\n\`\`\``,
         ...(shownRows.length ? [`more candidates, best first:\n${shownRows.join("\n")}`] : []),
-        ...(absent.length ? [`not in the ${texts ? "project's code or text files" : "indexed code"}: ${absent.join(", ")}`] : []),
+        ...(absent.length ? [`not in the ${texts ? "files NREKI reads" : "indexed code"}: ${absent.join(", ")}`] : []),
         ...(hint ? [hint] : []),
     ].join("\n");
     let text = render(rows);

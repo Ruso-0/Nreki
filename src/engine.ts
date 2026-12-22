@@ -1030,14 +1030,17 @@ export class NrekiEngine {
     /** The two searches behind context with `terms`: by words, passage by passage, and by exact text. */
     async passageIndex(acceptsPath: (file: string) => boolean): Promise<{
         total: number;
+        files: () => string[];
         byWords: (query: string, limit: number) => Array<{ row: ChunkRecord; passage: number; score: number }>;
         holding: (text: string, limit: number, matches: (code: string) => boolean) => { rows: ChunkRecord[]; total: number };
     }> {
         await this.ensureIndexedForLookup();
         await this.db.prepareKeywordIndex();
-        const accepts = this.db.chunkScope(file => acceptsPath(file) && !this.isUnreadable(file));
+        const readable = (file: string) => acceptsPath(file) && !this.isUnreadable(file);
+        const accepts = this.db.chunkScope(readable);
         return {
             total: this.db.chunkCount(),
+            files: () => this.db.getIndexedPaths().filter(readable),
             byWords: (query, limit) => this.db.searchPassages(query, limit, accepts),
             holding: (text, limit, matches) => this.db.chunksContaining(text, limit, accepts, matches),
         };

@@ -139,7 +139,7 @@ describe("context with terms", () => {
     it("names the terms that are nowhere, so nobody greps for them again", async () => {
         const { ask } = await project(others);
         const text = await ask({ query: "the table shows wrong rows", terms: ["loadRows", "fetchTableRows", "Other3"] });
-        expect(text).toContain("not in the project's code or text files: fetchTableRows");
+        expect(text).toContain("not in the files NREKI reads: fetchTableRows");
         expect(text).not.toMatch(/not in the .*(?:loadRows|Other3)/);
     });
 
@@ -255,7 +255,7 @@ create policy "lectura publica" on public.certificados
     it("names a term that neither code nor text holds, and no other", async () => {
         const { ask } = await project(files);
         const text = await ask({ query: "anyone can read every certificate", terms: ["create policy", "fetchTableRows"] });
-        expect(text).toMatch(/not in the project's code or text files: fetchTableRows$/m);
+        expect(text).toMatch(/not in the files NREKI reads: fetchTableRows$/m);
     });
 
     it("finds one by its name, and never says that a file of the project is not there", async () => {
@@ -266,7 +266,24 @@ create policy "lectura publica" on public.certificados
             expect(text, term).not.toContain("not in the");
         }
         // A name is a whole one: `gentes.yaml` is no file of the project.
-        expect(await ask({ query: "the table shows wrong rows", terms: ["loadRows", "gentes.yaml"] })).toMatch(/not in the project's code or text files: gentes\.yaml$/m);
+        expect(await ask({ query: "the table shows wrong rows", terms: ["loadRows", "gentes.yaml"] })).toMatch(/not in the files NREKI reads: gentes\.yaml$/m);
+    });
+
+    it("names every file that a term names, however many others hold the terms better", async () => {
+        const pages = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`src/pages/Form${i}Rows.tsx`, others["src/pages/Other3.tsx"].replaceAll("3", String(i))]));
+        const long = `export function unrelated() {\n${Array.from({ length: 70 }, (_, i) => `  step(${i}, "alpha", "beta", "gamma")`).join("\n")}\n}\n`;
+        const same = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`src/form${i}/list.ts`, long]));
+        const { ask } = await project({ ...pages, ...same, "docs/list.md": "Nothing about it.\n", "src/pages/form/list.tsx": long });
+        const ordinary = { query: "the table shows wrong rows", terms: ["loadRows", "<Table"] };
+        expect(await ask(ordinary)).not.toMatch(/list\.(?:md|tsx)/);
+        const text = await ask({ ...ordinary, terms: [...ordinary.terms, "docs/list.md", "form/list.tsx"] });
+        for (const file of ["src/pages/form/list.tsx", "docs/list.md"]) expect(text).toContain(file);
+        expect(text).not.toContain("not in the");
+        // A name that many files have says little: it is neither listed nor reported as missing. With its folder, it is one file.
+        expect(await ask({ ...ordinary, terms: [...ordinary.terms, "list.ts"] })).not.toMatch(/not in the|\/list\.ts\b/);
+        expect(await ask({ ...ordinary, terms: [...ordinary.terms, "form3/list.ts"] })).toContain("src/form3/list.ts");
+        // The caller's own limits come first.
+        expect(await ask({ ...ordinary, terms: [...ordinary.terms, "form3/list.ts"], path: "src/pages" })).not.toContain("src/form3");
     });
 
     it("blanks what looks like a secret beside the lines that were asked for, and nothing else", async () => {
