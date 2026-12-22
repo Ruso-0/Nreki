@@ -163,7 +163,7 @@ async function rankExcerpts(
 }
 
 /** Best first, with a discount for each excerpt a file already has, until the budget is spent. Each issue's lead goes before. */
-function choose(ranked: Excerpt[], budget: number, small: (e: Excerpt) => Excerpt | null): Excerpt[] {
+function choose(ranked: Excerpt[], budget: number, costs: Map<string, number>, small: (e: Excerpt) => Excerpt | null): Excerpt[] {
     const pool = ranked.filter((e, i) => i < 200 || e.leads);
     const perFile = new Map<string, number>();
     const value = (e: Excerpt) => (e.leads ? 10 : 0) + e.score * SAME_FILE ** (perFile.get(e.rel) ?? 0);
@@ -175,9 +175,15 @@ function choose(ranked: Excerpt[], budget: number, small: (e: Excerpt) => Excerp
         const [found] = pool.splice(best, 1);
         const e = small(found) ?? found;
         if (chosen.some(o => holds(o, e) || holds(e, o))) continue;
-        const cost = estimateTokens(e.code) + 22;
-        // One minified line can exceed the whole answer: it stays in the list, with its lines.
-        if (used + cost > budget && (chosen.length > 0 || cost > budget * 1.5)) {
+        const room = chosen.length ? budget - used : budget * 1.5;
+        // No o200k_base token spans more than 128 bytes. Even a short file
+        // can contain a minified line that cannot fit, including its heading.
+        let cost = Infinity;
+        if (e.code.length / 128 + 22 <= room) {
+            cost = costs.get(e.code) ?? (estimateTokens(e.code) + 22);
+            costs.set(e.code, cost);
+        }
+        if (cost > room) {
             if (used > budget * 0.8) break;
             continue;
         }
@@ -209,6 +215,7 @@ export async function contextForTerms(
     // A caller that states a budget wants that much: the excerpts take two thirds, the places to look the rest.
     const codeTokens = tokenBudget === undefined ? CODE_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.66);
     const listTokens = tokenBudget === undefined ? LIST_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.34);
+    const costs = new Map<string, number>();
     let { ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, accepts);
     let chosen: Excerpt[] = [];
     const small = (e: Excerpt, preview?: Map<string, string>): Excerpt | null => {
@@ -230,7 +237,7 @@ export async function contextForTerms(
         // Reuse at most one admitted read between synchronous selection and
         // the first disk check. Never use it after an await or a new ranking.
         const preview = new Map<string, string>();
-        chosen = choose(ranked, codeTokens, e => small(e, preview));
+        chosen = choose(ranked, codeTokens, costs, e => small(e, preview));
         let changed = false;
         for (const e of chosen) {
             if (sources.has(e.rel)) continue;
@@ -241,7 +248,7 @@ export async function contextForTerms(
         }
         if (!changed && [...sources.values()].every(s => s !== null)) break;
         ({ ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null));
-        chosen = choose(ranked, codeTokens, small);
+        chosen = choose(ranked, codeTokens, costs, small);
     }
     /** The excerpt as whole lines of the current file, or nothing when the file says something else there. */
     const current = (e: Excerpt): Excerpt[] => {

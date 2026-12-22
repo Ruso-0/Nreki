@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as estimator from "../src/utils/token-estimator.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { searchTerms } from "../src/handlers/context-terms.js";
@@ -86,6 +87,40 @@ describe("the whole body of a long function can be found", () => {
 });
 
 describe("context with terms", () => {
+    it("skips a 200 KiB file in 12 lines and counts a repeated candidate only once per question", async () => {
+        const make = (n: number) => Array.from({ length: 12 }, (_, i) =>
+            `export const findParcel${i} = "${"ab ".repeat(n)}";`).join("\n");
+        const large = make(5700), medium = make(120);
+        expect(large.length).toBeGreaterThanOrEqual(200 * 1024);
+        const { ask } = await project({
+            "src/big.ts": large, "src/medium.ts": medium,
+            "src/small.ts": "export function findParcelKey() { return 42; }",
+        });
+        const counts = vi.spyOn(estimator, "estimateTokens");
+        try {
+            for (let i = 0; i < 2; i++) {
+                counts.mockClear();
+                const text = await ask({ query: "locate findParcel", terms: ["findParcel"] });
+                expect(text).toContain("findParcelKey");
+                expect(text).toContain("src/big.ts");
+                expect(counts.mock.calls.filter(([s]) => s === large)).toHaveLength(0);
+                expect(counts.mock.calls.filter(([s]) => s === medium)).toHaveLength(1);
+            }
+        } finally { counts.mockRestore(); }
+    });
+
+    it("allows one first excerpt larger than the ordinary budget, but no extra file", async () => {
+        // Even the lower bound exceeds 200. It must see the first excerpt's allowance.
+        const body = "export const parcelLabel = '" + " ".repeat(26_400) + "';";
+        expect(body.length / 128).toBeGreaterThan(200);
+        expect(estimateTokens(body) + 22).toBeGreaterThan(200);
+        expect(estimateTokens(body) + 22).toBeLessThan(300);
+        const { ask } = await project({ "main.ts": body, "other.ts": "export const parcel = 1;" });
+        const text = await ask({ query: "parcelLabel", terms: ["parcelLabel"] });
+        expect(text).toContain(body);
+        expect(text).not.toContain("export const parcel =");
+    });
+
     it("shows the lines that hold what the caller would grep for, and says where else to look", async () => {
         const { ask } = await project({ "src/pages/ComplaintsPage.tsx": page, ...others, "src/lib/dates.ts": "export const today = () => new Date().toISOString().split('T')[0]\n" });
         const task = "What the last person wrote is still there";
