@@ -13,6 +13,7 @@ function asciiLower(s: string): string {
  */
 export class ExactChunks {
     private folded: string[] | undefined;
+    private nulIds: number[] = [];
     private bytes = 0;
     private generation = -1;
     private version = -1;
@@ -23,6 +24,7 @@ export class ExactChunks {
 
     clear(): void {
         this.folded = undefined;
+        this.nulIds = [];
         this.budget.release(this.bytes);
         this.bytes = 0;
         this.generation = -1;
@@ -42,8 +44,10 @@ export class ExactChunks {
             bytes += 2 * text.length;
             if (bytes > this.budget.limitBytes - this.budget.usedBytes) return;
         }
-        if (!db.matchesChunkSlots(cache)) return;
+        const nulIds: number[] = [];
+        if (!db.matchesChunkSlots(cache, nulIds)) return;
         if (!this.budget.reserve(bytes, "folded")) return;
+        this.nulIds = nulIds;
         this.bytes = bytes;
         this.folded = cache.rawCodes.map(asciiLower);
         return this.folded;
@@ -56,10 +60,13 @@ export class ExactChunks {
         const needle = asciiLower(text);
         const { chunkIds, rawCodes } = this.cache;
         const ids: number[] = [];
+        // Overlay the SQL decisions in slot order so scope and matcher callbacks
+        // see each candidate exactly once, including those after a NUL.
+        const sql = this.nulIds.length ? db.chunkMatchesById(this.nulIds, text) : undefined;
         const bodies = new Map<number, string>();
         for (let i = 0; i < folded.length; i++) {
             const id = chunkIds[i];
-            if (!folded[i].includes(needle) || !accepts(id) || !matches(rawCodes[i])) continue;
+            if (!(sql?.get(id) ?? folded[i].includes(needle)) || !accepts(id) || !matches(rawCodes[i])) continue;
             ids.push(id);
             if (ids.length <= limit) bodies.set(id, rawCodes[i]);
         }

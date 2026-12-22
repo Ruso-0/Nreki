@@ -1987,9 +1987,10 @@ export class NrekiDB {
 
     /** Check the entire id -> body mapping once per pair of DB/slot revisions.
      * Counts alone can conceal a replacement or an incomplete peer merge.
-     * Non-monotone slots and embedded NULs take the conservative SQL path.
+     * Collect NUL slots so SQLite searches the full value even when a binding
+     * exposes only the prefix. The JS matcher still sees the same body as SQL.
      */
-    matchesChunkSlots(cache: FastGrepRAMCache): boolean {
+    matchesChunkSlots(cache: FastGrepRAMCache, nulIds?: number[]): boolean {
         this.verifiedSlots = undefined;
         const { chunkIds: ids, rawCodes: texts } = cache;
         if (ids.length !== texts.length) return false;
@@ -1999,7 +2000,12 @@ export class NrekiDB {
                 if (!ids[i]) continue;
                 if (!stmt.step()) return false;
                 const [id, body, nul] = stmt.get();
-                if (id !== ids[i] || body !== texts[i] || nul !== 0) return false;
+                if (id !== ids[i] || body !== texts[i]) return false;
+                if (nul !== 0) {
+                    // Bound the per-term query. A larger exception list uses the full SQL scan.
+                    if (!nulIds || nulIds.length >= 64) return false;
+                    nulIds.push(ids[i]);
+                }
             }
             if (stmt.step()) return false;
             // Without holes the verified ids are strictly increasing. The DB
@@ -2009,6 +2015,16 @@ export class NrekiDB {
             };
             return true;
         } finally { stmt.free(); }
+    }
+
+    /** SQL decides both hits and misses for NUL slots, before any user callbacks. */
+    chunkMatchesById(ids: number[], text: string): Map<number, boolean> {
+        const slots = ids.map(() => "?").join(",");
+        const result = this.db.exec(
+            `SELECT id, instr(lower(raw_code), lower(?)) > 0 FROM chunks WHERE id IN (${slots})`,
+            [text, ...ids],
+        );
+        return new Map((result[0]?.values ?? []).map(([id, hit]) => [Number(id), hit === 1]));
     }
 
     chunkCount(): number {

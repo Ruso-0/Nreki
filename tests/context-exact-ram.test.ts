@@ -5,6 +5,8 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
+import { contextForTerms } from "../src/handlers/context-terms.js";
+import type { RouterDependencies } from "../src/router.js";
 import { ExactChunks } from "../src/search/exact-chunks.js";
 import { FastGrepRAMCache } from "../src/search/fastgrep-cache.js";
 import { GrepBudget } from "../src/search/regex-texts.js";
@@ -44,6 +46,83 @@ describe("context exact prefilter agrees with SQLite", () => {
                 }
             }
         }
+    });
+
+    it("merges SQL-only hits in id order across NULs, tombstones and compaction", () => {
+        const file = path.join(root, "mixed.json");
+        const hidden = insert(file, "prefix\0FoO");
+        const visible = insert(file, "foo\0foo");
+        insert(b, "foo");
+        cache.populateFromDatabase(db);
+        const ram = new ExactChunks(cache, new GrepBudget());
+        const fallback = vi.spyOn(db, "chunksContaining");
+        const exceptions = vi.spyOn(db, "chunkMatchesById");
+        const compare = (limit: number, deny?: number) => {
+            const seen: number[] = [];
+            const accepts = (id: number) => { seen.push(id); return id !== deny; };
+            const expected = db.chunksContaining("foo", limit, accepts, yes);
+            const order = seen.splice(0);
+            expect(order).toContain(hidden);
+            fallback.mockClear();
+            expect(ram.find(db, "foo", limit, accepts, yes)).toEqual(expected);
+            expect(seen).toEqual(order);
+            expect(fallback).not.toHaveBeenCalled();
+            expect(exceptions).toHaveBeenLastCalledWith([hidden, visible], "foo");
+        };
+        compare(10);
+        compare(4);
+        compare(4, hidden);
+        db.clearChunks(a);
+        cache.tombstoneByPath(a);
+        compare(4);
+        cache.compact();
+        compare(4, visible);
+        db.clearChunks(file);
+        cache.tombstoneByPath(file);
+        exceptions.mockClear();
+        expect(ram.find(db, "foo", 10, yes, yes).total).toBe(2);
+        expect(exceptions).not.toHaveBeenCalled();
+        expect(fallback).not.toHaveBeenCalled();
+    });
+
+    it("matches SQL on UTF-16 bytes after a NUL, including the real context filter", async () => {
+        const file = path.join(root, "utf16.json");
+        // Valid UTF-16 letters whose little-endian bytes happen to spell an ASCII word.
+        const value = Buffer.from("needle").toString("utf16le");
+        fs.writeFileSync(file, "\uFEFF" + JSON.stringify({ value }), "utf16le");
+        const id = insert(file, fs.readFileSync(file, "utf8"));
+        cache.populateFromDatabase(db);
+        const ram = new ExactChunks(cache, new GrepBudget());
+        const expected = db.chunksContaining("needle", 10, yes, yes);
+        expect(expected.rows.map(row => row.id)).toEqual([id]);
+        const fallback = vi.spyOn(db, "chunksContaining");
+        expect(ram.find(db, "needle", 10, yes, yes)).toEqual(expected);
+        expect(fallback).not.toHaveBeenCalled();
+        const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, "unused.db") });
+        const holding = vi.fn((text: string, limit: number, matches: (code: string) => boolean) => {
+            const control = db.chunksContaining(text, limit, yes, matches);
+            fallback.mockClear();
+            const result = ram.find(db, text, limit, yes, matches);
+            expect(result).toEqual(control);
+            // Only exercise ranking's matcher, without triggering disk reconciliation.
+            return { rows: [], total: result.total };
+        });
+        vi.spyOn(engine, "passageIndex").mockResolvedValue({ total: db.chunkCount(), byWords: () => [], holding });
+        try {
+            await contextForTerms({ engine } as RouterDependencies, "needle", [], ["needle"], yes, () => null, "");
+            expect(holding).toHaveBeenCalledOnce();
+            expect(fallback).not.toHaveBeenCalled();
+        } finally { engine.shutdown(); }
+    });
+
+    it("uses the full SQL scan when more than 64 bodies have NULs", () => {
+        for (let i = 0; i < 65; i++) insert(a, "prefix\0foo");
+        cache.populateFromDatabase(db);
+        const ram = new ExactChunks(cache, new GrepBudget());
+        const expected = db.chunksContaining("foo", 100, yes, yes);
+        const fallback = vi.spyOn(db, "chunksContaining");
+        expect(ram.find(db, "foo", 100, yes, yes)).toEqual(expected);
+        expect(fallback).toHaveBeenCalledOnce();
     });
 
     it("revalidates after partial coverage, same-size replacement, compaction, and budget pressure", () => {
