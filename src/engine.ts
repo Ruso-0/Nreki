@@ -595,23 +595,30 @@ export class NrekiEngine {
     ensureIndexedBackground(prewarm = false): boolean {
         if (this.backgroundIndexPromise || this.indexReconciled) return false;
         const session = this.indexSession;
-        this.backgroundIndexPromise = this.ensureIndexed()
-            .then(async () => {
-                logger.info("Background index reconciled with disk.");
-                // Try a signed restore at every supported size. Large cold
-                // projects defer tokenization until a lookup actually needs it.
-                if (prewarm && !this.closed && session === this.indexSession) {
-                    await this.db.prepareKeywordIndex(true);
-                    // On smaller projects also prepare the bounded exact filter and the
-                    // tokenizer used by context. Neither needs a speculative question.
-                    if (!this.closed && session === this.indexSession && this.indexReconciled &&
-                        this.db.chunkCount() <= 65_536) {
-                        await this.exactChunks.prewarm(this.db);
-                        if (!this.closed && session === this.indexSession) estimateTokens("");
-                    }
-                    logger.info("Background keyword preparation finished.");
+        this.backgroundIndexPromise = (async () => {
+            // Warm the saved rows before applying offline edits as deltas.
+            // A foreground lookup can still start ensureIndexed immediately,
+            // independently of this speculative restore and its yields.
+            if (prewarm) {
+                await this.initialize();
+                if (this.closed || session !== this.indexSession) return;
+                await this.db.prepareKeywordIndex("restore");
+                if (this.closed || session !== this.indexSession) return;
+            }
+            await this.ensureIndexed();
+            logger.info("Background index reconciled with disk.");
+            if (prewarm && !this.closed && session === this.indexSession) {
+                await this.db.prepareKeywordIndex("afterScan");
+                // On smaller projects also prepare the bounded exact filter and the
+                // tokenizer used by context. Neither needs a speculative question.
+                if (!this.closed && session === this.indexSession && this.indexReconciled &&
+                    this.db.chunkCount() <= 65_536) {
+                    await this.exactChunks.prewarm(this.db);
+                    if (!this.closed && session === this.indexSession) estimateTokens("");
                 }
-            })
+                logger.info("Background keyword preparation finished.");
+            }
+        })()
             .catch((err) => {
                 logger.error(`Background indexing failed: ${(err as Error).message}`);
             })

@@ -40,6 +40,7 @@ import { statKeyOf } from "./engine/indexer.js";
 const KEYWORD_PAGE_ROWS = 256;
 /** Indexing work between two yields to the event loop while the keyword index builds. */
 const KEYWORD_SLICE_MS = 12;
+type KeywordPreparation = "lookup" | "restore" | "afterScan";
 
 /** One process's saved row for a file, as the inventory merge compares it. */
 interface FileRevision { hash: string; mtime: number; size: number; statKey: string; indexedAt: string }
@@ -962,9 +963,12 @@ export class NrekiDB {
         }
     }
 
-    private *keywordPages(restoreOnly = false): Generator<void> {
+    private *keywordPages(mode: KeywordPreparation = "lookup"): Generator<void> {
         const generation = this.chunkGeneration;
-        if ((yield* this.restoreKeywords()) || restoreOnly) return;
+        // The background scan already tried the snapshot before checking files.
+        // Avoid a second pass over the same rows on a miss.
+        if (mode !== "afterScan" && (yield* this.restoreKeywords())) return;
+        if (mode === "restore") return;
         const index = new KeywordIndex();
         const stale = () => this.closed || this.kwIndexLoaded || generation !== this.chunkGeneration;
         let lastId = 0;
@@ -992,18 +996,20 @@ export class NrekiDB {
         if (!this.kwIndexLoaded) for (const _ of this.keywordPages()) { /* synchronous DB API */ }
     }
 
-    async prepareKeywordIndex(prewarm = false): Promise<void> {
-        this.keywordRequested = true;
+    async prepareKeywordIndex(mode: KeywordPreparation = "lookup"): Promise<void> {
+        if (this.closed) return;
+        if (mode !== "restore") this.keywordRequested = true;
         // Measure inactivity from the most recent lookup. In particular, do
         // not export a legacy image for its first generation mid-query burst.
         this.keywordTimer?.refresh();
-        const restoreOnly = prewarm && this.chunkCount() > 65_536;
+        // Large projects with no usable snapshot still build only on demand.
+        if (mode === "afterScan" && !this.kwIndexLoaded && this.chunkCount() > 65_536) return;
         do {
             if (this.closed) return;
             if (this.kwIndexLoaded) break;
             this.keywordBuild ??= (async () => {
                 let slice = performance.now();
-                for (const _ of this.keywordPages(restoreOnly)) {
+                for (const _ of this.keywordPages(mode)) {
                     if (this.closed || this.kwIndexLoaded) return;
                     if (performance.now() - slice >= 6) {
                         await new Promise<void>(resolve => setImmediate(resolve));
@@ -1013,8 +1019,8 @@ export class NrekiDB {
             })().finally(() => { this.keywordBuild = null; });
             await this.keywordBuild;
             // A lookup joining a speculative restore still needs a full index on a miss.
-        } while (!restoreOnly && !this.kwIndexLoaded);
-        this.scheduleKeywords();
+        } while (mode !== "restore" && !this.kwIndexLoaded);
+        if (mode !== "restore") this.scheduleKeywords();
     }
 
     /**
