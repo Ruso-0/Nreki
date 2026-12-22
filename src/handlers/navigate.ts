@@ -37,6 +37,7 @@ import { boundedNavigation, type WarmingCoverage } from "./bounded-navigation.js
 import { GROUP_BY_HIT_CAP } from "./fast-grep-caps.js";
 import { addGrepContext, grepGlob } from "../utils/grep-options.js";
 import { navigationStage } from "../utils/navigation-timing.js";
+import { HIDDEN_NOTE, shownChunk, shownText, type ShownText } from "../utils/settings-secrets.js";
 import { findRegexMatchesInChunk, RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
 import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSelectorQuery } from "../utils/web-graph.js";
 
@@ -52,15 +53,15 @@ const SKIP_WHY = "gone, grown past 500 KB, unreadable or now a link since NREKI 
  * The physical line holding offset `at` of `source`, trimmed, at most 160 characters. A match
  * past the first 160 gets a window around it (after "…"), so the preview still shows it.
  */
-function physicalLinePreview(source: string, at: number, len: number): string {
-    const start = source.lastIndexOf("\n", at - 1) + 1;
-    const nl = source.indexOf("\n", at);
-    const raw = source.slice(start, nl === -1 ? source.length : nl).replace(/\r$/, "");
-    const line = raw.trim();
-    const col = at - start - (raw.length - raw.trimStart().length);
-    if (col + len <= 160) return line.slice(0, 160);
-    const from = Math.max(0, col - 60);
-    return "…" + line.slice(from, from + 159);
+function physicalLinePreview(source: ShownText, at: number, len: number): string {
+    const start = source.text.lastIndexOf("\n", at - 1) + 1;
+    const nl = source.text.indexOf("\n", at);
+    const raw = source.text.slice(start, nl === -1 ? source.text.length : nl).replace(/\r$/, "");
+    const first = start + raw.length - raw.trimStart().length, last = first + raw.trim().length;
+    const col = at - first;
+    if (col + len <= 160) return source.slice(first, Math.min(last, first + 160));
+    const from = first + Math.max(0, col - 60);
+    return "…" + source.slice(from, Math.min(last, from + 159));
 }
 /** A line repeated this often is printed once, with every location. */
 const FAST_GREP_GROUP_MIN = 3;
@@ -190,6 +191,13 @@ async function completeSearch(
         return notes.map(n => `\n${indent}[Engram]: ${n}`).join("");
     };
 
+    let hides = false;
+    const visible = results.map(r => {
+        const file = shownChunk(r.path, r.rawCode, () => readSource(safePath(engine.getProjectRoot(), r.path)));
+        const shown = { rawCode: include_raw ? file.hideIn(r.rawCode) : "", shorthand: file.hideIn(r.shorthand) };
+        hides ||= shown.shorthand !== r.shorthand || (include_raw && shown.rawCode !== r.rawCode);
+        return shown;
+    });
     const formatted = results.map((r, i) => {
         const cleanPath = path.relative(engine.getProjectRoot(), r.path).replace(/\\/g, "/");
 
@@ -208,7 +216,7 @@ async function completeSearch(
                     tags.push(`${r.topology.inDegree} deps`);
                 }
             }
-            const compactShort = r.shorthand
+            const compactShort = visible[i].shorthand
                 .replace(/\{\s*\/\*\s*TG:L\d+-L\d+\s*\*\/\s*\}/g, "")
                 .split("\n")
                 .map(l => l.trim())
@@ -247,8 +255,8 @@ async function completeSearch(
             }
         }
 
-        const shorthand = `\`\`\`${lang}\n${sensoryTag}${r.shorthand}\n\`\`\``;
-        const rawSection = `\n<details><summary>Full source</summary>\n\n\`\`\`${lang}\n${r.rawCode}\n\`\`\`\n</details>`;
+        const shorthand = `\`\`\`${lang}\n${sensoryTag}${visible[i].shorthand}\n\`\`\``;
+        const rawSection = `\n<details><summary>Full source</summary>\n\n\`\`\`${lang}\n${visible[i].rawCode}\n\`\`\`\n</details>`;
         const score = `Score: ${r.score.toFixed(4)} | Type: ${r.nodeType}`;
         return `${header}\n${shorthand}\n${score}${engramLines(r, "")}${rawSection}`;
     });
@@ -261,9 +269,9 @@ async function completeSearch(
     } else {
         // Each full body above is in the agent's context: neither the blind-edit
         // rule nor Chronos may ask for it again (audit 2026-12-03 F13).
-        for (const r of results) {
+        for (const [i, r] of results.entries()) {
             const sym = r.qualifiedName || r.symbolName;
-            if (!sym) continue;
+            if (!sym || visible[i].rawCode !== r.rawCode) continue;
             deps.enforcer?.registerFocusedSymbols(r.path, [sym]);
             deps.chronos?.markReadUncompressed(r.path, [sym]);
         }
@@ -272,7 +280,7 @@ async function completeSearch(
     const fileCount = new Set(results.map(r => r.path)).size;
     const joiner = include_raw ? "\n\n" : "\n";
     const resultText = `Search "${query}": ${results.length} results in ${fileCount} files ${provenanceTag}\n\n` +
-        formatted.join(joiner);
+        formatted.join(joiner) + (hides ? `\n${HIDDEN_NOTE}` : "");
 
     const searchTokens = estimateTokens(resultText);
     const saved = Math.max(0, rawEstimate - searchTokens);
@@ -328,7 +336,11 @@ export async function handleDefinition(
 
     // A name defined in many places: the first bodies, the rest as locations
     // (every body was printed, with no budget).
-    const shown = results.slice(0, DEFINITION_BODIES);
+    const shown = results.slice(0, DEFINITION_BODIES).map(r => {
+        const file = shownChunk(r.filePath, r.body, () => readSource(safePath(root, r.filePath)));
+        const body = file.hideIn(r.body);
+        return { ...r, body, signature: file.hideIn(r.signature), hides: body !== r.body };
+    });
     const formatted = shown.map((r, i) => {
         const exported = r.exportedAs ? ` [exported: ${r.exportedAs}]` : "";
         return (
@@ -337,12 +349,14 @@ export async function handleDefinition(
             `\`\`\`\n${r.body}\n\`\`\``
         );
     });
+    if (shown.some(r => r.hides)) formatted.push(HIDDEN_NOTE);
     const others = [...results.slice(shown.length), ...found.filter(r => !inScope(r.filePath))];
     if (others.length > 0) formatted.push(`Also defined at: ${locations(others)}`);
 
     // Full bodies returned above count as inspected, for CognitiveEnforcer and
     // for Chronos alike (audit 2026-12-03 F13).
     for (const r of shown) {
+        if (r.hides) continue;
         try {
             const abs = safePath(root, r.filePath);
             deps.enforcer?.registerFocusedSymbols(abs, [symbol]);
@@ -1641,8 +1655,9 @@ async function completeFastGrep(
             a.relPath.localeCompare(b.relPath));
 
     const radius = groupBy ? 0 : params.context_lines ?? 0;
-    let contextLeft = 80, omittedContext = false;
+    let contextLeft = 80, omittedContext = false, hides = false;
     for (const { fileChunks, relPath } of orderedFiles) {
+        const source = shownText(relPath, fileChunks[0].source ?? "");
 
         // Sort chunks from most specific (innermost method/function) to broadest (enclosing class)
         // and prefer named symbols over top-level gap chunks so each line is reported once under
@@ -1664,6 +1679,9 @@ async function completeFastGrep(
             let match = nextMatch(chunk.raw_code, 0, chunk.regex_matches, chunk);
             let scanPos = match.at;
             if (scanPos === -1) continue;
+            // Where the chunk is in its file's text, when the hit carries it.
+            const inSource = chunk.source !== undefined && typeof chunk.start_index === "number" ? chunk.start_index : null;
+            const shown = inSource === null ? shownText(relPath, chunk.raw_code) : source;
 
             // Off by default. Only named, ungrouped, indexed chunks have a useful span.
             // An LF terminating the chunk does not make the next line part of it.
@@ -1698,7 +1716,7 @@ async function completeFastGrep(
                     totalOccurrenceCount++;
                     fileOccurrences++;
                     if (groupBy === "match" && match.value !== undefined) {
-                        const valKey = match.value;
+                        const valKey = shown.slice((inSource ?? 0) + scanPos, (inSource ?? 0) + scanPos + match.value.length);
                         let entry = valueGroups.get(valKey);
                         if (!entry) {
                             entry = { count: 0, files: new Set(), samples: [] };
@@ -1728,9 +1746,9 @@ async function completeFastGrep(
                         const lineEnd = nextNl !== -1 ? nextNl : chunk.raw_code.length;
                         // The whole physical line when the hit carries its file's text: a chunk
                         // that starts or ends mid-line used to cut a second declaration or a comment.
-                        const context = chunk.source !== undefined && typeof chunk.start_index === "number"
-                            ? physicalLinePreview(chunk.source, chunk.start_index + scanPos, match.len)
-                            : chunk.raw_code.substring(currentLineStart, lineEnd).trim().slice(0, 160);
+                        const context = inSource !== null
+                            ? physicalLinePreview(shown, inSource + scanPos, match.len)
+                            : shown.slice(currentLineStart, lineEnd).trim().slice(0, 160);
                         fileHits.push({
                             relPath, line: exactLine, context,
                             text: `${relPath} :: ${symName} (L${exactLine}): ${context}${range}`,
@@ -1741,13 +1759,15 @@ async function completeFastGrep(
                 match = nextMatch(chunk.raw_code, scanPos + match.len, chunk.regex_matches, chunk);
                 scanPos = match.at;
             }
+            hides ||= shown.hid;
         }
 
         fileHits.sort((a, b) => a.line - b.line);
         if (radius && fileChunks[0].source !== undefined) {
-            const window = addGrepContext(fileChunks[0].source, fileHits, radius, contextLeft);
+            const window = addGrepContext(source, fileHits, radius, contextLeft);
             contextLeft = window.remaining;
             omittedContext ||= window.omitted;
+            hides ||= source.hid;
         }
         if (fileHits.length > 0) {
             hitsByFile.push({ relPath, hits: fileHits, occurrenceCount: fileOccurrences });
@@ -1791,7 +1811,7 @@ async function completeFastGrep(
                 : capNote ? `Partial inventory: ${inventory} (${partialWhy}).\n`
                 : skippedFiles ? `Inventory over the files read: ${inventory} (${skippedFiles}).\n`
                 : `Exact inventory: ${inventory} (complete).\n`) +
-            rows.join("\n") + extra;
+            rows.join("\n") + extra + (hides ? `\n${HIDDEN_NOTE}` : "");
         const tok = estimateTokens(outText);
         engine.logUsage?.("nreki_fast_grep", tok, tok, 0);
         return { content: [{ type: "text" as const, text: outText }] };
@@ -1830,6 +1850,7 @@ async function completeFastGrep(
         if (hidden > 0) overflow.push({ relPath, count: hidden });
     }
 
+    if (hides && lines.some(line => line.includes("<redacted>"))) lines.push(HIDDEN_NOTE);
     if (omittedContext) lines.push("[Neighbouring lines capped at 80. Narrow the query or path for more.]");
     const inTextFiles = textFilesHit.size > 0 ? ` and ${textFilesHit.size} text file(s)` : "";
     lines.splice(1, 0, `Found ${matchCount} match(es) within ${symbolsHit.size} AST symbol(s)${inTextFiles}.\n`);

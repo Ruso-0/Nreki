@@ -16,8 +16,8 @@ import type { ChunkRecord } from "../database.js";
 import type { McpToolResponse, RouterDependencies } from "../router.js";
 import { splitPassages } from "../search/keyword-index.js";
 import { visibleEngramsForFile } from "../utils/engram-identity.js";
-import { redactSettings } from "../utils/imports.js";
 import { auxiliaryStage, TEXT_FILES } from "../utils/navigation-timing.js";
+import { HIDDEN_NOTE, shownText } from "../utils/settings-secrets.js";
 import { estimateTokens } from "../utils/token-estimator.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 
@@ -66,6 +66,8 @@ interface Excerpt {
     score: number;
     /** The best place for one issue of a task with several, by that issue's own words. */
     leads?: true;
+    /** Its code is shown without the secret values it holds. */
+    hides?: boolean;
 }
 
 /**
@@ -376,10 +378,15 @@ export async function contextForTerms(
             }
         }
         if (end < source.length && source[end - 1] === "\r") end--;
-        const shown = source.slice(start, end).replace(/\r\n/g, "\n");
-        if (!shown.includes(e.code)) return [];
+        const raw = source.slice(start, end), lines = raw.replace(/\r\n/g, "\n");
+        if (!lines.includes(e.code)) return [];
         // A symbol can start after its indentation: with it, the text can be patched as shown. Not a minified line.
-        return [shown.length <= e.code.length + 400 ? { ...e, code: shown } : e];
+        const wide = lines.length <= e.code.length + 400, part = wide ? 0 : raw.indexOf(e.code);
+        // Settings, data and documents hold passwords beside what was asked for. The whole file says which of its values are.
+        const shown = part === -1
+            ? shownText(e.rel, e.code).slice()
+            : shownText(e.rel, source).slice(start + part, wide ? end : start + part + e.code.length).replace(/\r\n/g, "\n");
+        return [{ ...e, code: shown, hides: shown !== (wide ? lines : e.code) }];
     };
     chosen = chosen.flatMap(current);
     if (chosen.length === 0) return { fallbackNotice: notice };
@@ -394,15 +401,15 @@ export async function contextForTerms(
             if (previous && previous.row.id === e.row.id && e.first === previous.last + 1) {
                 previous.code += `\n${e.code}`;
                 previous.last = e.last;
+                previous.hides ||= e.hides;
             } else runs.push({ ...e });
         }
         const read: string[] = [];
         for (const e of runs) {
             const place = e.name && !e.whole ? ` in ${e.name} (L${e.row.start_line}-L${e.row.end_line})` : "";
             const noted = notes.filter(n => n.qualified === e.name).map(n => `\n// [Engram ${n.qualified}]: ${n.insight}`).join("");
-            // Settings hold passwords beside what was asked for.
-            blocks.push(`// ${rel}:L${e.first}-L${e.last}${place}${noted}\n${e.row.node_type === "text" ? redactSettings(e.code) : e.code}`);
-            if (e.whole && e.name) read.push(e.name);
+            blocks.push(`// ${rel}:L${e.first}-L${e.last}${place}${noted}\n${e.code}`);
+            if (e.whole && e.name && !e.hides) read.push(e.name);
         }
         if (read.length > 0) {
             deps.enforcer?.registerFocusedSymbols(rel, read);
@@ -443,6 +450,7 @@ export async function contextForTerms(
     const hint = !deps.sessionOutput || deps.sessionOutput.changed("context-edit", editHint) ? editHint : "";
     const render = (shownRows: string[]) => [
         `\`\`\`\n${blocks.join("\n\n")}\n\`\`\``,
+        ...(chosen.some(e => e.hides) ? [HIDDEN_NOTE] : []),
         ...(shownRows.length ? [`more candidates, best first:\n${shownRows.join("\n")}`] : []),
         ...(absent.length ? [`not in the ${texts ? "files NREKI reads" : "indexed code"}: ${absent.join(", ")}`] : []),
         ...(notice ? [notice] : []),

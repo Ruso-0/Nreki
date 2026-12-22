@@ -37,6 +37,7 @@ import { navigationScope, type NavigationScope } from "./navigation-scope.js";
 import { readSource } from "../utils/read-source.js";
 import { isSensitivePath, safePath } from "../utils/path-jail.js";
 import { escapeRegExp, extractDependencies, isSensitiveSignature, redactSecrets } from "../utils/imports.js";
+import { HIDDEN_NOTE, shownText } from "../utils/settings-secrets.js";
 import { codeTokenize } from "../utils/code-tokenizer.js";
 import { parseNavigationSource } from "../utils/navigation-parse-cache.js";
 import { goPackageHolds, ImportQuery, jsDeclarationSite, jsImportBindings, pythonModuleHolds } from "../utils/import-origin.js";
@@ -895,7 +896,12 @@ async function importedHelpers(
             continue;
         }
         seen.add(key);
-        out.push({ definition: def, text: `// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias}${engramSuffix}\n${def.raw_code.replace(/\r\n/g, "\n")}` });
+        // JSON can be imported too, and holds secrets under names that say nothing.
+        const body = def.raw_code.replace(/\r\n/g, "\n"), shown = shownText(def.path, body).slice();
+        out.push({
+            ...(shown === body ? { definition: def } : {}),
+            text: `// ${relOf(root, def.path)}:L${def.start_line}-L${def.end_line}${alias}${engramSuffix}\n${shown}`,
+        });
     }
     return out;
 }
@@ -1372,7 +1378,7 @@ async function completeContext(
         || notSymbols.some(word => strong.includes(word) && !isCapitalized.has(word));
     // Page furniture copied into many files (a site footer) is shown once.
     const shownBodies = new Map<string, string>();
-    let hasPartialBlocks = false;
+    let hasPartialBlocks = false, hides = false;
     const literalTerms = extractLiteralTerms(task);
     const preferImplementation = !schemaIntent.test(task) &&
         kept.some(p => p.chunk.node_type === "func" || p.chunk.node_type === "method");
@@ -1433,6 +1439,7 @@ async function completeContext(
         } catch { /* graph unavailable: no importer line */ }
         const fileText = source?.replace(/\r\n/g, "\n") ?? null;
         if (fileText !== null) rawFiles.push(fileText); // byFile has one entry per relative path
+        const visible = shownText(file, fileText ?? "");
         const notes = source ? await visibleEngramsForFile(engine, absWhole, source) : [];
         // Epicenters up to 135L whole; upstream helpers up to 80L whole; secondary tail up to 24L whole.
         const isEpicenter = epicenterSearch.has(rel);
@@ -1450,6 +1457,14 @@ async function completeContext(
             if (bodyTokens <= wholeTokLimit &&
                 (used + cost <= budget || (nBlocks === 0 && !strict))) {
                 used += cost;
+                const shown = visible.hideIn(body);
+                if (shown !== body) {
+                    // Without its secret values it was not read whole: no receipt, and no blind replace.
+                    addBlock(`${header.replace("(whole file, ", "(")}\n${shown}`);
+                    hasPartialBlocks = hides = true;
+                    shownByFile.set(file, []);
+                    continue;
+                }
                 addBlock(`${header}\n${body}`);
                 if (deps.sessionOutput) delivered.push({ file: absWhole, start: 1, body });
                 wholeShown.add(file);
@@ -1529,6 +1544,13 @@ async function completeContext(
                     }
                 }
             }
+            const shown = visible.hideIn(body);
+            if (shown !== body) {
+                // Lines without their secret values were not read: no receipt, and no blind replace.
+                body = shown;
+                hides = true;
+                excerptRanges = [];
+            }
             const location = `${rel}:L${c.start_line}-L${c.end_line}`;
             const bodyKey = body.replace(/\s+/g, " ").trim();
             const sameAs = bodyKey.length >= DUPLICATE_BODY_MIN_CHARS ? shownBodies.get(bodyKey) : undefined;
@@ -1549,7 +1571,7 @@ async function completeContext(
             const cost = estimateTokens(header) + estimateTokens(body) + 2;
             if (nBlocks === 0 && used + cost > budget && (strict || cost > CONTEXT_MAX_BUDGET)) {
                 // A minified one-line function can exceed the entire budget. A pointer is not a read.
-                const sig = c.raw_code.match(/^[^\n{]{1,120}(?=\s*\{)/)?.[0].trim();
+                const sig = visible.hideIn(c.raw_code.match(/^[^\n{]{1,120}(?=\s*\{)/)?.[0].trim() ?? "");
                 const label = sig ? `${sig} …` : name;
                 const pointer = `// ${location} — ${label} (over budget, not shown: compress focus:${JSON.stringify(name)})`;
                 used += estimateTokens(pointer) + 1;
@@ -1739,6 +1761,7 @@ async function completeContext(
     if (blocks.length > 0) parts.push("```\n" + blocks.join("\n\n") + "\n```");
     if (helpers.length > 0) parts.push("what that code imports (short definitions):\n```\n" + helpers.join("\n") + "\n```");
     if (siblings.length > 0) parts.push("related functions in the same module:\n```\n" + siblings.join("\n\n") + "\n```");
+    if (hides) parts.push(HIDDEN_NOTE);
     if (fallbackNotice) parts.push(fallbackNotice);
     const firstNote = parts.length;
     if (occurrences.length > 0) parts.push(occurrences.join("\n"));

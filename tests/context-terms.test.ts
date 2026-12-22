@@ -380,7 +380,7 @@ create policy "lectura publica" on public.certificados
         const text = await ask({ query: "the bot greets twice", terms: ["saludo"], token_budget: 900 });
         for (const kept of [
             "max_tokens: 4096", "password: Contraseña", "token: ${BOT_TOKEN_2026}", "api_key: <redacted>", "password: \"<redacted>\"",
-            "postgres://<redacted>@db.local/ventas", "<password><redacted></password>", "saludo\n<redacted>", "from_secret: AWS_S3_BUCKET",
+            "postgres://bot:<redacted>@db.local/ventas", "<password><redacted></password>", "saludo\n<redacted>", "from_secret: AWS_S3_BUCKET",
         ]) expect(text).toContain(kept);
         for (const secret of ["9f8a7b6c", "Tr0ub4dor", "clave99", "x7Kq92mZ11", keyLine, "LUNA_NUEVA_2026"]) expect(text).not.toContain(secret);
     });

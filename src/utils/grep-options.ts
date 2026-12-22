@@ -1,5 +1,6 @@
 import path from "node:path";
 import picomatch from "picomatch";
+import type { ShownText } from "./settings-secrets.js";
 
 /** A glob narrows the files already admitted by the index and the path filter. */
 export function grepGlob(root: string, glob?: string): ((file: string) => boolean) | undefined {
@@ -15,23 +16,25 @@ export function grepGlob(root: string, glob?: string): ((file: string) => boolea
 
 /** Use the very bytes searched. Never reread a path, duplicate a hit or count a neighbour as a match. */
 export function addGrepContext(
-    source: string, hits: { line: number; text: string }[], radius: number, remaining: number,
+    source: ShownText, hits: { line: number; text: string }[], radius: number, remaining: number,
 ): { remaining: number; omitted: boolean } {
     if (!radius || !hits.length) return { remaining, omitted: false };
     if (!remaining) return { remaining, omitted: true };
-    const lines = source.split(/\r?\n/);
-    if (lines.at(-1) === "") lines.pop();
+    const { text: whole } = source, starts = [0];
+    for (let at = whole.indexOf("\n"); at !== -1; at = whole.indexOf("\n", at + 1)) starts.push(at + 1);
+    if (starts.at(-1) === whole.length) starts.pop();
     const seen = new Set(hits.map(hit => hit.line));
     let omitted = false;
     for (const [i, hit] of hits.entries()) {
         const before: string[] = [], after: string[] = [];
-        const end = Math.min(lines.length, hit.line + radius, (hits[i + 1]?.line ?? Infinity) - 1);
+        const end = Math.min(starts.length, hit.line + radius, (hits[i + 1]?.line ?? Infinity) - 1);
         for (let n = Math.max(1, hit.line - radius); n <= end; n++) {
             if (seen.has(n)) continue;
             if (remaining === 0) { omitted = true; break; }
             seen.add(n);
-            const raw = lines[n - 1];
-            const text = raw.length > 240 ? raw.slice(0, 239) + "…" : raw;
+            const from = starts[n - 1], nl = whole.indexOf("\n", from);
+            const to = nl === -1 ? whole.length : whole[nl - 1] === "\r" && nl > from ? nl - 1 : nl;
+            const text = to - from > 240 ? source.slice(from, from + 239) + "…" : source.slice(from, to);
             (n < hit.line ? before : after).push(`  L${n} | ${text}`);
             remaining--;
         }

@@ -7,6 +7,7 @@ import { isSecondaryPath, shouldProcess } from "../utils/file-filter.js";
 import { readSource } from "../utils/read-source.js";
 import { runRegexInWorker } from "../utils/regex-worker.js";
 import { addGrepContext } from "../utils/grep-options.js";
+import { shownText } from "../utils/settings-secrets.js";
 
 export interface PartialQuery {
     terms: string[];
@@ -91,14 +92,15 @@ export async function partialNavigation(
             }
             positions = foundOffsets;
         }
-        const seenLineStarts = new Set<number>();
+        const seenLineStarts = new Set<number>(), shown = shownText(file, source);
         const candidates: Array<{ start: number; text: string; comment: boolean }> = [];
         for (const pos of positions) {
             const start = source.lastIndexOf("\n", pos - 1) + 1;
             if (seenLineStarts.has(start)) continue;
             seenLineStarts.add(start);
             const end = source.indexOf("\n", pos);
-            const text = source.slice(start, end < 0 ? undefined : end).trim().slice(0, 320);
+            const raw = source.slice(start, end < 0 ? undefined : end), from = start + raw.length - raw.trimStart().length;
+            const text = shown.slice(from, from + Math.min(320, raw.trim().length));
             candidates.push({ start, text, comment: isCommentLine(text) });
         }
         candidates.sort((a, b) => Number(a.comment) - Number(b.comment) || a.start - b.start);
@@ -109,7 +111,7 @@ export async function partialNavigation(
         });
         if (query.contextLines) {
             selected.sort((a, b) => a.line - b.line);
-            contextLeft = addGrepContext(source, selected, query.contextLines, contextLeft).remaining;
+            contextLeft = addGrepContext(shown, selected, query.contextLines, contextLeft).remaining;
         }
         for (const { text: evidence } of selected) {
             matches.push(evidence);

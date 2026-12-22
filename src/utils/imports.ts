@@ -27,12 +27,27 @@ export function isSensitiveSignature(sig: string): boolean {
     return SENSITIVE_PATTERNS.some(p => p.test(sig));
 }
 
-/**
- * Well-known token shapes: Stripe, OpenAI-style, GitHub, AWS, Slack, Voyage,
- * Google; JWTs (a Supabase service_role key is one), Supabase secret keys, npm,
- * SendGrid and Slack webhook URLs (audit 2026-12-04 M4).
- */
-const TOKEN_SHAPES = /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bpa-[A-Za-z0-9_-]{30,}|\bAIza[0-9A-Za-z_-]{35}|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\bsb_secret_[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{36}\b|\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}|\bhooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]{10,}/g;
+/** Well-known token shapes, whatever the setting that holds one is called (audit 2026-12-04 M4). */
+export const TOKEN_SHAPES = new RegExp(`\\b(?:${[
+    /(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}/, // Stripe, Culqi
+    /sk-[A-Za-z0-9_-]{20,}/, // OpenAI, Anthropic
+    /gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}/,
+    /gl(?:pat|dt|rt|ptt|ft|oas|agent|cbt)-[A-Za-z0-9_-]{20,}/, // GitLab
+    /(?:AKIA|ASIA)[0-9A-Z]{16}\b/, // AWS
+    /xox[abprs]-[A-Za-z0-9-]{10,}|hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9/_-]{10,}/,
+    /discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{20,}/,
+    /AIza[0-9A-Za-z_-]{35}|GOCSPX-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}/, // Google
+    /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/, // JWT: a Supabase service_role key is one
+    /sb_secret_[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}\b|pypi-AgE[A-Za-z0-9_-]{40,}|dckr_[op]at_[A-Za-z0-9_-]{20,}/,
+    /pa-[A-Za-z0-9_-]{30,}|xai-[A-Za-z0-9]{40,}|pplx-[A-Za-z0-9]{40,}/, // Voyage, xAI, Perplexity
+    /SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}|xkeysib-[a-f0-9]{40,}|PMAK-[a-f0-9]{24}-[a-f0-9]{30,}/, // SendGrid, Brevo, Postman
+    /(?:APP_USR|TEST)-\d{10,}-\d{6}-[a-f0-9]{32}-\d+|EAA[A-Za-z0-9]{100,}/, // Mercado Pago, Meta (WhatsApp)
+    // Hugging Face, DigitalOcean, Grafana, Linear, Notion, Supabase, RubyGems, Stripe webhooks, Groq, Netlify, Shopify
+    /(?:hf|do[opr]_v1|glsa|lin_api|ntn|secret|sbp|rubygems|whsec|gsk|nfp|shp(?:at|ss|ca|pa))_[A-Za-z0-9]{30,}/,
+    /hv[bs]\.[A-Za-z0-9_-]{24,}|ATATT3[A-Za-z0-9_=-]{60,}|AGE-SECRET-KEY-1[0-9A-Z]{50,}/, // Vault, Atlassian, age
+    // A private key in base64, as Kubernetes and kubeconfig files hold it: "-----BEGIN PRIVATE", "BEGIN RSA PRI", "BEGIN EC PRI"...
+    /LS0tLS1CRUdJTiB(?:QUklW|SU0EgUFJJ|FQyBQUklW|FTkNS|PUEVO|EU0EgUFJJ)[A-Za-z0-9+/]{40,}={0,2}/,
+].map(shape => shape.source).join("|")})|(?<!\\d)\\d{8,10}:A[A-Za-z0-9_-]{34}(?![\\w-])`, "g"); // Telegram, also in `/bot<token>/`
 const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
 /** Authorization header values written as literals: "Bearer eyJ…", "Basic dXNlcjpwYXNz". */
 const AUTH_HEADER_LITERAL = /(["'`])(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/-]{12,}=*\1/g;
@@ -203,56 +218,16 @@ function redactSecretAssignments(text: string): string {
  *   - the string literals of any line that names a secret.
  */
 export function redactSecrets(text: string): string {
-    return redactSecretAssignments(redactShapes(text))
-        .split("\n")
-        .map(line => (isSensitiveSignature(line) ? line.replace(STRING_LITERAL, "\"<redacted>\"") : line))
-        .join("\n");
-}
-
-/** The credentials that show by their shape alone, whatever they are called. */
-function redactShapes(text: string): string {
-    return text
+    const withoutShapes = text
         .replace(PRIVATE_KEY_BLOCK, "<redacted key>")
         .replace(TOKEN_SHAPES, "<redacted>")
         .replace(AUTH_HEADER_LITERAL, "$1$2 <redacted>$1")
         .replace(URI_CREDENTIALS, "$1<redacted>@")
         .replace(DSN_PASSWORD, "$1=<redacted>");
-}
-
-/**
- * A setting whose name ends as a secret's does and whose value looks like one: 8 characters or more with letters
- * and digits, quoted or not (`api_key: 9f8a…`, `export DB_PASSWORD="…"`, `<password>…</password>`), not a reference (`${…}`).
- */
-// A setting can also start inside a JSON or YAML mapping. Read quoted values through the closing
-// quote (including escaped quotes) or the end of the excerpt line, so a suffix cannot leak.
-const SECRET_SETTING = /((?:^|[{,])[ \t]*(?:- +)?<?(?:(?:export|set|env|arg)[ \t]+)?["']?[\w.-]*(?:passw(?:or)?d|pwd|secret|token|credential|(?:api|access|private|secret|signing|encryption|master|role)[_-]?key)["']?[ \t]*[:=>][ \t]*)("(?:\\.|[^"\\\r\n])*"?|'(?:''|\\.|[^'\\\r\n])*'?|(?![$<{(])[^\s"'#,;<]{8,})/gim;
-/** The name of the variable that holds a secret (`from_secret: AWS_S3_BUCKET`) or a number in hex. A password may look like either. */
-const NAME_OR_NUMBER = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|0x[\da-fA-F]{1,8})$/;
-const PASSWORD_NAME = /passw|pwd/i;
-/** A line of a private key or certificate whose header is not in the excerpt: no long type name, nor a digest in hex. */
-const KEY_BODY_LINE = /^[ \t]*(?=\S*\d)(?=\S*[a-z])(?=\S*[A-Z])[A-Za-z0-9+/]{40,}={0,2}[ \t]*$/gm;
-
-/**
- * Part of a text file (settings, SQL, documents) as it can be shown beside the lines that were asked for. By name and
- * look, not by name alone as redactSecrets does: `password: Contraseña` is a translation and `max_tokens: 4096` a limit.
- */
-export function redactSettings(text: string): string {
-    return redactShapes(text)
-        .replace(SECRET_SETTING, (all: string, name: string, raw: string) => {
-            const quote = raw[0] === '"' || raw[0] === "'" ? raw[0] : "";
-            let end = raw.length;
-            if (quote) {
-                if (raw.endsWith(quote)) end--;
-            } else {
-                // Leave the delimiters closing a flow mapping or sequence in place.
-                while (raw[end - 1] === "}" || raw[end - 1] === "]") end--;
-            }
-            const value = raw.slice(quote.length, end);
-            if (value.length < 8 || /^[$<{(]/.test(value) || !/\d/.test(value) || !/[a-z]/i.test(value)) return all;
-            if (NAME_OR_NUMBER.test(value) && !PASSWORD_NAME.test(name)) return all;
-            return `${name}${quote}<redacted>${raw.slice(end)}`;
-        })
-        .replace(KEY_BODY_LINE, "<redacted>");
+    return redactSecretAssignments(withoutShapes)
+        .split("\n")
+        .map(line => (isSensitiveSignature(line) ? line.replace(STRING_LITERAL, "\"<redacted>\"") : line))
+        .join("\n");
 }
 
 /** Escape special regex characters - prevents ReDoS with symbols like $store */
