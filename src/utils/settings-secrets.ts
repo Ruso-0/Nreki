@@ -15,8 +15,8 @@ import { TOKEN_SHAPES } from "./imports.js";
 import { DEFAULT_EXTENSIONS } from "./project-filter.js";
 
 type Range = [from: number, to: number];
-/** In a program a bare value is an expression, so only its quoted literals are judged. */
-type Kind = "settings" | "program";
+/** In a program a bare value is an expression, so only its quoted literals are judged. Nobody writes a translation in an INI file. */
+type Kind = "settings" | "ini" | "program";
 
 const PROGRAMS: ReadonlySet<string> = new Set([
     ".vue", ".svelte", ".astro", ".scss", ".sass", ".less", ".gradle", ".graphql", ".gql", ".proto", ".prisma",
@@ -28,7 +28,7 @@ const PROGRAMS: ReadonlySet<string> = new Set([
 function kindOf(file: string): Kind | null {
     const ext = path.extname(file).toLowerCase();
     if (ext !== ".json" && DEFAULT_EXTENSIONS.includes(ext)) return null;
-    return PROGRAMS.has(ext) ? "program" : "settings";
+    return PROGRAMS.has(ext) ? "program" : /^\.(?:ini|conf|cfg|cnf|toml|tfvars)$/.test(ext) ? "ini" : "settings";
 }
 
 // ─── Names ──────────────────────────────────────────────────────────
@@ -36,10 +36,12 @@ function kindOf(file: string): Kind | null {
 /** A part of a name that may hold a secret. The whole run of name characters around it is judged once. */
 const HINT = /pass|pwd|secret|token|credential|key|salt|masterauth|contrase[nñ]a|clave|senha/gi;
 /** How the name of a secret ends: DB_PASSWORD, smtpPass, clientSecret, X-Api-Key, SECRET_KEY_BASE, claveSol. */
-const SECRET_NAME = /(?:passw(?:or[dt]|d)|passphrase|passcode|pwd|secret|token|credential|secret_key_base|masterauth|contrase[nñ]a|senha|mot_?de_?passe|(?:api|app|access|account|private|secret|signing|encryption|master|role|shared|preshared|auth|logged_in|nonce|jwt|hmac)[_-]?key|(?:^|[_.-]|password|auth|hash|secret)salt|clave[_-]?(?:sol|secreta|privada|acceso|api)|(?:sol|db|bd|smtp|admin|correo|usuario|certificado)[_-]?clave|(?:^|[_.-]|db|smtp|mail|user|admin|root|ftp|ssh|redis|mysql|pg|store|key|require)pass)$/i;
+const SECRET_NAME = /(?:passw(?:or[dt]|d)|passphrase|passcode|pwd|secret|token|credential|secret_key_base|masterauth|contrase[nñ]a|senha|mot_?de_?passe|(?:api|app|access|account|private|secret|signing|encryption|master|role|shared|preshared|auth|logged_in|nonce|jwt|hmac)[_-]?key|(?:^|[_.-]|password|auth|hash|secret)salt|clave[_-]?(?:de[_-]?)?(?:sol|secreta|privada|acceso|api)|(?:sol|db|bd|smtp|admin|correo|usuario|certificado)[_-]?clave|(?:^|[_.-]|db|smtp|mail|user|admin|root|ftp|ssh|redis|mysql|pg|store|key|require)pass)$/i;
 const PASSWORD = /pass|pwd|contrase|masterauth|senha/i;
+/** `POSTGRES_PASSWORD`, of an environment. */
+const ENV_NAME = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 /** A name that may also be that of an identifier, so its value has to look like nothing else: `--key=…`, `sse_c_key`, `clave: …`. */
-const VAGUE_NAME = /(?<!public[_-]?|publishable[_-]?|site[_-]?)keys?$|(?:^|[_.-])clave$/i;
+const VAGUE_NAME = /(?<!(?:pub(?:lic)?|publishable|site|host|authorized|recv)[_-]?)keys?$|(?:^|[_.-])clave$/i;
 const NAME_CHAR = /[\w.-]/;
 
 /** The names of secrets in `text`, with where each starts and ends. */
@@ -76,9 +78,8 @@ const PAIRED = /\\?["']?(?:(?!\b(?:name|key|id)\b)[^{}<>]){0,200}?\b(?:parameter
 const PAIR_NAME = /\b(?:name|key|id|variable|parameterkey)\\?["']?[ \t]*[:=][ \t]*\\?["']?$/i;
 /** `"value": "x", "name": "DB_PASSWORD"`, up to the name. */
 const PAIR_BEFORE = /\bvalue["']?[ \t]*[:=][ \t]*(["']?)([^\s"',]+)\1[,\s]{1,20}["']?(?:name|key)["']?[ \t]*[:=][ \t]*["']?$/i;
-/** `variable "db_password" { default = "x" }`. */
-const HCL_VARIABLE = /\bvariable[ \t]+"$/;
-const HCL_DEFAULT = /"[ \t]*\{[^{}]{0,600}?\bdefault[ \t]*=[ \t]*/y;
+/** `"adminPassword": { "value": "x" }`, `variable "db_password" { type = string⏎ default = "x" }`. */
+const NESTED = /["']?[ \t]*[:=]?\s*\{[^{}]{0,600}?\b(?:value|default(?:value)?)["']?[ \t]*[:=][ \t]*/iy;
 /** `| DB_PASSWORD | x |`, not the alternatives of a pattern (`key|token|secret`). */
 const CELL = /(?:^[ \t>]*|[ \t])\|[ \t`*]*$/;
 const NEXT_CELL = /[`*]*[ \t]*\|[ \t]*/y;
@@ -93,39 +94,53 @@ const BLOCK_START = /["']?[ \t]*:[ \t]*(?:[|>][+-]?\d?[+-]?)?[ \t]*(?:#[^\r\n]*)
 /** `ALTER ROLE app PASSWORD`, `UPDATE users SET password`: up to the name. */
 const PASSWORD_STATEMENT = /\b(?:create|alter)\s+(?:user|role|login|group)\b[^;]*$|\bset\s+(?:password\b[^;]*)?$/i;
 
-/** Syntax that leads to a password without naming it. `true`: whatever it looks like. */
-const LED_BY: ReadonlyArray<[RegExp, boolean]> = [
-    [/\bidentified(?:[ \t]+with[ \t]+\S+)?[ \t]+by[ \t]+(?:password[ \t]+)?(?=["'])/gi, true],
-    [/\b(?:create|alter)[ \t]+user\b[^;\r\n]{1,200}?\bidentified[ \t]+by[ \t]+/gi, true],
-    [/\b[a-z][a-z0-9+.-]{1,30}:\/\/[^\s:/?#@"'`<>]*:(?=[^\s/?#"'`<>]*@)/gi, true],
-    [/\bauthorization\\?["']?[ \t]*(?:[:,]|=>?)[ \t]*\\?["'`]?(?:(?:bearer|basic|token|apikey|digest|bot|[\w-]+-hmac-sha\d+)[ \t]+)?/gi, false],
-    [/["'`](?:Bearer|Basic|Token)[ \t]+/g, false],
+/** One pass over the text for all of them. */
+const anyOf = (...patterns: RegExp[]): RegExp => new RegExp(patterns.map(p => p.source).join("|"), "gi");
+/** `https://ana:x@host`, from its `://`. */
+const ADDRESS = /:\/\/[^\s:/?#@"'`<>]*:(?=[^\s/?#"'`<>]*@)/g;
+/** Syntax that leads to a password without naming it, whatever the password looks like. */
+const PASSWORD_NEXT = anyOf(
+    /\bidentified(?:[ \t]+with[ \t]+\S+)?[ \t]+by[ \t]+(?:password[ \t]+)?(?=["'])/,
+    /\b(?:create|alter)[ \t]+user\b[^;\r\n]{1,200}?\bidentified[ \t]+by[ \t]+/,
+    /\bsshpass[ \t]+-p[ \t]*/,
+    /\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\r\n|;&]{0,200}?[ \t]-p(?=[^\s=])/,
+    /\bcurl\b[^\r\n|;&]{0,300}?[ \t](?:-u|--user)[ \t=]+["']?[^\s:"']{1,64}:/,
+    /\b(?:(?:docker|podman)[ \t]+login|mongo(?:sh|dump|restore|import|export)?|sqlcmd|bcp)\b[^\r\n|;&]{0,200}?[ \t]-p[ \t=]+/,
+    /\bredis-cli\b[^\r\n|;&]{0,200}?[ \t]-a[ \t]+/,
+    // `.netrc`, PowerShell and .NET.
+    /\b(?:machine[ \t]+\S+|default)[ \t]+login[ \t]+\S+[ \t]+password[ \t]+/,
+    /\bConvertTo-SecureString[ \t]+(?:-String[ \t]+)?(?=["'])/,
+    /\bNetworkCredential\([ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*')[ \t]*,[ \t]*(?=["'])/,
+);
+/** Syntax that leads to a credential, or to something else. */
+const CREDENTIAL_NEXT = anyOf(
+    // Not `"Bearer " + token`: the quote there closes.
+    /\bauthorization\\?["']?[ \t]*(?:[:,]|=>?)[ \t]*\\?["'`]?(?:(?:bearer|basic|token|apikey|digest|bot|[\w-]+-hmac-sha\d+)[ \t]+(?!["'`]))?/,
+    /["'`](?:bearer|basic|token)[ \t]+(?!["'`])/,
     // `"auth": "dXNlcjpwYXNz"` of Docker, `_auth=…` of npm.
-    [/(?:"auth"[ \t]*:|\b_auth[ \t]*=)[ \t]*/g, false],
-    [/[?&](?:sig|signature|x-amz-signature)=/gi, false],
-    [/\bsshpass[ \t]+-p[ \t]*/g, true],
-    [/\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\r\n|;&]{0,200}?[ \t]-p(?=[^\s=])/g, false],
-    [/\bcurl\b[^\r\n|;&]{0,300}?[ \t](?:-u|--user)[ \t=]+["']?[^\s:"']{1,64}:/g, false],
-];
+    /(?:"auth"[ \t]*:|\b_auth[ \t]*=)[ \t]*/,
+    /[?&](?:sig|signature|x-amz-signature)=/,
+);
 
 // ─── Values ─────────────────────────────────────────────────────────
 
 /** A quoted literal (also `\"…\"`, inside another one), up to its closing quote or the end of the line. */
 const QUOTED = /("""|''')([\s\S]{0,4000}?)\1|(\\["'])((?:(?!\3)[^\r\n])*)|(")((?:\\.|[^"\\\r\n])*)|(')((?:''|\\.|[^'\\\r\n])*)|(`)([^`\r\n]*)/y;
-/** A bare word. A comma, semicolon or ampersand is part of it unless a space or another setting follows. */
-const BARE = /(?:[^\s"'`<,;&]|,(?!\s|$|["'{]?[\w.-]+["']?[ \t]*[:=])|;(?!\s|$|[\w .-]+=)|&(?!(?:amp;)?[\w.-]+=))+/y;
-/** `${DB_PASSWORD:-x}`, `${DB_PASSWORD:x}`: the value is the default. */
-const WITH_DEFAULT = /^\$\{[\w.]+(?::[-=]?|[-=])([^${}]+)\}?$/;
+/** A bare word. A comma, semicolon or ampersand is part of it unless a space or another setting follows, and a quote if the word goes on. */
+const BARE = /(?:[^\s"'`<,;&]|["'](?=\w)|,(?!\s|$|["'{]?[\w.-]+["']?[ \t]*[:=])|;(?!\s|$|[\w .-]+=)|&(?!(?:amp;)?[\w.-]+=))+/y;
+/** `${DB_PASSWORD:-x}`, `${DB_PASSWORD:x}`: the value is the default. Not `${DB_PASSWORD:?missing}` nor `${DB_PASSWORD:0:4}`. */
+const DEFAULT = /:?[-=]|:(?![?+ ]|-?\d{1,3}[:}])/y;
+const WITH_DEFAULT = new RegExp(`^\\$\\{[\\w.]+(?:${DEFAULT.source})([^$\{}]+)\\}?$`);
 
 /** A reference to a secret kept elsewhere, an address, a template or a pattern: not the secret. */
-const REFERENCE = /^(?:[$<{(^]|#\{|\d?>|\\[([dws]|%[\w(]|arn:|projects\/|vault:|ENC\[|[a-z][\w+.-]*:\/\/|(?:process|env|os|var|local|data|module|secrets?|vars|config|settings|self|this|req|request|user|options|props|ctx|context|params|args|state|form)\.[a-z_])/i;
+const REFERENCE = /^(?:[$<{(^]|#\{|\d?>|\\[([$dws]|%\w+%|%[({]\w|%[sdv]\b|arn:|projects\/|vault:|ENC\[|[a-z][\w+.-]*:\/\/|(?:process|env|os|var|local|data|module|secrets?|vars|config|settings|self|this|req|request|user|options|props|ctx|context|params|args|state|form)\.[a-z_])/i;
 /** `*anchor`, `:parameter`, `!Ref`, `createToken(…)`, `Str::random(…)`. */
 const BARE_REFERENCE = /^[*&!@:[]|^[a-z_$](?:[\w$.]|::|->)*\(/i;
 /** `db_password`, `dbPassword`: the name of another variable. */
 const ENDS_IN_ONE = /(?:_|[a-z](?=[A-Z]))(?:[Pp]assword|PASSWORD|[Pp]asswd|PASSWD|[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Kk]ey|KEY)$/;
 const PATH = /^(?:\.{1,2}[\\/]|~[\\/]|[A-Za-z]:[\\/]|\/(?:[a-z][\w.-]*\/)+[\w.-]+$)|\.(?:pem|key|crt|cer|p12|pfx|jks|json|ya?ml|txt|env)$/;
 /** `varchar(255)`, `sha256`, `required|min:8`. */
-const TYPE_OR_RULE = /^[a-z_]+\(\d[\d, ]*\)!?$|^(?=.{4,12}$)(?:sha|md|hs|rs|es|ps|aes|rsa|hmac|utf|base|argon|pbkdf|ed)-?\d[\w-]*$|(?:^|\|)(?:required|nullable|sometimes|string|confirmed|(?:min|max):\d+)(?:\||$)/i;
+const TYPE_OR_RULE = /^[a-z_]+\(\d[\d, ]*\)!?$|^(?:sha-?(?:1|2|3|224|256|384|512)|md-?[45]|(?:hs|rs|es|ps)(?:256|384|512)|aes-?(?:128|192|256)(?:-\w{3})?|rsa-?\d{4}|utf-?(?:8|16|32)|base-?(?:32|58|62|64|85)|argon2(?:id|i|d)?|pbkdf2|ed25519)$|(?:^|\|)(?:required|nullable|sometimes|string|confirmed|(?:min|max):\d+)(?:\||$)/i;
 /** The name of the variable that holds a secret (`from_secret: AWS_S3_BUCKET`) or a number in hex. A password may look like either. */
 const NAME_OR_NUMBER = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|0x[\da-fA-F]{1,8})$/;
 /** What a program fills in: `AWS4$AWS_SECRET_KEY`, `v1-#{token}`. */
@@ -140,8 +155,11 @@ const UNSPACED = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Th
 const namesOne = (value: string): boolean =>
     /^[A-Za-z_][\w.]*$/.test(value) && (ENDS_IN_ONE.test(value) || (value.includes(".") && value.split(".").some(part => SECRET_NAME.test(part))));
 
+/** What is between two literals: `"password=" + pass1 + "&x"`. */
+const JOINS = /^\s*(?:[+&.,)]|\.\.|\|\|)\s|^([+.&]).*\1$/;
+
 const isReference = (value: string, quoted: boolean): boolean =>
-    REFERENCE.test(value) || PATH.test(value) || (!quoted && (BARE_REFERENCE.test(value) || namesOne(value)));
+    REFERENCE.test(value) || PATH.test(value) || (quoted ? JOINS.test(value) : BARE_REFERENCE.test(value) || namesOne(value));
 
 /** Long and made by a machine: in hex, or in a base64 that goes from small to capital letters and digits all the time, as no name does. */
 function looksRandom(value: string): boolean {
@@ -164,9 +182,10 @@ function looksSecret(name: string, value: string, quoted: boolean): boolean {
         word.length >= 6 && /\d/.test(word) && /\p{L}/u.test(word) && !/^\d+-?\p{L}+\W?$/u.test(word));
 }
 
-/** Where the syntax says it is a password: any value but a reference, or a word that stands for one. */
+/** Where the syntax says it is a password: any value but a reference, or a word that stands for one (`wrong_password`). */
 const surelySecret = (value: string, quoted: boolean): boolean =>
-    /[\p{L}\d]/u.test(value) && !isReference(value, quoted) && !KEYWORD.test(value) && !TRANSLATION.test(value);
+    /[\p{L}\d]/u.test(value) && !isReference(value, quoted) && !KEYWORD.test(value) && !TRANSLATION.test(value) &&
+    !UNSPACED.test(value) && !/^[a-z/_-]+[/_-]password$/i.test(value);
 
 function after(pattern: RegExp, text: string, at: number): number {
     pattern.lastIndex = at;
@@ -210,22 +229,26 @@ function* linesBelow(text: string, at: number, indent: number): Generator<{ from
     }
 }
 
-/** The text on the lines below a YAML key, up to a key or a list of its own. */
+/** The text on the lines below a YAML key, or the `value:` or `default:` there when they hold keys of their own. */
 function blockSecrets(name: string, text: string, at: number, indent: number, found: Range[]): void {
-    let lines = 0;
+    let lines = 0, keys = false;
     for (const { from, words } of linesBelow(text, at, indent)) {
-        if (++lines > 60 || /^(?:- |["']?[\w.-]+["']?:(?:\s|$))/.test(words)) return;
-        const quoted = /^(["']).*\1$/.test(words);
-        if (looksSecret(name, quoted ? words.slice(1, -1) : words, quoted)) found.push([from, from + words.length]);
+        if (++lines > 60 || words.startsWith("- ")) return;
+        const key = /^["']?([\w.-]+)["']?:(?:[ \t]+|$)/.exec(words);
+        keys ||= key !== null;
+        const value = !keys ? { from, to: from + words.length, quoted: false }
+            : key && /^(?:value|default)$/i.test(key[1]) ? valueAt(text, from + key[0].length, true) : null;
+        if (value && looksSecret(name, text.slice(value.from, value.to).replace(/^(["'])(.*)\1$/, "$2"), value.quoted)) found.push([value.from, value.to]);
     }
 }
 
 const SECRET_KIND = /^[ \t]*(?:- )?["']?kind["']?[ \t]*:[ \t]*["']?Secret["']?[ \t]*,?[ \t]*(?:#.*)?\r?$/gm;
 const SECRET_DATA = /^([ \t]*)["']?(?:data|stringData)["']?[ \t]*:[ \t]*\{?[ \t]*(?:#.*)?\r?\n/gm;
-const ENTRY = /^["']?[\w.-]+["']?[ \t]*:[ \t]*(?:[|>][+-]?\d?[+-]?[ \t]*$)?/;
+const ENTRY = /^["']?(?:[\w.-]|\{\{[^{}]*\}\})+["']?[ \t]*:[ \t]*(?:[|>][+-]?\d?[+-]?[ \t]*$)?/;
 
 /** `kind: Secret`, of Kubernetes: every value under its `data` is one, whatever its name. */
 function kubernetesSecrets(text: string, found: Range[]): void {
+    if (!text.includes("Secret")) return;
     let done = 0;
     for (const { index } of text.matchAll(SECRET_KIND)) {
         if (index < done) continue;
@@ -247,9 +270,12 @@ function kubernetesSecrets(text: string, found: Range[]): void {
 
 /** The values of the settings whose name holds a secret. */
 function namedSecrets(text: string, kind: Kind, found: Range[]): void {
-    const bare = kind === "settings";
+    const bare = kind !== "program";
     for (const { name, start, end } of secretNames(text)) {
         const lead = text.slice(Math.max(0, start - 300), start), before = lead.slice(lead.lastIndexOf("\n") + 1);
+        const password = PASSWORD.test(name), statement = password && PASSWORD_STATEMENT.test(lead);
+        /** `POSTGRES_PASSWORD: sunflower`: a plain word is a password here, and not a translation. */
+        const word = password && (kind === "ini" || ENV_NAME.test(name)) ? "word" : false;
         /** Judges the value at `at`; true when there is one, secret or not. `sure`: a password whatever it looks like, or any word. */
         const judge = (at: number, sure: boolean | "word" = false, bareToo = bare): boolean => {
             const value = at === -1 ? null : valueAt(text, at, bareToo);
@@ -262,9 +288,9 @@ function namedSecrets(text: string, kind: Kind, found: Range[]): void {
             return true;
         };
         if (PAIR_NAME.test(before)) {
-            if (judge(after(PAIRED, text, end)) || judge(after(NAMED_ELEMENT, text, end), false, true)) continue;
+            if (judge(after(PAIRED, text, end), word) || judge(after(NAMED_ELEMENT, text, end), false, true)) continue;
             const back = PAIR_BEFORE.exec(lead);
-            if (back && looksSecret(name, back[2], back[1] !== "")) {
+            if (back && (word ? surelySecret(back[2], back[1] !== "") : looksSecret(name, back[2], back[1] !== ""))) {
                 const from = start - back[0].length + back[0].indexOf(back[2], back[0].search(/[:=]/));
                 found.push([from, from + back[2].length]);
             }
@@ -274,23 +300,28 @@ function namedSecrets(text: string, kind: Kind, found: Range[]): void {
             blockSecrets(name, text, below, before.length - before.trimStart().length, found);
             continue;
         }
-        const password = PASSWORD.test(name), statement = password && PASSWORD_STATEMENT.test(lead);
+        if (before.endsWith("${")) {
+            judge(after(DEFAULT, text, end), word, true);
+            continue;
+        }
+        if (judge(after(NESTED, text, end), word)) continue;
         const assigned = after(ASSIGNED, text, end);
         if (assigned !== -1) {
-            // `--password=x`, `;Password=x;`, `db.password=x`.
-            const joined = bare && password && text[assigned - 1] === "=" && NAME_CHAR.test(text[assigned - 2]);
-            judge(assigned, statement || (joined && "word"));
+            // `--password=x`, `db.password=x`. In a program, only inside a literal: `"Server=.;Password=x;"`.
+            const joined = text[assigned - 1] === "=" && NAME_CHAR.test(text[assigned - 2]) && (bare || /[;?&"'`][ \t]*$/.test(before));
+            // `passwd: files systemd` of nsswitch.conf is a list.
+            const list = kind === "ini" && text.slice(end, assigned).includes(":");
+            judge(assigned, statement || (joined && password ? "word" : bare && !list && word), bare || joined);
             continue;
         }
         const flag = name.startsWith("-");
         if (/<(?:[\w-]+:)?$/.test(before) && judge(after(ELEMENT, text, end), false, true)) continue;
-        if (judge(after(THEN_LITERAL, text, end), statement, false)) continue;
-        if ((flag || SETTER.test(before)) && judge(after(NEXT_ARGUMENT, text, end), false, false)) continue;
+        if (judge(after(THEN_LITERAL, text, end), statement || (bare && word), false)) continue;
+        if ((flag || SETTER.test(before)) && judge(after(NEXT_ARGUMENT, text, end), word, false)) continue;
         if (!bare) continue;
-        if (HCL_VARIABLE.test(before) && judge(after(HCL_DEFAULT, text, end))) continue;
-        if (CELL.test(before) && judge(after(NEXT_CELL, text, end))) continue;
+        if (CELL.test(before) && judge(after(NEXT_CELL, text, end), word)) continue;
         if (flag) judge(after(SPACES, text, end));
-        else if (DIRECTIVE.test(before) && !NGINX.test(name)) judge(after(ALONE, text, end));
+        else if (DIRECTIVE.test(before) && !NGINX.test(name)) judge(after(ALONE, text, end), word);
     }
 }
 
@@ -321,36 +352,36 @@ function insertedSecrets(text: string, found: Range[]): void {
 }
 
 /** A private key, whole, or its first lines when its end is not in the text. */
-const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]{0,8000}?-----END [A-Z ]*PRIVATE KEY-----|(?:(?:\\n|\s)*[A-Za-z0-9+/=]{16,})+)/g;
-/** A line of a private key or certificate whose header is not in the text: no long type name, nor a digest in hex. */
-const KEY_LINE = /^[ \t]*(?=\S*\d)(?=\S*[a-z])(?=\S*[A-Z])[A-Za-z0-9+/]{40,}={0,2}[ \t]*$/gm;
-/** Password hashes: bcrypt, argon2, crypt. */
-const HASH = /\$2[abxy]\$\d\d\$[./A-Za-z0-9]{53}|\$argon2(?:id|i|d)\$[^\s"'`]{20,}|\$[156]\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{22,86}/g;
+const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]{0,8000}?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|(?:(?:\\n|\s)*[A-Za-z0-9+/=]{16,})+)/g;
+/** A private key without its header. In base64 its bytes start in one of these ways, and those of a certificate or a public key do not. */
+const KEY_BYTES = /\b(?:MII[\w+/]{3}IBA(?:DAN|AK[BC])|MIG[\w+/]AgE(?:AMB[AM]G|BBD)|MH[cQ]CAQEEI|MC4CAQAwBQYDK2Vw|b3BlbnNzaC1rZXktdjE)[A-Za-z0-9+/=]{16,}(?:[ \t]*(?:\\n|\r?\n)[ \t]*[A-Za-z0-9+/]{16,}={0,2}(?=[ \t]*(?:["'\\\r\n]|$)))*/g;
+/** Password hashes: bcrypt, argon2, crypt, Apache's and Django's. */
+const HASH = /\$2[abxy]\$\d\d\$[./A-Za-z0-9]{53}|\$argon2(?:id|i|d)\$[^\s"'`]{20,}|\$(?:[156]|apr1)\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{22,86}|\$y\$[./A-Za-z0-9]+\$[./A-Za-z0-9]+\$[./A-Za-z0-9]{40,}|\bpbkdf2_sha\d+\$\d+\$\w+\$[\w+/=]{20,}/g;
 
 /** Where the secret values of `text` are, in order and apart. */
 function secretRanges(text: string, kind: Kind): Range[] {
     const found: Range[] = [];
     namedSecrets(text, kind, found);
-    if (kind === "settings") {
+    if (kind !== "program") {
         insertedSecrets(text, found);
         kubernetesSecrets(text, found);
     }
-    for (const [lead, sure] of LED_BY) {
+    for (const lead of [ADDRESS, PASSWORD_NEXT, CREDENTIAL_NEXT]) {
         for (const m of text.matchAll(lead)) {
             const value = valueAt(text, m.index + m[0].length, true);
             if (!value) continue;
             let content = text.slice(value.from, value.to);
-            if (m[0].includes("://")) {
+            if (lead === ADDRESS) {
                 // The password of an address may hold an unencoded "@": the last one before the host closes it.
                 content = content.slice(0, content.lastIndexOf("@"));
                 // `https://9f8a7b…:x-oauth-basic@host`: the name is the secret.
-                const user = m[0].slice(m[0].indexOf("://") + 3, -1);
+                const user = m[0].slice(3, -1);
                 if (looksSecret("", user, false)) found.push([value.from - 1 - user.length, value.from - 1]);
             }
-            if (sure ? surelySecret(content, value.quoted) : looksSecret("", content, value.quoted)) found.push([value.from, value.from + content.length]);
+            if (lead === CREDENTIAL_NEXT ? looksSecret("", content, value.quoted) : surelySecret(content, value.quoted)) found.push([value.from, value.from + content.length]);
         }
     }
-    for (const shape of [TOKEN_SHAPES, PRIVATE_KEY, KEY_LINE, HASH]) {
+    for (const shape of [TOKEN_SHAPES, PRIVATE_KEY, KEY_BYTES, HASH]) {
         for (const m of text.matchAll(shape)) found.push([m.index, m.index + m[0].length]);
     }
     found.sort((a, b) => a[0] - b[0]);

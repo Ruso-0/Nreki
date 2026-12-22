@@ -126,6 +126,28 @@ describe("secret values, in the ways files write them", () => {
         hidden("build.gradle", 'storePassword "%V"');
     });
 
+    it("a value that hangs from the name", () => {
+        hidden("params.json", '{ "adminPassword": { "value": "%V" }, "size": { "value": "large2024x" } }');
+        hidden("schema.json", '{ "password": { "type": "string", "default": "%V" } }');
+        hidden("a.yml", "adminPassword:\n  description: used by the panel\n  value: %V\nsize: large2024x");
+    });
+
+    it("a password of letters alone, where it can be no translation", () => {
+        const word = (file: string, text: string) =>
+            expect(shownText(file, text.replaceAll("%W", "sunflower")).slice(), text).toBe(text.replaceAll("%W", "<redacted>"));
+        word("compose.yml", "environment:\n  POSTGRES_PASSWORD: %W\n  A: ${DB_PASSWORD:-%W}\n  LOG_LEVEL: verbose");
+        word("compose.yml", "env:\n  - name: DB_PASSWORD\n    value: %W\n  - name: MODE\n    value: fast");
+        word("a.ini", "password = %W\nmode = fast");
+        word("Dockerfile", "ENV DB_PASSWORD %W");
+        word("wp-config.php", "define('DB_PASSWORD', '%W');");
+        word("A.cs", 'var cs = "Server=.;User Id=sa;Password=%W;Database=x";\nvar c = new NetworkCredential("ana", "%W");');
+        word("a.ps1", 'ConvertTo-SecureString "%W" -AsPlainText -Force');
+        word("a.sh", [
+            "docker login -u ana -p %W ghcr.io", "mongodump -h x -u ana -p %W", "sqlcmd -S . -U sa -P %W", "redis-cli -a %W ping", "mysql -u root -p%W shop",
+            'curl "https://host.example/v2/x" -H "A: true" -u "ana:%W"', "echo machine host login ana password %W > x",
+        ].join("\n"));
+    });
+
     it("tokens and keys that show by their shape, whatever they are called", () => {
         const letters = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7bC9dE1fG3hI5jK7lM9nO1pQ3r";
         // Written in two parts: a scanner of secrets would stop the push of a whole one.
@@ -134,6 +156,7 @@ describe("secret values, in the ways files write them", () => {
             ["whsec_", letters.slice(0, 32)], ["shpat_", "0123456789abcdef".repeat(2)], ["AGE-SECRET-KEY-1", letters.toUpperCase().slice(0, 58)],
             ["712345678:", `A${letters.slice(0, 34)}`], ["APP_USR-", `1234567890123456-122226-${"0123456789abcdef".repeat(2)}-123456789`],
             ["LS0tLS1CRUdJTiBSU0Eg", `UFJJVkFURSBLRVktLS0tLQ${letters}`], ["$2y$10$", letters.slice(0, 53)],
+            ["$apr1$", `abcdefgh$${letters.slice(0, 22)}`], ["pbkdf2_sha256$", `600000$abc123$${letters.slice(0, 43)}=`],
         ]) expect(shownText("a.yml", `x: ${prefix}${rest}\n`).slice(), prefix).toBe("x: <redacted>\n");
         expect(shownText("a.sh", `curl https://api.telegram.org/bot712345678:A${letters.slice(0, 34)}/sendMessage`).slice()).toBe("curl https://api.telegram.org/bot<redacted>/sendMessage");
         // A long value made by a machine, under a name that says little.
@@ -142,6 +165,9 @@ describe("secret values, in the ways files write them", () => {
         }
         const key = `tls: |\n  -----BEGIN ${"PRIVATE"} KEY-----\n  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n  -----END ${"PRIVATE"} KEY-----\nport: 80`;
         expect(shownText("a.yml", key).slice()).toBe("tls: |\n  <redacted>\nport: 80");
+        // Without its header, up to the last of its lines.
+        const line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        expect(shownText("a.txt", `pay:\n${line}\n${letters}\n${letters.slice(0, 22)}==\nspring_datasource_url: x`).slice()).toBe("pay:\n<redacted>\nspring_datasource_url: x");
     });
 });
 
@@ -157,6 +183,17 @@ describe("what is no secret stays as it is", () => {
         same("main.tf", "password = var.db_password_v2\nvalue = random_bytes.jwt_secret.base64");
         same("a.sh", 'mysql --password=$MYSQL_PASSWORD1 -u root\npwd=$(pwd)\ncurl -H "Authorization: Bearer $TOKEN_2024" x\nkSecret="AWS4$AWS_SECRET_ACCESS_KEY"');
         same("a.md", "`--token <token>`, `Authorization: Bearer <token>`, `password: <your password>`, `connect(password=password.result, token=db_token)`");
+        same("a.sh", 'A="${DB_PASSWORD:-$(read_it DB_PASSWORD)}"\nB=${DB_PASSWORD:?missing}\nC=${DB_PASSWORD:0:4}\nD=${DB_PASSWORD:-${OTHER_PASSWORD}}');
+        same("a.conf", "password = %{ldap:userPassword}\npassword = %(db_pass)s\npasswd: files systemd");
+        same("a.lua", 'header("Authorization", "Basic " .. encode(req.user .. ":" .. req.password))');
+        same("A.cs", 'var a = "password=" + user2.pass1 + "&x=1";\nvar b = "x?token="+user2.token256+"&y";');
+        same("a.php", '$url = "x?token=" . $token256 . "&y=1";\n$dsn = "mysql:password=" . getenv("DB_PASS_1");');
+        same("secret.yaml", "kind: Secret\ndata:\n  user-{{ $i }}: {{ $e.name | b64enc }}\n  password: {{ $e.value | b64enc }}");
+    });
+
+    it("commands with the same options, and certificates", () => {
+        same("a.sh", 'docker run -p 8080:80 image\ndocker login -u ana -p $TOKEN\ncurl "https://host.example/v2/597996" -H "A: true" -u "admin:password"');
+        same("a.txt", `-----BEGIN ${"CERTIFICATE"}-----\nMIIBfTCCASKgAwIBAgIRAMAZttlRlkcuSun0yV0z4RwwCgYIKoZIzj0EAwIwHDEa\n-----END ${"CERTIFICATE"}-----`);
     });
 
     it("types, limits, rules and queries", () => {
@@ -173,12 +210,15 @@ describe("what is no secret stays as it is", () => {
     it("words: translations, tables and prose", () => {
         same("es.json", '{"password": "Debe tener al menos 8 caracteres", "forgot_password": "Olvidaste tu clave", "clave": "PROD-2024-001"}');
         same("es.yml", 'password: Contraseña\ntoken: "Usa una clave de 256-bit para firmar"\nresalta: Salta2024Norte');
+        same("es.json", '{"CONFIRM_PASSWORD": "Confirmar", "NEW_PASSWORD": "Escribe la nueva", "WRONG_PASSWORD": "auth/wrong-password"}');
         same("ja.yml", "password: 少なくとも8文字は入力してください\ntfa_secret: 2FA（双因素身份验证）");
-        same("a.md", "| `token` | `string` | Expires in 24 hours |\n\nThe token lasts 24 hours and the password reset expires in 30 minutes.");
+        same("a.md", "| `token` | `string` | Expires in 24 hours |\n\nThe token lasts 24 hours and the password reset expires in 30 minutes. Keep the login and password for later.");
     });
 
     it("names that are not those of a secret, and code", () => {
-        same("a.yml", "key: 7RwVrquB5dPmfbrI1rcWy\ncacheKey: v2-npm-MyVeryLongCamelCaseSettingNameNumber2\npublicKey: Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6");
+        const publicKey = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6";
+        same("a.yml", `key: 7RwVrquB5dPmfbrI1rcWy\ncacheKey: v2-npm-MyVeryLongCamelCaseSettingNameNumber2\npublicKey: ${publicKey}\npubkey: ${publicKey}\nhost_key: ${publicKey}`);
+        same("a.sh", "gpg --recv-keys B42F6819007F00F88E364FD4036A9C25BF357DD4");
         same("a.yml", "kind: ConfigMap\ndata:\n  user: UXdFclR5\n---\nkind: SecretStore\ndata:\n  region: us-east-1");
         for (const file of ["a.ts", "a.py", "a.go", "a.css"]) same(file, `password = "${VALUE}"`);
     });
@@ -208,7 +248,7 @@ describe("a part of a file", () => {
         const n = 100_000;
         for (const unit of [
             "a", " ", ",", "{", "secret_", "secret ", "- ", ",a.b-c_d", "a://", "| password ", "<password ", "password:\n  a b\n", "create user password ", "curl a -u ", "mysql a -p ",
-            '"name":"DB_PASSWORD",', 'variable "password" { a ', `-----BEGIN ${"PRIVATE"} KEY-----\n`, "insert into t (password) values (", "kind: Secret\ndata:\n",
+            '"name":"DB_PASSWORD",', 'variable "password" { a ', '"password": { a ', "machine a login b ", "redis-cli a ", "docker login ", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n", `-----BEGIN ${"PRIVATE"} KEY-----\n`, "insert into t (password) values (", "kind: Secret\ndata:\n",
         ]) {
             const text = unit.repeat(Math.ceil(n / unit.length)), started = performance.now();
             shownText("a.yml", text).slice();
@@ -267,6 +307,14 @@ describe("what the tools show", () => {
         expect(values).not.toContain(VALUE);
 
         expect(await ask("fast_grep", { query: "8080" })).not.toContain("<redacted>");
+    });
+
+    it("fast_grep: a line that several files repeat", async () => {
+        const text = settings["config/app.yml"], { ask } = await project({ "a/x.yml": text, "b/x.yml": text, "c/x.yml": text });
+        const answer = await ask("fast_grep", { query: "password" });
+        expect(answer).toContain("[3× same line] password: <redacted> — a/x.yml L3; b/x.yml L3; c/x.yml L3");
+        expect(answer).toContain(HIDDEN_NOTE);
+        expect(answer).not.toContain(VALUE);
     });
 
     it("fast_grep: a match far along a long line", async () => {

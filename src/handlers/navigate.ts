@@ -53,16 +53,20 @@ const SKIP_WHY = "gone, grown past 500 KB, unreadable or now a link since NREKI 
  * The physical line holding offset `at` of `source`, trimmed, at most 160 characters. A match
  * past the first 160 gets a window around it (after "…"), so the preview still shows it.
  */
-function physicalLinePreview(source: ShownText, at: number, len: number): string {
+function physicalLinePreview(source: ShownText, at: number, len: number): LinePreview {
     const start = source.text.lastIndexOf("\n", at - 1) + 1;
     const nl = source.text.indexOf("\n", at);
     const raw = source.text.slice(start, nl === -1 ? source.text.length : nl).replace(/\r$/, "");
     const first = start + raw.length - raw.trimStart().length, last = first + raw.trim().length;
     const col = at - first;
-    if (col + len <= 160) return source.slice(first, Math.min(last, first + 160));
+    if (col + len <= 160) return preview(source, first, Math.min(last, first + 160));
     const from = first + Math.max(0, col - 60);
-    return "…" + source.slice(from, Math.min(last, from + 159));
+    return preview(source, from, Math.min(last, from + 159), "…");
 }
+/** A line to list. Its secret values are looked for when it is shown, since most lines of a long list are not. */
+interface LinePreview { raw: string; show: () => string }
+const preview = (source: ShownText, from: number, to: number, lead = ""): LinePreview =>
+    ({ raw: lead + source.text.slice(from, to), show: () => lead + source.slice(from, to) });
 /** A line repeated this often is printed once, with every location. */
 const FAST_GREP_GROUP_MIN = 3;
 const FAST_GREP_GROUP_FILES = 40;
@@ -1626,7 +1630,7 @@ async function completeFastGrep(
     let shownCount = 0;
     let coveredCount = 0;
     const overflow: Array<{ relPath: string; count: number }> = [];
-    type GrepHit = { relPath: string; line: number; text: string; context?: string };
+    type GrepHit = { relPath: string; line: number; text: () => string; context?: LinePreview };
     const hitsByFile: Array<{ relPath: string; hits: GrepHit[]; occurrenceCount: number }> = [];
     // The symbols the listed lines are attributed to. The candidate chunks around a match overlap
     // (a class and its method), so counting them made "within M AST symbol(s)" exceed the matches.
@@ -1655,9 +1659,11 @@ async function completeFastGrep(
             a.relPath.localeCompare(b.relPath));
 
     const radius = groupBy ? 0 : params.context_lines ?? 0;
-    let contextLeft = 80, omittedContext = false, hides = false;
+    let contextLeft = 80, omittedContext = false;
+    const sources: ShownText[] = [];
     for (const { fileChunks, relPath } of orderedFiles) {
         const source = shownText(relPath, fileChunks[0].source ?? "");
+        sources.push(source);
 
         // Sort chunks from most specific (innermost method/function) to broadest (enclosing class)
         // and prefer named symbols over top-level gap chunks so each line is reported once under
@@ -1682,6 +1688,7 @@ async function completeFastGrep(
             // Where the chunk is in its file's text, when the hit carries it.
             const inSource = chunk.source !== undefined && typeof chunk.start_index === "number" ? chunk.start_index : null;
             const shown = inSource === null ? shownText(relPath, chunk.raw_code) : source;
+            if (shown !== source) sources.push(shown);
 
             // Off by default. Only named, ungrouped, indexed chunks have a useful span.
             // An LF terminating the chunk does not make the next line part of it.
@@ -1740,18 +1747,19 @@ async function completeFastGrep(
                     if (isMultiLine) {
                         fileHits.push({
                             relPath, line: exactLine,
-                            text: `${relPath} :: ${symName} (L${exactLine}) [match spans multiple lines]: ${multiLineSnippet}${range}`,
+                            text: () => `${relPath} :: ${symName} (L${exactLine}) [match spans multiple lines]: ${multiLineSnippet}${range}`,
                         });
                     } else {
-                        const lineEnd = nextNl !== -1 ? nextNl : chunk.raw_code.length;
+                        const own = chunk.raw_code.slice(currentLineStart, nextNl !== -1 ? nextNl : undefined);
+                        const from = currentLineStart + own.length - own.trimStart().length;
                         // The whole physical line when the hit carries its file's text: a chunk
                         // that starts or ends mid-line used to cut a second declaration or a comment.
                         const context = inSource !== null
                             ? physicalLinePreview(shown, inSource + scanPos, match.len)
-                            : shown.slice(currentLineStart, lineEnd).trim().slice(0, 160);
+                            : preview(shown, from, from + Math.min(160, own.trim().length));
                         fileHits.push({
                             relPath, line: exactLine, context,
-                            text: `${relPath} :: ${symName} (L${exactLine}): ${context}${range}`,
+                            text: () => `${relPath} :: ${symName} (L${exactLine}): ${context.show()}${range}`,
                         });
                     }
                 }
@@ -1759,7 +1767,6 @@ async function completeFastGrep(
                 match = nextMatch(chunk.raw_code, scanPos + match.len, chunk.regex_matches, chunk);
                 scanPos = match.at;
             }
-            hides ||= shown.hid;
         }
 
         fileHits.sort((a, b) => a.line - b.line);
@@ -1767,7 +1774,6 @@ async function completeFastGrep(
             const window = addGrepContext(source, fileHits, radius, contextLeft);
             contextLeft = window.remaining;
             omittedContext ||= window.omitted;
-            hides ||= source.hid;
         }
         if (fileHits.length > 0) {
             hitsByFile.push({ relPath, hits: fileHits, occurrenceCount: fileOccurrences });
@@ -1811,7 +1817,7 @@ async function completeFastGrep(
                 : capNote ? `Partial inventory: ${inventory} (${partialWhy}).\n`
                 : skippedFiles ? `Inventory over the files read: ${inventory} (${skippedFiles}).\n`
                 : `Exact inventory: ${inventory} (complete).\n`) +
-            rows.join("\n") + extra + (hides ? `\n${HIDDEN_NOTE}` : "");
+            rows.join("\n") + extra + (sources.some(source => source.hid) ? `\n${HIDDEN_NOTE}` : "");
         const tok = estimateTokens(outText);
         engine.logUsage?.("nreki_fast_grep", tok, tok, 0);
         return { content: [{ type: "text" as const, text: outText }] };
@@ -1822,35 +1828,35 @@ async function completeFastGrep(
     const repeated = new Map<string, GrepHit[]>();
     for (const { hits } of hitsByFile) {
         for (const hit of hits) {
-            if (!radius && hit.context) repeated.set(hit.context, [...(repeated.get(hit.context) ?? []), hit]);
+            if (!radius && hit.context?.raw) repeated.set(hit.context.raw, [...(repeated.get(hit.context.raw) ?? []), hit]);
         }
     }
     const printedGroups = new Set<string>();
     for (const { relPath, hits } of hitsByFile) {
         let hidden = 0;
         for (const hit of hits) {
-            const group = hit.context !== undefined ? repeated.get(hit.context) : undefined;
+            const { context } = hit, group = context && repeated.get(context.raw);
             const grouped = group !== undefined && group.length >= FAST_GREP_GROUP_MIN;
-            if (grouped && printedGroups.has(hit.context!)) continue;
+            if (grouped && printedGroups.has(context!.raw)) continue;
             if (shownCount >= maxLines) { hidden++; continue; }
             shownCount++;
             if (!grouped) {
-                lines.push(hit.text);
+                lines.push(hit.text());
                 coveredCount++;
                 continue;
             }
-            printedGroups.add(hit.context!);
+            printedGroups.add(context!.raw);
             coveredCount += group.length;
             const files = new Map<string, number[]>();
             for (const h of group) files.set(h.relPath, [...(files.get(h.relPath) ?? []), h.line]);
             const where = [...files].slice(0, FAST_GREP_GROUP_FILES).map(([file, at]) => `${file} L${at.join(",")}`).join("; ");
             const moreFiles = files.size > FAST_GREP_GROUP_FILES ? `; +${files.size - FAST_GREP_GROUP_FILES} more files` : "";
-            lines.push(`[${group.length}× same line] ${hit.context} — ${where}${moreFiles}`);
+            lines.push(`[${group.length}× same line] ${context!.show()} — ${where}${moreFiles}`);
         }
         if (hidden > 0) overflow.push({ relPath, count: hidden });
     }
 
-    if (hides && lines.some(line => line.includes("<redacted>"))) lines.push(HIDDEN_NOTE);
+    if (sources.some(source => source.hid)) lines.push(HIDDEN_NOTE);
     if (omittedContext) lines.push("[Neighbouring lines capped at 80. Narrow the query or path for more.]");
     const inTextFiles = textFilesHit.size > 0 ? ` and ${textFilesHit.size} text file(s)` : "";
     lines.splice(1, 0, `Found ${matchCount} match(es) within ${symbolsHit.size} AST symbol(s)${inTextFiles}.\n`);

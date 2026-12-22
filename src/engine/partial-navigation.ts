@@ -93,27 +93,28 @@ export async function partialNavigation(
             positions = foundOffsets;
         }
         const seenLineStarts = new Set<number>(), shown = shownText(file, source);
-        const candidates: Array<{ start: number; text: string; comment: boolean }> = [];
+        const candidates: Array<{ start: number; from: number; to: number; comment: boolean }> = [];
         for (const pos of positions) {
             const start = source.lastIndexOf("\n", pos - 1) + 1;
             if (seenLineStarts.has(start)) continue;
             seenLineStarts.add(start);
             const end = source.indexOf("\n", pos);
             const raw = source.slice(start, end < 0 ? undefined : end), from = start + raw.length - raw.trimStart().length;
-            const text = shown.slice(from, from + Math.min(320, raw.trim().length));
-            candidates.push({ start, text, comment: isCommentLine(text) });
+            const to = from + Math.min(320, raw.trim().length);
+            candidates.push({ start, from, to, comment: isCommentLine(source.slice(from, to)) });
         }
         candidates.sort((a, b) => Number(a.comment) - Number(b.comment) || a.start - b.start);
         const relFile = path.relative(root, file).replace(/\\/g, "/");
-        const selected = candidates.slice(0, limit - matches.length).map(candidate => {
-            const line = 1 + (source.slice(0, candidate.start).match(/\n/g)?.length ?? 0);
-            return { line, text: `${relFile}:L${line}  ${candidate.text}` };
+        const selected = candidates.slice(0, limit - matches.length).map(({ start, from, to }) => {
+            const line = 1 + (source.slice(0, start).match(/\n/g)?.length ?? 0);
+            return { line, text: () => `${relFile}:L${line}  ${shown.slice(from, to)}` };
         });
         if (query.contextLines) {
             selected.sort((a, b) => a.line - b.line);
             contextLeft = addGrepContext(shown, selected, query.contextLines, contextLeft).remaining;
         }
-        for (const { text: evidence } of selected) {
+        for (const { text } of selected) {
+            const evidence = text();
             matches.push(evidence);
             query.onMatch?.(evidence);
             if (matches.length >= limit) break;

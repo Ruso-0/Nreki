@@ -16,7 +16,7 @@ export function grepGlob(root: string, glob?: string): ((file: string) => boolea
 
 /** Use the very bytes searched. Never reread a path, duplicate a hit or count a neighbour as a match. */
 export function addGrepContext(
-    source: ShownText, hits: { line: number; text: string }[], radius: number, remaining: number,
+    source: ShownText, hits: { line: number; text: () => string }[], radius: number, remaining: number,
 ): { remaining: number; omitted: boolean } {
     if (!radius || !hits.length) return { remaining, omitted: false };
     if (!remaining) return { remaining, omitted: true };
@@ -38,7 +38,8 @@ export function addGrepContext(
             (n < hit.line ? before : after).push(`  L${n} | ${text}`);
             remaining--;
         }
-        hit.text = [...before, hit.text, ...after].join("\n");
+        const own = hit.text;
+        hit.text = () => [...before, own(), ...after].join("\n");
     }
     return { remaining, omitted };
 }
