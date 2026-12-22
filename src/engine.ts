@@ -1169,8 +1169,8 @@ export class NrekiEngine {
         return this.fastGrepLiteralOnFiles(queryText, opts.ignoreCase === true, limit, inScope, opts.coverage, textFiles);
     }
 
-    /** Files in literal search order, for one cache version (see literalFiles). */
-    private literalOrder: { version: number; files: string[] } | null = null;
+    /** Production files followed by secondary files, split at the first secondary path. */
+    private literalOrder: { version: number; files: string[]; root: string; split: number } | null = null;
 
     /**
      * Literal search over each indexed file's physical text, kept in RAM once read (under the rules
@@ -1234,11 +1234,29 @@ export class NrekiEngine {
     private literalFiles(inScope: (slot: number) => boolean): string[] {
         const cache = this.fgCache;
         const slots = cache.slotsByFile();
-        if (this.literalOrder?.version !== cache.version) {
-            const root = this.getProjectRoot();
-            const all = [...slots.keys()];
-            const secondary = new Set(all.filter(file => isSecondaryPath(path.relative(root, file))));
-            this.literalOrder = { version: cache.version, files: [...all.filter(file => !secondary.has(file)), ...secondary] };
+        const root = this.getProjectRoot();
+        if (this.literalOrder?.version !== cache.version || this.literalOrder.root !== root) {
+            const prior = this.literalOrder;
+            // A replacement may move slots without changing either path sequence.
+            // Reuse only a complete interleaving of the prior production and
+            // secondary lists. Current slots and scope are still checked below.
+            let main = 0, extra = prior?.split ?? 0;
+            let same = prior?.root === root && prior.files.length === slots.size;
+            if (same && prior) {
+                for (const file of slots.keys()) {
+                    if (main < prior.split && file === prior.files[main]) main++;
+                    else if (file === prior.files[extra]) extra++;
+                    else { same = false; break; }
+                }
+            }
+            if (same && prior) {
+                this.literalOrder = { ...prior, version: cache.version };
+            } else {
+                const all = [...slots.keys()];
+                const secondary = new Set(all.filter(file => isSecondaryPath(path.relative(root, file))));
+                const files = [...all.filter(file => !secondary.has(file)), ...secondary];
+                this.literalOrder = { version: cache.version, files, root, split: files.length - secondary.size };
+            }
         }
         return this.literalOrder.files.filter(file => inScope(slots.get(file)![0]));
     }

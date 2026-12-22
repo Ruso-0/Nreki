@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Faster literal mentions after editing.** When file order is unchanged, `context` and `fast_grep` can reuse the order of production and secondary files while checking the current scope.
+
 - **Faster import lookups in `context`.** For JavaScript and TypeScript, NREKI reads each source once per request during import resolution. It reuses a compact table of names and re-exports after verifying the current file contents.
 
 - **Faster context selection.** NREKI skips token counts for excerpts that cannot fit, defers whole-file statistics until after the reply, and keeps exact search in memory when a few chunks contain NUL bytes. If the 600 ms exact search limit is reached, the reply names the terms left unchecked.
