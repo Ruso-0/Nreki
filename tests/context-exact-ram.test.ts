@@ -32,6 +32,30 @@ describe("context exact prefilter agrees with SQLite", () => {
         fs.rmSync(root, { recursive: true, force: true });
     });
 
+    it("drops a superseded warmup and lets a lookup finish the new one across a save", async () => {
+        const budget = new GrepBudget();
+        const ram = new ExactChunks(cache, budget);
+        const stale = ram.prewarm(db);
+        db.clearChunks(a);
+        insert(a, "const replacement = 42;");
+        cache.populateFromDatabase(db);
+        const fresh = ram.prewarm(db);
+        db.save();
+        const expected = db.chunksContaining("replacement", 10, yes, yes);
+        const fallback = vi.spyOn(db, "chunksContaining");
+        expect(ram.find(db, "replacement", 10, yes, yes)).toEqual(expected);
+        await Promise.all([stale, fresh]);
+        expect(ram.find(db, "replacement", 10, yes, yes)).toEqual(expected);
+        expect(fallback).not.toHaveBeenCalled();
+        expect(budget.usedBytes).toBeGreaterThan(0);
+        ram.clear();
+        expect(budget.usedBytes).toBe(0);
+        const interrupted = ram.prewarm(db);
+        ram.clear();
+        await interrupted;
+        expect(budget.usedBytes).toBe(0);
+    });
+
     it("preserves case folding, row order, scope, matcher, ties and frequent-term cutoff", () => {
         const ram = new ExactChunks(cache, new GrepBudget());
         const fallback = vi.spyOn(db, "chunksContaining");

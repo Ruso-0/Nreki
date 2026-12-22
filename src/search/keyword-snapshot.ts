@@ -1,14 +1,22 @@
 // Regenerable local data only. Never parse a payload before authenticating it.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { unsafeWriteTarget, writeStateFile } from "../utils/path-jail.js";
+import { unsafeWriteTarget } from "../utils/path-jail.js";
 import { signState, verifyState } from "../utils/trust.js";
+import type { FrozenKeywords } from "./keyword-flat.js";
 
-const FORMAT = 3;
+const FORMAT = 4;
 const TOKENIZER = "keyword-v1:code-tokenize+porter+passages";
-const MAX_BYTES = 32 * 1024 * 1024;
-export const MAX_KEYWORD_ROWS = 8192;
+// 269,650 TypeScript rows need ~119 MiB before the reverse lists and file table.
+export const MAX_KEYWORD_ROWS = 327_680;
+const MAX_BYTES = 192 * 1024 * 1024;
+const TAG_BYTES = 64;
+const HEADER_START = TAG_BYTES + 4;
+const HEADER_LIMIT = 256 * 1024;
+const BLOCK = 512 * 1024;
+const SLICE_MS = 6;
 
 export interface KeywordIdentity {
     owner: string;
@@ -18,96 +26,214 @@ export interface KeywordIdentity {
     rows: string;
 }
 
-export interface FrozenKeywords {
+interface Header {
+    format: number;
+    tokenizer: string;
+    identity: KeywordIdentity;
+    endian: string;
     rowCount: number;
-    documents: [number, string, string, number][];
-    passages: [number, number][];
-    frequencies: [string, number][];
-    words: string[];
-    bigrams: string[];
+    docs: number;
+    files: number;
+    words: number;
+    pairs: number;
+    wordDocs: number;
+    pairDocs: number;
 }
 
-// A sorted on-disk list of ASCII keys, one tab and their numeric postings.
-// Materialize a Map or Set only for terms touched by a query or an edit.
-// An undefined entry shadows an on-disk list deleted by the live index.
-export class Postings<T extends Map<number, number> | Set<number>> {
-    private readonly current = new Map<string, T | undefined>();
-    private frozen: string[] = [];
+const aligned = (n: number) => Math.ceil(n / 8) * 8;
 
-    constructor(private readonly unpack: (numbers: number[]) => T) {}
-
-    restore(frozen: string[]): void {
-        this.frozen = frozen;
-    }
-
-    get(key: string): T | undefined {
-        const hit = this.current.get(key);
-        if (hit || !this.frozen.length || this.current.has(key)) return hit;
-        const record = this.record(key);
-        if (!record) return;
-        const value = this.unpack(record.slice(key.length + 1).split(",").map(Number));
-        this.current.set(key, value);
-        return value;
-    }
-
-    private record(key: string): string | undefined {
-        const prefix = key + "\t";
-        let low = 0, high = this.frozen.length;
-        while (low < high) {
-            const mid = (low + high) >>> 1;
-            if (this.frozen[mid] < prefix) low = mid + 1;
-            else high = mid;
-        }
-        const record = this.frozen[low];
-        return record?.startsWith(prefix) ? record : undefined;
-    }
-
-    set(key: string, value: T): void { this.current.set(key, value); }
-
-    delete(key: string): void {
-        if (this.record(key)) this.current.set(key, undefined);
-        else this.current.delete(key);
-    }
-
-    freeze(): string[] {
-        const records = this.frozen.filter(line => !this.current.has(line.slice(0, line.indexOf("\t"))));
-        for (const [key, value] of this.current) {
-            if (value) records.push(key + "\t" + [...value].join(","));
-        }
-        return records.sort();
-    }
+// The state directory is next to the database, which can live outside the
+// indexed tree. The signed identity separately binds that tree's exact root.
+function stillNamed(root: string, file: string, opened: fs.BigIntStats): boolean {
+    if (unsafeWriteTarget(root, file)) return false;
+    const entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    return !!entry && entry.isFile() && entry.dev === opened.dev && entry.ino === opened.ino;
 }
 
-function digest(body: Uint8Array): string {
-    return crypto.createHash("sha256").update(body).digest("hex");
-}
-
-export function readKeywords(file: string, identity: KeywordIdentity): FrozenKeywords | null {
+/** [64 hex digits][uint32 LE JSON byte count][JSON][zero pad to 8]
+ *  [native Float64 and Uint32 columns][length-prefixed dictionaries].
+ *  Authenticate the same allocation the numeric views will use. An untrusted
+ *  length in the file must never determine the initial allocation. */
+export function* readKeywords(file: string, identity: KeywordIdentity): Generator<void, FrozenKeywords | null> {
     const root = path.dirname(path.dirname(file));
-    if (unsafeWriteTarget(root, file)) return null;
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.size <= 64 || stat.size > MAX_BYTES + 64) return null;
-    const data = Buffer.allocUnsafe(stat.size);
-    const fd = fs.openSync(file, "r");
     try {
-        const opened = fs.fstatSync(fd);
-        if (opened.size !== stat.size || opened.ino !== stat.ino ||
-            fs.readSync(fd, data, 0, data.length, 0) !== data.length) return null;
-    } finally {
-        fs.closeSync(fd);
+        if (unsafeWriteTarget(root, file)) return null;
+        const stat = fs.lstatSync(file, { bigint: true });
+        const size = Number(stat.size);
+        if (!stat.isFile() || size <= HEADER_START || size > MAX_BYTES) return null;
+        const hash = crypto.createHash("sha256");
+        const fd = fs.openSync(file, "r");
+        let data: Buffer;
+        try {
+            const opened = fs.fstatSync(fd, { bigint: true });
+            if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) return null;
+            data = Buffer.allocUnsafeSlow(size); // unpooled, 8-byte aligned
+            let until = performance.now() + SLICE_MS;
+            for (let at = 0; at < size;) {
+                const n = fs.readSync(fd, data, at, Math.min(size - at, BLOCK), at);
+                if (!n) return null;
+                hash.update(data.subarray(Math.max(at, TAG_BYTES), at + n));
+                at += n;
+                if (performance.now() >= until) {
+                    yield;
+                    until = performance.now() + SLICE_MS;
+                }
+            }
+            if (fs.fstatSync(fd, { bigint: true }).size !== stat.size || !stillNamed(root, file, opened)) return null;
+        } finally {
+            fs.closeSync(fd);
+        }
+        if (!verifyState("keyword-snapshot", hash.digest("hex"), data.toString("latin1", 0, TAG_BYTES))) return null;
+        return yield* decode(data, identity);
+    } catch {
+        return null; // Absent, invalid or concurrently replaced: rebuild from SQLite.
     }
-    const body = data.subarray(64);
-    if (!verifyState("keyword-snapshot", digest(body), data.toString("utf8", 0, 64))) return null;
-    const image: { format: number; tokenizer: string; identity: KeywordIdentity; index: FrozenKeywords } =
-        JSON.parse(body.toString("utf8"));
-    if (image.format !== FORMAT || image.tokenizer !== TOKENIZER ||
-        JSON.stringify(image.identity) !== JSON.stringify(identity)) return null;
-    return image.index;
 }
 
-export function writeKeywords(file: string, identity: KeywordIdentity, index: FrozenKeywords): void {
-    const body = Buffer.from(JSON.stringify({ format: FORMAT, tokenizer: TOKENIZER, identity, index }));
-    if (body.length > MAX_BYTES) return;
-    const tag = signState("keyword-snapshot", digest(body));
-    writeStateFile(path.dirname(path.dirname(file)), file, Buffer.concat([Buffer.from(tag), body]), 0o600);
+function* decode(data: Buffer, identity: KeywordIdentity): Generator<void, FrozenKeywords | null> {
+    const n = data.readUInt32LE(TAG_BYTES);
+    if (n > HEADER_LIMIT || HEADER_START + n > data.length) return null;
+    const h: Header = JSON.parse(data.toString("utf8", HEADER_START, HEADER_START + n));
+    if (h.format !== FORMAT || h.tokenizer !== TOKENIZER || h.endian !== os.endianness() ||
+        h.identity.root !== identity.root || h.identity.owner !== identity.owner ||
+        h.identity.schema !== identity.schema || h.identity.generation !== identity.generation ||
+        h.identity.rows !== identity.rows) return null;
+    const counts = [h.rowCount, h.docs, h.files, h.words, h.pairs, h.wordDocs, h.pairDocs];
+    if (counts.some(k => !Number.isInteger(k) || k < 0 || k > 0xffffffff) || h.rowCount > h.docs) return null;
+
+    // Column lengths are determined by the dimensions, not arbitrary offsets
+    // from disk. Typed array constructors reject any column outside the file.
+    let at = aligned(HEADER_START + n);
+    const docs = new Float64Array(data.buffer, data.byteOffset + at, h.docs);
+    at += docs.byteLength;
+    const column = (count: number) => {
+        const view = new Uint32Array(data.buffer, data.byteOffset + at, count);
+        at += view.byteLength;
+        return view;
+    };
+    const lengths = column(h.docs), fileIds = column(h.docs);
+    const wordOffsets = column(h.words + 1), wordDocs = column(h.wordDocs), tf = column(h.wordDocs);
+    const df = column(h.words), pairOffsets = column(h.pairs + 1), pairDocs = column(h.pairDocs);
+    const reverseOffsets = column(h.docs + 1), reverseWords = column(h.wordDocs);
+
+    let until = performance.now() + SLICE_MS;
+    function* strings(count: number, encoding: BufferEncoding): Generator<void, string[]> {
+        if (4 * count > data.length - at) throw new Error("Truncated dictionary");
+        const values = new Array<string>(count);
+        for (let i = 0; i < count; i++) {
+            const length = data.readUInt32LE(at);
+            at += 4;
+            if (length > data.length - at || (encoding === "utf16le" && length % 2)) throw new Error("Invalid string length");
+            values[i] = data.toString(encoding, at, at + length);
+            at += length;
+            if ((i & 2047) === 0 && performance.now() >= until) {
+                yield;
+                until = performance.now() + SLICE_MS;
+            }
+        }
+        return values;
+    }
+    const files = yield* strings(h.files, "utf16le");
+    const words = yield* strings(h.words, "utf8");
+    const pairs = yield* strings(h.pairs, "utf8");
+    if (at !== data.length) return null;
+    return { rowCount: h.rowCount, docs, lengths, fileIds, files, words, wordOffsets, wordDocs, tf, df,
+        pairs, pairOffsets, pairDocs, reverseOffsets, reverseWords };
+}
+
+function* blocks(identity: KeywordIdentity, index: FrozenKeywords): Generator<Buffer> {
+    const { rowCount, docs, lengths, fileIds, files, words, wordOffsets, wordDocs, tf, df,
+        pairs, pairOffsets, pairDocs, reverseOffsets, reverseWords } = index;
+    const header: Header = {
+        format: FORMAT, tokenizer: TOKENIZER, identity, endian: os.endianness(), rowCount,
+        docs: docs.length, files: files.length, words: words.length, pairs: pairs.length,
+        wordDocs: wordDocs.length, pairDocs: pairDocs.length,
+    };
+    const json = Buffer.from(JSON.stringify(header));
+    if (json.length > HEADER_LIMIT) throw new Error("Oversized keyword header");
+    const prefix = Buffer.alloc(aligned(4 + json.length));
+    prefix.writeUInt32LE(json.length);
+    json.copy(prefix, 4);
+    yield prefix;
+    for (const c of [docs, lengths, fileIds, wordOffsets, wordDocs, tf, df, pairOffsets, pairDocs, reverseOffsets, reverseWords]) {
+        yield Buffer.from(c.buffer, c.byteOffset, c.byteLength);
+    }
+
+    // Paths preserve every JS code unit. Tokens are ASCII. A byte count
+    // precedes each entry, including empty strings, newlines and NULs.
+    const scratch = Buffer.allocUnsafe(BLOCK);
+    for (const [strings, encoding] of [[files, "utf16le"], [words, "utf8"], [pairs, "utf8"]] as const) {
+        let used = 0;
+        for (let i = 0; i < strings.length; i++) {
+            const value = strings[i];
+            const length = Buffer.byteLength(value, encoding);
+            if (used && (used + 4 + length > BLOCK || !(i % 4096))) {
+                yield scratch.subarray(0, used);
+                used = 0;
+            }
+            scratch.writeUInt32LE(length, used);
+            used += 4;
+            if (length > BLOCK - 4) {
+                yield scratch.subarray(0, used);
+                used = 0;
+                yield Buffer.from(value, encoding);
+            } else {
+                used += scratch.write(value, used, length, encoding);
+            }
+        }
+        if (used) yield scratch.subarray(0, used);
+    }
+}
+
+/** A cancelled generator must be closed with return() (also done by for-of
+ * on break). Never unlink a temp created by a different writer. */
+export function* writeKeywords(file: string, identity: KeywordIdentity, index: FrozenKeywords,
+    current: () => boolean, commit: (publish: () => void) => boolean): Generator<void, boolean | "oversized"> {
+    const root = path.dirname(path.dirname(file));
+    const temp = `${file}.${crypto.randomBytes(12).toString("hex")}.tmp`;
+    let fd: number | undefined, opened: fs.BigIntStats | undefined;
+    let published = false;
+    try {
+        if (!current() || unsafeWriteTarget(root, file)) return false;
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        if (unsafeWriteTarget(root, temp)) return false;
+        fd = fs.openSync(temp, "wx", 0o600);
+        opened = fs.fstatSync(fd, { bigint: true });
+        const hash = crypto.createHash("sha256");
+        let position = TAG_BYTES, until = performance.now() + SLICE_MS;
+        for (const block of blocks(identity, index)) {
+            if (position + block.length > MAX_BYTES) return "oversized";
+            for (let at = 0; at < block.length;) {
+                const n = fs.writeSync(fd, block, at, Math.min(BLOCK, block.length - at), position);
+                if (!n) return false;
+                hash.update(block.subarray(at, at + n));
+                position += n;
+                at += n;
+                if (performance.now() >= until) {
+                    yield;
+                    if (!current()) return false;
+                    until = performance.now() + SLICE_MS;
+                }
+            }
+        }
+        yield;
+        if (!current()) return false;
+        const tag = Buffer.from(signState("keyword-snapshot", hash.digest("hex")), "ascii");
+        if (fs.writeSync(fd, tag, 0, tag.length, 0) !== TAG_BYTES || fs.fstatSync(fd).size !== position) return false;
+        fs.closeSync(fd);
+        fd = undefined;
+        if (!current() || unsafeWriteTarget(root, file) || !stillNamed(root, temp, opened)) return false;
+        published = commit(() => fs.renameSync(temp, file));
+        return published;
+    } catch {
+        // A failed optional write must leave the previous snapshot available.
+        return false;
+    } finally {
+        if (fd !== undefined) {
+            try { fs.closeSync(fd); } catch { /* best effort after a disk error */ }
+        }
+        if (opened && !published) {
+            try { if (stillNamed(root, temp, opened)) fs.unlinkSync(temp); } catch { /* already gone or inaccessible */ }
+        }
+    }
 }

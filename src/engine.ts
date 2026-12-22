@@ -598,11 +598,18 @@ export class NrekiEngine {
         this.backgroundIndexPromise = this.ensureIndexed()
             .then(async () => {
                 logger.info("Background index reconciled with disk.");
-                // Only after connecting and reconciling. Avoid speculative work on huge
-                // trees. A concurrent lookup joins the same sliced build.
-                if (prewarm && !this.closed && session === this.indexSession && this.db.chunkCount() <= 8192) {
-                    await this.db.prepareKeywordIndex();
-                    logger.info("Background keyword index ready.");
+                // Try a signed restore at every supported size. Large cold
+                // projects defer tokenization until a lookup actually needs it.
+                if (prewarm && !this.closed && session === this.indexSession) {
+                    await this.db.prepareKeywordIndex(true);
+                    // On smaller projects also prepare the bounded exact filter and the
+                    // tokenizer used by context. Neither needs a speculative question.
+                    if (!this.closed && session === this.indexSession && this.indexReconciled &&
+                        this.db.chunkCount() <= 65_536) {
+                        await this.exactChunks.prewarm(this.db);
+                        if (!this.closed && session === this.indexSession) estimateTokens("");
+                    }
+                    logger.info("Background keyword preparation finished.");
                 }
             })
             .catch((err) => {

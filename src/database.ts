@@ -29,6 +29,7 @@ import type { StoredEngram } from "./utils/engram-identity.js";
 // ─── Motores de Búsqueda (Segregación de Dominio) ───
 import { KeywordIndex, PASSAGE_INDEX_CHARS, splitPassages } from "./search/keyword-index.js";
 import type { FastGrepRAMCache } from "./search/fastgrep-cache.js";
+import { FlatKeywords } from "./search/keyword-flat.js";
 import { MAX_KEYWORD_ROWS, readKeywords, writeKeywords, type KeywordIdentity } from "./search/keyword-snapshot.js";
 import { embeddingHash, embeddingInput } from "./search/embedding-input.js";
 import { isPermissionError, ProjectFilter } from "./utils/project-filter.js";
@@ -163,6 +164,10 @@ export class NrekiDB {
     private kwIndexLoaded = false;
     private keywordRequested = false;
     private restoredGeneration: string | null = null;
+    private oversizedGeneration: string | null = null;
+    private keywordTimer?: NodeJS.Timeout;
+    private keywordTurn?: NodeJS.Immediate;
+    private keywordWriter?: Generator<void>;
     private keywordBuild: Promise<void> | null = null;
     /** Absolute project root; path boosts are computed relative to it. */
     private projectRoot: string | null;
@@ -252,6 +257,14 @@ export class NrekiDB {
     private async _init(): Promise<void> {
         const SQL = await initSqlJs();
         this.sqlModule = SQL;
+        if (this.closing) {
+            this.closing = false;
+            this.kwIndex = new KeywordIndex();
+            this.kwIndexLoaded = this.keywordRequested = false;
+            this.restoredGeneration = this.oversizedGeneration = null;
+            this.verifiedSlots = undefined;
+            this.savedChunkGeneration = ++this._chunkGeneration;
+        }
 
         // Load existing database if it exists
         let loadedFromDisk = false;
@@ -469,6 +482,7 @@ export class NrekiDB {
             const insert = `INSERT OR REPLACE INTO engrams (${cols}) VALUES (?, ?, ?, ?, ?)`;
             const theirs = other.exec(`SELECT ${cols} FROM engrams`)[0]?.values ?? [];
             // A failed merge rolls back in RAM and aborts the save before publishing it.
+            const beforeMerge = this.chunkGeneration;
             this.db.run("SAVEPOINT nreki_merge");
             try {
                 // This image's own memory is NREKI 13.5's: this version keeps memory in its own file
@@ -510,6 +524,12 @@ export class NrekiDB {
                 this.deadVectorCandidates.clear();
             } catch (err) {
                 this.db.run("ROLLBACK TO nreki_merge");
+                // SQL restores the old rows, but cannot undo posting deletions in RAM.
+                if (beforeMerge !== this.chunkGeneration) {
+                    this.cancelKeywords();
+                    this.kwIndexLoaded = this.rawIdentsLoaded = false;
+                    this._chunkGeneration++;
+                }
                 this.db.run("RELEASE nreki_merge");
                 throw err;
             }
@@ -750,60 +770,188 @@ export class NrekiDB {
         return stateFileFor(this.dbPath, "index-lock").replace(/index-lock\.sqlite$/i, "keyword.snapshot");
     }
 
-    private keywordIdentity(): KeywordIdentity | null {
+    private keywordOwner(): Omit<KeywordIdentity, "rows"> | null {
+        if (!this.projectRoot || this.closed || this.dbPath === ":memory:" || this.noSaveReason !== null ||
+            this._chunkGeneration !== this.savedChunkGeneration) return null;
         const generation = this.getMetadata("keyword_generation");
         const owner = this.getMetadata("owner_db_id");
         const schema = this.getMetadata("parser_schema_version");
-        if (!this.projectRoot || !generation || !owner || !schema ||
-            this._chunkGeneration !== this.savedChunkGeneration || this.noSaveReason !== null) return null;
-        const count = this.chunkCount();
-        if (!count || count > MAX_KEYWORD_ROWS) return null;
-        // Hash the ordered id -> lexical inputs map, not just file mtimes or
-        // a process-local counter. A stale peer DB may reuse the same ids.
-        const digest = crypto.createHash("sha256");
-        let last = 0;
-        for (;;) {
-            const rows = this.db.exec("SELECT id,path,shorthand,raw_code,node_type,symbol_name,context_comment FROM chunks WHERE id > ? ORDER BY id LIMIT 256", [last])[0]?.values;
-            if (!rows) break;
-            for (const row of rows) {
-                last = Number(row[0]);
-                digest.update(crypto.createHash("sha256").update(JSON.stringify(row)).digest());
-            }
-        }
-        return { root: this.projectRoot, owner, schema, generation, rows: digest.digest("hex") };
+        if (!generation || !owner || !schema) return null;
+        return { root: this.projectRoot, owner, schema, generation };
     }
 
-    private restoreKeywords(): boolean {
+    /** One length-framed stream, including NULL vs empty and bytes following a NUL.
+     * Do not retain SQL statements across yields: a concurrent export finalizes them. */
+    private *keywordIdentity(): Generator<void, KeywordIdentity | null> {
+        const identity = this.keywordOwner();
+        if (!identity) return null;
+        const count = this.chunkCount();
+        if (!count || count > MAX_KEYWORD_ROWS) return null;
+        const revision = this.chunkGeneration;
+        const hash = crypto.createHash("sha256");
+        const buf = Buffer.allocUnsafe(1 << 20);
+        let at = 0, last = 0, seen = 0;
+        const columns = ["path", "shorthand", "raw_code", "node_type", "symbol_name", "context_comment"];
+        const sql = `SELECT id,${columns.map(c => `CAST(${c} AS BLOB)`).join(",")} FROM chunks WHERE id > ? ORDER BY id LIMIT 128`;
+        for (;;) {
+            if (this.closed || revision !== this.chunkGeneration) return null;
+            const rows = this.db.exec(sql, [last])[0]?.values;
+            if (!rows?.length) break;
+            for (const row of rows) {
+                last = Number(row[0]);
+                seen++;
+                let size = 8 + 4 * columns.length;
+                for (let i = 1; i < row.length; i++) {
+                    const field = row[i];
+                    if (field instanceof Uint8Array) size += field.length;
+                    else if (field !== null) return null;
+                }
+                if (at + size > buf.length) {
+                    hash.update(buf.subarray(0, at));
+                    at = 0;
+                }
+                const dest = size > buf.length ? Buffer.allocUnsafe(size) : buf;
+                let p = at;
+                dest.writeDoubleLE(last, p);
+                p += 8;
+                for (let i = 1; i < row.length; i++) {
+                    const field = row[i];
+                    dest.writeInt32LE(field instanceof Uint8Array ? field.length : -1, p);
+                    p += 4;
+                }
+                for (let i = 1; i < row.length; i++) {
+                    const field = row[i];
+                    if (field instanceof Uint8Array) {
+                        dest.set(field, p);
+                        p += field.length;
+                    }
+                }
+                if (dest === buf) at = p;
+                else hash.update(dest);
+            }
+            yield;
+        }
+        if (seen !== count || this.getMetadata("keyword_generation") !== identity.generation) return null;
+        return { ...identity, rows: hash.update(buf.subarray(0, at)).digest("hex") };
+    }
+
+    private *restoreKeywords(): Generator<void, boolean> {
         if (!this.projectRoot || this.dbPath === ":memory:" || this.closed) return false;
+        const generation = this.chunkGeneration;
+        const stale = () => this.closed || this.kwIndexLoaded || generation !== this.chunkGeneration;
         try {
             const file = this.keywordFile();
             if (!fs.existsSync(file)) return false;
-            const identity = this.keywordIdentity();
-            if (!identity) return false;
-            const frozen = readKeywords(file, identity);
-            if (!frozen) return false;
-            this.kwIndex = KeywordIndex.restore(frozen);
+            const identity = yield* this.keywordIdentity();
+            if (!identity || stale()) return false;
+            const frozen = yield* readKeywords(file, identity);
+            if (!frozen || stale()) return false;
+            const base = new FlatKeywords(frozen);
+            yield* base.prepare();
+            if (stale() || this.getMetadata("keyword_generation") !== identity.generation) return false;
+            this.kwIndex = KeywordIndex.restore(frozen, base);
             this.kwIndexLoaded = true;
             this.restoredGeneration = identity.generation;
             return true;
         } catch { return false; } // The sliced SQL build is authoritative.
     }
 
-    private saveKeywords(): void {
-        if (!this.projectRoot || !this.keywordRequested || !this.kwIndexLoaded) return;
-        try {
-            if (this.restoredGeneration === this.getMetadata("keyword_generation")) return;
-            const identity = this.keywordIdentity();
-            if (!identity) return;
-            const snapshot = this.kwIndex.freeze();
-            if (snapshot) writeKeywords(this.keywordFile(), identity, snapshot);
-        } catch { /* An optional accelerator must not fail a database save. */ }
+    /** Regenerable state is never part of the SQL transaction. Build it when
+     * both in-memory and saved rows are current. A new save supersedes work
+     * in progress, and closing cancels it without waiting for the packer. */
+    private scheduleKeywords(): void {
+        if (!this.keywordRequested || !this.kwIndexLoaded || this.closed || this.closing ||
+            this.keywordTimer || this.keywordWriter || !this.projectRoot || this.dbPath === ":memory:" ||
+            this.noSaveReason !== null || this.savedChunkGeneration !== this.chunkGeneration) return;
+        const generation = this.getMetadata("keyword_generation");
+        if (generation && (generation === this.restoredGeneration || generation === this.oversizedGeneration)) return;
+        if (!this.kwIndex.canPack(MAX_KEYWORD_ROWS)) return;
+        // On large repositories let a burst of edits settle before compacting.
+        const delay = this.kwIndex.canPack(65_536) ? 250 : 5_000;
+        this.keywordTimer = setTimeout(() => {
+            this.keywordTimer = undefined;
+            if (this.closed || this.closing || !this.kwIndexLoaded || this.savedChunkGeneration !== this.chunkGeneration) return;
+            if (!this.getMetadata("keyword_generation")) {
+                // First upgrade of an already reconciled DB. Mint its persistent
+                // generation on disk before publishing any derived state.
+                this.saveSoon();
+                return;
+            }
+            this.keywordWriter = this.saveKeywords();
+            this.writeKeywordSlice();
+        }, delay).unref();
     }
 
-    private *keywordPages(): Generator<void> {
-        if (this.restoreKeywords()) return;
-        const index = new KeywordIndex();
+    private writeKeywordSlice(): void {
+        const writer = this.keywordWriter;
+        if (!writer) return;
+        try {
+            const until = performance.now() + 6;
+            do {
+                if (writer.next().done) {
+                    this.keywordWriter = undefined;
+                    return;
+                }
+            } while (performance.now() < until);
+            this.keywordTurn = setImmediate(() => this.writeKeywordSlice());
+        } catch {
+            this.keywordWriter = undefined; // A later save may retry.
+        }
+    }
+
+    private cancelKeywords(): void {
+        clearTimeout(this.keywordTimer);
+        clearImmediate(this.keywordTurn);
+        this.keywordTimer = undefined;
+        this.keywordTurn = undefined;
+        this.keywordWriter?.return(undefined);
+        this.keywordWriter = undefined;
+    }
+
+    private *saveKeywords(): Generator<void> {
+        const index = this.kwIndex, revision = this.chunkGeneration;
+        const current = () => !this.closed && !this.closing && this.noSaveReason === null &&
+            revision === this.chunkGeneration && this.savedChunkGeneration === revision && this.kwIndex === index;
+        const identity = yield* this.keywordIdentity();
+        if (!identity || !current() || this.restoredGeneration === identity.generation) return;
+        const packing = index.pack();
+        let step = packing.next();
+        while (!step.done) {
+            yield;
+            if (!current()) return;
+            step = packing.next();
+        }
+        const stillSaved = () => current() && this.getMetadata("keyword_generation") === identity.generation;
+        const snapshot = step.value;
+        const saved = yield* writeKeywords(this.keywordFile(), identity, snapshot, stillSaved, publish => {
+            // A peer may have replaced both files while we were packing. Take
+            // its lock only for the final stamp check and atomic rename.
+            const lock = this.lockIndex(0);
+            if (!lock) return false;
+            try {
+                if (!this.diskStamp || this.stampOnDisk() !== this.diskStamp || !stillSaved()) return false;
+                publish();
+                return true;
+            } finally { NrekiDB.unlockIndex(lock); }
+        });
+        if (saved === "oversized") this.oversizedGeneration = identity.generation;
+        if (saved !== true || !stillSaved()) return;
+        // Compact the delta and let the original Maps go after a successful write.
+        const base = new FlatKeywords(snapshot);
+        for (const _ of base.prepare()) {
+            yield;
+            if (!current()) return;
+        }
+        if (stillSaved()) {
+            this.kwIndex = KeywordIndex.restore(snapshot, base);
+            this.restoredGeneration = identity.generation;
+        }
+    }
+
+    private *keywordPages(restoreOnly = false): Generator<void> {
         const generation = this.chunkGeneration;
+        if ((yield* this.restoreKeywords()) || restoreOnly) return;
+        const index = new KeywordIndex();
         const stale = () => this.closed || this.kwIndexLoaded || generation !== this.chunkGeneration;
         let lastId = 0;
         let slice = performance.now();
@@ -830,15 +978,29 @@ export class NrekiDB {
         if (!this.kwIndexLoaded) for (const _ of this.keywordPages()) { /* synchronous DB API */ }
     }
 
-    async prepareKeywordIndex(): Promise<void> {
+    async prepareKeywordIndex(prewarm = false): Promise<void> {
         this.keywordRequested = true;
-        if (this.kwIndexLoaded) return;
-        this.keywordBuild ??= (async () => {
-            while (!this.kwIndexLoaded && !this.closed) {
-                for (const _ of this.keywordPages()) await new Promise<void>(resolve => setImmediate(resolve));
-            }
-        })().finally(() => { this.keywordBuild = null; });
-        return this.keywordBuild;
+        // Measure inactivity from the most recent lookup. In particular, do
+        // not export a legacy image for its first generation mid-query burst.
+        this.keywordTimer?.refresh();
+        const restoreOnly = prewarm && this.chunkCount() > 65_536;
+        do {
+            if (this.closed) return;
+            if (this.kwIndexLoaded) break;
+            this.keywordBuild ??= (async () => {
+                let slice = performance.now();
+                for (const _ of this.keywordPages(restoreOnly)) {
+                    if (this.closed || this.kwIndexLoaded) return;
+                    if (performance.now() - slice >= 6) {
+                        await new Promise<void>(resolve => setImmediate(resolve));
+                        slice = performance.now();
+                    }
+                }
+            })().finally(() => { this.keywordBuild = null; });
+            await this.keywordBuild;
+            // A lookup joining a speculative restore still needs a full index on a miss.
+        } while (!restoreOnly && !this.kwIndexLoaded);
+        this.scheduleKeywords();
     }
 
     /**
@@ -1170,9 +1332,10 @@ export class NrekiDB {
         this.diskPruneId = this.getMetadata("index_prune_id");
         this.removedSinceSave.clear();
         this.writtenSinceSave.clear();
+        if (this.savedChunkGeneration !== this._chunkGeneration) this.cancelKeywords();
         this.savedChunkGeneration = this._chunkGeneration;
         this.statsTouched = false;
-        if (this.closing) this.saveKeywords();
+        this.scheduleKeywords();
     }
 
     /**
@@ -1990,31 +2153,37 @@ export class NrekiDB {
      * Collect NUL slots so SQLite searches the full value even when a binding
      * exposes only the prefix. The JS matcher still sees the same body as SQL.
      */
-    matchesChunkSlots(cache: FastGrepRAMCache, nulIds?: number[]): boolean {
+    *matchesChunkSlots(cache: FastGrepRAMCache, nulIds: number[]): Generator<void, boolean> {
         this.verifiedSlots = undefined;
-        const { chunkIds: ids, rawCodes: texts } = cache;
+        const { chunkIds: ids, rawCodes: texts, version } = cache;
+        const generation = this.chunkGeneration;
         if (ids.length !== texts.length) return false;
-        const stmt = this.db.prepare("SELECT id, raw_code, instr(raw_code, char(0)) FROM chunks ORDER BY id");
-        try {
-            for (let i = 0; i < ids.length; i++) {
-                if (!ids[i]) continue;
-                if (!stmt.step()) return false;
-                const [id, body, nul] = stmt.get();
+        // Never keep an open statement across turns. A concurrent save finalizes it.
+        let i = 0, last = 0;
+        for (;;) {
+            if (this.closed || cache.version !== version || generation !== this.chunkGeneration) return false;
+            const page = this.db.exec(
+                "SELECT id, raw_code, instr(raw_code, char(0)) FROM chunks WHERE id > ? ORDER BY id LIMIT 128", [last],
+            )[0]?.values;
+            if (!page) break;
+            for (const [id, body, nul] of page) {
+                while (i < ids.length && !ids[i]) i++;
                 if (id !== ids[i] || body !== texts[i]) return false;
                 if (nul !== 0) {
                     // Bound the per-term query. A larger exception list uses the full SQL scan.
-                    if (!nulIds || nulIds.length >= 64) return false;
+                    if (nulIds.length >= 64) return false;
                     nulIds.push(ids[i]);
                 }
+                last = ids[i++];
             }
-            if (stmt.step()) return false;
-            // Without holes the verified ids are strictly increasing. The DB
-            // must not keep a dropped cache or a second copy of its texts alive.
-            if (!cache.tombstoneCount) this.verifiedSlots = {
-                generation: this._chunkGeneration, version: cache.version, cache: new WeakRef(cache),
-            };
-            return true;
-        } finally { stmt.free(); }
+            yield;
+        }
+        while (i < ids.length && !ids[i]) i++;
+        if (i !== ids.length) return false;
+        // Without holes the verified ids are strictly increasing. The DB
+        // must not keep a dropped cache or a second copy of its texts alive.
+        if (!cache.tombstoneCount) this.verifiedSlots = { generation, version, cache: new WeakRef(cache) };
+        return true;
     }
 
     /** SQL decides both hits and misses for NUL slots, before any user callbacks. */
@@ -2541,6 +2710,7 @@ export class NrekiDB {
     close(): void {
         if (this.closed || !this.db) return;
         this.closing = true;
+        this.cancelKeywords();
         try {
             // save() releases cached statements internally before export.
             this.save();

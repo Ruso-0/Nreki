@@ -7,23 +7,15 @@
  */
 
 import { codeTokenize } from "../utils/code-tokenizer.js";
-import { Postings, type FrozenKeywords } from "./keyword-snapshot.js";
+import { FlatKeywords, type FrozenKeywords, packKeywords, ROW_SPAN } from "./keyword-flat.js";
 import { PorterStemmer } from "../utils/porter-stemmer.js";
 
-/** Documents of one row: r, r + ROW_SPAN, r + 2·ROW_SPAN… one per passage of a long body. */
-const ROW_SPAN = 2 ** 32;
-
 export class KeywordIndex {
-    /** Map from term → Map<document, TF> - unified inverted index + term frequency */
-    private invertedIndex = new Postings(data => {
-        const docs = new Map<number, number>();
-        for (let i = 0; i < data.length; i += 2) docs.set(data[i], data[i + 1]);
-        return docs;
-    });
-    /** Map from bigram → Set of document rowids (for phrase search) */
-    private bigramIndex = new Postings(data => new Set(data));
-    /** Map from rowid → tokenized terms (for delete and avgDocLen) */
-    private docTerms = new Map<number, { terms: string[] | { length: number; packed: string }; file: string }>();
+    // Mutable postings contain only additions to the last accepted snapshot.
+    private base?: FlatKeywords;
+    private invertedIndex = new Map<string, Map<number, number>>();
+    private bigramIndex = new Map<string, Set<number>>();
+    private docTerms = new Map<number, { terms: string[]; file: string }>();
     /** Total number of documents */
     private docCount = 0;
     /** Running total of all term counts (for O(1) avgDocLen) */
@@ -91,35 +83,43 @@ export class KeywordIndex {
     /** Stem cache — deterministic function, no reason to recompute. */
     private stemCache = new Map<string, string>();
 
-    freeze(): FrozenKeywords | null {
-        // Skip oversized corpora before allocating a second representation.
-        if (this.totalTerms > 1_500_000 || this.docCount > 32_768) return null;
-        return {
-            rowCount: this.rowCount,
-            documents: Array.from(this.docTerms, ([doc, { file, terms }]) =>
-                [doc, file, Array.isArray(terms) ? terms.join(" ") : terms.packed, terms.length]),
-            passages: [...this.passagesOf],
-            frequencies: [...this.rowFrequency],
-            words: this.invertedIndex.freeze(),
-            bigrams: this.bigramIndex.freeze(),
-        };
+    // Bound scratch space before allocating the reverse lists and posting columns.
+    canPack(maxRows: number): boolean {
+        return this.rowCount > 0 && this.rowCount <= maxRows && this.docCount <= 524_288 && this.totalTerms <= 32_000_000;
     }
 
-    static restore(snapshot: FrozenKeywords): KeywordIndex {
+    pack(): Generator<void, FrozenKeywords> {
+        return packKeywords({
+            base: this.base, entries: this.docTerms, words: this.invertedIndex, pairs: this.bigramIndex,
+            frequency: term => this.frequency(term), rowCount: this.rowCount, docCount: this.docCount,
+        });
+    }
+
+    freeze(): FrozenKeywords {
+        const steps = this.pack();
+        let step = steps.next();
+        while (!step.done) step = steps.next();
+        return step.value;
+    }
+
+    static restore(snapshot: FrozenKeywords, prepared?: FlatKeywords): KeywordIndex {
         const index = new KeywordIndex();
-        for (const [doc, file, packed, length] of snapshot.documents) {
-            // BM25 needs only the token count. Unpack terms only for deletions.
-            index.docTerms.set(doc, { file, terms: { packed, length } });
-            index.totalTerms += length;
-        }
+        const base = prepared ?? new FlatKeywords(snapshot);
+        if (!prepared) for (const _ of base.prepare()) { /* synchronous caller */ }
+        index.base = base;
+        index.totalTerms = base.totalTerms;
+        index.docCount = snapshot.docs.length;
         index.rowCount = snapshot.rowCount;
-        index.docCount = index.docTerms.size;
         index.updateAvgDocLen();
-        index.passagesOf = new Map(snapshot.passages);
-        index.rowFrequency = new Map(snapshot.frequencies);
-        index.invertedIndex.restore(snapshot.words);
-        index.bigramIndex.restore(snapshot.bigrams);
         return index;
+    }
+
+    /** A touched term shadows the base frequency, including a zero after deletion. */
+    private frequency(term: string): number {
+        const changed = this.rowFrequency.get(term);
+        if (changed !== undefined) return changed;
+        const id = this.base?.words.get(term);
+        return this.base && id !== undefined ? this.base.data.df[id] : 0;
     }
 
     private stem(word: string): string {
@@ -145,7 +145,7 @@ export class KeywordIndex {
             this.insertTerms(rowid + i * ROW_SPAN, terms, file);
         });
         if (passages.length > 1) this.passagesOf.set(rowid, passages.length);
-        for (const term of distinct) this.rowFrequency.set(term, (this.rowFrequency.get(term) ?? 0) + 1);
+        for (const term of distinct) this.rowFrequency.set(term, this.frequency(term) + 1);
         this.rowCount++;
     }
 
@@ -183,28 +183,33 @@ export class KeywordIndex {
 
     /** Reuse the lexical index's row ownership when selecting dense candidates. */
     pathOf(rowid: number): string | undefined {
-        return this.docTerms.get(rowid)?.file;
+        return this.docTerms.get(rowid)?.file ?? this.base?.pathOf(rowid);
     }
 
     /** Remove a row, with every passage of it. */
     delete(rowid: number): void {
-        if (!this.docTerms.has(rowid)) return;
         const distinct = new Set<string>();
-        for (let i = 0, n = this.passagesOf.get(rowid) ?? 1; i < n; i++) this.deleteTerms(rowid + i * ROW_SPAN, distinct);
-        this.passagesOf.delete(rowid);
+        if (this.docTerms.has(rowid)) {
+            for (let i = 0, n = this.passagesOf.get(rowid) ?? 1; i < n; i++) this.deleteTerms(rowid + i * ROW_SPAN, distinct);
+            this.passagesOf.delete(rowid);
+        } else {
+            const removed = this.base?.remove(rowid, distinct);
+            if (!removed) return;
+            this.totalTerms -= removed.length;
+            this.docCount -= removed.count;
+            this.updateAvgDocLen();
+        }
         for (const term of distinct) {
-            const left = (this.rowFrequency.get(term) ?? 1) - 1;
-            if (left > 0) this.rowFrequency.set(term, left);
+            const left = this.frequency(term) - 1;
+            if (left > 0 || this.base?.words.has(term)) this.rowFrequency.set(term, left);
             else this.rowFrequency.delete(term);
         }
         this.rowCount = Math.max(0, this.rowCount - 1);
     }
 
     private deleteTerms(doc: number, distinct: Set<string>): void {
-        const stored = this.docTerms.get(doc)?.terms;
-        if (!stored) return;
-        // Tokenization emits ASCII terms without spaces.
-        const terms = Array.isArray(stored) ? stored : stored.packed ? stored.packed.split(" ") : [];
+        const terms = this.docTerms.get(doc)?.terms;
+        if (!terms) return;
 
         for (const term of terms) {
             distinct.add(term);
@@ -274,12 +279,13 @@ export class KeywordIndex {
         limit: number,
         accepts?: (id: number) => boolean,
     ): Array<{ rowid: number; passage: number; score: number }> {
-        return this.scorePassages(queryText, accepts).sort((a, b) => b.score - a.score).slice(0, limit);
+        return this.scorePassages(queryText, accepts, limit);
     }
 
     private scorePassages(
         queryText: string,
         accepts?: (id: number) => boolean,
+        limit?: number,
     ): Array<{ rowid: number; passage: number; score: number }> {
         const rawQueryTerms = this.tokenize(queryText);
         if (rawQueryTerms.length === 0) return [];
@@ -287,60 +293,96 @@ export class KeywordIndex {
 
         const k1 = 1.8;
         const b = 0.35;
-        const scores = new Map<number, number>();
-        const matchedTerms = new Map<number, number>();
-
+        const scores = new Map<number, { score: number; matched: number }>();
+        const base = this.base, d = base?.data;
         for (const term of queryTerms) {
-            const docMap = this.invertedIndex.get(term);
-            if (!docMap) continue;
-
-            // IDF = log((N - df + 0.5) / (df + 0.5) + 1)
-            const df = this.rowFrequency.get(term) ?? docMap.size;
-            const idf = Math.log(
-                (this.rowCount - df + 0.5) / (df + 0.5) + 1
-            );
-
-            // TF read directly from inverted index - O(1)
-            for (const [doc, tf] of docMap) {
-                if (accepts && !accepts(doc % ROW_SPAN)) continue;
-                const terms = this.docTerms.get(doc)?.terms;
-                if (!terms) continue;
-                const docLen = terms.length;
-
-                // BM25 formula
-                const tfNorm =
-                    (tf * (k1 + 1)) /
-                    (tf + k1 * (1 - b + b * (docLen / (this.avgDocLen || 1))));
-                const score = idf * tfNorm;
-
-                scores.set(doc, (scores.get(doc) || 0) + score);
-                matchedTerms.set(doc, (matchedTerms.get(doc) || 0) + 1);
-            }
-        }
-
-        // Bigram phrase boost for multi-word queries
-        if (rawQueryTerms.length >= 2) {
-            const bigramWeight = 0.3;
-            for (let i = 0; i < rawQueryTerms.length - 1; i++) {
-                const bigram = rawQueryTerms[i] + "_" + rawQueryTerms[i + 1];
-                const docs = this.bigramIndex.get(bigram);
-                if (!docs) continue;
-                for (const doc of docs) {
-                    const existing = scores.get(doc);
-                    if (existing !== undefined) scores.set(doc, existing + bigramWeight);
+            const df = this.frequency(term);
+            if (!df) continue;
+            const idf = Math.log((this.rowCount - df + 0.5) / (df + 0.5) + 1);
+            const score = (doc: number, tf: number, docLen: number) => {
+                if (accepts && !accepts(doc % ROW_SPAN)) return;
+                const tfNorm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (docLen / (this.avgDocLen || 1))));
+                const value = idf * tfNorm;
+                const hit = scores.get(doc);
+                if (hit) {
+                    hit.score += value;
+                    hit.matched++;
+                } else scores.set(doc, { score: value, matched: 1 });
+            };
+            const id = base?.words.get(term);
+            if (base && d && id !== undefined) {
+                for (let i = d.wordOffsets[id]; i < d.wordOffsets[id + 1]; i++) {
+                    const slot = d.wordDocs[i];
+                    if (!base.removed[slot]) score(d.docs[slot], d.tf[i], d.lengths[slot]);
                 }
             }
+            const added = this.invertedIndex.get(term);
+            if (added) for (const [doc, tf] of added) score(doc, tf, this.docTerms.get(doc)!.terms.length);
         }
 
-        // Coordination factor: reward passages matching multiple distinct query concepts
-        return Array.from(scores, ([doc, base]) => {
-            const matched = matchedTerms.get(doc) || 1;
-            return {
-                rowid: doc % ROW_SPAN, passage: Math.floor(doc / ROW_SPAN),
-                score: queryTerms.length >= 2 && matched > 1 ? base * (1 + 0.25 * (matched - 1)) : base,
-            };
-        });
+        const boost = (doc: number) => {
+            const hit = scores.get(doc);
+            if (hit) hit.score += 0.3;
+        };
+        for (let i = 0; i < rawQueryTerms.length - 1; i++) {
+            const pair = rawQueryTerms[i] + "_" + rawQueryTerms[i + 1];
+            const id = base?.pairs.get(pair);
+            if (base && d && id !== undefined) {
+                for (let j = d.pairOffsets[id]; j < d.pairOffsets[id + 1]; j++) {
+                    const slot = d.pairDocs[j];
+                    if (!base.removed[slot]) boost(d.docs[slot]);
+                }
+            }
+            const added = this.bigramIndex.get(pair);
+            if (added) for (const doc of added) boost(doc);
+        }
+
+        return rankScores(scores, limit);
     }
+}
+
+type Scored = { doc: number; score: number; order: number };
+
+/** Preserve stable sort ties by discovery order. For context we only need
+ * the best 320 passages, including any permission filter applied above. */
+function rankScores(scores: Map<number, { score: number; matched: number }>, limit?: number) {
+    const heap: Scored[] = [];
+    const bounded = limit !== undefined && Number.isSafeInteger(limit) && limit >= 0 && limit < scores.size;
+    if (limit === 0) return [];
+    const worse = (a: Scored, b: Scored) => a.score < b.score || (a.score === b.score && a.order > b.order);
+    let order = 0;
+    for (const [doc, hit] of scores) {
+        const score = hit.matched > 1 ? hit.score * (1 + 0.25 * (hit.matched - 1)) : hit.score;
+        const seq = order++;
+        if (!bounded) {
+            heap.push({ doc, score, order: seq });
+        } else if (heap.length < limit) {
+            const row = { doc, score, order: seq };
+            let i = heap.length;
+            while (i > 0) {
+                const parent = (i - 1) >>> 1;
+                if (!worse(row, heap[parent])) break;
+                heap[i] = heap[parent];
+                i = parent;
+            }
+            heap[i] = row;
+        } else if (score > heap[0].score) {
+            const row = { doc, score, order: seq };
+            let i = 0;
+            while (2 * i + 1 < heap.length) {
+                let child = 2 * i + 1;
+                if (child + 1 < heap.length && worse(heap[child + 1], heap[child])) child++;
+                if (!worse(heap[child], row)) break;
+                heap[i] = heap[child];
+                i = child;
+            }
+            heap[i] = row;
+        }
+    }
+    // Search by row reduces to the best passage first, in discovery order.
+    if (limit !== undefined) heap.sort((a, b) => b.score - a.score || a.order - b.order);
+    if (limit !== undefined && !bounded && !(limit >= heap.length)) heap.length = heap.slice(0, limit).length;
+    return heap.map(({ doc, score }) => ({ rowid: doc % ROW_SPAN, passage: Math.floor(doc / ROW_SPAN), score }));
 }
 
 /** A body up to this many characters is one passage. */

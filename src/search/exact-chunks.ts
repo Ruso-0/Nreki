@@ -17,12 +17,14 @@ export class ExactChunks {
     private bytes = 0;
     private generation = -1;
     private version = -1;
+    private pending?: Generator<void>;
 
     constructor(private readonly cache: FastGrepRAMCache, private readonly budget: GrepBudget) {
         budget.dropFolded = () => this.clear();
     }
 
     clear(): void {
+        this.pending = undefined;
         this.folded = undefined;
         this.nulIds = [];
         this.budget.release(this.bytes);
@@ -30,27 +32,61 @@ export class ExactChunks {
         this.generation = -1;
     }
 
-    private prepare(db: NrekiDB): string[] | undefined {
-        const cache = this.cache;
-        if (this.version === cache.version && this.generation === db.chunkGeneration) return this.folded;
+    private start(db: NrekiDB): void {
+        if (this.version === this.cache.version && this.generation === db.chunkGeneration) return;
         this.clear();
-        this.version = cache.version;
+        this.version = this.cache.version;
         this.generation = db.chunkGeneration;
+        this.pending = this.populate(db);
+    }
+
+    async prewarm(db: NrekiDB): Promise<void> {
+        this.start(db);
+        const work = this.pending;
+        if (!work) return;
+        let until = performance.now(); // Yield after the first page even on small projects.
+        while (!work.next().done) {
+            if (performance.now() < until) continue;
+            await new Promise<void>(resolve => setImmediate(resolve));
+            if (this.pending !== work) return;
+            if (this.version !== this.cache.version || this.generation !== db.chunkGeneration) {
+                this.clear();
+                return;
+            }
+            until = performance.now() + 6;
+        }
+        this.pending = undefined;
+    }
+
+    private prepare(db: NrekiDB): string[] | undefined {
+        this.start(db);
+        // A foreground lookup may arrive between pages. Finish that exact revision once.
+        if (this.pending) {
+            for (const _ of this.pending) { /* synchronous lookup */ }
+            this.pending = undefined;
+        }
+        return this.folded;
+    }
+
+    private *populate(db: NrekiDB): Generator<void> {
+        const cache = this.cache;
         if (!cache.size || cache.size - cache.tombstoneCount !== db.chunkCount()) return;
-        // Count conservatively before allocating. A large or incomplete corpus
-        // stays on SQL, without building a second copy just to check coverage.
         let bytes = 64 + 64 * cache.size;
         for (const text of cache.rawCodes) {
             bytes += 2 * text.length;
             if (bytes > this.budget.limitBytes - this.budget.usedBytes) return;
         }
         const nulIds: number[] = [];
-        if (!db.matchesChunkSlots(cache, nulIds)) return;
+        if (!(yield* db.matchesChunkSlots(cache, nulIds))) return;
         if (!this.budget.reserve(bytes, "folded")) return;
-        this.nulIds = nulIds;
         this.bytes = bytes;
-        this.folded = cache.rawCodes.map(asciiLower);
-        return this.folded;
+        const folded: string[] = [];
+        for (const text of cache.rawCodes) {
+            folded.push(asciiLower(text));
+            if (!(folded.length % 128)) yield;
+        }
+        this.nulIds = nulIds;
+        this.folded = folded;
     }
 
     find(db: NrekiDB, text: string, limit: number, accepts: (id: number) => boolean,
