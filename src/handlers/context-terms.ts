@@ -16,6 +16,7 @@ import type { ChunkRecord } from "../database.js";
 import type { McpToolResponse, RouterDependencies } from "../router.js";
 import { splitPassages } from "../search/keyword-index.js";
 import { visibleEngramsForFile } from "../utils/engram-identity.js";
+import { redactSettings } from "../utils/imports.js";
 import { auxiliaryStage, TEXT_FILES } from "../utils/navigation-timing.js";
 import { estimateTokens } from "../utils/token-estimator.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
@@ -346,7 +347,8 @@ export async function contextForTerms(
         for (const e of runs) {
             const place = e.name && !e.whole ? ` in ${e.name} (L${e.row.start_line}-L${e.row.end_line})` : "";
             const noted = notes.filter(n => n.qualified === e.name).map(n => `\n// [Engram ${n.qualified}]: ${n.insight}`).join("");
-            blocks.push(`// ${rel}:L${e.first}-L${e.last}${place}${noted}\n${e.code}`);
+            // Settings hold passwords beside what was asked for.
+            blocks.push(`// ${rel}:L${e.first}-L${e.last}${place}${noted}\n${e.row.node_type === "text" ? redactSettings(e.code) : e.code}`);
             if (e.whole && e.name) read.push(e.name);
         }
         if (read.length > 0) {

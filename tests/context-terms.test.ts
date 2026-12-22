@@ -269,6 +269,25 @@ create policy "lectura publica" on public.certificados
         expect(await ask({ query: "the table shows wrong rows", terms: ["loadRows", "gentes.yaml"] })).toMatch(/not in the project's code or text files: gentes\.yaml$/m);
     });
 
+    it("blanks what looks like a secret beside the lines that were asked for, and nothing else", async () => {
+        const keyLine = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        const { ask } = await project({
+            ...files,
+            "config/bot.yaml": [
+                "saludo: buenos_dias", "max_tokens: 4096", "api_key: 9f8a7b6c5d4e3f2a1b0c", "textos:", "  password: Contraseña", "  token: ${BOT_TOKEN_2026}",
+                "db:", "  password: \"Tr0ub4dor&3xyz\"", "  url: postgres://bot:clave99@db.local/ventas", "  from_secret: AWS_S3_BUCKET", "  admin_password: LUNA_NUEVA_2026", "",
+            ].join("\n"),
+            "deploy/server.xml": "<server>\n  <saludo>hola</saludo>\n  <password>x7Kq92mZ11</password>\n</server>\n",
+            "deploy/key.txt": `saludo\n${keyLine}\n`,
+        });
+        const text = await ask({ query: "the bot greets twice", terms: ["saludo"], token_budget: 900 });
+        for (const kept of [
+            "max_tokens: 4096", "password: Contraseña", "token: ${BOT_TOKEN_2026}", "api_key: <redacted>", "password: \"<redacted>\"",
+            "postgres://<redacted>@db.local/ventas", "<password><redacted></password>", "saludo\n<redacted>", "from_secret: AWS_S3_BUCKET",
+        ]) expect(text).toContain(kept);
+        for (const secret of ["9f8a7b6c", "Tr0ub4dor", "clave99", "x7Kq92mZ11", keyLine, "LUNA_NUEVA_2026"]) expect(text).not.toContain(secret);
+    });
+
     it("follows edits while the watcher runs", async () => {
         const { ask, engine, write } = await project(files);
         await engine.startWatcher();
