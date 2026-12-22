@@ -73,6 +73,52 @@ describe("context exact prefilter agrees with SQLite", () => {
         expect(budget.usedBytes).toBe(budget.limitBytes);
     });
 
+    it("shares only complete, verified bodies and rejects reused ids after an index reset", () => {
+        const ram = new ExactChunks(cache, new GrepBudget());
+        const sql = db.chunksContaining("foo", 10, yes, yes);
+        const ids = sql.rows.map(row => row.id);
+        expect(ids).toHaveLength(2);
+        const before = db.searchPassages("foo", 10, yes);
+        expect(before.length).toBeGreaterThan(0);
+        expect(db["passageBodies"](ids)).toBeUndefined();
+        expect(ram.find(db, "foo", 10, yes, yes)).toEqual(sql);
+        expect(db["passageBodies"](ids)).toEqual(new Map(sql.rows.map(row => [row.id, row.raw_code])));
+        expect(db.searchPassages("foo", 10, yes)).toEqual(before);
+        expect(db["passageBodies"]([...ids, 999])).toBeUndefined();
+        expect(db.chunksForHits(ids, 10, new Map([[ids[0], "stale"]]))).toEqual(sql);
+
+        // The old cache still covers exactly these ids and has not changed version.
+        db["wipeAllIndexedData"]();
+        const body = "function foo() { return replacement; }";
+        expect(insert(b, body)).toBe(ids[0]);
+        expect(insert(a, body)).toBe(ids[1]);
+        const hits = db.searchPassages("replacement", 10, yes);
+        expect(hits.map(hit => hit.row.raw_code)).toEqual([body, body]);
+        expect(db["passageBodies"](ids)).toBeUndefined();
+        cache.populateFromDatabase(db);
+        expect(ram.find(db, "foo", 10, yes, yes)).toEqual(db.chunksContaining("foo", 10, yes, yes));
+        cache.tombstoneByPath(a);
+        expect(db["passageBodies"](ids)).toBeUndefined();
+        expect(db.searchPassages("replacement", 10, yes)).toEqual(hits);
+    });
+
+    it("rechecks the revision after a permission callback replaces rows during the scan", () => {
+        const ram = new ExactChunks(cache, new GrepBudget());
+        let replaced = false;
+        const found = ram.find(db, "foo", 10, () => {
+            if (!replaced) {
+                replaced = true;
+                db["wipeAllIndexedData"]();
+                insert(b, "function foo() { return 111; }");
+                insert(a, "function foo() { return 222; }");
+            }
+            return true;
+        }, yes);
+        expect(replaced).toBe(true);
+        expect(found.total).toBe(2);
+        expect(found).toEqual(db.chunksContaining("foo", 10, yes, yes));
+    });
+
     it("observes edits, a rename, deletion and the merge of another engine", async () => {
         db.close();
         const file = path.join(root, "real.ts");
