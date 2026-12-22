@@ -400,7 +400,10 @@ export const PASSAGE_INDEX_CHARS = 4000;
  */
 export function splitPassages(code: string): Array<{ first: number; text: string }> {
     const lines = code.replace(/\r\n/g, "\n").split("\n");
-    if (code.length <= WHOLE_BODY_CHARS || lines.length < 3) return [{ first: 0, text: lines.join("\n") }];
+    // Code outside functions is stored without its last "\n", so in a CRLF file it ends in a lone "\r" that is not
+    // in the line. Taken off once the cuts are made: saved indexes number their passages with it counted.
+    const toEnd = (from: number) => lines.slice(from).join("\n").replace(/\r$/, "");
+    if (code.length <= WHOLE_BODY_CHARS || lines.length < 3) return [{ first: 0, text: toEnd(0) }];
     const indent = (line: string) => line.length - line.trimStart().length;
     let level = Infinity;
     for (let i = 1; i < lines.length - 1; i++) if (lines[i].trim()) level = Math.min(level, indent(lines[i]));
@@ -415,6 +418,6 @@ export function splitPassages(code: string): Array<{ first: number; text: string
         }
         chars += lines[i].length + 1;
     }
-    if (out.length < MAX_PASSAGES) out.push({ first, text: lines.slice(first).join("\n") });
+    if (out.length < MAX_PASSAGES) out.push({ first, text: toEnd(first) });
     return out;
 }

@@ -84,6 +84,17 @@ describe("the whole body of a long function can be found", () => {
             for (const p of parts) expect(page.split("\n")[p.first]).toBe(p.text.split("\n")[0]);
         }
     });
+
+    it("drops the half line ending that a chunk cut from a CRLF file keeps, without moving a cut", () => {
+        expect(splitPassages("app.get('/a', a);\r\napp.get('/b', b);\r")).toEqual([{ first: 0, text: "app.get('/a', a);\napp.get('/b', b);" }]);
+        // The second passage is exactly at the size limit, so counting the \r cuts it once more. Saved indexes number
+        // their passages with that cut: it has to stay where it was.
+        const code = `${"a".repeat(1000)}\n  g(\n    ${"b".repeat(1665)}\n    c`;
+        expect(splitPassages(code).map(p => p.first)).toEqual([0, 1]);
+        const parts = splitPassages(`${code}\r`);
+        expect(parts.map(p => p.first)).toEqual([0, 1, 3]);
+        expect(parts.map(p => p.text).join("\n")).toBe(code);
+    });
 });
 
 describe("context with terms", () => {
@@ -155,6 +166,18 @@ describe("context with terms", () => {
         expect(text).not.toContain("Line 60 of the first block");
         expect(text).toContain("more candidates, best first");
         expect(estimateTokens(text)).toBeLessThan(600); // it was 1,600, and agents read again 84% of what they needed
+    });
+
+    it("shows code outside functions the same with Unix and Windows line endings", async () => {
+        const routes = `import { app } from './app';\n\napp.get('/health', health);\napp.post('/refund', refundHandler);\napp.listen(3000);\n\n${
+            Array.from({ length: 30 }, (_, i) => `export function filler${i}() {\n    return ${i};\n}\n`).join("")}`;
+        const answers: string[] = [];
+        for (const eol of ["\n", "\r\n"]) {
+            const { ask } = await project({ "src/routes.ts": routes.replace(/\n/g, eol) });
+            answers.push(await ask({ query: "refund endpoint is not registered", terms: ["app.post('/refund'", "refundHandler"] }));
+        }
+        expect(answers[0]).toContain("app.post('/refund', refundHandler);");
+        expect(answers[1]).toBe(answers[0]);
     });
 
     it("exact punctuation counts: `new Date(` is not the words new and date", async () => {

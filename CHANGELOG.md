@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **`context` no longer drops code from files with Windows line endings.** With `terms`, code outside functions, such as route registrations or the body of a script, was found and then left out of the answer, sometimes together with the list of candidates. Existing indexes stay valid.
+
 - **Faster restarts after offline changes.** NREKI tries to restore the signed keyword index before scanning the project. It then updates the entries for changed files. A lookup can start the scan while restoration is still in progress.
 
 - **Shared projects keep their keyword index.** When two sessions save the same files with matching hashes and parser versions and neither has stored vectors, the second session leaves the first session's database and index in place. Its usage counters and refreshed file timestamps stay in memory until it saves a change of its own.
