@@ -44,6 +44,13 @@ const KEYWORD_SLICE_MS = 12;
 /** One process's saved row for a file, as the inventory merge compares it. */
 interface FileRevision { hash: string; mtime: number; size: number; statKey: string; indexedAt: string }
 
+interface InventoryMerge {
+    dead: Set<string>;
+    peerId: string | null;
+    /** A non-null schema means the peer already persisted this entire inventory. */
+    equivalentSchema: string | null;
+}
+
 /** What happened to an image this process could not use: moved, copied, replaced since, or left. */
 type QuarantineOutcome =
     | { kind: "moved"; target: string }
@@ -269,6 +276,7 @@ export class NrekiDB {
         // Load existing database if it exists
         let loadedFromDisk = false;
         this.noSaveReason = null;
+        this.peerSchema = null;
         this.diskStamp = this.stampOnDisk();
         const examined = this.diskStamp;
         let image: Buffer | null = null;
@@ -437,6 +445,8 @@ export class NrekiDB {
     private diskStamp: string | null = null;
     /** Last reconciled inventory published on disk. A later purge supersedes an older RAM image. */
     private diskPruneId: string | null = null;
+    /** Same files, potentially different local chunk ids. Only the peer can publish for this stamp. */
+    private peerSchema: string | null = null;
     private removedSinceSave = new Set<string>();
     private writtenSinceSave = new Set<string>();
     /** Vector hashes of chunks removed while vectors were stored, by path, until a merge
@@ -454,8 +464,10 @@ export class NrekiDB {
      */
     private stampOnDisk(): string | null {
         try {
-            const st = fs.statSync(this.dbPath);
-            return `${st.ino}:${st.mtimeMs}:${st.size}`;
+            // NTFS file ids can exceed Number.MAX_SAFE_INTEGER. A rounded
+            // id could hide a replacement of the same size in the same tick.
+            const st = fs.statSync(this.dbPath, { bigint: true });
+            return `${st.ino}:${st.mtimeNs}:${st.size}`;
         } catch {
             return null;
         }
@@ -470,19 +482,20 @@ export class NrekiDB {
         }
     }
 
-    private mergeMemoryFromDisk(): boolean {
-        if (!this.sqlModule) return false;
+    private mergeMemoryFromDisk(): InventoryMerge | null {
+        if (!this.sqlModule) return null;
         const other = new this.sqlModule.Database(fs.readFileSync(this.dbPath));
         try {
             // Never import memory we cannot verify (e.g. a file planted while we ran). Bytes sql.js
             // cannot read are no image either: read errors (EBUSY, EIO) still throw and are retried.
-            if (!NrekiDB.readable(other) || !this.ownerVerified(other) || !this.memoryVerified(other)) return false;
+            if (!NrekiDB.readable(other) || !this.ownerVerified(other) || !this.memoryVerified(other)) return null;
 
             const cols = "path, symbol_name, ast_hash, insight, created_at";
             const insert = `INSERT OR REPLACE INTO engrams (${cols}) VALUES (?, ?, ?, ?, ?)`;
             const theirs = other.exec(`SELECT ${cols} FROM engrams`)[0]?.values ?? [];
             // A failed merge rolls back in RAM and aborts the save before publishing it.
             const beforeMerge = this.chunkGeneration;
+            let inventory: InventoryMerge;
             this.db.run("SAVEPOINT nreki_merge");
             try {
                 // This image's own memory is NREKI 13.5's: this version keeps memory in its own file
@@ -495,7 +508,8 @@ export class NrekiDB {
                     if (v === undefined) this.db.run("DELETE FROM metadata WHERE key = ?", [key]);
                     else this.db.run("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", [key, String(v)]);
                 }
-                const dead = this.mergeEmbeddingInventory(other);
+                inventory = this.mergeEmbeddingInventory(other);
+                const { dead } = inventory;
                 // Copy only the peer's vectors this image lacks; their blobs are read one by one.
                 const key = (hash: unknown, model: unknown) => `${String(hash)}\n${String(model)}`;
                 const have = new Set((this.db.exec("SELECT text_hash, model FROM embeddings")[0]?.values ?? [])
@@ -534,7 +548,7 @@ export class NrekiDB {
                 throw err;
             }
             this.resignMemory();
-            return true;
+            return inventory;
         } finally {
             other.close();
         }
@@ -772,7 +786,7 @@ export class NrekiDB {
 
     private keywordOwner(): Omit<KeywordIdentity, "rows"> | null {
         if (!this.projectRoot || this.closed || this.dbPath === ":memory:" || this.noSaveReason !== null ||
-            this._chunkGeneration !== this.savedChunkGeneration) return null;
+            this.peerSchema !== null || this._chunkGeneration !== this.savedChunkGeneration) return null;
         const generation = this.getMetadata("keyword_generation");
         const owner = this.getMetadata("owner_db_id");
         const schema = this.getMetadata("parser_schema_version");
@@ -860,7 +874,7 @@ export class NrekiDB {
      * both in-memory and saved rows are current. A new save supersedes work
      * in progress, and closing cancels it without waiting for the packer. */
     private scheduleKeywords(): void {
-        if (!this.keywordRequested || !this.kwIndexLoaded || this.closed || this.closing ||
+        if (this.peerSchema !== null || !this.keywordRequested || !this.kwIndexLoaded || this.closed || this.closing ||
             this.keywordTimer || this.keywordWriter || !this.projectRoot || this.dbPath === ":memory:" ||
             this.noSaveReason !== null || this.savedChunkGeneration !== this.chunkGeneration) return;
         const generation = this.getMetadata("keyword_generation");
@@ -910,7 +924,7 @@ export class NrekiDB {
 
     private *saveKeywords(): Generator<void> {
         const index = this.kwIndex, revision = this.chunkGeneration;
-        const current = () => !this.closed && !this.closing && this.noSaveReason === null &&
+        const current = () => !this.closed && !this.closing && this.noSaveReason === null && this.peerSchema === null &&
             revision === this.chunkGeneration && this.savedChunkGeneration === revision && this.kwIndex === index;
         const identity = yield* this.keywordIdentity();
         if (!identity || !current() || this.restoredGeneration === identity.generation) return;
@@ -1315,8 +1329,22 @@ export class NrekiDB {
             this.stopSaving("the index file could not be identified before saving");
             return;
         }
-        if (onDisk !== null && onDisk !== this.diskStamp && !this.mergeMemoryFromDisk()) {
-            this.stopSaving("the replacement index could not be verified and must be recovered on the next open");
+        if (onDisk !== null && onDisk !== this.diskStamp) {
+            const merge = this.mergeMemoryFromDisk();
+            if (!merge) {
+                this.stopSaving("the replacement index could not be verified and must be recovered on the next open");
+                return;
+            }
+            if (merge.equivalentSchema !== null) {
+                this.cancelKeywords();
+                this.peerSchema = merge.equivalentSchema;
+                this.recordSavedInventory(onDisk, merge.peerId);
+                return;
+            }
+        } else if (onDisk !== null && this.peerSchema !== null && this.savedChunkGeneration === this._chunkGeneration &&
+            this.peerSchema === this.getMetadata("parser_schema_version") && !this.hasVectors()) {
+            // Usage and refreshed stats stay local until an actual change warrants a new image.
+            this.statsTouched = false;
             return;
         }
         this.releaseCachedStatements();
@@ -1329,7 +1357,7 @@ export class NrekiDB {
         } catch { /* best-effort compaction */ }
         // Persist a fresh generation alongside changed rows. Unlike the RAM
         // chunk counter this survives reopens and cannot collide across writers.
-        if (this.projectRoot && (this.savedChunkGeneration !== this._chunkGeneration ||
+        if (this.projectRoot && (this.peerSchema !== null || this.savedChunkGeneration !== this._chunkGeneration ||
             (this.keywordRequested && !this.getMetadata("keyword_generation")))) {
             this.setMetadata("keyword_generation", crypto.randomUUID());
         }
@@ -1345,14 +1373,19 @@ export class NrekiDB {
             NrekiDB.releaseImage(data);
         }
         renameOverOrDiscard(tmpDb, this.dbPath);
-        this.diskStamp = this.stampOnDisk();
-        this.diskPruneId = this.getMetadata("index_prune_id");
+        this.peerSchema = null;
+        if (this.savedChunkGeneration !== this._chunkGeneration) this.cancelKeywords();
+        this.recordSavedInventory(this.stampOnDisk(), this.getMetadata("index_prune_id"));
+        this.scheduleKeywords();
+    }
+
+    private recordSavedInventory(stamp: string | null, pruneId: string | null): void {
+        this.diskStamp = stamp;
+        this.diskPruneId = pruneId;
         this.removedSinceSave.clear();
         this.writtenSinceSave.clear();
-        if (this.savedChunkGeneration !== this._chunkGeneration) this.cancelKeywords();
         this.savedChunkGeneration = this._chunkGeneration;
         this.statsTouched = false;
-        this.scheduleKeywords();
     }
 
     /**
@@ -1767,9 +1800,9 @@ export class NrekiDB {
         this.statsTouched = true;
     }
 
-    /** Brings the peer's saved inventory into this image before it is published. Returns the
-     *  vector hashes no chunk of the merged image uses any more (not imported, then dropped). */
-    private mergeEmbeddingInventory(other: SqlJsDatabase): Set<string> {
+    /** Reconcile files once, tracking whether the peer already has the result
+     *  and which vector hashes the merged image no longer uses. */
+    private mergeEmbeddingInventory(other: SqlJsDatabase): InventoryMerge {
         const id = other.exec("SELECT value FROM metadata WHERE key = 'index_prune_id'")[0]?.values[0]?.[0];
         const peerId = typeof id === "string" ? id : null;
         const text = (value: unknown) => (value === null || value === undefined ? "" : String(value));
@@ -1796,13 +1829,14 @@ export class NrekiDB {
             return filters.some(filter => filter.isUnreadable(file)) ? "unknown" : "excluded";
         };
         const peerPurged = Boolean(peerId && peerId !== this.diskPruneId);
+        let sameFiles = true;
         // Never resurrect a file (or its vectors) that is absent from the peer's saved
         // inventory and either no longer exists on disk / fails ProjectFilter, or pre-dated a purge.
         for (const file of localPaths.keys()) {
             if (peerPaths.has(file)) continue;
             if (access(file) === "excluded" || (peerPurged && !this.writtenSinceSave.has(file))) {
                 this.clearChunks(file);
-            }
+            } else sameFiles = false;
         }
         if (peerPurged && this.getMetadata("index_prune_id") === this.diskPruneId && peerId) {
             this.setMetadata("index_prune_id", peerId);
@@ -1822,6 +1856,7 @@ export class NrekiDB {
         // Chunk ids are connection-local, so importing the raw ids would corrupt aliases and IO.
         for (const [file, peer] of peerPaths) {
             const local = localPaths.get(file);
+            if (!peer.hash) sameFiles = false;
             if (local?.hash === peer.hash) continue;
             let adopt = false;
             let current = true;
@@ -1836,6 +1871,7 @@ export class NrekiDB {
                     current = false;
                 }
             }
+            if (!adopt || !current) sameFiles = false;
             if (adopt) {
                 if (local) this.clearChunks(file);
                 this.importPeerFile(other, file, current);
@@ -1855,7 +1891,14 @@ export class NrekiDB {
                 for (const hash of removed) if (!live.has(hash)) dead.add(hash);
             }
         }
-        return dead;
+        // Equal hashes cover rows only for files actually in the inventory. Direct
+        // DB callers may insert chunks without first registering their paths.
+        const schema = this.getMetadata("parser_schema_version");
+        const uncovered = "SELECT 1 FROM chunks WHERE path NOT IN (SELECT path FROM files) LIMIT 1";
+        const equivalent = sameFiles && !vectors && schema &&
+            other.exec("SELECT value FROM metadata WHERE key = 'parser_schema_version'")[0]?.values[0]?.[0] === schema &&
+            !this.db.exec(uncovered).length && !other.exec(uncovered).length;
+        return { dead, peerId, equivalentSchema: equivalent ? schema : null };
     }
 
     private importPeerFile(other: SqlJsDatabase, file: string, current: boolean): void {
