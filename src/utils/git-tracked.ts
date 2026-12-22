@@ -22,12 +22,13 @@ const MAX_KEPT = 8;
 /** Any case on Windows, as the filter's .gitignore rules. */
 const fold = (name: string): string => process.platform === "win32" ? name.toLowerCase() : name;
 
-function readTracked(index: string): Tracked {
+function readTracked(index: string, previous?: Tracked): Tracked {
     try {
-        const stat = fs.lstatSync(index);
-        if (!stat.isFile() || stat.size > MAX_INDEX_BYTES) return NOTHING;
-        // git replaces the file on every change, so its number changes too.
-        const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+        const stat = fs.lstatSync(index, { bigint: true, throwIfNoEntry: false });
+        if (!stat?.isFile() || stat.size > MAX_INDEX_BYTES) return NOTHING;
+        // Git replaces the index on every change. NTFS file identifiers need all 64 bits.
+        const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+        if (previous?.stamp === stamp) return previous;
         const known = kept.get(index);
         if (known?.stamp === stamp) return known;
         const files = new Set<string>(), folders = new Set<string>();
@@ -80,5 +81,21 @@ export class GitIndex {
     tracks(relative: string, directory: boolean): boolean {
         const { files, folders } = readTracked(this.file);
         return (directory ? folders : files).has(fold(this.prefix + relative));
+    }
+
+    /** Git can stage or untrack an ignored file without touching the working tree.
+     * Rewriting the same set of paths (e.g. git status) changes no admission rule. */
+    membershipCheck(): () => boolean {
+        let previous = readTracked(this.file);
+        const prefix = fold(this.prefix);
+        const added = (a: Tracked, b: Tracked) => {
+            for (const file of a.files) if (file.startsWith(prefix) && !b.files.has(file)) return true;
+            return false;
+        };
+        return () => {
+            const before = previous;
+            previous = readTracked(this.file, before);
+            return before !== previous && (added(previous, before) || added(before, previous));
+        };
     }
 }

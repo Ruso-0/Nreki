@@ -17,6 +17,7 @@ import chokidar, { type FSWatcherEventMap } from "chokidar";
 import type { EventEmitter } from "node:events";
 import { WindowsWatcher } from "./engine/windows-watcher.js";
 import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, listImmediateNestedGitRepos, ProjectFilter } from "./utils/project-filter.js";
+import { GitIndex } from "./utils/git-tracked.js";
 
 import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
 import type { EngramRevision, MemoryChange, MemoryKey, MemoryWrite, TidyResult } from "./memory-store.js";
@@ -168,6 +169,7 @@ export class NrekiEngine {
 
     private watcher: (EventEmitter<FSWatcherEventMap> & { close(): Promise<void> }) | null = null;
     private watcherReady: Promise<void> | null = null;
+    private gitIndexTimer?: NodeJS.Timeout;
     private config: Required<EngineConfig>;
     private indexingQueue = new Set<string>();
     private usageBuffer: UsageRow[] = [];
@@ -1586,10 +1588,8 @@ export class NrekiEngine {
             if (path.basename(file) === ".gitignore") return !watched(path.dirname(file), true);
             return !watched(file, stat?.isDirectory());
         };
-        const onPolicyChange = (file: string) => {
-            const name = path.basename(file);
-            if (name === "go.mod" || name === "Cargo.toml") this.invalidateCachedGraph();
-            if (name !== ".gitignore" || this.closed) return;
+        const refreshPolicy = () => {
+            if (this.closed) return;
             this.indexReconciled = false;
             this.resetGraph();
             this.stopWatcher();
@@ -1642,20 +1642,32 @@ export class NrekiEngine {
                 followSymlinks: false,
             });
 
+        // .git is outside the source watcher (and can be in a linked checkout).
+        // Check the index alone. Ordinary lookups need no extra filesystem work.
+        const gitChecks = filters.flatMap(filter => GitIndex.around(filter.root)?.membershipCheck() ?? []);
+        const watcher = this.watcher;
         this.watcherReady = new Promise((resolve, reject) => {
-            this.watcher!.once("ready", () => {
+            watcher.once("ready", () => {
+                if (this.closed || this.watcher !== watcher) return resolve();
                 initialScan = false;
                 for (const filter of filters) filter.finishInitialScan();
                 // From here the watcher's events keep the text files current: they are kept.
                 this.textFiles.setLive(true);
+                if (gitChecks.length) {
+                    this.gitIndexTimer = setInterval(() => {
+                        if (this.watcher === watcher && gitChecks.some(changed => changed())) refreshPolicy();
+                    }, 1000).unref();
+                }
                 resolve();
             });
-            this.watcher!.once("error", reject);
+            watcher.once("error", reject);
         });
 
         this.watcher
             .on("all", (event, file) => {
-                onPolicyChange(file);
+                const name = path.basename(file);
+                if (name === "go.mod" || name === "Cargo.toml") this.invalidateCachedGraph();
+                if (name === ".gitignore") refreshPolicy();
                 this.textFiles.onEvent(event, file);
                 if (event === "unlinkDir") this.regexTexts.clear();
                 else this.regexTexts.invalidate(path.resolve(file));
@@ -1761,6 +1773,8 @@ export class NrekiEngine {
 
     /** Stop the file watcher. */
     stopWatcher(): void {
+        clearInterval(this.gitIndexTimer);
+        this.gitIndexTimer = undefined;
         if (this.watcher) {
             this.watcher.close();
             this.watcher = null;

@@ -14,6 +14,7 @@ import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import type { RouterDependencies } from "../src/router.js";
 import { SessionOutput } from "../src/session-output.js";
+import { GitIndex } from "../src/utils/git-tracked.js";
 import { DEFAULT_EXTENSIONS, ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
 
 const cleanups: Array<() => void> = [];
@@ -144,6 +145,57 @@ describe("files git tracks are read whatever .gitignore names", () => {
         expect(filter.allowsPath(file)).toBe(true);
         git(root, "rm", "-q", "--cached", "src/a.gen.ts");
         expect(filter.allowsPath(file)).toBe(false);
+    });
+
+    it("detects changes of tracked names under the watched root, not content or sibling changes", () => {
+        const root = folder();
+        write(root, { "app/a.ts": code("one"), "other/b.ts": code("two") });
+        git(root, "init", "-q");
+        const changed = GitIndex.around(path.join(root, "app"))!.membershipCheck();
+        git(root, "add", "other/b.ts");
+        expect(changed()).toBe(false);
+        git(root, "add", "app/a.ts");
+        expect(changed()).toBe(true);
+        expect(changed()).toBe(false);
+        write(root, { "app/a.ts": code("another") });
+        git(root, "add", "app/a.ts");
+        expect(changed()).toBe(false);
+        git(root, "rm", "-q", "--cached", "app/a.ts");
+        expect(changed()).toBe(true);
+    });
+
+    it("refreshes live code and text after a Git index change without a working tree edit", async () => {
+        const root = folder();
+        write(root, {
+            ".gitignore": "*.gen.ts\n*.sql\n",
+            "src/a.gen.ts": code("trackedBefore"), "src/b.gen.ts": code("trackedAfter"),
+            "db/a.sql": "select trackedBefore;\n", "db/b.sql": "select trackedAfter;\n",
+        });
+        git(root, "init", "-q");
+        git(root, "add", "-f", "src/a.gen.ts", "db/a.sql");
+        const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
+        cleanups.push(() => engine.shutdown());
+        await engine.ensureIndexed();
+        await engine.startWatcher();
+        await engine.loadTextFiles();
+        const found = async (term: string) => (await engine.fastGrep(term, 20, { text: true }))
+            .map(hit => path.basename(hit.path)).sort();
+        expect(await found("trackedBefore")).toEqual(["a.gen.ts", "a.sql"]);
+        expect(await found("trackedAfter")).toEqual([]);
+
+        git(root, "rm", "-q", "--cached", "src/a.gen.ts", "db/a.sql");
+        git(root, "add", "-f", "src/b.gen.ts", "db/b.sql");
+        await vi.waitFor(async () => {
+            expect(engine.hasFreshIndex()).toBe(true);
+            expect(await found("trackedAfter")).toEqual(["b.gen.ts", "b.sql"]);
+            expect(await found("trackedBefore")).toEqual([]);
+        }, { timeout: 8000 });
+        const result = await handleContext({
+            action: "context", query: "which files are tracked", terms: ["trackedBefore", "trackedAfter"],
+        }, { engine, sessionOutput: new SessionOutput() } as RouterDependencies);
+        expect(result.content[0].text).toContain("src/b.gen.ts");
+        expect(result.content[0].text).toContain("db/b.sql");
+        expect(result.content[0].text).not.toMatch(/a\.gen\.ts|a\.sql/);
     });
 
     it("keeps top-level routes and requested Git-tracked text in the same answer with LF and CRLF", async () => {
