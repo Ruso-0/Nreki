@@ -6,6 +6,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
+import { FlatKeywords } from "../src/search/keyword-flat.js";
 import { KeywordIndex } from "../src/search/keyword-index.js";
 import { signState } from "../src/utils/trust.js";
 
@@ -66,6 +67,22 @@ it("restores a signed snapshot with the same order, path filter and scores", asy
     const scope = db.chunkScope(file => file.endsWith("order.ts"));
     expect(db.searchPassages("pay overdue", 5, scope)).toHaveLength(1);
     expect(build).not.toHaveBeenCalled();
+});
+
+it("keeps a chunk inserted while restoring a verified snapshot", async () => {
+    const { dir, open } = await fixture();
+    const db = await open();
+    const file = path.join(dir, "refund.ts");
+    // Interleave the edit after verification, before the flat index becomes live.
+    // Without a save the persisted keyword_generation is still the same.
+    const prepare = FlatKeywords.prototype.prepare;
+    vi.spyOn(FlatKeywords.prototype, "prepare").mockImplementationOnce(function (this: FlatKeywords) {
+        db.insertChunk(file, "refund", "function reimburse() {}", "function", 1, 1);
+        return prepare.call(this);
+    });
+    await db.prepareKeywordIndex();
+    expect(db.searchPassages("reimburse", 5, () => true).map(hit => hit.row.path)).toEqual([file]);
+    expect(db.searchPassages("pay overdue", 5, () => true)).toHaveLength(2);
 });
 
 it.each(["corrupt", "truncated", "unsigned", "other root", "version", "tokenizer", "generation", "changed rows"])(

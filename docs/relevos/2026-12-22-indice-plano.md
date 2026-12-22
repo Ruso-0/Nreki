@@ -1,6 +1,23 @@
 # Índice plano y latencia de context · 22 de diciembre de 2026
 
-## Objetivo y estado
+## Cierre del encargo 9
+
+La rama `perf/indice-plano` parte de `52538b7` para este cierre y contiene a `master` (`764c167`). Queda la auditoría de Claude antes de la integración local. No se fusionó ni se publicó nada.
+
+| Cambio | Resultado |
+|---|---|
+| H1 · `2cd92e6` | En cada proyecto restauró 6 de 6 con dos sesiones. Se conservan la base y el índice del otro proceso cuando la fusión da los mismos archivos, huellas y esquema y no hay vectores. |
+| H2 · `b49e622` | Restauró 3 de 3 en cada proyecto tras cambios en frío. En Sweegene la primera consulta a los diez segundos dio 135 ms p50. Preguntando al conectar, la primera respuesta tardó 500 ms y la primera completa 1.790 ms p50. |
+| H3 · `4d457a7` | La clasificación por ruta se acota a los archivos vigentes de la raíz. Frente a F1, el tiempo tras editar cayó un 74,9 % al rotar archivos y un 73,2 % al repetir el mismo. |
+| H4 · Este commit | Una inserción durante la restauración queda disponible para buscar. Quitar solo el último `stale()` de `restoreKeywords` hace fallar la prueba. |
+
+Para distinguir dos imágenes con el mismo tamaño y fecha en NTFS, el sello conserva el identificador del archivo como `bigint`. La sesión que cede la escritura a otra conserva en RAM el uso, los metadatos de sesión y las fechas refrescadas. Si cierra antes de guardar un cambio propio, esas actualizaciones locales se pierden. Al recibir una consulta, la revisión puede comenzar aunque la restauración siga en curso. La huella de todas las filas se mantiene íntegra para convivir con la 14.3.0.
+
+Pasaron los dos compiladores, las 66 pruebas enfocadas en modo normal y las 29 con `NREKI_NATIVE=0`, los cinco casos de convivencia con 14.3.0 y las 266 carreras. Las ocho semillas dieron 53.424 comparaciones sin diferencias. Las 836 referencias coincidieron con C, incluidas 835 respuestas completas y una parcial común. Ambas suites terminaron con código 0. En modo normal pasaron 2.995 pruebas y se omitieron 8. Con `NREKI_NATIVE=0` pasaron 2.989 y se omitieron 14.
+
+El informe privado está al comienzo de `D:\Nreki\.nreki\revision-claude\astra-9-informe.md`. Las salidas están en `D:\Nreki\.nreki\plan\f1e\cierre9\final`, `ref-cierre9-final` y `cierre9-final-suite-*`. Para reproducir, usar los comandos del encargo de cierre tras compilar en este árbol y con una carpeta temporal nueva. Los bancos de velocidad usaron la afinidad predeterminada. Las referencias y las suites se ejecutaron en los núcleos de rendimiento.
+
+## Entrega anterior · E, A, B y C
 
 La segunda entrega del encargo 9 reduce la latencia de `context` al conectar y tras una edición. El trabajo está en `perf/indice-plano`, en `D:\Nreki-f1e`. El paso 0 quedó en `perf/context-ram` como `fc08e1d`, solo pruebas sobre `9ddd5be`. Quitar por separado los dos controles de revisión produce los dos fallos previstos. No se integró en master ni se publicó nada.
 
@@ -9,7 +26,7 @@ La segunda entrega del encargo 9 reduce la latencia de `context` al conectar y t
 | E | `1b55eb9`, `ee8a4b1`, `cbadf49`, `7678468` | 496 pares reales iguales. Sweegene con términos redujo el tiempo total un 79,3 % y el p95 un 89,4 %. NREKI sin términos redujo el total un 63,8 %. |
 | A | `80cf332` | Con una instantánea válida, primera pregunta a los diez segundos en 186 ms p50 en NREKI y 305 ms en Sweegene. El tramo más largo de publicación midió 18,33 ms. |
 | B | `c0b67d0` y `a01e5c0` | La tabla por sí sola redujo la latencia tras editar un 48,8 %. Con la reutilización del orden de archivos fueron un 72,2 % en edición y un 49,7 % en símbolo. |
-| C | Este commit | En 60 ediciones no hubo picos aislados superiores a 100 MiB en el candidato. F1 tuvo cuatro. Las cuatro bases reabiertas superaron `quick_check`. |
+| C | `52538b7` | En 60 ediciones no hubo picos aislados superiores a 100 MiB en el candidato. F1 tuvo cuatro. Las cuatro bases reabiertas superaron `quick_check`. |
 
 ## Decisiones
 
@@ -37,4 +54,4 @@ node node_modules/vitest/vitest.mjs run
 
 ## Pendientes
 
-Queda la revisión del dueño. El primer arranque sin instantánea en repositorios muy grandes puede ser lento. El máximo de memoria durante `export()` y la sensibilidad del grafo a la carga no quedan resueltos. D, la integración, la publicación, el A/B de costo y cualquier cambio del plan maestro quedan fuera del encargo.
+Queda la auditoría de Claude. El primer arranque sin instantánea en repositorios muy grandes puede ser lento. El máximo de memoria durante `export()` y la sensibilidad del grafo a la carga no quedan resueltos. D, la integración, la publicación, el A/B de costo y cualquier cambio del plan maestro quedan fuera del encargo.

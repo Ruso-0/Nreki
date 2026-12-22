@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+- **Faster restarts after offline changes.** NREKI tries to restore the signed keyword index before scanning the project. It then updates the entries for changed files. A lookup can start the scan while restoration is still in progress.
+
+- **Shared projects keep their keyword index.** When two sessions save the same files with matching hashes and parser versions and neither has stored vectors, the second session leaves the first session's database and index in place. Its usage counters and refreshed file timestamps stay in memory until it saves a change of its own.
+
 - **Lower memory use after saving.** NREKI releases the temporary SQLite image as soon as the write finishes on runtimes that support buffer transfer.
 
-- **Faster literal mentions after editing.** When file order is unchanged, `context` and `fast_grep` can reuse the order of production and secondary files while checking the current scope.
+- **Faster literal mentions after editing.** `context` and `fast_grep` remember which files are production files even when edits reorder them. They drop deleted paths, classify paths again when the project root changes and check the current scope on every request.
 
 - **Faster import lookups in `context`.** For JavaScript and TypeScript, NREKI reads each source once per request during import resolution. It reuses a compact table of names and re-exports after verifying the current file contents.
 
