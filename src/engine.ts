@@ -145,6 +145,9 @@ class SessionTracker {
 
 // ─── NREKI Engine ────────────────────────────────────────────────────
 
+type UsageRow = [tool: string, input: number, output: number, saved: number];
+type ContextUsage = { row: UsageRow; files: readonly string[]; form: "lf" | "original" };
+
 export class NrekiEngine {
     public readonly fgCache = new FastGrepRAMCache();
     private readonly regexTexts = new RegexTexts();
@@ -167,7 +170,11 @@ export class NrekiEngine {
     private watcherReady: Promise<void> | null = null;
     private config: Required<EngineConfig>;
     private indexingQueue = new Set<string>();
-    private usageBuffer: Array<[string, number, number, number]> = [];
+    private usageBuffer: UsageRow[] = [];
+    private readonly pendingContext: ContextUsage[] = [];
+    private contextImmediate?: NodeJS.Immediate;
+    private pendingContextBytes = 0;
+    private static readonly CONTEXT_QUEUE_BYTES = 8 * 1024 * 1024;
     private readonly sessionStartedAt = new Date().toISOString();
     private usageFlushTimer: NodeJS.Timeout | null = null;
     private static readonly USAGE_BATCH_SIZE = 50;
@@ -1746,12 +1753,48 @@ export class NrekiEngine {
         }
     }
 
+    /** Output is needed for heartbeat immediately. Only the savings depend on
+     * the whole files. Keep the admitted strings, never a closure over a query
+     * or a path that might deliver different bytes on the next turn. */
+    logContextUsage(tokens: number, files: readonly string[], form: ContextUsage["form"]): void {
+        if (this.closed) return;
+        const bytes = files.reduce((sum, text) => sum + text.length * 2, 0);
+        // A burst must not retain an unbounded backlog. A single large reply
+        // can wait until the next turn, but cannot accumulate with others.
+        if (this.usageBuffer.length >= NrekiEngine.USAGE_BATCH_SIZE) this.flushUsageSync();
+        else if (this.pendingContextBytes + bytes > NrekiEngine.CONTEXT_QUEUE_BYTES) this.finishContextUsage();
+        const row: UsageRow = ["nreki_context", tokens, tokens, 0];
+        this.usageBuffer.push(row);
+        this.pendingContext.push({ row, files, form });
+        this.pendingContextBytes += bytes;
+        this.contextImmediate ??= setImmediate(() => {
+            this.contextImmediate = undefined;
+            if (this.usageBuffer.length >= NrekiEngine.USAGE_BATCH_SIZE) this.flushUsageSync();
+            else this.finishContextUsage();
+        }).unref();
+    }
+
+    private finishContextUsage(): void {
+        if (this.contextImmediate) {
+            clearImmediate(this.contextImmediate);
+            this.contextImmediate = undefined;
+        }
+        for (const { row, files, form } of this.pendingContext) {
+            const raw = files.reduce((sum, text) => sum + this.fileTokens.count(text, form), 0);
+            row[1] = raw || row[2];
+            row[3] = Math.max(0, raw - row[2]);
+        }
+        this.pendingContext.length = 0;
+        this.pendingContextBytes = 0;
+    }
+
     async flushUsage(): Promise<void> {
         this.flushUsageSync();
     }
 
     flushUsageSync(): void {
         if (this.usageBuffer.length === 0) return;
+        this.finishContextUsage();
         const batch = this.usageBuffer;
         this.usageBuffer = [];
         try {
@@ -1765,8 +1808,14 @@ export class NrekiEngine {
      * Aggregated usage, rows still in the write buffer included (they are this
      * session's: `report` used to miss up to 49 calls or 2 s of them).
      */
-    getUsageStats(since?: string) {
+    getUsageStats(since: string | undefined, mode: "output"): { total_output: number };
+    getUsageStats(since?: string): ReturnType<NrekiDB["getUsageStats"]>;
+    getUsageStats(since?: string, mode?: "output") {
+        if (!mode) this.finishContextUsage();
         const stats = this.db.getUsageStats(since);
+        if (mode === "output") {
+            return { total_output: this.usageBuffer.reduce((sum, row) => sum + row[2], stats.total_output) };
+        }
         for (const [, input, output, saved] of this.usageBuffer) {
             stats.total_input += input;
             stats.total_output += output;
@@ -1812,7 +1861,6 @@ export class NrekiEngine {
 
     /** Shutdown engine: stop watcher and close database. */
     shutdown(): void {
-        this.fileTokens.clear();
         this.exactChunks.clear();
         if (this.closed) return;
         this.closed = true;
@@ -1825,6 +1873,7 @@ export class NrekiEngine {
             this.usageFlushTimer = null;
         }
         this.flushUsageSync();
+        this.fileTokens.clear();
         this.vectors?.stop();
         if (this.saveTimeout) {
             clearTimeout(this.saveTimeout);

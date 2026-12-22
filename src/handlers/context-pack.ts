@@ -1383,8 +1383,7 @@ async function completeContext(
     const engramComments = (notes: VisibleEngram[]) =>
         notes.map(note => `\n// [Engram ${note.qualified}]: ${note.insight}`).join("");
 
-    let rawFilesTokens = 0;
-    const countedRawFiles = new Set<string>();
+    const rawFiles: string[] = [];
     const gone: string[] = []; // asked symbols absent from the file's current version
     for (const [file, items] of byFile) { // file: project-relative, POSIX
         const absWhole = path.resolve(root, file);
@@ -1430,26 +1429,22 @@ async function completeContext(
             }
         } catch { /* graph unavailable: no importer line */ }
         const fileText = source?.replace(/\r\n/g, "\n") ?? null;
-        const fileTokens = fileText === null ? 0 : engine.fileTokens.count(fileText, "lf");
-        if (fileText !== null && !countedRawFiles.has(file)) {
-            countedRawFiles.add(file);
-            rawFilesTokens += fileTokens;
-        }
+        if (fileText !== null) rawFiles.push(fileText); // byFile has one entry per relative path
         const notes = source ? await visibleEngramsForFile(engine, absWhole, source) : [];
         // Epicenters up to 135L whole; upstream helpers up to 80L whole; secondary tail up to 24L whole.
         const isEpicenter = epicenterSearch.has(rel);
         const secondaryOnly = items.every(p => p.via === "search" && !primarySearch.has(rel));
         if (searchLed && fileText !== null) {
             const body = fileText.trimEnd();
-            const bodyTokens = body === fileText ? fileTokens : engine.fileTokens.count(body, "lf-trimmed");
             const lines = body.split("\n").length;
-            const header = `// ${rel} (whole file, ${lines}L)${importers}${engramComments(notes)}`;
-            const cost = estimateTokens(header) + bodyTokens + 2;
             const maxItemLines = items.reduce((max, p) => Math.max(max, p.chunk.end_line - p.chunk.start_line + 1), 0);
             const dominantEpicenter = isEpicenter && maxItemLines >= lines * 0.85;
             const wholeLimit = dominantEpicenter ? PRIMARY_WHOLE_FILE_LINES : secondaryOnly ? SECONDARY_WHOLE_FILE_LINES : WHOLE_FILE_LINES;
             const wholeTokLimit = dominantEpicenter ? PRIMARY_WHOLE_FILE_TOKENS : WHOLE_FILE_TOKENS;
-            if (lines <= wholeLimit && bodyTokens <= wholeTokLimit &&
+            const bodyTokens = lines > wholeLimit ? Infinity : engine.fileTokens.count(body, body === fileText ? "lf" : "lf-trimmed");
+            const header = `// ${rel} (whole file, ${lines}L)${importers}${engramComments(notes)}`;
+            const cost = estimateTokens(header) + bodyTokens + 2;
+            if (bodyTokens <= wholeTokLimit &&
                 (used + cost <= budget || (nBlocks === 0 && !strict))) {
                 used += cost;
                 addBlock(`${header}\n${body}`);
@@ -1582,7 +1577,7 @@ async function completeContext(
             shownByFile.set(file, names);
             if (!secondaryOnly && fileText !== null && codeForImports !== null) {
                 const family = asksForFamily && p.rank === 2 && c.node_type === "func" && (!c.qualified_name || c.qualified_name === c.symbol_name)
-                    && fileTokens <= WHOLE_FILE_TOKENS && fileText.split("\n").length <= WHOLE_FILE_LINES
+                    && fileText.split("\n").length <= WHOLE_FILE_LINES && engine.fileTokens.count(fileText, "lf") <= WHOLE_FILE_TOKENS
                     ? { name, notes } : undefined;
                 shownCode.push({ file, text: fileText, code: codeForImports, family });
             }
@@ -1785,7 +1780,6 @@ async function completeContext(
         text = [...base, ...notes.slice(0, left), ...tail].join("\n");
         tokens = estimateTokens(text);
     }
-    const savedTokens = Math.max(0, rawFilesTokens - tokens);
-    engine.logUsage("nreki_context", rawFilesTokens || tokens, tokens, savedTokens);
+    engine.logContextUsage(tokens, rawFiles, "lf");
     return { content: [{ type: "text" as const, text }] };
 }

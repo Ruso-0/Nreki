@@ -182,7 +182,7 @@ export function applyContextHeartbeat(
     try {
         // ─── FÍSICA DE CONTEXTO: Token Drift Dinámico ───
         // La amnesia del LLM ocurre por volumen de tokens procesados, no por turnos.
-        const usage = deps.engine.getUsageStats();
+        const usage = deps.engine.getUsageStats(undefined, "output");
         // Tokens NREKI put into the agent's context. Handlers log the same count
         // as input and output, so summing both fired the heartbeat at half the
         // configured threshold (T-02).
@@ -393,7 +393,7 @@ function normalizeEditModes(action: string, params: CodeParams): void {
 function updatePressure(deps: RouterDependencies): void {
     try {
         const sessionStart = deps.engine.getSessionStart?.(); // in memory: the old metadata was never written
-        const usage = deps.engine.getUsageStats(sessionStart);
+        const usage = deps.engine.getUsageStats(sessionStart, "output");
         const basePressure = usage.total_output / 150_000;
         const karmaPenalty = deps.karmaPenalty ?? 0;
         deps.pressure = Math.min(1.0, basePressure + karmaPenalty);

@@ -333,7 +333,7 @@ export async function contextForTerms(
         text = render(rows);
     }
     const tokens = estimateTokens(text);
-    const whole = [...new Set(chosen.map(e => e.rel))].reduce((sum, rel) => sum + engine.fileTokens.count(sources.get(rel) ?? "", "original"), 0);
-    engine.logUsage("nreki_context", whole || tokens, tokens, Math.max(0, whole - tokens));
+    const originals = [...new Set(chosen.map(e => e.rel))].map(rel => sources.get(rel) ?? "");
+    engine.logContextUsage(tokens, originals, "original");
     return { content: [{ type: "text", text }] };
 }
