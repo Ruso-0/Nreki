@@ -1170,7 +1170,13 @@ export class NrekiEngine {
     }
 
     /** Production files followed by secondary files, split at the first secondary path. */
-    private literalOrder: { version: number; files: string[]; root: string; split: number } | null = null;
+    private literalOrder: {
+        version: number;
+        files: string[];
+        root: string;
+        split: number;
+        secondaryByFile: Map<string, boolean>;
+    } | null = null;
 
     /**
      * Literal search over each indexed file's physical text, kept in RAM once read (under the rules
@@ -1252,10 +1258,27 @@ export class NrekiEngine {
             if (same && prior) {
                 this.literalOrder = { ...prior, version: cache.version };
             } else {
-                const all = [...slots.keys()];
-                const secondary = new Set(all.filter(file => isSecondaryPath(path.relative(root, file))));
-                const files = [...all.filter(file => !secondary.has(file)), ...secondary];
-                this.literalOrder = { version: cache.version, files, root, split: files.length - secondary.size };
+                // Edits can reorder either group. Only a new path or a new root
+                // needs another relative path calculation and classification.
+                const secondaryByFile = prior?.root === root ? prior.secondaryByFile : new Map<string, boolean>();
+                const primary: string[] = [], secondary: string[] = [];
+                for (const file of slots.keys()) {
+                    let isSecondary = secondaryByFile.get(file);
+                    if (isSecondary === undefined) {
+                        isSecondary = isSecondaryPath(path.relative(root, file));
+                        secondaryByFile.set(file, isSecondary);
+                    }
+                    (isSecondary ? secondary : primary).push(file);
+                }
+                // All live paths are present now. Any excess keys were deleted.
+                if (secondaryByFile.size > slots.size) {
+                    for (const file of secondaryByFile.keys()) {
+                        if (!slots.has(file)) secondaryByFile.delete(file);
+                    }
+                }
+                this.literalOrder = {
+                    version: cache.version, files: primary.concat(secondary), root, split: primary.length, secondaryByFile,
+                };
             }
         }
         return this.literalOrder.files.filter(file => inScope(slots.get(file)![0]));
