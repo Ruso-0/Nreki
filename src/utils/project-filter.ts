@@ -20,8 +20,8 @@ export const DEFAULT_IGNORE = [
 ];
 /** Dependencies and bundles, also when committed: no fix in 2,208 public issues changed a file under dist/. */
 const BUILD_DIRS = new Set(["node_modules", "dist", "__pycache__"]);
-/** Output, unless git tracks something below: then build scripts, or a module of that name. */
-const OUTPUT_DIRS = new Set(["build", "coverage"]);
+/** Git may track a build script beside generated output. Admit only the tracked paths below it. */
+const OUTPUT_DIR = /(?:^|\/)(?:build|coverage)\//i;
 /**
  * Folder names that hold a tool's output or dependency copies only where the tool puts them:
  * beside its manifest or, for `target`, at the project root. Elsewhere they are code
@@ -193,8 +193,8 @@ export class ProjectFilter {
         if (directory) {
             const name = base.toLowerCase();
             if ((name.startsWith(".") && !this.dotFolders.has(name)) || BUILD_DIRS.has(name)) return false;
-            if (OUTPUT_DIRS.has(name) && !this.isTracked(relative, true)) return false;
         }
+        if (OUTPUT_DIR.test(directory ? relative + "/" : relative) && !this.isTracked(relative, directory)) return false;
         if (!directory && (isSensitivePath(file) || (base.toLowerCase().endsWith(".json") &&
             relative.split("/").slice(0, -1).some(p => DATA_DIRS.has(p.toLowerCase()))))) return false;
         if (this.custom(base) || this.custom(relative) || (directory && this.custom(relative + "/"))) return false;

@@ -72,7 +72,13 @@ describe("files git tracks are read whatever .gitignore names", () => {
         git(root, "init", "-q");
         git(root, "add", "-A", "-f");
         write(root, { "packages/app/build/out.js": code("out"), "packages/app/src/coverage/lcov.js": code("lcov"), "packages/app/src/index.ts": code("app") });
-        expect(await walked(root)).toEqual(["build/build.ts", "go/main.go", "packages/app/src/index.ts", "scripts/coverage/report.ts"]);
+        write(root, {
+            "build/local.js": code("generated"), "scripts/coverage/cache/output.js": code("lcovOutput"),
+        });
+        const filter = new ProjectFilter(root);
+        expect(await walked(root, filter)).toEqual(["build/build.ts", "go/main.go", "packages/app/src/index.ts", "scripts/coverage/report.ts"]);
+        expect(filter.allowsPath(path.join(root, "build/local.js"))).toBe(false);
+        expect(filter.regularFilesIn(path.join(root, "build"))(path.join(root, "build/local.js"))).toBe(false);
     });
 
     it("keeps secrets, dot-folders and the index's own ignore list out also when tracked", async () => {
@@ -138,6 +144,38 @@ describe("files git tracks are read whatever .gitignore names", () => {
         expect(filter.allowsPath(file)).toBe(true);
         git(root, "rm", "-q", "--cached", "src/a.gen.ts");
         expect(filter.allowsPath(file)).toBe(false);
+    });
+
+    it("keeps top-level routes and requested Git-tracked text in the same answer with LF and CRLF", async () => {
+        const answers: string[] = [];
+        for (const newline of ["\n", "\r\n"]) {
+            const root = folder();
+            const lines = [
+                "import { app } from './app';", "", "app.post('/refund', refundHandler);", "app.listen(3000);", "",
+                ...Array.from({ length: 70 }, (_, i) => "export function extra" + i + "() { return " + i + "; }"),
+            ];
+            write(root, {
+                ".gitignore": "routes.ts\n*.sql\n",
+                "src/routes.ts": lines.join(newline),
+                "db/seed.sql": "-- " + "filler ".repeat(1500) + newline,
+                "db/local.sql": "-- refundHandler" + newline,
+            });
+            git(root, "init", "-q");
+            git(root, "add", "-f", "src/routes.ts", "db/seed.sql");
+            const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
+            cleanups.push(() => engine.shutdown());
+            await engine.ensureIndexed();
+            const answer = await handleContext({
+                action: "context", query: "refund endpoint is not registered",
+                terms: ["app.post('/refund'", "refundHandler", "db/seed.sql"],
+            }, { engine, sessionOutput: new SessionOutput() } as RouterDependencies);
+            const text = answer.content[0].text;
+            expect(text).toContain("app.post('/refund', refundHandler);");
+            expect(text).toMatch(/more candidates, best first:[\s\S]*\ndb\/seed\.sql/);
+            expect(text).not.toMatch(/not in the .*:.*seed\.sql|local\.sql/);
+            answers.push(text);
+        }
+        expect(answers[1]).toBe(answers[0]);
     });
 
     it("fast_grep and context find them, code and text files alike", async () => {
