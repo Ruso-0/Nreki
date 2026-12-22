@@ -369,7 +369,8 @@ function extractForbiddenFiles(task: string): Set<string> {
     for (const clause of task.split(/(?<=[.!?;\n])\s+/)) {
         const trimmed = clause.trim().replace(/^\s*(?:\d+[.)]|[-*•])\s*/, "");
         if (!NEGATIVE_IMPERATIVE.test(trimmed)) continue;
-        for (const m of trimmed.matchAll(/`?([\w./\\-]+\.(?:[cm]?[jt]sx?|pyi|py|go|json|html?|css|kts?|java|cpp|cc|cxx|hpp|hh|hxx|c|h))(?![\w])`?/gi)) {
+        // Any extension: only a file of exactly that name is left out.
+        for (const m of trimmed.matchAll(/`?([\w./\\-]+\.[a-z][a-z\d]{0,9})(?![\w])`?/gi)) {
             const norm = m[1].replace(/\\/g, "/").replace(/^[./]+/, "").toLowerCase();
             if (norm) {
                 out.add(norm);

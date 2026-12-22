@@ -131,7 +131,7 @@ describe("context exact prefilter agrees with SQLite", () => {
             // Only exercise ranking's matcher, without triggering disk reconciliation.
             return { rows: [], total: result.total };
         });
-        vi.spyOn(engine, "passageIndex").mockResolvedValue({ total: db.chunkCount(), byWords: () => [], holding });
+        vi.spyOn(engine, "passageIndex").mockResolvedValue({ total: db.chunkCount(), files: () => [file], byWords: () => [], holding });
         try {
             await contextForTerms({ engine } as RouterDependencies, "needle", [], ["needle"], yes, () => null, "");
             expect(holding).toHaveBeenCalledOnce();

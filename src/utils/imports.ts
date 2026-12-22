@@ -203,16 +203,42 @@ function redactSecretAssignments(text: string): string {
  *   - the string literals of any line that names a secret.
  */
 export function redactSecrets(text: string): string {
-    const withoutShapes = text
+    return redactSecretAssignments(redactShapes(text))
+        .split("\n")
+        .map(line => (isSensitiveSignature(line) ? line.replace(STRING_LITERAL, "\"<redacted>\"") : line))
+        .join("\n");
+}
+
+/** The credentials that show by their shape alone, whatever they are called. */
+function redactShapes(text: string): string {
+    return text
         .replace(PRIVATE_KEY_BLOCK, "<redacted key>")
         .replace(TOKEN_SHAPES, "<redacted>")
         .replace(AUTH_HEADER_LITERAL, "$1$2 <redacted>$1")
         .replace(URI_CREDENTIALS, "$1<redacted>@")
         .replace(DSN_PASSWORD, "$1=<redacted>");
-    return redactSecretAssignments(withoutShapes)
-        .split("\n")
-        .map(line => (isSensitiveSignature(line) ? line.replace(STRING_LITERAL, "\"<redacted>\"") : line))
-        .join("\n");
+}
+
+/**
+ * A setting whose name ends as a secret's does and whose value looks like one: 8 characters or more with letters
+ * and digits, quoted or not (`api_key: 9f8a…`, `export DB_PASSWORD="…"`, `<password>…</password>`), not a reference (`${…}`).
+ */
+const SECRET_SETTING = /^([ \t]*(?:- +)?<?(?:(?:export|set|env|arg)[ \t]+)?["']?[\w.-]*(?:passw(?:or)?d|pwd|secret|token|credential|(?:api|access|private|secret|signing|encryption|master|role)[_-]?key)["']?[ \t]*[:=>][ \t]*["']?)(?![$<{(])(?=[^\s"'#,;<]*\d)(?=[^\s"'#,;<]*[a-z])([^\s"'#,;<]{8,})(?=[\s"'#,;<]|$)/gim;
+/** The name of the variable that holds a secret (`from_secret: AWS_S3_BUCKET`) or a number in hex. A password may look like either. */
+const NAME_OR_NUMBER = /^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|0x[\da-fA-F]{1,8})$/;
+const PASSWORD_NAME = /passw|pwd/i;
+/** A line of a private key or certificate whose header is not in the excerpt: no long type name, nor a digest in hex. */
+const KEY_BODY_LINE = /^[ \t]*(?=\S*\d)(?=\S*[a-z])(?=\S*[A-Z])[A-Za-z0-9+/]{40,}={0,2}[ \t]*$/gm;
+
+/**
+ * Part of a text file (settings, SQL, documents) as it can be shown beside the lines that were asked for. By name and
+ * look, not by name alone as redactSecrets does: `password: Contraseña` is a translation and `max_tokens: 4096` a limit.
+ */
+export function redactSettings(text: string): string {
+    return redactShapes(text)
+        .replace(SECRET_SETTING, (all: string, name: string, value: string) =>
+            NAME_OR_NUMBER.test(value) && !PASSWORD_NAME.test(name) ? all : `${name}<redacted>`)
+        .replace(KEY_BODY_LINE, "<redacted>");
 }
 
 /** Escape special regex characters - prevents ReDoS with symbols like $store */

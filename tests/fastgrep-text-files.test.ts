@@ -172,6 +172,18 @@ describe("text files with the watcher running", () => {
         await vi.waitFor(async () => expect(await grep(deps, "LIVE_FOLDER_TOKEN")).toContain("notes/n.md :: <text> (L1)"), { timeout: 10_000, interval: 100 });
     }, 60_000);
 
+    it("can be read ahead: the first search after that walks no folder and opens none of them", async () => {
+        const { deps, engine } = await indexedDeps({ "src/a.ts": "export const a = 1;\n", "README.md": "AHEAD_TOKEN\n", "docs/guide.md": "guide\n" });
+        await engine.startWatcher();
+        await engine.loadTextFiles();
+        const readdir = vi.spyOn(fs.promises, "readdir");
+        const open = vi.spyOn(fs.promises, "open");
+        expect(await grep(deps, "AHEAD_TOKEN")).toContain("README.md :: <text> (L1)");
+        expect(readdir).not.toHaveBeenCalled();
+        // The code is read once more under the index's rules, as in every first search.
+        expect(open.mock.calls.map(([file]) => path.basename(String(file)))).toEqual(["a.ts"]);
+    });
+
     it("are walked and read again for each search while no watcher runs", async () => {
         const { deps, root } = await indexedDeps({ "src/a.ts": "export const a = 1;\n", "README.md": "COLD_OLD_TOKEN\n" });
         expect(await grep(deps, "COLD_OLD_TOKEN")).toContain("README.md");

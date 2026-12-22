@@ -57,6 +57,7 @@ type StageKey = "symbolLookupMs" | "searchMs" | "rerankMs";
 export const DEPENDENCY_GRAPH = "dependency graph (still building)";
 export const VOYAGE_RECALL = "Voyage semantic recall";
 export const VOYAGE_RERANK = "Voyage rerank";
+export const TEXT_FILES = "text files that are not code (still being read)";
 
 /** Times a local stage of a navigation answer. It is never cut short: the index's own answer
  *  is what the caller asked for. */
@@ -76,20 +77,24 @@ export async function navigationStage<T>(key: StageKey, work: () => Promise<T>):
 /**
  * Runs an auxiliary stage of a navigation answer (the dependency graph, a Voyage embedding or
  * rerank) within the answer's budget. Past it, the answer goes on with `fallback` and notes
- * `what` it left out; the work keeps going for later answers. Once the budget is spent, work
- * already done (a built graph, a cached result) still counts. Outside a navigation answer the
- * stage just runs.
+ * `what` it left out; the work keeps going for later answers, unless it stops once `late()`.
+ * Once the budget is spent, work already done (a built graph, a cached result) still counts.
+ * `limitMs` is the part of the budget a stage gets. Outside a navigation answer it just runs.
  */
-export async function auxiliaryStage<T, F>(what: string, work: () => Promise<T>, fallback: F, key?: StageKey): Promise<T | F> {
+export async function auxiliaryStage<T, F>(
+    what: string, work: (late: () => boolean) => Promise<T>, fallback: F, key?: StageKey, limitMs = Infinity,
+): Promise<T | F> {
     const scope = navigationScope.getStore();
-    if (!scope) return work();
+    let late = false;
+    if (!scope) return work(() => late);
     const start = performance.now();
     try {
-        const pending = work();
+        const pending = work(() => late);
         // A finished promise settles before a 1 ms timer: only pending work is left out.
-        return await beforeDeadline(pending, Math.max(scope.deadline, performance.now() + 1));
+        return await beforeDeadline(pending, Math.max(Math.min(scope.deadline, start + limitMs), performance.now() + 1));
     } catch (err) {
         if (!(err instanceof NavigationTimeout)) throw err;
+        late = true;
         scope.skipped.add(what);
         return fallback;
     } finally {

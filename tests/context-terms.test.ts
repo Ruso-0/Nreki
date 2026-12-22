@@ -148,7 +148,7 @@ describe("context with terms", () => {
             for (const query of ["dayLabel", "ZzzUnmatchedTask"]) {
                 const text = await ask({ query, terms: ["MissingFirst", "UncheckedTwo", "UncheckedThree"] });
                 expect(text).toContain("Terms left unchecked: UncheckedTwo, UncheckedThree");
-                expect(text).not.toMatch(/not in the indexed code:.*Unchecked/);
+                expect(text).not.toMatch(/not in the (?:indexed code|files NREKI reads):.*Unchecked/);
                 expect(text).not.toMatch(/Terms left unchecked:.*MissingFirst/);
             }
         } finally { index.mockRestore(); clock.mockRestore(); }
@@ -219,8 +219,8 @@ describe("context with terms", () => {
     it("names the terms that are nowhere, so nobody greps for them again", async () => {
         const { ask } = await project(others);
         const text = await ask({ query: "the table shows wrong rows", terms: ["loadRows", "fetchTableRows", "Other3"] });
-        expect(text).toContain("not in the indexed code: fetchTableRows");
-        expect(text).not.toMatch(/not in the indexed code:.*(?:loadRows|Other3)/);
+        expect(text).toContain("not in the files NREKI reads: fetchTableRows");
+        expect(text).not.toMatch(/not in the .*(?:loadRows|Other3)/);
     });
 
     it("without terms, or when nothing matches them, the task alone decides as before", async () => {
@@ -267,5 +267,151 @@ describe("context with terms", () => {
         expect(searchTerms("toISOString|new Date(\nformatDate")).toEqual(["toISOString", "new Date(", "formatDate"]);
         expect(searchTerms(undefined)).toEqual([]);
         expect(searchTerms(Array.from({ length: 40 }, (_, i) => `term${i}`))).toHaveLength(12);
+    });
+});
+
+/** fast_grep read the project's SQL, YAML and the like; context never named them: 7 % of 2,208 public fixes change one. */
+describe("context with terms also reads the text files NREKI does not index", () => {
+    const migration = `create table public.certificados (
+  id uuid primary key,
+  codigo text not null
+);
+
+create policy "lectura publica" on public.certificados
+  for select using (codigo is not null);
+`;
+    const agents = "agentes:\n  - nombre: ventas\n    temperatura_maxima: 0.4\n    herramientas: [catalogo, stock]\n";
+    const files = { "supabase/migrations/001_certificados.sql": migration, "config/agentes.yaml": agents, ...others };
+
+    it("shows the SQL or YAML that holds the terms, as text that can be patched", async () => {
+        const { ask } = await project(files);
+        const sql = await ask({ query: "anyone can read every certificate", terms: ["create policy", "public.certificados"] });
+        expect(sql).toContain(`// supabase/migrations/001_certificados.sql:L1-L7\n${migration.trimEnd()}`);
+        const yaml = await ask({ query: "the sales agent invents answers", terms: ["temperatura_maxima"] });
+        expect(yaml).toContain(`// config/agentes.yaml:L1-L4\n${agents.trimEnd()}`);
+        expect(yaml).not.toContain("not in the");
+    });
+
+    it("never indexes them: other tools and the saved index still hold the code alone", async () => {
+        const { ask, engine, root } = await project(files);
+        const before = engine.getStats().totalChunks;
+        await ask({ query: "anyone can read every certificate", terms: ["create policy", "temperatura_maxima"] });
+        expect(engine.getStats().totalChunks).toBe(before);
+        expect(await engine.fastGrep("create policy")).toEqual([]);
+        expect(engine.getChunkIdByPathAndSymbol(path.join(root, "config/agentes.yaml"), "")).toBeNull();
+    });
+
+    it("the code to change comes first; a document that names everything only shows where nothing else does", async () => {
+        const readme = "# Rows\n\n" + Array.from({ length: 30 }, (_, i) => `Call loadRows and Table for form ${i}; loadRows returns the rows of Table.`).join("\n");
+        const { ask } = await project({ ...files, "README.md": readme, "docs/tables.md": readme, "NOTES.md": "The ONLY_IN_NOTES switch is documented here.\n" });
+        const text = await ask({ query: "the table shows wrong rows", terms: ["loadRows", "<Table"] });
+        expect(text).toMatch(/^```\n\/\/ src\/pages\/Other\d+\.tsx/);
+        expect(text).not.toMatch(/\/\/ (?:README|docs\/tables)\.md/);
+        expect(await ask({ query: "what does this switch do", terms: ["ONLY_IN_NOTES"] })).toContain("// NOTES.md:L1");
+    });
+
+    it("answers as before when no text file holds a term", async () => {
+        const task = { query: "the table shows wrong rows", terms: ["loadRows", "Form 3"] };
+        const alone = await (await project(others)).ask(task);
+        const { ask } = await project(files);
+        expect(await ask(task)).toBe(alone);
+    });
+
+    it("respects path, forbidden files, .gitignore and secrets", async () => {
+        const { ask } = await project({
+            ...files, ".gitignore": "privado/\n", "privado/notas.sql": "-- create policy PRIVADO\n", ".env": "create policy SECRETO\n",
+            "docs/politicas.md": "create policy EN_DOCS\n",
+        });
+        const query = "anyone can read every certificate", terms = ["create policy"];
+        const all = await ask({ query, terms });
+        expect(all).toContain("001_certificados.sql");
+        expect(all).not.toMatch(/PRIVADO|SECRETO|privado|\.env/);
+        const scoped = await ask({ query, terms, path: "docs" });
+        expect(scoped).toContain("EN_DOCS");
+        expect(scoped).not.toContain("001_certificados.sql");
+        expect(await ask({ query: `${query}. Do not touch 001_certificados.sql.`, terms })).not.toMatch(/001_certificados\.sql:/);
+    });
+
+    it("names a term that neither code nor text holds, and no other", async () => {
+        const { ask } = await project(files);
+        const text = await ask({ query: "anyone can read every certificate", terms: ["create policy", "fetchTableRows"] });
+        expect(text).toMatch(/not in the files NREKI reads: fetchTableRows$/m);
+    });
+
+    it("finds one by its name, and never says that a file of the project is not there", async () => {
+        const { ask } = await project({ ...files, "docs/config/README.md": "Nothing about it here.\n" });
+        for (const term of ["config/agentes.yaml", "agentes.yaml", "config\\agentes.yaml"]) {
+            const text = await ask({ query: "the sales agent invents answers", terms: [term] });
+            expect(text, term).toContain(`// config/agentes.yaml:L1-L4\n${agents.trimEnd()}`);
+            expect(text, term).not.toContain("not in the");
+        }
+        // A name is a whole one: `gentes.yaml` is no file of the project.
+        expect(await ask({ query: "the table shows wrong rows", terms: ["loadRows", "gentes.yaml"] })).toMatch(/not in the files NREKI reads: gentes\.yaml$/m);
+    });
+
+    it("names every file that a term names, however many others hold the terms better", async () => {
+        const pages = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`src/pages/Form${i}Rows.tsx`, others["src/pages/Other3.tsx"].replaceAll("3", String(i))]));
+        const long = `export function unrelated() {\n${Array.from({ length: 70 }, (_, i) => `  step(${i}, "alpha", "beta", "gamma")`).join("\n")}\n}\n`;
+        const same = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`src/form${i}/list.ts`, long]));
+        const { ask } = await project({ ...pages, ...same, "docs/list.md": "Nothing about it.\n", "src/pages/form/list.tsx": long });
+        const ordinary = { query: "the table shows wrong rows", terms: ["loadRows", "<Table"] };
+        expect(await ask(ordinary)).not.toMatch(/list\.(?:md|tsx)/);
+        const text = await ask({ ...ordinary, terms: [...ordinary.terms, "docs/list.md", "form/list.tsx"] });
+        for (const file of ["src/pages/form/list.tsx", "docs/list.md"]) expect(text).toContain(file);
+        expect(text).not.toContain("not in the");
+        // A name that many files have says little: it is neither listed nor reported as missing. With its folder, it is one file.
+        expect(await ask({ ...ordinary, terms: [...ordinary.terms, "list.ts"] })).not.toMatch(/not in the|\/list\.ts\b/);
+        expect(await ask({ ...ordinary, terms: [...ordinary.terms, "form3/list.ts"] })).toContain("src/form3/list.ts");
+        // The caller's own limits come first.
+        expect(await ask({ ...ordinary, terms: [...ordinary.terms, "form3/list.ts"], path: "src/pages" })).not.toContain("src/form3");
+    });
+
+    it("blanks what looks like a secret beside the lines that were asked for, and nothing else", async () => {
+        const keyLine = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        const { ask } = await project({
+            ...files,
+            "config/bot.yaml": [
+                "saludo: buenos_dias", "max_tokens: 4096", "api_key: 9f8a7b6c5d4e3f2a1b0c", "textos:", "  password: Contraseña", "  token: ${BOT_TOKEN_2026}",
+                "db:", "  password: \"Tr0ub4dor&3xyz\"", "  url: postgres://bot:clave99@db.local/ventas", "  from_secret: AWS_S3_BUCKET", "  admin_password: LUNA_NUEVA_2026", "",
+            ].join("\n"),
+            "deploy/server.xml": "<server>\n  <saludo>hola</saludo>\n  <password>x7Kq92mZ11</password>\n</server>\n",
+            "deploy/key.txt": `saludo\n${keyLine}\n`,
+        });
+        const text = await ask({ query: "the bot greets twice", terms: ["saludo"], token_budget: 900 });
+        for (const kept of [
+            "max_tokens: 4096", "password: Contraseña", "token: ${BOT_TOKEN_2026}", "api_key: <redacted>", "password: \"<redacted>\"",
+            "postgres://<redacted>@db.local/ventas", "<password><redacted></password>", "saludo\n<redacted>", "from_secret: AWS_S3_BUCKET",
+        ]) expect(text).toContain(kept);
+        for (const secret of ["9f8a7b6c", "Tr0ub4dor", "clave99", "x7Kq92mZ11", keyLine, "LUNA_NUEVA_2026"]) expect(text).not.toContain(secret);
+    });
+
+    it("follows edits while the watcher runs", async () => {
+        const { ask, engine, write } = await project(files);
+        await engine.startWatcher();
+        const task = { query: "anyone can read every certificate", terms: ["create policy"] };
+        expect(await ask(task)).toContain("codigo is not null");
+        write("supabase/migrations/001_certificados.sql", migration.replace("codigo is not null", "emitido is true"));
+        write("supabase/migrations/002_nueva.sql", "create policy \"solo duenos\" on public.certificados for select using (true);\n");
+        // Also before the watcher's event: what is shown is read again.
+        expect(await ask(task)).not.toContain("codigo is not null");
+        await expect.poll(() => ask(task), { timeout: 8000 }).toMatch(/emitido is true[\s\S]*002_nueva\.sql|002_nueva\.sql[\s\S]*emitido is true/);
+        expect(await ask(task)).not.toContain("codigo is not null");
+    });
+
+    it("waits for them a moment at most: it answers without them, says so and stops reading", async () => {
+        const { ask, engine } = await project(files);
+        let stopped = false;
+        engine.eachTextFile = async (_accepts, visit) => {
+            while (!visit("slow.sql", "")) await new Promise(resolve => setTimeout(resolve, 5));
+            stopped = true;
+        };
+        const started = performance.now();
+        const text = await ask({ query: "the table shows wrong rows", terms: ["loadRows", "fetchTableRows"] });
+        // The whole answer has 1,950 ms: these files get a part of it.
+        expect(performance.now() - started).toBeLessThan(1500);
+        expect(text).toContain("// src/pages/Other");
+        expect(text).toContain("[Left out to stay within the time budget: text files that are not code (still being read).]");
+        expect(text).toMatch(/not in the indexed code: fetchTableRows$/m);
+        await expect.poll(() => stopped).toBe(true);
     });
 });

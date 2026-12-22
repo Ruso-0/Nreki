@@ -33,7 +33,7 @@ const EXCLUDE_BLOCK = [
 ];
 /** A temporary this old was abandoned (a live atomic write renames within milliseconds). */
 const STALE_TEMP_MS = 10 * 60 * 1000;
-const MAX_INDEX_BYTES = 32 * 1024 * 1024;
+export const MAX_INDEX_BYTES = 32 * 1024 * 1024;
 
 /** `.git` as a plain folder of `root` (a worktree's or submodule's `.git` file points outside: left alone). */
 function gitDirOf(root: string): string | null {

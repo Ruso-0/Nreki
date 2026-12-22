@@ -1084,14 +1084,17 @@ export class NrekiEngine {
     /** The two searches behind context with `terms`: by words, passage by passage, and by exact text. */
     async passageIndex(acceptsPath: (file: string) => boolean): Promise<{
         total: number;
+        files: () => string[];
         byWords: (query: string, limit: number) => Array<{ row: ChunkRecord; passage: number; score: number }>;
         holding: (text: string, limit: number, matches: (code: string) => boolean) => { rows: ChunkRecord[]; total: number };
     }> {
         await this.ensureIndexedForLookup();
         await this.db.prepareKeywordIndex();
-        const accepts = this.db.chunkScope(file => acceptsPath(file) && !this.isUnreadable(file));
+        const readable = (file: string) => acceptsPath(file) && !this.isUnreadable(file);
+        const accepts = this.db.chunkScope(readable);
         return {
             total: this.db.chunkCount(),
+            files: () => this.db.getIndexedPaths().filter(readable),
             byWords: (query, limit) => this.db.searchPassages(query, limit, accepts),
             holding: (text, limit, matches) => this.exactChunks.find(this.db, text, limit, accepts, matches),
         };
@@ -1100,6 +1103,24 @@ export class NrekiEngine {
     /** How likely a path is to hold the code of a task: src/ up, tests, scripts and docs down. */
     pathPrior(file: string, nodeType: string): number {
         return this.db.pathBoost(file, nodeType);
+    }
+
+    /** Each of the project's text files (search/text-files.ts) that `accepts` admits, with its text; `visit` returns true to stop. */
+    async eachTextFile(accepts: (file: string) => boolean, visit: (file: string, text: string) => boolean): Promise<void> {
+        const files = (await this.textFiles.list()).filter(accepts);
+        await this.textFiles.eachText(files, new ReadChecks(), (file, text) => text !== null && visit(file, text));
+    }
+
+    /** Reads the text files before the first search for them, once an index being checked is ready. */
+    async loadTextFiles(): Promise<void> {
+        await this.backgroundIndexPromise;
+        if (!this.closed) await this.textFiles.load(new ReadChecks());
+    }
+
+    /** A text file as it is on disk now, or null when it can no longer be read under the project's rules. */
+    async currentText(file: string): Promise<string | null> {
+        const read = await this.textFiles.read(file, new ReadChecks(), true);
+        return "text" in read ? read.text : null;
     }
 
     /**
