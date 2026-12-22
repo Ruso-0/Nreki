@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Faster import lookups in `context`.** For JavaScript and TypeScript, NREKI reads each source once per request during import resolution. It reuses a compact table of names and re-exports after verifying the current file contents.
+
 - **Faster context selection.** NREKI skips token counts for excerpts that cannot fit, defers whole-file statistics until after the reply, and keeps exact search in memory when a few chunks contain NUL bytes. If the 600 ms exact search limit is reached, the reply names the terms left unchecked.
 - **Faster `context` queries.** NREKI reuses whole-file token counts for unchanged content and scans verified `fast_grep` chunks for exact terms. The caches share the search memory budget. Incomplete or oversized indexes fall back to SQL.
 - **Faster first lookup.** After connecting, NREKI can reopen a signed binary keyword index on large projects too. It verifies all indexed rows, rebuilds from the database on a mismatch and saves in short background steps. BM25 filters by permission before selecting the highest-scoring passages.

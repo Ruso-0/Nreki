@@ -1,0 +1,99 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ImportQuery, jsDeclarationSite, jsImportBindings } from "../src/utils/import-origin.js";
+
+let root: string;
+const file = (name: string) => path.join(root, name);
+const write = (name: string, body: string) => fs.writeFileSync(file(name), body);
+const site = (name: string, query = new ImportQuery(), source = "./public.js") =>
+    jsDeclarationSite(root, file("use.ts"), source, name, query);
+
+beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "imports-")); });
+afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(root, { recursive: true, force: true });
+});
+
+it("follows aliases through cycles in statement order and never follows a star for default", () => {
+    write("public.ts", 'export * from "./loop.js"; export { second as fee } from "./second.js";');
+    write("loop.ts", 'export * from "./public.js"; export * from "./first.js";');
+    write("first.ts", 'export default function a() {} export const fee = 1;');
+    write("second.ts", "export const second = 2;");
+    const query = new ImportQuery();
+    expect(site("fee", query)).toEqual({ file: file("first.ts"), name: "fee" });
+    expect(site("default", query)).toBeNull();
+    expect(site("absent", query)).toBeNull();
+    write("public.ts", 'export { fee } from "./missing.js"; export * from "./first.js";');
+    expect(site("fee")).toBeNull(); // First named export wins even if unresolved.
+    write("public.ts", 'import cost from "./first.js"; export { cost as fee }; export default cost;');
+    for (const name of ["fee", "default"]) expect(site(name)).toEqual({ file: file("first.ts"), name: "a" });
+    write("public.ts", 'export default function() {}');
+    expect(site("default")).toBeNull();
+});
+
+it("reads once per request, rechecks the actual bytes and does not reuse a denied or removed file", () => {
+    write("public.ts", 'export { a as fee, extra } from "./real.js";');
+    const old = "export const a = 1, extra = 2;";
+    write("real.ts", old);
+    const stamp = new Date(1700000000000);
+    fs.utimesSync(file("real.ts"), stamp, stamp);
+    const original = fs.readFileSync;
+    let reads = 0, denied = false;
+    vi.spyOn(fs, "readFileSync").mockImplementation((name, options) => {
+        if (name === file("real.ts")) {
+            reads++;
+            if (denied) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        }
+        return original(name, options);
+    });
+    const query = new ImportQuery();
+    expect(site("fee", query)?.name).toBe("a");
+    expect(site("extra", query)?.name).toBe("extra");
+    expect(reads).toBe(1);
+    denied = true;
+    const blocked = new ImportQuery();
+    expect(site("fee", blocked)).toBeNull();
+    expect(site("extra", blocked)).toBeNull();
+    expect(reads).toBe(2);
+    denied = false;
+    expect(site("fee")?.name).toBe("a");
+    write("real.ts", old.replace(" a ", " b "));
+    fs.utimesSync(file("real.ts"), stamp, stamp);
+    expect(site("fee")).toBeNull();
+    expect(site("extra")?.name).toBe("extra");
+    fs.unlinkSync(file("real.ts"));
+    expect(site("extra")).toBeNull();
+});
+
+it("resolves paths afresh when the source file is unchanged and isolates returned bindings", () => {
+    const text = 'import { item as cost } from "./items"; export default cost;';
+    write("public.ts", text);
+    fs.mkdirSync(file("items"));
+    write("items/index.ts", "export const item = 1;");
+    const query = new ImportQuery();
+    jsImportBindings(file("public.ts"), text, query)[0].source = "./foreign";
+    expect(site("default", query)?.file).toBe(file("items/index.ts"));
+    write("items.ts", "export const item = 2;");
+    expect(site("default")?.file).toBe(file("items.ts"));
+    expect(jsImportBindings(file("public.ts"), text)[0].source).toBe("./items");
+});
+
+it("evicts by estimated bytes in least-recently-used order and skips an oversized summary", () => {
+    const tables = ImportQuery["tables"];
+    const body = (size: number) => 'import item from "' + "x".repeat(size) + '";';
+    const add = (name: string, size: number) => jsImportBindings(file(name), body(size));
+    const third = Math.floor(ImportQuery["limit"] / 5);
+    add("a.ts", third);
+    add("b.ts", third);
+    add("a.ts", third);
+    add("c.ts", third);
+    expect(tables.has(file("a.ts"))).toBe(true);
+    expect(tables.has(file("b.ts"))).toBe(false);
+    expect(tables.has(file("c.ts"))).toBe(true);
+    add("large.ts", ImportQuery["limit"] / 2);
+    expect(tables.has(file("large.ts"))).toBe(false);
+    expect(ImportQuery["used"]).toBeLessThanOrEqual(ImportQuery["limit"]);
+    expect(ImportQuery["used"]).toBe([...tables.values()].reduce((n, t) => n + t.bytes, 0));
+});

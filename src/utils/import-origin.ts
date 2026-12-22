@@ -17,6 +17,7 @@
  * helper rather than a homonym.
  */
 
+import { createHash } from "node:crypto";
 import fs from "fs";
 import path from "path";
 import * as ts from "typescript";
@@ -86,8 +87,8 @@ function bindingsOf(sf: ts.SourceFile): ImportBinding[] {
 }
 
 /** The named, default and `require` destructuring imports of a TS/JS file (namespace imports are not followed). */
-export function jsImportBindings(file: string, text: string): ImportBinding[] {
-    return bindingsOf(parse(file, text));
+export function jsImportBindings(file: string, text: string, query = new ImportQuery()): ImportBinding[] {
+    return query.bindings(file, text);
 }
 
 const optionsCache = new Map<string, { stamp: string; options: ts.CompilerOptions }>();
@@ -168,59 +169,158 @@ export function resolveJsModule(root: string, fromFile: string, source: string):
     return file;
 }
 
-function declares(st: ts.Statement, name: string): boolean {
-    if (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isInterfaceDeclaration(st)
-        || ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st) || ts.isModuleDeclaration(st)) {
-        return st.name !== undefined && ts.isIdentifier(st.name) && st.name.text === name;
+type Reexport =
+    | { source: string; named: null }
+    | { source: string | null; named: Map<string, string> };
+
+interface ImportTable {
+    names: Set<string>;
+    bindings: ImportBinding[];
+    exports: Reexport[];
+    fallback?: { site: string | null } | { local: string };
+    digest: string;
+    bytes: number;
+}
+
+/** Detach identifiers from TS source slices. No syntax tree, text or resolved path survives here. */
+function summarize(file: string, sf: ts.SourceFile, digest: string): ImportTable {
+    const table: ImportTable = {
+        names: new Set(), bindings: [], exports: [], digest, bytes: 640 + 2 * file.length,
+    };
+    const copy = (value: string): string => {
+        // Allow for the string and its container (map node, array slot or binding).
+        table.bytes += 128 + value.length * 2;
+        return Buffer.from(value, "utf16le").toString("utf16le");
+    };
+    for (const binding of bindingsOf(sf)) {
+        table.bindings.push({
+            local: copy(binding.local), imported: copy(binding.imported), source: copy(binding.source),
+        });
     }
-    return ts.isVariableStatement(st)
-        && st.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === name);
+    for (const st of sf.statements) {
+        if (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isInterfaceDeclaration(st)
+            || ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st) || ts.isModuleDeclaration(st)) {
+            if (st.name && ts.isIdentifier(st.name)) table.names.add(copy(st.name.text));
+        } else if (ts.isVariableStatement(st)) {
+            for (const d of st.declarationList.declarations) {
+                if (ts.isIdentifier(d.name)) table.names.add(copy(d.name.text));
+            }
+        }
+        if (!table.fallback) {
+            if (isDefaultExport(st)) {
+                const id = (st as ts.DeclarationStatement).name;
+                table.fallback = { site: id && ts.isIdentifier(id) ? copy(id.text) : null };
+            } else if (ts.isExportAssignment(st) && !st.isExportEquals && ts.isIdentifier(st.expression)) {
+                table.fallback = { local: copy(st.expression.text) };
+            }
+        }
+        if (!ts.isExportDeclaration(st)) continue;
+        const source = st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? copy(st.moduleSpecifier.text) : null;
+        if (st.exportClause && ts.isNamedExports(st.exportClause)) {
+            const named = new Map<string, string>();
+            for (const el of st.exportClause.elements) {
+                if (!named.has(el.name.text)) named.set(copy(el.name.text), copy((el.propertyName ?? el.name).text));
+            }
+            table.bytes += 320;
+            table.exports.push({ source, named });
+        } else if (!st.exportClause && source !== null) {
+            table.bytes += 96;
+            table.exports.push({ source, named: null });
+        }
+    }
+    return table;
 }
 
 function isDefaultExport(st: ts.Statement): boolean {
     return ts.canHaveModifiers(st) && (ts.getModifiers(st) ?? []).some(m => m.kind === ts.SyntaxKind.DefaultKeyword);
 }
 
-function declaredIn(root: string, file: string, name: string, seen: Set<string>): DeclarationSite | null {
+/** One request shares reads, including failures. Only content-verified summaries cross requests. */
+export class ImportQuery {
+    private static readonly limit = 8 * 1024 * 1024;
+    private static readonly tables = new Map<string, ImportTable>();
+    private static used = 0;
+    private readonly reads = new Map<string, ImportTable | null>();
+
+    private load(file: string, text: string): ImportTable {
+        const digest = createHash("sha256").update(text, "utf16le").digest("hex");
+        const current = this.reads.get(file);
+        if (current?.digest === digest) return current;
+        const cache = ImportQuery.tables;
+        const prev = cache.get(file);
+        if (prev) {
+            cache.delete(file);
+            ImportQuery.used -= prev.bytes;
+        }
+        const table = prev?.digest === digest ? prev : summarize(file, parse(file, text), digest);
+        if (table.bytes <= ImportQuery.limit) {
+            while (ImportQuery.used + table.bytes > ImportQuery.limit) {
+                const oldest = cache.entries().next();
+                if (oldest.done) break;
+                cache.delete(oldest.value[0]);
+                ImportQuery.used -= oldest.value[1].bytes;
+            }
+            cache.set(file, table);
+            ImportQuery.used += table.bytes;
+        }
+        this.reads.set(file, table);
+        return table;
+    }
+
+    bindings(file: string, text: string): ImportBinding[] {
+        return this.load(file, text).bindings.map(binding => ({ ...binding }));
+    }
+
+    private read(file: string): ImportTable | null {
+        const prior = this.reads.get(file);
+        if (prior !== undefined) return prior;
+        let text: string;
+        try { text = fs.readFileSync(file, "utf8"); } catch {
+            this.reads.set(file, null);
+            return null;
+        }
+        return this.load(file, text);
+    }
+
+    site(root: string, fromFile: string, source: string, imported: string): DeclarationSite | null {
+        const target = resolveJsModule(root, fromFile, source);
+        return target ? declaredIn(root, target, imported, new Set(), file => this.read(file)) : null;
+    }
+}
+
+function declaredIn(root: string, file: string, name: string, seen: Set<string>,
+    read: (file: string) => ImportTable | null): DeclarationSite | null {
     const key = `${file}\u0000${name}`;
     if (seen.has(key) || seen.size >= MAX_HOPS) return null;
     seen.add(key);
-    let text: string;
-    try { text = fs.readFileSync(file, "utf8"); } catch { return null; }
-    const sf = parse(file, text);
+    const table = read(file);
+    if (!table) return null;
     const follow = (source: string, imported: string): DeclarationSite | null => {
         const target = resolveJsModule(root, file, source);
-        return target ? declaredIn(root, target, imported, seen) : null;
+        return target ? declaredIn(root, target, imported, seen, read) : null;
     };
-    // A name of this file: declared here, or imported into it.
     const local = (localName: string): DeclarationSite | null => {
-        if (sf.statements.some(st => declares(st, localName))) return { file, name: localName };
-        const binding = bindingsOf(sf).find(b => b.local === localName);
+        if (table.names.has(localName)) return { file, name: localName };
+        const binding = table.bindings.find(b => b.local === localName);
         return binding ? follow(binding.source, binding.imported) : null;
     };
 
     if (name === "default") {
-        for (const st of sf.statements) {
-            if (isDefaultExport(st)) {
-                const declName = (st as ts.DeclarationStatement).name;
-                return declName && ts.isIdentifier(declName) ? { file, name: declName.text } : null;
-            }
-            if (ts.isExportAssignment(st) && !st.isExportEquals && ts.isIdentifier(st.expression)) return local(st.expression.text);
+        const def = table.fallback;
+        if (def) {
+            if ("local" in def) return local(def.local);
+            return def.site !== null ? { file, name: def.site } : null;
         }
-    } else if (sf.statements.some(st => declares(st, name))) {
+    } else if (table.names.has(name)) {
         return { file, name };
     }
-    for (const st of sf.statements) {
-        if (!ts.isExportDeclaration(st)) continue;
-        const source = st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : null;
-        if (st.exportClause && ts.isNamedExports(st.exportClause)) {
-            const el = st.exportClause.elements.find(e => e.name.text === name);
-            if (el) {
-                const original = (el.propertyName ?? el.name).text;
-                return source !== null ? follow(source, original) : local(original);
-            }
-        } else if (!st.exportClause && source !== null && name !== "default") {
-            const hit = follow(source, name); // export * from "./x"
+    // Each star is tried in source order. A named match is final, even if unresolved.
+    for (const entry of table.exports) {
+        if (entry.named) {
+            const original = entry.named.get(name);
+            if (original !== undefined) return entry.source !== null ? follow(entry.source, original) : local(original);
+        } else if (name !== "default") {
+            const hit = follow(entry.source, name);
             if (hit) return hit;
         }
     }
@@ -228,9 +328,9 @@ function declaredIn(root: string, file: string, name: string, seen: Set<string>)
 }
 
 /** Where the name `imported` of the module `source` (imported by `fromFile`) is declared, or null if that cannot be established. */
-export function jsDeclarationSite(root: string, fromFile: string, source: string, imported: string): DeclarationSite | null {
-    const target = resolveJsModule(root, fromFile, source);
-    return target ? declaredIn(root, target, imported, new Set()) : null;
+export function jsDeclarationSite(root: string, fromFile: string, source: string, imported: string,
+    query = new ImportQuery()): DeclarationSite | null {
+    return query.site(root, fromFile, source, imported);
 }
 
 const posixDir = (rel: string): string => path.posix.dirname(rel);

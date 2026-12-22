@@ -39,7 +39,7 @@ import { isSensitivePath, safePath } from "../utils/path-jail.js";
 import { escapeRegExp, extractDependencies, isSensitiveSignature, redactSecrets } from "../utils/imports.js";
 import { codeTokenize } from "../utils/code-tokenizer.js";
 import { parseNavigationSource } from "../utils/navigation-parse-cache.js";
-import { goPackageHolds, jsDeclarationSite, jsImportBindings, pythonModuleHolds } from "../utils/import-origin.js";
+import { goPackageHolds, ImportQuery, jsDeclarationSite, jsImportBindings, pythonModuleHolds } from "../utils/import-origin.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 import { resolveVoyageConfig } from "../search/voyage.js";
 import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
@@ -808,15 +808,15 @@ interface UsedImport {
 }
 
 /** The imports of `fileText` that `code` uses; TS/JS ones resolved to their declaration (unresolved ones dropped). */
-function usedImports(root: string, file: string, fileText: string, code: string): UsedImport[] {
+function usedImports(root: string, file: string, fileText: string, code: string, imports: ImportQuery): UsedImport[] {
     const uses = (name: string): boolean => new RegExp(`(^|[^\\w$])${escapeRegExp(name)}(?![\\w$])`).test(code);
     const ext = path.extname(file).toLowerCase();
     const same = (a: string, b: string): boolean => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
     if (JS_EXTS.has(ext)) {
         const out: UsedImport[] = [];
-        for (const b of jsImportBindings(path.join(root, file), fileText)) {
+        for (const b of jsImportBindings(path.join(root, file), fileText, imports)) {
             if (!uses(b.local)) continue;
-            const site = jsDeclarationSite(root, path.join(root, file), b.source, b.imported);
+            const site = jsDeclarationSite(root, path.join(root, file), b.source, b.imported, imports);
             if (!site) continue; // a package, an unresolved alias: never a homonym from elsewhere
             const siteRel = relOf(root, site.file);
             out.push({ localName: b.local, symbol: site.name, holds: rel => same(rel, siteRel) });
@@ -840,11 +840,11 @@ function usedImports(root: string, file: string, fileText: string, code: string)
  */
 async function importedHelpers(
     engine: NrekiEngine, root: string, file: string, fileText: string, code: string,
-    skipFiles: Set<string>, seen: Set<string>,
+    skipFiles: Set<string>, seen: Set<string>, imports: ImportQuery,
     allowDef: (def: ChunkRecord) => Promise<boolean>,
 ): Promise<Array<{ text: string; definition?: ChunkRecord }>> {
     const out: Array<{ text: string; definition?: ChunkRecord }> = [];
-    const used = usedImports(root, file, fileText, code);
+    const used = usedImports(root, file, fileText, code, imports);
     // Functions the code calls first, in the order it calls them; types and
     // constants after. Import order put the 3-line function holding a bug last.
     const firstUse = (name: string): number => {
@@ -1618,9 +1618,10 @@ async function completeContext(
         src.replace(/^\s*import\b[\s\S]*?from\s+['"][^'"]+['"]\s*;?/gm, "")
             .replace(/^\s*(?:const|let|var)\s+[\w${},\s:]+\s*=\s*require\s*\([^)]+\)\s*;?\s*$/gm, "")
             .split("\n").filter(l => !/^\s*(?:import|from)\s/.test(l)).join("\n");
+    const imports = new ImportQuery();
     const perSymbol: Awaited<ReturnType<typeof importedHelpers>>[] = [];
     for (const { file, text, code } of shownCode) {
-        perSymbol.push(await importedHelpers(engine, root, file, text, stripImports(code), wholeShown, helperSeen, allowDef));
+        perSymbol.push(await importedHelpers(engine, root, file, text, stripImports(code), wholeShown, helperSeen, imports, allowDef));
     }
     const helpers: string[] = [];
     for (let round = 0; helpers.length < HELPERS_MAX && perSymbol.some(list => list.length > round); round++) {
