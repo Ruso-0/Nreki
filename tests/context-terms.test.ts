@@ -121,6 +121,28 @@ describe("context with terms", () => {
         expect(text).not.toContain("export const parcel =");
     });
 
+    it("names only unchecked terms at the deadline, even if no excerpt survives", async () => {
+        const { engine, ask } = await project({ "src/day.ts": "export const dayLabel = 42;" });
+        const getIndex = engine.passageIndex.bind(engine);
+        const clock = vi.spyOn(performance, "now");
+        const index = vi.spyOn(engine, "passageIndex").mockImplementation(async scope => {
+            const actual = await getIndex(scope);
+            return { ...actual, holding: (...args) => {
+                const result = actual.holding(...args);
+                clock.mockReturnValueOnce(performance.now() + 601);
+                return result;
+            } };
+        });
+        try {
+            for (const query of ["dayLabel", "ZzzUnmatchedTask"]) {
+                const text = await ask({ query, terms: ["MissingFirst", "UncheckedTwo", "UncheckedThree"] });
+                expect(text).toContain("Terms left unchecked: UncheckedTwo, UncheckedThree");
+                expect(text).not.toMatch(/not in the indexed code:.*Unchecked/);
+                expect(text).not.toMatch(/Terms left unchecked:.*MissingFirst/);
+            }
+        } finally { index.mockRestore(); clock.mockRestore(); }
+    });
+
     it("shows the lines that hold what the caller would grep for, and says where else to look", async () => {
         const { ask } = await project({ "src/pages/ComplaintsPage.tsx": page, ...others, "src/lib/dates.ts": "export const today = () => new Date().toISOString().split('T')[0]\n" });
         const task = "What the last person wrote is still there";

@@ -85,7 +85,7 @@ export function listsIssues(task: string): boolean {
 
 async function rankExcerpts(
     engine: NrekiEngine, root: string, issues: string[], separate: boolean, terms: string[], accepts: (file: string) => boolean,
-): Promise<{ ranked: Excerpt[]; absent: string[] }> {
+): Promise<{ ranked: Excerpt[]; absent: string[]; notice: string }> {
     const index = await engine.passageIndex(accepts);
     const found = new Map<string, Excerpt>();
     const passages = new Map<number, ReturnType<typeof splitPassages>>();
@@ -130,8 +130,12 @@ async function rankExcerpts(
     const weights: number[] = [];
     const common = Math.max(60, Math.floor(index.total * 0.08));
     const started = performance.now();
-    for (const term of terms) {
-        if (performance.now() - started > EXACT_SCAN_MS) break;
+    let notice = "";
+    for (const [i, term] of terms.entries()) {
+        if (performance.now() - started > EXACT_SCAN_MS) {
+            notice = `Exact search reached its ${EXACT_SCAN_MS} ms limit. Terms left unchecked: ${terms.slice(i).join(", ")}`;
+            break;
+        }
         const matches = exactMatcher(term);
         const { rows, total } = index.holding(term, common, matches);
         if (total === 0) {
@@ -159,7 +163,7 @@ async function rankExcerpts(
     }
     const ranked = [...found.values()].sort((a, b) => b.score - a.score || (a.last - a.first) - (b.last - b.first));
     const inPath = (term: string) => ranked.some(e => e.rel.toLowerCase().includes(term.toLowerCase()));
-    return { ranked, absent: absent.filter(term => !inPath(term)) };
+    return { ranked, absent: absent.filter(term => !inPath(term)), notice };
 }
 
 /** Best first, with a discount for each excerpt a file already has, until the budget is spent. Each issue's lead goes before. */
@@ -206,7 +210,7 @@ function placeName(e: Excerpt): string {
 export async function contextForTerms(
     deps: RouterDependencies, task: string, issues: string[], terms: string[], accepts: (file: string) => boolean,
     read: (rel: string) => string | null, editHint: string, tokenBudget?: number,
-): Promise<McpToolResponse | null> {
+): Promise<McpToolResponse | { fallbackNotice: string }> {
     const { engine } = deps;
     const root = engine.getProjectRoot();
     const sources = new Map<string, string | null>();
@@ -216,7 +220,7 @@ export async function contextForTerms(
     const codeTokens = tokenBudget === undefined ? CODE_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.66);
     const listTokens = tokenBudget === undefined ? LIST_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.34);
     const costs = new Map<string, number>();
-    let { ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, accepts);
+    let { ranked, absent, notice } = await rankExcerpts(engine, root, issues, separate, terms, accepts);
     let chosen: Excerpt[] = [];
     const small = (e: Excerpt, preview?: Map<string, string>): Excerpt | null => {
         const raw = read(e.rel);
@@ -247,7 +251,7 @@ export async function contextForTerms(
             if (await engine.refreshFileChunksIfStale(e.file, source) !== null) changed = true;
         }
         if (!changed && [...sources.values()].every(s => s !== null)) break;
-        ({ ranked, absent } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null));
+        ({ ranked, absent, notice } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null));
         chosen = choose(ranked, codeTokens, costs, small);
     }
     /** The excerpt as whole lines of the current file, or nothing when the file says something else there. */
@@ -274,7 +278,7 @@ export async function contextForTerms(
         return [shown.length <= e.code.length + 400 ? { ...e, code: shown } : e];
     };
     chosen = chosen.flatMap(current);
-    if (chosen.length === 0) return null;
+    if (chosen.length === 0) return { fallbackNotice: notice };
 
     const blocks: string[] = [];
     for (const rel of new Set(chosen.map(e => e.rel))) {
@@ -325,6 +329,7 @@ export async function contextForTerms(
         `\`\`\`\n${blocks.join("\n\n")}\n\`\`\``,
         ...(shownRows.length ? [`more candidates, best first:\n${shownRows.join("\n")}`] : []),
         ...(absent.length ? [`not in the indexed code: ${absent.join(", ")}`] : []),
+        ...(notice ? [notice] : []),
         ...(hint ? [hint] : []),
     ].join("\n");
     let text = render(rows);

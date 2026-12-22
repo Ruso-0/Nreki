@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Faster context selection.** NREKI skips token counts for excerpts that cannot fit, defers whole-file statistics until after the reply, and keeps exact search in memory when a few chunks contain NUL bytes. If the 600 ms exact search limit is reached, the reply names the terms left unchecked.
 - **Faster `context` queries.** NREKI reuses whole-file token counts for unchanged content and scans verified `fast_grep` chunks for exact terms. The caches share the search memory budget. Incomplete or oversized indexes fall back to SQL.
 - **Faster first lookup.** Small projects can reopen a signed local keyword index after connecting. If its signature, project, version or indexed content differs, NREKI rebuilds it from the database.
 - **Faster navigation after edits.** For edits to existing files, NREKI updates the affected imports and reuses the dependency graph when the edges stay the same. Changes that can affect resolution across the project still trigger a full rebuild.

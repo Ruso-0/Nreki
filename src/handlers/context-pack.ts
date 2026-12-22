@@ -1071,13 +1071,15 @@ async function completeContext(
     const effectiveScope: Scope = scope || forbiddenFiles.size > 0 ? inScope : null;
 
     // The caller knows what it would grep for. Without those terms, or when nothing holds them, the task alone decides.
+    let fallbackNotice = "";
     const terms = searchTerms(params.terms);
     if (terms.length > 0) {
         const parts = splitTaskIssues(task);
         const budget = params.token_budget === undefined ? undefined : Math.min(CONTEXT_MAX_BUDGET, Math.max(300, Math.floor(params.token_budget)));
         const answer = await contextForTerms(deps, task, parts.length > 0 ? parts : [task], terms, inScope,
             file => readFileText(root, file, false), editHintFor(deps), budget);
-        if (answer) return answer;
+        if ("content" in answer) return answer;
+        fallbackNotice = answer.fallbackNotice;
     }
 
     const picked: Picked[] = [];
@@ -1663,12 +1665,13 @@ async function completeContext(
     if (blocks.length === 0 && occurrences.length === 0 && literals.length === 0) {
         const fromExport = await namedExportContext(task, target.scopePath,
             new Set([...strong, ...weak]), inScope, budget, deps);
-        if (fromExport) return { content: [{ type: "text", text: fromExport }] };
+        const suffix = fallbackNotice ? "\n" + fallbackNotice : "";
+        if (fromExport) return { content: [{ type: "text", text: fromExport + suffix }] };
         return {
             content: [{
                 type: "text" as const,
                 text: `context${provBadge}: nothing in the index matches this task. Try fast_grep with an exact string, or search with other words.` +
-                    (gone.length > 0 ? `\nno longer in the current file (it changed since indexing): ${gone.join("; ")}` : ""),
+                    (gone.length > 0 ? `\nno longer in the current file (it changed since indexing): ${gone.join("; ")}` : "") + suffix,
             }],
         };
     }
@@ -1734,6 +1737,7 @@ async function completeContext(
     if (blocks.length > 0) parts.push("```\n" + blocks.join("\n\n") + "\n```");
     if (helpers.length > 0) parts.push("what that code imports (short definitions):\n```\n" + helpers.join("\n") + "\n```");
     if (siblings.length > 0) parts.push("related functions in the same module:\n```\n" + siblings.join("\n\n") + "\n```");
+    if (fallbackNotice) parts.push(fallbackNotice);
     const firstNote = parts.length;
     if (occurrences.length > 0) parts.push(occurrences.join("\n"));
     if (literals.length > 0) parts.push(literals.join("\n"));
