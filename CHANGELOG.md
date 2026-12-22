@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Lower memory use after saving.** NREKI releases the temporary SQLite image as soon as the write finishes on runtimes that support buffer transfer.
+
 - **Faster literal mentions after editing.** When file order is unchanged, `context` and `fast_grep` can reuse the order of production and secondary files while checking the current scope.
 
 - **Faster import lookups in `context`.** For JavaScript and TypeScript, NREKI reads each source once per request during import resolution. It reuses a compact table of names and re-exports after verifying the current file contents.

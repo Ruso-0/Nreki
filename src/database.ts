@@ -1280,6 +1280,19 @@ export class NrekiDB {
         this.saveUnderLock(lock);
     }
 
+    /** sql.js returns a standalone image. Detach only a full, private array
+     * after the synchronous write. Older runtimes and non-transferable memory
+     * can always fall back to ordinary collection. */
+    private static releaseImage(data: Uint8Array): void {
+        try {
+            const buffer = data.buffer;
+            if (!(buffer instanceof ArrayBuffer) || data.constructor !== Uint8Array ||
+                data.byteOffset !== 0 || data.byteLength !== buffer.byteLength) return;
+            const owned: ArrayBuffer & { transfer?: (length: number) => ArrayBuffer } = buffer;
+            owned.transfer?.(0);
+        } catch { /* A cleanup failure must never hide a write error or prevent rename. */ }
+    }
+
     private saveLocked(): void {
         // Phase 5 Sprint 4.8 (Furia round 26+): sql.js's Database.export()
         // calls sqlite3_finalize on every active prepared statement as a
@@ -1326,7 +1339,11 @@ export class NrekiDB {
         const tmpDb = `${this.dbPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
         // `wx`: never through a link planted at the temporary's name. The rename
         // replaces a link at .nreki.db itself; it does not follow it.
-        writeExclusiveTemp(tmpDb, data);
+        try {
+            writeExclusiveTemp(tmpDb, data);
+        } finally {
+            NrekiDB.releaseImage(data);
+        }
         renameOverOrDiscard(tmpDb, this.dbPath);
         this.diskStamp = this.stampOnDisk();
         this.diskPruneId = this.getMetadata("index_prune_id");
