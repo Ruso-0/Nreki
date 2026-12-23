@@ -16,7 +16,8 @@ import type { ChunkRecord } from "../database.js";
 import type { McpToolResponse, RouterDependencies } from "../router.js";
 import { splitPassages } from "../search/keyword-index.js";
 import { visibleEngramsForFile } from "../utils/engram-identity.js";
-import { auxiliaryStage, TEXT_FILES } from "../utils/navigation-timing.js";
+import { auxiliaryStage, navigationScope, TEXT_FILES } from "../utils/navigation-timing.js";
+import { buildContextList, orderContextList } from "./context-list.js";
 import { HIDDEN_NOTE, shownText } from "../utils/settings-secrets.js";
 import { estimateTokens } from "../utils/token-estimator.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
@@ -147,14 +148,24 @@ export function listsIssues(task: string): boolean {
     return /^(?:[^\n]{0,300}\n\s*)?1[.)]\s/.test(task.trim()) || (task.length <= 200 && !task.includes("\n") && /[;,]/.test(task));
 }
 
+/** Rebuilt on each ranking attempt, including a retry after a disk change. */
+interface ListEvidence {
+    words: Map<string, number>[];
+    textScores: Map<string, number>;
+    unique: Set<string>;
+}
+
 /** `texts`: the files that are not code and hold some term (SQL, YAML, components NREKI does not parse, documents). */
 async function rankExcerpts(
     engine: NrekiEngine, root: string, issues: string[], separate: boolean, terms: string[], accepts: (file: string) => boolean,
     texts: TextRow[],
-): Promise<{ ranked: Excerpt[]; absent: string[]; asked: string[]; notice: string }> {
+): Promise<{ ranked: Excerpt[]; absent: string[]; asked: string[]; notice: string; evidence?: ListEvidence }> {
     const index = await engine.passageIndex(accepts);
     texts = texts.filter(t => accepts(t.row.path));
-    const byName = filesNamed(terms, [...index.files(), ...texts.map(t => t.row.path)]);
+    const files = [...index.files(), ...texts.map(t => t.row.path)];
+    const byName = filesNamed(terms, files);
+    const evidence: ListEvidence | undefined = process.env.NREKI_EXP_CONTEXT_LIST === "1"
+        ? { words: [], textScores: new Map(), unique: new Set() } : undefined;
     const found = new Map<string, Excerpt>();
     const passages = new Map<number, ReturnType<typeof splitPassages>>();
     const cut = (row: ChunkRecord) => {
@@ -179,7 +190,9 @@ async function rankExcerpts(
     };
 
     for (const issue of issues) {
-        const hits = index.byWords(`${expandSpanishContextQuery(issue)} ${terms.join(" ")}`, 160);
+        const bestByFile = evidence && new Map<string, number>();
+        if (bestByFile) evidence.words.push(bestByFile);
+        const hits = index.byWords(`${expandSpanishContextQuery(issue)} ${terms.join(" ")}`, 160, bestByFile);
         const best = hits[0]?.score ?? 1;
         for (const hit of hits) {
             const excerpt = at(hit.row, hit.passage);
@@ -212,12 +225,26 @@ async function rankExcerpts(
             break;
         }
         const matches = exactMatcher(term);
-        const { rows, total } = index.holding(term, common, matches);
+        const { rows, total, fileCount, onlyFile } = index.holding(term, common, matches);
         const holders = texts.filter(t => t.holds[i]);
         const all = total + holders.length;
         if (all === 0) {
             absent.push(term);
             continue;
+        }
+        if (evidence) {
+            const distinct = fileCount ?? new Set(rows.map(row => row.path)).size;
+            // fileSearch also admits a filename alone. It cannot disqualify a different file's literal.
+            const ending = pathEnding(term);
+            const literals = holders.filter(({ row }) => !row.path.toLowerCase().endsWith(ending) || matches(row.raw_code));
+            if (distinct + literals.length === 1) {
+                const file = onlyFile ?? rows[0]?.path ?? literals[0]?.row.path;
+                if (file) evidence.unique.add(file);
+            }
+            const weight = Math.log1p(files.length / (distinct + holders.length));
+            for (const { row } of holders) {
+                evidence.textScores.set(row.path, (evidence.textScores.get(row.path) ?? 0) + weight);
+            }
         }
         if (total > 0) {
             const weight = Math.log(1 + index.total / total) / Math.log(1 + index.total);
@@ -254,7 +281,7 @@ async function rankExcerpts(
         const whole = files.filter(file => file.length === root.length + pathEnding(term).length);
         return whole.length > 0 ? whole : files.length <= PLACES_PER_FILE ? files : [];
     });
-    return { ranked, absent: absent.filter(term => !inPath(term)), asked: [...new Set(asked)], notice };
+    return { ranked, absent: absent.filter(term => !inPath(term)), asked: [...new Set(asked)], notice, evidence };
 }
 
 /** Best first, with a discount for each excerpt a file already has, until the budget is spent. Each issue's lead goes before. */
@@ -326,7 +353,7 @@ export async function contextForTerms(
         text.holds = search(e.file, text.row.raw_code);
         return true;
     };
-    let { ranked, absent, asked, notice } = await rankExcerpts(engine, root, issues, separate, terms, accepts, texts ?? []);
+    let { ranked, absent, asked, notice, evidence } = await rankExcerpts(engine, root, issues, separate, terms, accepts, texts ?? []);
     let chosen: Excerpt[] = [];
     const small = (e: Excerpt, preview?: Map<string, string>): Excerpt | null => {
         const raw = read(e.rel);
@@ -357,7 +384,7 @@ export async function contextForTerms(
             if (await refreshed(e, source)) changed = true;
         }
         if (!changed && [...sources.values()].every(s => s !== null)) break;
-        ({ ranked, absent, asked, notice } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null, texts ?? []));
+        ({ ranked, absent, asked, notice, evidence } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null, texts ?? []));
         chosen = choose(ranked, codeTokens, costs, small);
     }
     /** The excerpt as whole lines of the current file, or nothing when the file says something else there. */
@@ -417,49 +444,77 @@ export async function contextForTerms(
         }
     }
 
-    const places = new Map<string, Excerpt[]>();
-    for (const e of ranked) {
-        if (chosen.some(o => holds(o, e))) continue;
-        const list = places.get(e.rel);
-        if (list) {
-            if (list.length < PLACES_PER_FILE && !list.some(o => holds(o, e) || holds(e, o))) list.push(e);
-        } else if (places.size < LIST_FILES) places.set(e.rel, [e]);
-    }
-    const line = (rel: string, list: Excerpt[]): string => {
-        const where = list.sort((a, b) => a.first - b.first).map(e => `${placeName(e)} L${e.first}-L${e.last}`.trim()).join(", ");
-        return where ? `${rel}: ${where}` : rel;
-    };
-    const rows: string[] = [];
-    const shown = new Set(chosen.map(e => e.rel));
-    let listed = 0;
-    for (const [rel, list] of places) {
-        const row = line(rel, list);
-        const cost = estimateTokens(row) + 1;
-        if (listed + cost > listTokens) break;
-        listed += cost;
-        rows.push(row);
-        shown.add(rel);
-    }
-    // A file asked for by its name is always there: the caller would have to look whether it exists.
-    for (const file of asked) {
-        const rel = path.relative(root, file).replace(/\\/g, "/");
-        if (!shown.has(rel)) rows.push(line(rel, places.get(rel) ?? ranked.filter(e => e.rel === rel).slice(0, 1)));
-    }
-
     // No receipt here: in 110 recorded sessions one call used one, and its line came with every answer.
     const hint = !deps.sessionOutput || deps.sessionOutput.changed("context-edit", editHint) ? editHint : "";
-    const render = (shownRows: string[]) => [
+    const render = (list: string) => [
         `\`\`\`\n${blocks.join("\n\n")}\n\`\`\``,
         ...(chosen.some(e => e.hides) ? [HIDDEN_NOTE] : []),
-        ...(shownRows.length ? [`more candidates, best first:\n${shownRows.join("\n")}`] : []),
+        ...(list ? [list] : []),
         ...(absent.length ? [`not in the ${texts ? "files NREKI reads" : "indexed code"}: ${absent.join(", ")}`] : []),
         ...(notice ? [notice] : []),
         ...(hint ? [hint] : []),
     ].join("\n");
-    let text = render(rows);
-    while (tokenBudget !== undefined && rows.length > 0 && estimateTokens(text) > tokenBudget) {
-        rows.pop();
-        text = render(rows);
+    let text: string;
+    if (evidence) {
+        const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+        const rel = (file: string) => (file.startsWith(prefix) ? file.slice(prefix.length) : path.relative(root, file)).replace(/\\/g, "/");
+        const allowed = (file: string) => !engine.isUnreadable(file) && accepts(file);
+        const shown = new Set(chosen.map(e => e.file));
+        const requested = asked.filter(f => !shown.has(f) && allowed(f)).map(rel);
+        const required = [...requested, ...[...evidence.unique].filter(allowed).map(rel)];
+        const scores = new Map<string, number>();
+        for (const [file, score] of evidence.textScores) if (allowed(file)) scores.set(rel(file), score);
+        for (const issue of evidence.words) for (const file of issue.keys()) if (!allowed(file)) issue.delete(file);
+        const candidates = orderContextList(ranked.filter(e => allowed(e.file)), chosen, required, scores,
+            evidence.words, rel, file => engine.pathPrior(file, "function"), requested);
+
+        // boundedNavigation appends the skipped-stage note after this handler returns.
+        const skipped = navigationScope.getStore()?.skipped;
+        const suffix = skipped?.size ? `\n\n[Left out to stay within the time budget: ${[...skipped].join("; ")}.]` : "";
+        let budget = tokenBudget === undefined ? Infinity : Math.min(listTokens, tokenBudget - estimateTokens(render("") + suffix));
+        for (;;) {
+            const list = buildContextList({ ...candidates, budget });
+            text = render(list.text);
+            if (!list.text || tokenBudget === undefined) break;
+            const over = estimateTokens(text + suffix) - tokenBudget;
+            if (over <= 0) break;
+            budget -= over;
+        }
+    } else {
+        const places = new Map<string, Excerpt[]>();
+        for (const e of ranked) {
+            if (chosen.some(o => holds(o, e))) continue;
+            const list = places.get(e.rel);
+            if (list) {
+                if (list.length < PLACES_PER_FILE && !list.some(o => holds(o, e) || holds(e, o))) list.push(e);
+            } else if (places.size < LIST_FILES) places.set(e.rel, [e]);
+        }
+        const line = (rel: string, list: Excerpt[]): string => {
+            const where = list.sort((a, b) => a.first - b.first).map(e => `${placeName(e)} L${e.first}-L${e.last}`.trim()).join(", ");
+            return where ? `${rel}: ${where}` : rel;
+        };
+        const rows: string[] = [];
+        const shown = new Set(chosen.map(e => e.rel));
+        let listed = 0;
+        for (const [rel, list] of places) {
+            const row = line(rel, list);
+            const cost = estimateTokens(row) + 1;
+            if (listed + cost > listTokens) break;
+            listed += cost;
+            rows.push(row);
+            shown.add(rel);
+        }
+        // A file asked for by its name is always there: the caller would have to look whether it exists.
+        for (const file of asked) {
+            const rel = path.relative(root, file).replace(/\\/g, "/");
+            if (!shown.has(rel)) rows.push(line(rel, places.get(rel) ?? ranked.filter(e => e.rel === rel).slice(0, 1)));
+        }
+        const list = () => rows.length ? `more candidates, best first:\n${rows.join("\n")}` : "";
+        text = render(list());
+        while (tokenBudget !== undefined && rows.length > 0 && estimateTokens(text) > tokenBudget) {
+            rows.pop();
+            text = render(list());
+        }
     }
     const tokens = estimateTokens(text);
     const originals = [...new Set(chosen.map(e => e.rel))].map(rel => sources.get(rel) ?? "");

@@ -6,6 +6,7 @@ import * as estimator from "../src/utils/token-estimator.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { searchTerms } from "../src/handlers/context-terms.js";
+import { readContextList } from "./context-list-reader.js";
 import type { NavigateParams, RouterDependencies } from "../src/router.js";
 import { KeywordIndex, splitPassages } from "../src/search/keyword-index.js";
 import { SessionOutput } from "../src/session-output.js";
@@ -413,5 +414,84 @@ create policy "lectura publica" on public.certificados
         expect(text).toContain("[Left out to stay within the time budget: text files that are not code (still being read).]");
         expect(text).toMatch(/not in the indexed code: fetchTableRows$/m);
         await expect.poll(() => stopped).toBe(true);
+    });
+});
+
+describe("experimental context list", () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    const near = Object.fromEntries(Array.from({ length: 14 }, (_, j) => {
+        const i = j + 1;
+        return [`errores/modulo${i}.json`, JSON.stringify({
+            codigo: "ERR-40" + String(i).padStart(2, "0"), mensaje: "Aviso del modulo " + i, nivel: "alto",
+        }, null, 2) + "\n"];
+    }));
+    const query = "Corregir el aviso de codigo de errores del modulo";
+    const alert = "despliegue/alertas.yml";
+    const yaml = "alertas:\n  - codigo: ERR-4099\n    canal: soporte\n    espera: 30s\n";
+
+    it.each([
+        [alert, yaml],
+        ["db/alertas.sql", "SELECT 'ERR-4099';\n"],
+        ["docs/alertas.md", "# Alertas\nERR-4099\n"],
+        ["src/alertas.ts", "export function errorCode() { return 'ERR-4099' }\n"],
+    ])("keeps the only file holding a literal in the actual list: %s", async (file, body) => {
+        const { ask } = await project({ ...near, [file]: body,
+            "src/avisos.ts": "export function avisar(codigo: string): string {\n    return `aviso ${codigo}`;\n}\n" });
+        const params = { query, terms: ["ERR-4099"] };
+        vi.stubEnv("NREKI_EXP_CONTEXT_LIST", undefined);
+        await ask(params); // one-time edit hint
+        const baseline = await ask(params);
+        if (file === alert) expect(baseline).not.toContain(alert);
+        vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "1");
+        const active = await ask(params);
+        expect(readContextList(active).names).toContain(file);
+        expect(active.split("\n```\n")[0]).toEqual(baseline.split("\n```\n")[0]);
+        vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "true");
+        expect(await ask(params)).toBe(baseline);
+    });
+
+    it("reserves two unique literals, redacts settings and honors scope and explicit budgets", async () => {
+        const other = "db/estado.sql";
+        const { ask } = await project({ ...near, [alert]: yaml + "password: 'longFakePassword-874639'\n",
+            [other]: "SELECT 'ERR-5987';\n", "src/avisos.ts": "export function avisar() { return 'aviso'; }" });
+        vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "1");
+        const terms = ["ERR-4099", "ERR-5987"];
+        for (const token_budget of [300, 600, 8000]) {
+            const text = await ask({ query, terms, token_budget });
+            expect(readContextList(text).names.slice(0, 2)).toEqual([alert, other]);
+            expect(estimateTokens(text)).toBeLessThanOrEqual(token_budget);
+            expect(text).not.toContain("longFakePassword");
+        }
+        expect(await ask({ query, terms, path: "errores" })).not.toMatch(/alertas\.yml|estado\.sql/);
+        expect(await ask({ query: query + ". Do not read alertas.yml.", terms })).not.toContain(alert);
+    });
+
+    it("counts files rather than rows even above the exact search cutoff", async () => {
+        const file = "src/lots.ts";
+        const { ask } = await project({ ...near, [file]: Array.from({ length: 85 }, (_, i) =>
+            `export function lookup${i}() { return 'ERR-4099'; }`).join("\n") });
+        vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "1");
+        expect(readContextList(await ask({ query, terms: ["ERR-4099"] })).names[0]).toBe(file);
+    });
+
+    it("distinguishes a requested filename from its sole literal occurrence elsewhere", async () => {
+        const { ask } = await project({ ...near, "docs/MODE.md": "# Reference\n", [alert]: "manual: MODE.md\n" });
+        vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "1");
+        const text = await ask({ query, terms: ["MODE.md"], token_budget: 300 });
+        expect(readContextList(text).names.slice(0, 2)).toEqual(["docs/MODE.md", alert]);
+    });
+
+    it("leaves room for the outer timeout notice without counting unchecked text files", async () => {
+        const { ask, engine } = await project(others);
+        vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "1");
+        engine.eachTextFile = async (_accepts, visit) => {
+            while (!visit("slow.sql", "")) await new Promise(resolve => setTimeout(resolve, 5));
+        };
+        const text = await ask({ query: "wrong table rows", terms: ["loadRows", "missingRows"], token_budget: 300 });
+        expect(text).toContain("[Left out to stay within the time budget:");
+        expect(text).toContain("not in the indexed code: missingRows");
+        expect(estimateTokens(text)).toBeLessThanOrEqual(300);
+        expect(readContextList(text).names.length).toBeGreaterThan(0);
     });
 });

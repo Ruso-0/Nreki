@@ -26,6 +26,14 @@ it("normalizes each issue by its own weighted best and keeps one maximum", () =>
     expect(input.extra).toEqual(["a", "c", "b"]);
 });
 
+it("charges a test holding a unique literal to the shared quota unless explicitly requested", () => {
+    const paths = ["tests/by-name.ts", "tests/only.ts", "tests/a.ts", "tests/b.ts", "tests/c.ts"];
+    const ranked = paths.map(rel => ({ rel, first: 1, last: 3 }));
+    const input = orderContextList(ranked, [], paths.slice(0, 2), new Map(), [], identity, constant, [paths[0]]);
+    expect(input.ranked.map(r => r.path)).toEqual(paths.slice(0, 4));
+    expect(input.total).toBe(4);
+});
+
 it("shares one test quota, removes contained spans and reserves requests including prose", () => {
     const shown = { rel: "tests/old.ts", first: 1, last: 10 };
     const ranked = [shown, { ...shown, last: 5 }, { ...shown, first: 15, last: 20 },

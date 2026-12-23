@@ -59,13 +59,16 @@ function words(issues: Map<string, number>[], prior: (file: string) => number): 
 export function orderContextList(
     ranked: Place[], chosen: Place[], required: string[], textScores: Map<string, number>,
     issues: Map<string, number>[], relative: (file: string) => string, prior: (file: string) => number,
+    asked: string[] = required,
 ): Candidates {
     const shown = new Set(chosen.map(e => e.rel));
+    const requested = new Set(asked);
     const must = new Set(required);
     const places = new Map<string, Row>();
     const ordered: Row[] = [], docs: string[] = [];
     let tests = 0;
-    const admit = (file: string) => must.has(file) || shown.has(file) || !TEST.test(file) || ++tests <= 3;
+    // A unique literal takes a test slot unless already requested or shown. Never drop the literal itself.
+    const admit = (file: string) => requested.has(file) || shown.has(file) || !TEST.test(file) || ++tests <= 3 || must.has(file);
     const add = (file: string) => {
         let row = places.get(file);
         if (!row) {
@@ -200,12 +203,18 @@ export function buildContextList(input: Candidates & { budget: number }) {
     const rowLines = queue.slice(0, 16).map(line);
     const rowsBody = (n: number) => rowLines.slice(0, n).join("\n");
     const limited = Number.isFinite(budget);
+    const must = [...required];
+    const ungrouped = (n: number, seen: Set<string>) => {
+        const pending = must.slice(n);
+        // A required file may repeat a code heading. Protect ten distinct paths.
+        return Math.max(pending.length, 10 - seen.size + pending.filter(f => seen.has(f)).length);
+    };
 
     // Measure whole rendered prefixes: token counts cannot be added across path boundaries.
     function render(n: number, names: string[], docs: string[]) {
         const rows = queue.slice(0, n);
         const seen = new Set([...shown, ...rows.map(row => row.path)]);
-        const flat = Math.max(0, 10 - seen.size, required.size - n);
+        const flat = ungrouped(n, seen);
         const body = tree(names, flat);
         for (const file of names) seen.add(file);
         const omitted = Math.max(0, total - (seen.size - shown.size) - docs.length);
@@ -218,13 +227,12 @@ export function buildContextList(input: Candidates & { budget: number }) {
         return { rows, names: names.concat(docs), text, omitted };
     }
     const fits = (text: string) => !limited || !text || estimateTokens(text + "\n") <= budget;
-    const must = [...required];
     let count = prefix(rowLines.length, n => estimateTokens(rowsBody(n)) <= ROW_TOKENS);
     if (limited && !fits(render(count, must.slice(count), []).text)) {
         count = prefix(count, n => fits(render(n, must.slice(n), []).text));
     }
     const first = new Set([...shown, ...queue.slice(0, count).map(row => row.path)]);
-    const flat = Math.max(0, 10 - first.size, must.length - count);
+    const flat = ungrouped(count, first);
     const rest = queue.slice(count).map(row => row.path).filter(f => required.has(f) || !shown.has(f));
     const k = prefix(rest.length, n => {
         const names = rest.slice(0, n);

@@ -102,6 +102,15 @@ describe("context list round trips", () => {
         expect(seen.omitted).toBe(21);
     });
 
+    it("does not count repeated code headings toward the first ten distinct names", () => {
+        const shown = ["long/".repeat(140) + "only.ts", "a.ts", "b.ts"];
+        const extra = Array.from({ length: 16 }, (_, i) => (i % 2 ? "src/" : "lib/") + i + ".ts");
+        const sent = buildContextList({ ranked: [], extra, docs: [], required: shown, shown, budget: Infinity, total: extra.length });
+        const seen = readContextList(sent.text);
+        expect([...new Set([...shown, ...seen.names])].slice(0, 10)).toEqual([...shown, ...extra.slice(0, 7)]);
+        expect(seen.omitted).toBe(0);
+    });
+
     it("decodes whole groups and quoted names at every token boundary", () => {
         const limit = estimateTokens(buildContextList(input).text);
         const available = new Set([...ranked.map(r => r.path), ...extra, ...docs]);

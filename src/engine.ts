@@ -1088,7 +1088,7 @@ export class NrekiEngine {
         total: number;
         files: () => string[];
         byWords: (query: string, limit: number, bestByFile?: Map<string, number>) => Array<{ row: ChunkRecord; passage: number; score: number }>;
-        holding: (text: string, limit: number, matches: (code: string) => boolean) => { rows: ChunkRecord[]; total: number };
+        holding: (text: string, limit: number, matches: (code: string) => boolean) => ReturnType<NrekiDB["chunksForHits"]>;
     }> {
         await this.ensureIndexedForLookup();
         await this.db.prepareKeywordIndex();
