@@ -85,7 +85,11 @@ it("ranks like the plain reference through inserts, deletes, compactions and res
             expect(index.searchPassages(query, 5), `${round}: ${query}`).toEqual(plain.searchPassages(query, 5));
             expect(index.search(query, 1000), `${round}: ${query}`).toEqual(plain.search(query, 1000));
         }
-        for (const id of [...gone, ...alive]) expect(index.pathOf(id)).toBe(plain.passages.find(p => p.rowid === id)?.file);
+        for (const id of [...gone, ...alive]) {
+            const file = plain.passages.find(p => p.rowid === id)?.file;
+            expect(index.pathOf(id)).toBe(file);
+            expect(index.filesOf([id]).files).toEqual(file === undefined ? [] : [file]);
+        }
     }
 });
 
@@ -166,17 +170,37 @@ it("keeps every passage of a word that is in tens of thousands", () => {
     check();
 });
 
-it("does not keep every past version of a file that is edited all day", () => {
-    const index = new KeywordIndex();
-    index.insert(1, "", "fixed.ts", ["ledger settle"]);
+it("clears out the past versions of a file edited all day once they are most of a large index", () => {
+    const index = new KeywordIndex(), clear = vi.spyOn(LiveKeywords.prototype, "compact");
     const body = Array.from({ length: 5000 }, (_, i) => 1000 + i % 700).join(" ");
-    for (let id = 2; id < 700; id++) {
-        index.insert(id, "", "edited.ts", [`${body} version`]);
-        if (id > 2) index.delete(id - 1);
-    }
-    expect(index["live"].docs.length).toBeLessThan(400);
-    expect(index.search("version", 10).map(hit => hit.rowid)).toEqual([699]);
+    let version = 1000;
+    const edit = (times: number) => {
+        for (let i = 0; i < times; i++) {
+            index.delete(version++);
+            index.insert(version, "", "edited.ts", [`${body} version`]);
+        }
+    };
+    index.insert(1, "", "fixed.ts", ["ledger settle"]);
+    edit(150); // Most of it is past versions, but clearing 0.7 million terms would not pay.
+    for (let id = 2; id <= 350; id++) index.insert(id, "", `${id}.ts`, [body]);
+    edit(100); // 1.2 million now, and less than half.
+    expect(clear).not.toHaveBeenCalled();
+    edit(150);
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(index["live"].docs.length).toBeLessThan(450);
+    expect(index.search("version", 10).map(hit => hit.rowid)).toEqual([version]);
     expect(index.search("ledger settle", 10).map(hit => hit.rowid)).toEqual([1]);
+    clear.mockRestore();
+});
+
+it("keeps nothing that only deleted rows had", () => {
+    const index = new KeywordIndex();
+    index.insert(1, "", "a.ts", ["ledger total"]);
+    index.insert(2, "", "b.ts", ["giraffe zebra"]);
+    index.delete(2);
+    expect(index["live"].compact().pairs.count).toBe(1);
+    const { files, words, pairs } = index.freeze();
+    expect([files, words, pairs]).toEqual([["a.ts"], ["ledger", "total"], ["ledger_total"]]);
 });
 
 it("indexes what did not fit in memory with an object for every word and pair", () => {
