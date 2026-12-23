@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { expect, it, vi } from "vitest";
+import { NrekiDB } from "../src/database.js";
 import { KeywordIndex } from "../src/search/keyword-index.js";
 import { LiveKeywords } from "../src/search/keyword-live.js";
 
@@ -137,6 +138,15 @@ it("packs in short steps, however long the lists are", () => {
     expect(Array.from(index.pack()).length).toBeGreaterThan(110);
 });
 
+it("does not pack an index that counts a row twice", () => {
+    const index = new KeywordIndex();
+    index.insert(1, "ledger", "a.ts");
+    index.insert(1, "settle", "b.ts");
+    expect(() => index.freeze()).toThrow("Inconsistent");
+    index.delete(1);
+    expect(() => index.freeze()).toThrow("Inconsistent");
+});
+
 it("keeps every passage of a word that is in tens of thousands", () => {
     let index = new KeywordIndex(), ids = Array.from({ length: 60_000 }, (_, i) => i + 1);
     const check = () => {
@@ -188,4 +198,43 @@ it("indexes what did not fit in memory with an object for every word and pair", 
     const [found, blocks] = out.trim().split(" ").map(Number);
     expect(found).toBe(20000);
     expect(blocks).toBeLessThan(150);
+});
+
+const chunk = (path: string, symbolName: string, rawCode: string) =>
+    ({ path, shorthand: `function ${symbolName}()`, rawCode, nodeType: "function", startLine: 1, endLine: 1, symbolName });
+
+it("keeps nothing of a batch that SQLite undoes by itself", async () => {
+    const db = new NrekiDB(":memory:");
+    await db.initialize();
+    db.insertChunksBatch([chunk("a.ts", "first", "return ledger;")]);
+    // With no room for the second chunk SQLite undoes both, as when it runs out of memory, and ROLLBACK is an error.
+    const pages = Number(db["db"].exec("PRAGMA page_count")[0].values[0][0]);
+    db["db"].run(`PRAGMA max_page_count = ${pages + 2}`);
+    const batch = [chunk("b.ts", "undone", "return giraffe;"), chunk("b.ts", "large", "x".repeat(200_000))];
+    expect(() => db.insertChunksBatch(batch)).toThrow("full");
+    db["db"].run("PRAGMA max_page_count = 1000000");
+    // This row gets the number of the one that was undone.
+    db.insertChunksBatch([chunk("c.ts", "later", "return settle;")]);
+    expect(db.searchKeywordOnly("giraffe undone", 5)).toEqual([]);
+    const saved = KeywordIndex.restore(db["kwIndex"].freeze()).search("undone giraffe ledger settle", 9);
+    expect(saved.map(hit => hit.rowid).sort()).toEqual([1, 2]);
+    db.close();
+});
+
+it("builds the index again when memory runs out half way through a change", async () => {
+    const db = new NrekiDB(":memory:");
+    await db.initialize();
+    const full = () => { throw new RangeError("Array buffer allocation failed"); };
+    const files = (query: string) => db.searchKeywordOnly(query, 5).map(hit => hit.path);
+    db.insertChunksBatch([chunk("a.ts", "first", "return ledger;")]);
+    db["kwIndex"]["live"].pairs.add = full;
+    expect(() => db.insertChunksBatch([chunk("b.ts", "half", "return giraffe settle;")])).toThrow("allocation");
+    db.insertChunksBatch([chunk("c.ts", "later", "return settle;")]);
+    expect(files("giraffe")).toEqual([]);
+    expect(files("settle")).toEqual(["c.ts"]);
+    db["kwIndex"]["live"].remove = full;
+    db.clearChunks("c.ts");
+    expect(files("ledger settle")).toEqual(["a.ts"]);
+    expect(KeywordIndex.restore(db["kwIndex"].freeze()).search("settle", 5)).toEqual([]);
+    db.close();
 });

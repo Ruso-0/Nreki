@@ -134,7 +134,7 @@ export function* packKeywords({ base, live, frequency, rowCount, docCount }: Pac
         if (live.docs[i] >= 0) placed[i] = add(live.docs[i], live.lengths[i], live.files[live.fileIds[i]]);
         if ((i & 1023) === 1023) yield;
     }
-    if (pos !== docCount) throw new Error("Inconsistent passage count");
+    if (pos !== docCount || live.rows.size + (base?.rows.size ?? 0) !== rowCount) throw new Error("Inconsistent passage count");
 
     const reverseOffsets = new Uint32Array(docCount + 1);
     // Upper bounds include discarded slots. Only the populated prefixes go to disk.

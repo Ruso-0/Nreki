@@ -923,6 +923,18 @@ export class NrekiDB {
         this.keywordWriter = undefined;
     }
 
+    /** An index that failed half way, out of memory, would give wrong answers. SQLite has the rows to build it again. */
+    private forgetKeywords(): void {
+        this.cancelKeywords();
+        this.kwIndex = new KeywordIndex();
+        this.kwIndexLoaded = false;
+    }
+
+    private deleteKeywords(ids: number[]): void {
+        if (!this.kwIndexLoaded) return;
+        try { this.kwIndex.deleteBulk(ids); } catch { this.forgetKeywords(); }
+    }
+
     private *saveKeywords(): Generator<void> {
         const index = this.kwIndex, revision = this.chunkGeneration;
         const current = () => !this.closed && !this.closing && this.noSaveReason === null && this.peerSchema === null &&
@@ -951,7 +963,7 @@ export class NrekiDB {
         });
         if (saved === "oversized") this.oversizedGeneration = identity.generation;
         if (saved !== true || !stillSaved()) return;
-        // Compact the delta and let the original Maps go after a successful write.
+        // Compact the delta and let the original lists go after a successful write.
         const base = new FlatKeywords(snapshot);
         for (const _ of base.prepare()) {
             yield;
@@ -1560,7 +1572,7 @@ export class NrekiDB {
                 else if (removed.size) this.deadVectorCandidates.set(filePath, removed);
             }
             this._chunkGeneration++;
-            if (this.kwIndexLoaded) this.kwIndex.deleteBulk(ids);
+            this.deleteKeywords(ids);
             if (this.rawIdentsLoaded) this.rawIdentsByFile.delete(filePath);
 
             // DELETE statements safe to cache -- no result-set staleness.
@@ -1643,12 +1655,17 @@ export class NrekiDB {
         this._chunkGeneration++;
 
         if (this.kwIndexLoaded) {
-            this.kwIndex.insert(
-                rowid,
-                this.keywordHeader(filePath, shorthand, symbolName, contextComment),
-                filePath,
-                this.keywordPassages(rawCode, nodeType),
-            );
+            try {
+                this.kwIndex.insert(
+                    rowid,
+                    this.keywordHeader(filePath, shorthand, symbolName, contextComment),
+                    filePath,
+                    this.keywordPassages(rawCode, nodeType),
+                );
+            } catch (err) {
+                this.forgetKeywords();
+                throw err;
+            }
         }
         this.addRawIdents(filePath, rawCode);
         return rowid;
@@ -1698,9 +1715,10 @@ export class NrekiDB {
             this.db.run("COMMIT");
             return insertedIds;
         } catch (err) {
-            this.db.run("ROLLBACK");
             // Purge phantom entries from in-memory indexes
-            this.kwIndex.deleteBulk(insertedIds);
+            this.deleteKeywords(insertedIds);
+            // SQLite undoes the batch by itself when it runs out of memory, and then there is nothing to roll back.
+            try { this.db.run("ROLLBACK"); } catch { /* the caller needs the first error */ }
             throw err;
         }
     }
