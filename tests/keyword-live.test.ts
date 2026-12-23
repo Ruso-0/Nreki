@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { KeywordIndex } from "../src/search/keyword-index.js";
 import { LiveKeywords } from "../src/search/keyword-live.js";
 
@@ -61,7 +61,7 @@ class Plain {
 it("ranks like the plain reference through inserts, deletes, compactions and restores", () => {
     seed = 0x1ed6e4;
     // The pairs of terms without letters read the same with the space in another place: `__ ___` and `___ __`.
-    const vocabulary = ["ledger", "invoice", "total", "settle", "paid", "row", "x1", "42", "...", "__", "___", "____"];
+    const vocabulary = ["ledger", "invoice", "total", "settle", "paid", "row", "x1", "42", "...", "..._", "__", "___", "____"];
     const phrase = (n: number) => Array.from({ length: 1 + pick(n) }, () => vocabulary[pick(vocabulary.length)]).join(" ");
     const plain = new Plain();
     let index = new KeywordIndex(), next = 1, alive: number[] = [];
@@ -79,7 +79,7 @@ it("ranks like the plain reference through inserts, deletes, compactions and res
         for (const id of gone) plain.delete(id);
         if (round % 7 === 3) index["live"] = index["live"].compact();
         if (round % 11 === 5) index = KeywordIndex.restore(index.freeze());
-        for (const query of [phrase(1), phrase(4), phrase(9), "___ __", "__ ___", "missing ledger"]) {
+        for (const query of [phrase(1), phrase(4), phrase(9), "___ __", "__ ___", "... ___", "..._ __", "missing ledger"]) {
             expect(index.searchPassages(query, 1000), `${round}: ${query}`).toEqual(plain.searchPassages(query, 1000));
             expect(index.searchPassages(query, 5), `${round}: ${query}`).toEqual(plain.searchPassages(query, 5));
             expect(index.search(query, 1000), `${round}: ${query}`).toEqual(plain.search(query, 1000));
@@ -91,12 +91,12 @@ it("ranks like the plain reference through inserts, deletes, compactions and res
 it("gives back every entry of thousands of lists that grow in turns", () => {
     seed = 0x115;
     const lists = new LiveKeywords(() => 0).postings, expected: number[][] = [];
-    while (lists.count < 20_000) expected[lists.create()] = [];
     for (let passage = 0; passage < 1_600_000; passage += 1 + pick(3)) {
-        // The first lists get most of the entries, like the common words.
-        const list = pick(pick(20_000) + 1), times = pick(3) ? 1 : 1 + pick(pick(20_000) + 1);
+        // A list gets its first entry as soon as it exists. Later the first ones get most of them, like the common words.
+        const list = lists.count < 20_000 ? lists.create() : pick(pick(20_000) + 1);
+        const times = pick(3) ? 1 : 1 + pick(pick(20_000) + 1);
         lists.add(list, passage, times);
-        expected[list].push(passage, times);
+        (expected[list] ??= []).push(passage, times);
     }
     for (let list = 0; list < lists.count; list++) {
         const found: number[] = [];
@@ -105,16 +105,36 @@ it("gives back every entry of thousands of lists that grow in turns", () => {
     }
 });
 
-it("packs again hundreds of words that were already packed", () => {
-    const text = Array.from({ length: 1000 }, (_, i) => 1000 + i).join(" "), first = new KeywordIndex();
-    first.insert(1, text, "a.ts");
+it("puts the same pairs in other places of the table in each run", async () => {
+    // Otherwise a file could be written to send all its pairs to one place, and indexing it would take hours.
+    const places = async () => {
+        vi.resetModules();
+        const live = new (await import("../src/search/keyword-live.js")).LiveKeywords(() => 0);
+        live.add(1, Array.from({ length: 60 }, (_, i) => live.number(`word${i}`)), "a.ts");
+        return live["table"].join();
+    };
+    expect(await places()).not.toBe(await places());
+});
+
+it("packs again tens of thousands of words that were already packed", () => {
+    const numbers = Array.from({ length: 70_000 }, (_, i) => 100_000 + i), first = new KeywordIndex();
+    first.insert(1, numbers.join(" "), "a.ts");
     const again = KeywordIndex.restore(first.freeze());
-    again.insert(2, text, "b.ts");
+    again.insert(2, numbers.join(" "), "b.ts");
     const packed = KeywordIndex.restore(again.freeze());
-    for (const query of ["1255 1256", "1000 1999 1511"]) {
-        expect(packed.search(query, 5).map(hit => hit.rowid)).toEqual([1, 2]);
-        expect(packed.search(query, 5)).toEqual(again.search(query, 5));
+    for (const index of [again, packed]) {
+        // Both rows have every word and pair once: another score means that one was lost.
+        const hits = numbers.slice(1).flatMap(n => index.search(`${n - 1} ${n}`, 5));
+        expect(hits.length).toBe(2 * 69_999);
+        expect(new Set(hits.map(hit => hit.score)).size).toBe(1);
     }
+});
+
+it("packs in short steps, however long the lists are", () => {
+    const index = new KeywordIndex(), body = Array.from({ length: 200 }, (_, i) => 1000 + i).join(" ");
+    for (let id = 1; id <= 3000; id++) index.insert(id, body, `${id}.ts`);
+    // The server answers between two steps. With a pause only every so many lists, these 1.2 million entries take 76.
+    expect(Array.from(index.pack()).length).toBeGreaterThan(110);
 });
 
 it("keeps every passage of a word that is in tens of thousands", () => {
@@ -160,10 +180,12 @@ it("indexes what did not fit in memory with an object for every word and pair", 
             index.insert(i, "head", "src/" + i % 500 + ".ts", [Array.from({ length: 100 }, word).join(" ")]);
         }
         index.insert(20000, "needle", "found.ts", ["1000 2000"]);
-        console.log(index.searchPassages("needle 1000 2000", 1)[0].rowid);
+        console.log(index.searchPassages("needle 1000 2000", 1)[0].rowid, Math.round(process.memoryUsage().arrayBuffers / 2 ** 20));
     `;
     const out = execFileSync(process.execPath, ["--max-old-space-size=128", "--import", "tsx", "--input-type=module", "-e", script], {
         cwd: new URL("../", import.meta.url), encoding: "utf8", stdio: "pipe",
     });
-    expect(out.trim()).toBe("20000");
+    const [found, blocks] = out.trim().split(" ").map(Number);
+    expect(found).toBe(20000);
+    expect(blocks).toBeLessThan(150);
 });

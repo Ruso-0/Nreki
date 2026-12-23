@@ -137,6 +137,9 @@ function grown(column: Uint32Array) {
     return next;
 }
 
+/** Odd numbers that change in every run: with fixed ones, a file could be written to send all its pairs to the same place. */
+const odd = () => Math.random() * 2 ** 32 | 1;
+const FIRST = odd(), SECOND = odd();
 /** In place of the second word of a pair whose text is a word by itself. */
 const ALONE = 0xffffffff;
 /** A term without letters or digits, like `...` or `__`. */
@@ -337,7 +340,7 @@ export class LiveKeywords {
 
     /** Where a pair is in the table, or the free place it would take. */
     private find(a: number, b: number): number {
-        let hash = Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca77);
+        let hash = Math.imul(a, FIRST) ^ Math.imul(b, SECOND);
         hash = Math.imul(hash ^ hash >>> 15, 0x2c1b3c6d);
         const mask = this.table.length - 1;
         for (let at = (hash ^ hash >>> 13) & mask; ; at = (at + 1) & mask) {
