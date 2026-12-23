@@ -243,7 +243,7 @@ export class AstSandbox {
         const found = await this.treeErrors(code, language, original);
         if (found.valid) return found;
         const valid: ValidationResult = { valid: true, errors: [], suggestion: "" };
-        const script = scriptSyntaxErrors(code, language);
+        const script = scriptSyntaxErrors(code, language, original);
         if (script) return script.length === 0 ? valid : { valid: false, errors: script, suggestion: this.generateSuggestion(script) };
         return language === "css" && balancedCss(code) ? valid : found;
     }

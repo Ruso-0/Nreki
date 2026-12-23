@@ -355,6 +355,7 @@ import { detectFileSignatureRegressions } from "../ttrd.js";
 import { dependenciesMissing } from "../missing-dependencies.js";
 import { escapeRegExp } from "../../utils/imports.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
+import { isFlowSource } from "../../utils/syntax-second-opinion.js";
 import { logger } from "../../utils/logger.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
 
@@ -481,6 +482,20 @@ const isEnvironmentFile = (filePath: string): boolean => {
 const NODE_MODULES_PATH = /(?:^|[\\/])node_modules[\\/]/i;
 const isThirdPartyDiagnostic = (diag: ts.Diagnostic): boolean =>
     !!diag.file && NODE_MODULES_PATH.test(diag.file.fileName);
+
+const flowFiles = new WeakMap<ts.SourceFile, boolean>();
+const isFlowFile = (file: ts.SourceFile | undefined): boolean => {
+    if (!file || !/\.(?:jsx?|mjs|cjs)$/i.test(file.fileName)) return false;
+    let flow = flowFiles.get(file);
+    if (flow === undefined) flowFiles.set(file, flow = isFlowSource(file.text));
+    return flow;
+};
+/**
+ * An error the edit may answer for. TypeScript misreads a Flow file (`// @flow`): a type in a .js file is an error to
+ * it, and `mixed` a name nobody declared, so a correct batch_edit was refused (measured 2026-12-23). The baseline does
+ * keep those errors: a file that leaves Flow is compared with what it was.
+ */
+const countsForEdit = (diag: ts.Diagnostic): boolean => !isThirdPartyDiagnostic(diag) && !isFlowFile(diag.file);
 
 interface CachedSourceFile {
     file: ts.SourceFile;
@@ -1531,6 +1546,9 @@ export class TsCompilerWrapper {
         preContracts: Map<string, Map<string, PreEditContract>>,
         postContracts: Map<string, Map<string, PreEditContract>>
     ): TypeRegression[] {
+        // A Flow file has none: TypeScript takes its `mixed`, and its exact objects, for any.
+        const program = this.builderProgram?.getProgram();
+        postContracts = new Map([...postContracts].filter(([file]) => !isFlowFile(program?.getSourceFile(file))));
         const regressions: TypeRegression[] = [];
         const flagNew = (filePath: string, symbol: string, newData: PreEditContract, oldType: string): void => {
             if (newData.hardToxicity > 0 || newData.opaque) regressions.push({ filePath, symbol, oldType, newType: newData.typeStr });
@@ -1900,7 +1918,7 @@ export class TsCompilerWrapper {
                 if (postProg.isSourceFileDefaultLibrary(sf) || NODE_MODULES_PATH.test(sf.fileName)) continue;
                 if (sf.isDeclarationFile && !targetKeys.has(norm(sf.fileName)) && parsed.options.skipLibCheck) continue;
                 for (const d of [...postProg.getSyntacticDiagnostics(sf), ...postBuilder.getSemanticDiagnostics(sf)]) {
-                    if (isThirdPartyDiagnostic(d)) continue;
+                    if (!countsForEdit(d)) continue;
                     const entry = this.baselineEntry(d);
                     if (entry.content !== null && take(free(baselineContent.get(entry.content)))) continue;
                     if (take(free(baselineFine.get(entry.fine)))) continue;
@@ -2036,7 +2054,7 @@ export class TsCompilerWrapper {
          */
         const newDiagnostics = (diags: readonly ts.Diagnostic[]): ts.Diagnostic[] => {
             const keyed = diags
-                .filter(d => (d.file !== undefined || touchedEnvironment) && !isThirdPartyDiagnostic(d))
+                .filter(d => (d.file !== undefined || touchedEnvironment) && countsForEdit(d))
                 .map(d => ({ d, entry: this.baselineEntry(d) }));
             const take = (hit: BaselineEntry | undefined): boolean => {
                 if (hit) used.add(hit);

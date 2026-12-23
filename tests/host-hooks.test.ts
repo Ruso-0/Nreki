@@ -275,6 +275,11 @@ describe("native edits are type-checked without a tool call", () => {
         await s.edit("src/name.js", "  return thing.name;", "  const line: number | null = null;\n  return thing.name;");
         expect(await s.batch()).toBe("");
         expect(await s.send("stop", { active: "false" })).toEqual({});
+        // Its syntax is checked as Flow.
+        await s.edit("src/name.js", "  return thing.name;", "  return (thing.name;");
+        expect(await s.batch()).toContain("src/name.js:6");
+        await s.edit("src/name.js", "  return (thing.name;", "  return (thing.name: string);");
+        expect(await s.batch()).toBe("NREKI: the errors it reported are fixed.");
     });
 
     it("checks syntax where there is no type checker, and says nothing about types there", async () => {
