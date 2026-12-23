@@ -28,6 +28,26 @@ function roundTrip(db: NrekiDB): void {
 
 const admitted = (file: string) => path.basename(file) !== "denied.ts";
 
+it("collects permitted file maxima before cutting passages, without changing the rows", () => {
+    const fresh = new KeywordIndex();
+    for (let i = 1; i <= 330; i++) fresh.insert(i, "apple", `a/${i}.ts`, ["apple"]);
+    fresh.insert(331, "apple", "a/1.ts", ["pear", "apple pear"]);
+    for (const index of [fresh, KeywordIndex.restore(fresh.freeze()!)]) {
+        const query = "apple pear", accepts = (id: number) => id !== 3;
+        const all = index.searchPassages(query, 1000, accepts);
+        const best = new Map<string, number>();
+        const rows = index.searchPassages(query, 320, accepts, best);
+        expect(rows).toStrictEqual(index.searchPassages(query, 320, accepts));
+        expect(rows).toStrictEqual(all.slice(0, 320));
+        expect(best.size).toBe(329);
+        expect(best.has("a/3.ts")).toBe(false);
+        expect(best.get("a/330.ts")).toBe(all.at(-1)!.score);
+        expect(best.get("a/1.ts")).toBe(all[0].score);
+        index.searchPassages("pear", 1);
+        expect(index.searchPassages(query, 0, accepts, new Map())).toEqual([]);
+    }
+});
+
 function compare(db: NrekiDB, queries: string[], step: string, limit = 320): void {
     const fresh = rebuild(db);
     const live = db["kwIndex"];

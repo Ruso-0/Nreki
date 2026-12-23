@@ -278,14 +278,16 @@ export class KeywordIndex {
         queryText: string,
         limit: number,
         accepts?: (id: number) => boolean,
+        bestByFile?: Map<string, number>,
     ): Array<{ rowid: number; passage: number; score: number }> {
-        return this.scorePassages(queryText, accepts, limit);
+        return this.scorePassages(queryText, accepts, limit, bestByFile);
     }
 
     private scorePassages(
         queryText: string,
         accepts?: (id: number) => boolean,
         limit?: number,
+        bestByFile?: Map<string, number>,
     ): Array<{ rowid: number; passage: number; score: number }> {
         const rawQueryTerms = this.tokenize(queryText);
         if (rawQueryTerms.length === 0) return [];
@@ -337,7 +339,11 @@ export class KeywordIndex {
             if (added) for (const doc of added) boost(doc);
         }
 
-        return rankScores(scores, limit);
+        // Request-local maxima include permitted passages below the cut, without fetching their bodies.
+        return rankScores(scores, limit, bestByFile && ((rowid, score) => {
+            const file = this.pathOf(rowid);
+            if (file && score > (bestByFile.get(file) ?? -Infinity)) bestByFile.set(file, score);
+        }));
     }
 }
 
@@ -345,14 +351,17 @@ type Scored = { doc: number; score: number; order: number };
 
 /** Preserve stable sort ties by discovery order. For context we only need
  * the best 320 passages, including any permission filter applied above. */
-function rankScores(scores: Map<number, { score: number; matched: number }>, limit?: number) {
+function rankScores(scores: Map<number, { score: number; matched: number }>, limit?: number,
+    observe?: (rowid: number, score: number) => void) {
     const heap: Scored[] = [];
     const bounded = limit !== undefined && Number.isSafeInteger(limit) && limit >= 0 && limit < scores.size;
-    if (limit === 0) return [];
+    if (limit === 0 && !observe) return [];
     const worse = (a: Scored, b: Scored) => a.score < b.score || (a.score === b.score && a.order > b.order);
     let order = 0;
     for (const [doc, hit] of scores) {
         const score = hit.matched > 1 ? hit.score * (1 + 0.25 * (hit.matched - 1)) : hit.score;
+        observe?.(doc % ROW_SPAN, score);
+        if (limit === 0) continue;
         const seq = order++;
         if (!bounded) {
             heap.push({ doc, score, order: seq });

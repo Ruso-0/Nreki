@@ -1087,7 +1087,7 @@ export class NrekiEngine {
     async passageIndex(acceptsPath: (file: string) => boolean): Promise<{
         total: number;
         files: () => string[];
-        byWords: (query: string, limit: number) => Array<{ row: ChunkRecord; passage: number; score: number }>;
+        byWords: (query: string, limit: number, bestByFile?: Map<string, number>) => Array<{ row: ChunkRecord; passage: number; score: number }>;
         holding: (text: string, limit: number, matches: (code: string) => boolean) => { rows: ChunkRecord[]; total: number };
     }> {
         await this.ensureIndexedForLookup();
@@ -1097,7 +1097,7 @@ export class NrekiEngine {
         return {
             total: this.db.chunkCount(),
             files: () => this.db.getIndexedPaths().filter(readable),
-            byWords: (query, limit) => this.db.searchPassages(query, limit, accepts),
+            byWords: (query, limit, bestByFile) => this.db.searchPassages(query, limit, accepts, bestByFile),
             holding: (text, limit, matches) => this.exactChunks.find(this.db, text, limit, accepts, matches),
         };
     }

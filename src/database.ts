@@ -2189,9 +2189,10 @@ export class NrekiDB {
     /** The passages of long functions that match best, each on its own (context with `terms`). */
     searchPassages(
         queryText: string, limit: number, accepts: (id: number) => boolean,
+        bestByFile?: Map<string, number>,
     ): Array<{ row: ChunkRecord; passage: number; score: number }> {
         this.ensureKeywordIndex();
-        const found = this.kwIndex.searchPassages(queryText, limit * 2, accepts);
+        const found = this.kwIndex.searchPassages(queryText, limit * 2, accepts, bestByFile);
         const ids = [...new Set(found.map(hit => hit.rowid))];
         const rows = this.fetchChunksBatch(ids, this.passageBodies(ids));
         return found.flatMap(({ rowid, passage, score }) => {
