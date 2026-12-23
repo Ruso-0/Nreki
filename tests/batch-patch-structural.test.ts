@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
-import { batchSemanticEdit, type BatchEditOp } from "../src/semantic-edit.js";
+import { batchSemanticEdit, detectSignatureChange, type BatchEditOp } from "../src/semantic-edit.js";
 
 // The shapes are those of the batches Sonnet wrote in the A/B of 2026-12-17 that batch_edit refused
 // although each search_text was unique in its file (tasks t03, t05 and t06).
@@ -97,20 +97,24 @@ describe("a unique patch over whole declarations edits what holds it", () => {
         expect(fs.readFileSync(file, "utf8")).toBe(INTERFACES.replace(ACROSS, () => FIELD_AND_HELPER));
     });
 
-    it("still refuses that patch in one batch with an edit inside a declaration it crosses, and writes nothing", async () => {
+    it("that patch goes in one batch with an edit inside a declaration it crosses, as in two calls", async () => {
+        const inside: [string, string] = ["    text: string;", "    text: string;\n    lines: number;"];
         const file = write("splice.ts", INTERFACES);
-        const result = await batchSemanticEdit([
-            byText("splice.ts", ACROSS, FIELD_AND_HELPER),
-            byText("splice.ts", "    text: string;", "    text: string;\n    lines: number;"),
-        ], parser, sandbox, dir);
-        expect(result.success).toBe(false);
-        expect(result.error).toContain('A file-scope patch reaches into "Result"');
-        expect(result.error).toContain("Send them in two calls.");
-        expect(fs.readFileSync(file, "utf8")).toBe(INTERFACES);
-        // As two calls, both apply.
         expect((await batchSemanticEdit([byText("splice.ts", ACROSS, FIELD_AND_HELPER)], parser, sandbox, dir)).error).toBeUndefined();
-        expect((await batchSemanticEdit([byText("splice.ts", "    text: string;", "    text: string;\n    lines: number;")], parser, sandbox, dir)).error).toBeUndefined();
-        expect(fs.readFileSync(file, "utf8")).toBe(INTERFACES.replace(ACROSS, () => FIELD_AND_HELPER).replace("    text: string;", "    text: string;\n    lines: number;"));
+        expect((await batchSemanticEdit([byText("splice.ts", ...inside)], parser, sandbox, dir)).error).toBeUndefined();
+        const inTwoCalls = fs.readFileSync(file, "utf8");
+        expect(inTwoCalls).toBe(INTERFACES.replace(ACROSS, () => FIELD_AND_HELPER).replace(...inside));
+
+        fs.writeFileSync(file, INTERFACES);
+        const ops = [byText("splice.ts", ACROSS, FIELD_AND_HELPER), byText("splice.ts", ...inside)];
+        const result = await batchSemanticEdit(ops, parser, sandbox, dir);
+        expect(result.error).toBeUndefined();
+        expect(ops.map(op => op.symbol)).toEqual(["<top-level>", "Result"]);
+        expect(fs.readFileSync(file, "utf8")).toBe(inTwoCalls);
+        // The interface whose edge the other patch rewrites keeps its own before and after.
+        const key = ops[1].rawCodeKey ?? "";
+        expect(result.oldRawCodes?.get(key)).toBe("export interface Result {\n    text: string;\n}");
+        expect(result.newRawCodes?.get(key)).toBe("export interface Result {\n    text: string;\n    lines: number;\n}");
     });
 
     it("a Python method held whole with the next header edits the class and keeps its indentation (t05)", async () => {
@@ -134,5 +138,111 @@ describe("a unique patch over whole declarations edits what holds it", () => {
         expect(result.error).toBeUndefined();
         expect(ops[0].symbol).toBe("Kernel.coverage");
         expect(ops[0].encloses).toBeUndefined();
+    });
+});
+
+// Two batches of the runs of 2026-12-23 were refused although every text was unique and none touched
+// another: one patch took the edge of a declaration and another one its inside.
+describe("patches at the edge of a declaration and inside it go in one batch", () => {
+    const STORE = "const limit = 1;\nexport class Store {\n    private timer: number | null = null;\n\n    saveSoon(): void {\n        this.timer = 1;\n    }\n\n    saveNow(): void {\n        this.timer = null;\n    }\n}\n\nexport function open(): Store {\n    const store = new Store();\n    return store;\n}\n";
+    const RULES = "module.exports = {\n    rules: {\n        one: {\n            method(value) {\n\n                return value + 1;\n            }\n        }\n    }\n};\n";
+    const PYTHON = "import os\n\n\n@cache\ndef first(a, b):\n    total = a + b\n    return total\n\n\nclass Engine:\n    limit = 3\n\n    def refresh(self, path):\n        return path\n";
+    const GO = "package main\n\nvar Limit = 3\n\nfunc First(a int) int {\n\treturn a + 1\n}\n\nfunc Second(b int) int {\n\treturn b\n}\n";
+    const cases: Array<[string, string, string, Array<[string, string]>]> = [
+        ["a field with the header of a method, and its body", "store.ts", STORE, [
+            ["    private timer: number | null = null;\n\n    saveSoon(): void {", "    private timer: number | null = null;\n    private count = 0;\n\n    saveSoon(delay = 1): void {"],
+            ["this.timer = 1;", "this.timer = delay;"]]],
+        ["the end of a method with the header of the next, and the body of the next", "store.ts", STORE, [
+            ["this.timer = 1;\n    }\n\n    saveNow(): void {", "this.timer = 2;\n    }\n\n    saveNow(): void {\n        this.saveSoon();"],
+            ["this.timer = null;\n", "this.timer = 0;\n"]]],
+        ["the header of a class with the line above, and one of its methods", "store.ts", STORE, [
+            ["const limit = 1;\nexport class Store {", "const limit = 2;\nexport class Store extends Object {"],
+            ["this.timer = 1;", "this.timer = 9;"]]],
+        ["both edges of a function, and its body", "store.ts", STORE, [
+            ["}\n\nexport function open(): Store {", "}\n\nexport function open(count = 1): Store {"],
+            ["const store = new Store();", "const store = count ? new Store() : new Store();"],
+            ["return store;\n}\n", "return store;\n}\nexport const last = 1;\n"]]],
+        ["a property with a method inside it, and the method's body", "rules.js", RULES, [
+            ["        one: {\n            method(value) {\n", "        one: {\n            args: ['value'],\n            method(value) {\n"],
+            ["return value + 1;", "return value + 2;"]]],
+        ["Python: the decorated header with the lines above, and the body", "engine.py", PYTHON, [
+            ["import os\n\n\n@cache\ndef first(a, b):", "import os\n\n\n@cache\ndef first(a, b, c=0):"],
+            ["return total\n", "return total + c\n"]]],
+        ["Python: an attribute with the header of a method, and its body", "engine.py", PYTHON, [
+            ["    limit = 3\n\n    def refresh(self, path):", "    limit = 4\n\n    def refresh(self, path, force=False):"],
+            ["        return path\n", "        return path if force else None\n"]]],
+        ["Go: four patches over two functions", "main.go", GO, [
+            ["var Limit = 3\n\nfunc First(a int) int {", "var Limit = 4\n\nfunc First(a, b int) int {"],
+            ["return a + 1", "return a + b"],
+            ["}\n\nfunc Second(b int) int {", "}\n\n// Second doubles b.\nfunc Second(b int) int {"],
+            ["return b\n", "return b * 2\n"]]],
+    ];
+    it.each(cases)("%s (%s)", async (_name, base, source, patches) => {
+        for (const eol of ["\n", "\r\n"]) {
+            const inFile = (text: string) => text.replace(/\n/g, eol);
+            const expected = inFile(patches.reduce((text, [search, replace]) => {
+                expect(source.split(search)).toHaveLength(2);
+                return text.replace(search, () => replace);
+            }, source));
+            // The order of the edits in the call makes no difference.
+            for (const order of [patches, [...patches].reverse()]) {
+                const file = write(base, inFile(source));
+                const result = await batchSemanticEdit(order.map(([search, replace]) => byText(base, search, replace)), parser, sandbox, dir);
+                expect(result.error).toBeUndefined();
+                expect(fs.readFileSync(file, "utf8")).toBe(expected);
+            }
+        }
+    });
+
+    it("patches that name an outer and an inner declaration go together too", async () => {
+        const file = write("store.ts", STORE);
+        const result = await batchSemanticEdit([
+            { path: "store.ts", symbol: "saveSoon", mode: "patch", search_text: "    saveSoon(): void {\n", replace_text: "    saveSoon(delay = 1): void {\n" },
+            { path: "store.ts", symbol: "Store", mode: "patch", search_text: "null = null;\n\n", replace_text: "null = null;\n    private count = 0;\n\n" },
+        ], parser, sandbox, dir);
+        expect(result.error).toBeUndefined();
+        expect(fs.readFileSync(file, "utf8")).toBe(STORE.replace("saveSoon()", "saveSoon(delay = 1)").replace("null = null;\n", "null = null;\n    private count = 0;\n"));
+    });
+
+    it("still refuses two patches over the same text, says how to send them and writes nothing", async () => {
+        const file = write("store.ts", STORE);
+        const other = write("other.ts", "export const label = 'before';\n");
+        const edits = [
+            byText("other.ts", "'before'", "'after'"),
+            byText("store.ts", "    private timer: number | null = null;\n\n    saveSoon(): void {", "    saveSoon(delay = 1): void {"),
+            byText("store.ts", "saveSoon(): void {\n        this.timer = 1;", "saveSoon(): void {\n        this.timer = 2;"),
+        ];
+        for (const order of [edits, [...edits].reverse()]) {
+            const result = await batchSemanticEdit(order.map(edit => ({ ...edit })), parser, sandbox, dir);
+            expect(result.success).toBe(false);
+            expect(result.error).toMatch(/Overlapping patch.*Join them in one patch/);
+            expect(fs.readFileSync(file, "utf8")).toBe(STORE);
+            expect(fs.readFileSync(other, "utf8")).toBe("export const label = 'before';\n");
+        }
+    });
+
+    it("refuses a patch of the blank lines above a declaration with an insertion there", async () => {
+        const file = write("store.ts", STORE);
+        const patches: BatchEditOp[] = [
+            { path: "store.ts", symbol: "open", mode: "insert_before", new_code: "export const first = 1;" },
+            { path: "store.ts", symbol: "open", mode: "patch", search_text: "\n\nexport function open(): Store {", replace_text: "\nexport function open(count = 1): Store {" },
+        ];
+        const result = await batchSemanticEdit(patches, parser, sandbox, dir);
+        expect(result.error).toContain('a patch changes the lines above "open"');
+        expect(fs.readFileSync(file, "utf8")).toBe(STORE);
+    });
+
+    it("reports the changed signature of a declaration whose edge another patch rewrites", async () => {
+        write("store.ts", STORE);
+        const ops = [
+            byText("store.ts", "}\n\nexport function open(): Store {", "}\n\nexport function open(count: number): Store {"),
+            byText("store.ts", "return store;", "return count ? store : new Store();"),
+        ];
+        const result = await batchSemanticEdit(ops, parser, sandbox, dir);
+        expect(result.error).toBeUndefined();
+        const key = ops[1].rawCodeKey ?? "";
+        const [before, after] = [result.oldRawCodes?.get(key) ?? "", result.newRawCodes?.get(key) ?? ""];
+        expect(before).toBe("export function open(): Store {\n    const store = new Store();\n    return store;\n}");
+        expect(detectSignatureChange(before, after)).toBe(true);
     });
 });
