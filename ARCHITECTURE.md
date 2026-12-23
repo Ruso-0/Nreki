@@ -105,6 +105,7 @@ The codebase follows a strict **Directed Acyclic Graph** — no circular imports
 | `ast-sandbox.ts` | Pre-write syntax validation — rejects broken code before it reaches disk | ~334 |
 | `pin-memory.ts` | Persistent pinned rules that survive context compaction | ~203 |
 | `search/keyword-index.ts` | In-memory BM25 index (built lazily on the first search) | ~240 |
+| `search/keyword-live.ts` | What that index received since it was last packed: the passages of each word and pair of words, one to three bytes per entry in shared blocks, so that a huge project fits in memory | ~350 |
 | `search/fastgrep-cache.ts` | RAM-resident chunk cache behind `fast_grep`, with each indexed file's physical text once read | — |
 | `search/text-files.ts` | The project's text files NREKI does not index (`.md`, `.yml`, `.toml`, `.d.ts`, scripts, `.github/`…), searched by `fast_grep` after the code and by `context` with `terms`: never parsed, stored or sent to Voyage. The server reads them ahead once its watcher runs | ~240 |
 | `utils/git-tracked.ts` | Which files Git tracks, read from `.git/index` without running Git: `utils/project-filter.ts` keeps those that `.gitignore` or a folder named `build` or `coverage` would hide | ~90 |
