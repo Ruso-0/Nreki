@@ -1,3 +1,5 @@
+import type { LiveKeywords } from "./keyword-live.js";
+
 /** The authenticated payload contains only fixed-width columns and string
  * dictionaries. Posting lists refer to slots, never to truncated document ids.
  * reverseWords holds the distinct words of each passage for later deletions. */
@@ -92,11 +94,9 @@ export class FlatKeywords {
     }
 }
 
-interface LiveKeywords {
+interface Packing {
     base?: FlatKeywords;
-    entries: ReadonlyMap<number, { file: string; terms: readonly string[] }>;
-    words: ReadonlyMap<string, ReadonlyMap<number, number>>;
-    pairs: ReadonlyMap<string, ReadonlySet<number>>;
+    live: LiveKeywords;
     frequency: (term: string) => number;
     rowCount: number;
     docCount: number;
@@ -105,13 +105,12 @@ interface LiveKeywords {
 /** Repack the surviving slots followed by additions, in traversal order.
  * Never derive the snapshot from just the lists touched since restoring it.
  * The caller discards this generator on a DB revision change. */
-export function* packKeywords(live: LiveKeywords): Generator<void, FrozenKeywords> {
-    const { base, docCount, rowCount } = live;
+export function* packKeywords({ base, live, frequency, rowCount, docCount }: Packing): Generator<void, FrozenKeywords> {
     const old = base?.data;
     const docs = new Float64Array(docCount), lengths = new Uint32Array(docCount), fileIds = new Uint32Array(docCount);
     const files: string[] = [], fileMap = new Map<string, number>();
-    const moved = new Uint32Array(old?.docs.length ?? 0);
-    const positions = new Map<number, number>();
+    // The new slot of each packed one and of each passage added since.
+    const moved = new Uint32Array(old?.docs.length ?? 0), placed = new Uint32Array(live.docs.length);
     let pos = 0;
     const add = (doc: number, length: number, file: string) => {
         let id = fileMap.get(file);
@@ -131,29 +130,25 @@ export function* packKeywords(live: LiveKeywords): Generator<void, FrozenKeyword
             if ((i & 1023) === 1023) yield;
         }
     }
-    for (const [doc, entry] of live.entries) {
-        positions.set(doc, add(doc, entry.terms.length, entry.file));
-        if ((pos & 1023) === 0) yield;
+    for (let i = 0; i < live.docs.length; i++) {
+        if (live.docs[i] >= 0) placed[i] = add(live.docs[i], live.lengths[i], live.files[live.fileIds[i]]);
+        if ((i & 1023) === 1023) yield;
     }
     if (pos !== docCount) throw new Error("Inconsistent passage count");
 
     const reverseOffsets = new Uint32Array(docCount + 1);
     // Upper bounds include discarded slots. Only the populated prefixes go to disk.
     function* table(words: boolean) {
-        const existing = words ? base?.words : base?.pairs;
-        const added = words ? live.words : live.pairs;
-        const source = words ? old?.wordDocs : old?.pairDocs;
-        const starts = words ? old?.wordOffsets : old?.pairOffsets;
-        let capacity = source?.length ?? 0, steps = 0;
-        for (const list of added.values()) {
-            capacity += list.size;
-            if ((++steps & 4095) === 0) yield;
-        }
-        const max = (existing?.size ?? 0) + added.size;
+        const packed = old && base && (words
+            ? { ids: base.words, names: old.words, starts: old.wordOffsets, slots: old.wordDocs }
+            : { ids: base.pairs, names: old.pairs, starts: old.pairOffsets, slots: old.pairDocs });
+        const lists = words ? live.postings : live.pairs;
+        const name = (list: number) => words ? live.names[list] : live.pairName(list);
+        const capacity = (packed?.slots.length ?? 0) + lists.entries, max = (packed?.names.length ?? 0) + lists.count;
         const keys: string[] = [];
         const offsets = new Uint32Array(max + 1), postings = new Uint32Array(capacity);
         const counts = new Uint32Array(words ? capacity : 0), freq = new Uint32Array(words ? max : 0);
-        let cursor = 0;
+        let cursor = 0, steps = 0, paused = 0;
         const append = (slot: number, tf: number) => {
             if (words) {
                 counts[cursor] = tf;
@@ -161,36 +156,47 @@ export function* packKeywords(live: LiveKeywords): Generator<void, FrozenKeyword
             }
             postings[cursor++] = slot;
         };
-        function* keysInOrder() {
-            if (existing) yield* existing.keys();
-            for (const term of added.keys()) yield existing?.has(term) ? undefined : term;
+        const appendList = (list: number) => live.each(lists, list, (passage, tf) => append(placed[passage], tf));
+        const endKey = (key: string) => {
+            if (cursor === offsets[keys.length]) return;
+            if (words) freq[keys.length] = frequency(key);
+            keys.push(key);
+            offsets[keys.length] = cursor;
+        };
+        // A list is copied in one go: the first words of a large project fill whole slices of time each.
+        const due = () => {
+            if ((++steps & 1023) !== 0 && cursor - paused < 16_384) return false;
+            paused = cursor;
+            return true;
+        };
+        // A key that was packed keeps its place, with its new entries after the old ones. The rest follow.
+        const merged = new Uint8Array(lists.count);
+        if (packed && old && base) {
+            const added = new Uint32Array(packed.names.length);
+            for (let list = 0; list < lists.count; list++) {
+                const id = packed.ids.get(name(list));
+                if (id !== undefined) {
+                    added[id] = list + 1;
+                    merged[list] = 1;
+                }
+                if (due()) yield;
+            }
+            for (let id = 0; id < added.length; id++) {
+                for (let i = packed.starts[id]; i < packed.starts[id + 1]; i++) {
+                    if (!base.removed[packed.slots[i]]) append(moved[packed.slots[i]], words ? old.tf[i] : 0);
+                    if (due()) yield;
+                }
+                if (added[id]) appendList(added[id] - 1);
+                endKey(packed.names[id]);
+                if (due()) yield;
+            }
         }
-        for (const key of keysInOrder()) {
-            if ((++steps & 1023) === 0) yield;
-            if (key === undefined) continue;
-            const first = cursor;
-            const ord = existing?.get(key);
-            if (ord !== undefined && starts && source && old && base) {
-                for (let i = starts[ord]; i < starts[ord + 1]; i++) {
-                    if (!base.removed[source[i]]) append(moved[source[i]], words ? old.tf[i] : 0);
-                    if ((++steps & 4095) === 0) yield;
-                }
+        for (let list = 0; list < lists.count; list++) {
+            if (!merged[list]) {
+                appendList(list);
+                endKey(name(list));
             }
-            // Set.entries() yields [value, value]. The second field is unused for pairs.
-            const delta = added.get(key);
-            if (delta) {
-                for (const [doc, count] of delta.entries()) {
-                    const slot = positions.get(doc);
-                    if (slot === undefined) throw new Error("Missing passage");
-                    append(slot, count);
-                    if ((++steps & 4095) === 0) yield;
-                }
-            }
-            if (cursor > first) {
-                if (words) freq[keys.length] = live.frequency(key);
-                keys.push(key);
-                offsets[keys.length] = cursor;
-            }
+            if (due()) yield;
         }
         // A subarray alone retains the entire pre-deletion allocation.
         function* trim(column: Uint32Array, used: number): Generator<void, Uint32Array> {

@@ -8,27 +8,24 @@
 
 import { codeTokenize } from "../utils/code-tokenizer.js";
 import { FlatKeywords, type FrozenKeywords, packKeywords, ROW_SPAN } from "./keyword-flat.js";
+import { LiveKeywords } from "./keyword-live.js";
 import { PorterStemmer } from "../utils/porter-stemmer.js";
 
 /** A search for a term that so few files hold would give just those: the list of `context` always names them. */
 export const FEW_FILES = 3;
+/** Terms of deleted passages to keep before clearing them out, once they are also most of what was indexed. */
+const HIDDEN_TERMS = 1_000_000;
 
 export class KeywordIndex {
     // Mutable postings contain only additions to the last accepted snapshot.
     private base?: FlatKeywords;
-    private invertedIndex = new Map<string, Map<number, number>>();
-    private bigramIndex = new Map<string, Set<number>>();
-    private docTerms = new Map<number, { terms: string[]; file: string }>();
+    private live = new LiveKeywords(term => this.packedRows(term));
     /** Total number of documents */
     private docCount = 0;
     /** Running total of all term counts (for O(1) avgDocLen) */
     private totalTerms = 0;
     /** Average document length in terms */
     private avgDocLen = 0;
-    /** Rows indexed in more than one passage, and how many. */
-    private passagesOf = new Map<number, number>();
-    /** Rows that contain a term. Counted by row: the passages of one long function must not make its words look common. */
-    private rowFrequency = new Map<string, number>();
     private rowCount = 0;
 
     private static STOPWORDS = new Set([
@@ -93,8 +90,8 @@ export class KeywordIndex {
 
     pack(): Generator<void, FrozenKeywords> {
         return packKeywords({
-            base: this.base, entries: this.docTerms, words: this.invertedIndex, pairs: this.bigramIndex,
-            frequency: term => this.frequency(term), rowCount: this.rowCount, docCount: this.docCount,
+            base: this.base, live: this.live, frequency: term => this.frequency(term),
+            rowCount: this.rowCount, docCount: this.docCount,
         });
     }
 
@@ -117,10 +114,12 @@ export class KeywordIndex {
         return index;
     }
 
-    /** A touched term shadows the base frequency, including a zero after deletion. */
+    /** Rows that contain a term. Counted by row: the passages of one long function must not make its words look common. */
     private frequency(term: string): number {
-        const changed = this.rowFrequency.get(term);
-        if (changed !== undefined) return changed;
+        return this.live.frequency(term) ?? this.packedRows(term);
+    }
+
+    private packedRows(term: string): number {
         const id = this.base?.words.get(term);
         return this.base && id !== undefined ? this.base.data.df[id] : 0;
     }
@@ -140,53 +139,21 @@ export class KeywordIndex {
      * `text` (path, name, signature), and the best one speaks for the row.
      */
     insert(rowid: number, text: string, file = "", passages: readonly string[] = [""]): void {
-        const head = this.tokenize(text);
-        const distinct = new Set(head);
+        const numbers = (part: string) => this.tokenize(part).map(term => this.live.number(term));
+        const head = numbers(text);
         passages.forEach((passage, i) => {
-            const terms = passage ? head.concat(this.tokenize(passage)) : head;
-            for (const term of terms) distinct.add(term);
-            this.insertTerms(rowid + i * ROW_SPAN, terms, file);
+            const terms = passage ? head.concat(numbers(passage)) : head;
+            this.live.add(rowid + i * ROW_SPAN, terms, file);
+            this.docCount++;
+            this.totalTerms += terms.length;
         });
-        if (passages.length > 1) this.passagesOf.set(rowid, passages.length);
-        for (const term of distinct) this.rowFrequency.set(term, this.frequency(term) + 1);
         this.rowCount++;
-    }
-
-    private insertTerms(doc: number, terms: string[], file: string): void {
-        this.docTerms.set(doc, { terms, file });
-
-        // Compute local TF
-        const tfMap = new Map<string, number>();
-        for (const term of terms) {
-            tfMap.set(term, (tfMap.get(term) || 0) + 1);
-        }
-
-        // Store TF directly in inverted index for O(1) lookup
-        for (const [term, tf] of tfMap) {
-            let docMap = this.invertedIndex.get(term);
-            if (!docMap) {
-                docMap = new Map<number, number>();
-                this.invertedIndex.set(term, docMap);
-            }
-            docMap.set(doc, tf);
-        }
-
-        // Generate bigrams for phrase search
-        for (let i = 0; i < terms.length - 1; i++) {
-            const bigram = terms[i] + "_" + terms[i + 1];
-            let docs = this.bigramIndex.get(bigram);
-            if (!docs) this.bigramIndex.set(bigram, docs = new Set());
-            docs.add(doc);
-        }
-
-        this.docCount++;
-        this.totalTerms += terms.length;
         this.updateAvgDocLen();
     }
 
     /** Reuse the lexical index's row ownership when selecting dense candidates. */
     pathOf(rowid: number): string | undefined {
-        return this.docTerms.get(rowid)?.file ?? this.base?.pathOf(rowid);
+        return this.live.pathOf(rowid) ?? this.base?.pathOf(rowid);
     }
 
     /**
@@ -194,78 +161,38 @@ export class KeywordIndex {
      * files count by number. An edit gives new ids to all the rows of its file, so none is in both halves.
      */
     filesOf(rowids: number[]): { count: number; files: string[] } {
-        const base = this.base, seen = base && new Uint8Array(base.data.files.length);
-        const live = new Set<string>(), files: string[] = [];
+        const { base, live } = this, files: string[] = [];
         let count = 0;
-        const add = (file: string) => {
-            if (++count <= FEW_FILES) files.push(file);
-        };
-        for (const rowid of rowids) {
-            const added = this.docTerms.get(rowid);
-            const at = added ? undefined : base?.rows.get(rowid);
-            if (added) {
-                if (!live.has(added.file)) add(added.file);
-                live.add(added.file);
-            } else if (base && seen && at !== undefined) {
-                const id = base.data.fileIds[at];
-                if (!seen[id]) add(base.data.files[id]);
+        const counter = (names: readonly string[]) => {
+            const seen = new Uint8Array(names.length);
+            return (id: number) => {
+                if (!seen[id] && ++count <= FEW_FILES) files.push(names[id]);
                 seen[id] = 1;
-            }
+            };
+        };
+        const add = counter(live.files), addPacked = counter(base?.data.files ?? []);
+        for (const rowid of rowids) {
+            const added = live.rows.get(rowid), at = added === undefined ? base?.rows.get(rowid) : undefined;
+            if (added !== undefined) add(live.fileIds[added]);
+            else if (base && at !== undefined) addPacked(base.data.fileIds[at]);
         }
         return { count, files: count <= FEW_FILES ? files : [] };
     }
 
     /** Remove a row, with every passage of it. */
     delete(rowid: number): void {
-        const distinct = new Set<string>();
-        if (this.docTerms.has(rowid)) {
-            for (let i = 0, n = this.passagesOf.get(rowid) ?? 1; i < n; i++) this.deleteTerms(rowid + i * ROW_SPAN, distinct);
-            this.passagesOf.delete(rowid);
-        } else {
-            const removed = this.base?.remove(rowid, distinct);
+        let removed = this.live.remove(rowid);
+        if (!removed) {
+            const distinct = new Set<string>();
+            removed = this.base?.remove(rowid, distinct);
             if (!removed) return;
-            this.totalTerms -= removed.length;
-            this.docCount -= removed.count;
-            this.updateAvgDocLen();
+            for (const term of distinct) this.live.forget(term);
+        } else if (this.live.hidden > HIDDEN_TERMS && 2 * this.live.hidden > this.live.terms) {
+            this.live = this.live.compact();
         }
-        for (const term of distinct) {
-            const left = this.frequency(term) - 1;
-            if (left > 0 || this.base?.words.has(term)) this.rowFrequency.set(term, left);
-            else this.rowFrequency.delete(term);
-        }
-        this.rowCount = Math.max(0, this.rowCount - 1);
-    }
-
-    private deleteTerms(doc: number, distinct: Set<string>): void {
-        const terms = this.docTerms.get(doc)?.terms;
-        if (!terms) return;
-
-        for (const term of terms) {
-            distinct.add(term);
-            const docMap = this.invertedIndex.get(term);
-            if (docMap) {
-                docMap.delete(doc);
-                if (docMap.size === 0) {
-                    this.invertedIndex.delete(term);
-                }
-            }
-        }
-
-        // Clean up bigram entries
-        for (let i = 0; i < terms.length - 1; i++) {
-            const bigram = terms[i] + "_" + terms[i + 1];
-            const docs = this.bigramIndex.get(bigram);
-            if (docs) {
-                docs.delete(doc);
-                if (docs.size === 0) {
-                    this.bigramIndex.delete(bigram);
-                }
-            }
-        }
-
-        this.docTerms.delete(doc);
-        this.totalTerms -= terms.length;
-        this.docCount = Math.max(0, this.docCount - 1);
+        this.rowCount--;
+        this.docCount -= removed.count;
+        this.totalTerms -= removed.length;
         this.updateAvgDocLen();
     }
 
@@ -327,7 +254,7 @@ export class KeywordIndex {
         const scores = new Map<number, { score: number; matched: number }>();
         // The file of each score, in the same order: its number, or its path when it was indexed after packing.
         const owners: (number | string)[] | undefined = bestByFile && [];
-        const base = this.base, d = base?.data;
+        const { base, live } = this, d = base?.data;
         for (const term of queryTerms) {
             const df = this.frequency(term);
             if (!df) continue;
@@ -352,11 +279,10 @@ export class KeywordIndex {
                     if (!base.removed[slot]) score(d.docs[slot], d.tf[i], d.lengths[slot], d.fileIds[slot]);
                 }
             }
-            const added = this.invertedIndex.get(term);
-            if (added) for (const [doc, tf] of added) {
-                const { terms, file } = this.docTerms.get(doc)!;
-                score(doc, tf, terms.length, file);
-            }
+            const added = live.words.get(term);
+            if (added !== undefined) live.each(live.postings, added, (passage, tf) => {
+                score(live.docs[passage], tf, live.lengths[passage], live.files[live.fileIds[passage]]);
+            });
         }
 
         const boost = (doc: number) => {
@@ -364,16 +290,15 @@ export class KeywordIndex {
             if (hit) hit.score += 0.3;
         };
         for (let i = 0; i < rawQueryTerms.length - 1; i++) {
-            const pair = rawQueryTerms[i] + "_" + rawQueryTerms[i + 1];
-            const id = base?.pairs.get(pair);
+            const id = base?.pairs.get(rawQueryTerms[i] + "_" + rawQueryTerms[i + 1]);
             if (base && d && id !== undefined) {
                 for (let j = d.pairOffsets[id]; j < d.pairOffsets[id + 1]; j++) {
                     const slot = d.pairDocs[j];
                     if (!base.removed[slot]) boost(d.docs[slot]);
                 }
             }
-            const added = this.bigramIndex.get(pair);
-            if (added) for (const doc of added) boost(doc);
+            const added = live.findPair(rawQueryTerms[i], rawQueryTerms[i + 1]);
+            if (added !== undefined) live.each(live.pairs, added, passage => boost(live.docs[passage]));
         }
 
         if (!bestByFile || !owners) return rankScores(scores, limit);
