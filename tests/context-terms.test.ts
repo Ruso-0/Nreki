@@ -429,13 +429,15 @@ describe("experimental context list", () => {
     const query = "Corregir el aviso de codigo de errores del modulo";
     const alert = "despliegue/alertas.yml";
     const yaml = "alertas:\n  - codigo: ERR-4099\n    canal: soporte\n    espera: 30s\n";
+    /** Every file the answer names, in the code or in the list. */
+    const named = (text: string) => [...new Set([...text.matchAll(/^\/\/ (.+?):L\d+-L\d+/gm)].map(m => m[1]).concat(readContextList(text).names))];
 
     it.each([
         [alert, yaml],
         ["db/alertas.sql", "SELECT 'ERR-4099';\n"],
         ["docs/alertas.md", "# Alertas\nERR-4099\n"],
         ["src/alertas.ts", "export function errorCode() { return 'ERR-4099' }\n"],
-    ])("keeps the only file holding a literal in the actual list: %s", async (file, body) => {
+    ])("always names the only file holding a literal: %s", async (file, body) => {
         const { ask } = await project({ ...near, [file]: body,
             "src/avisos.ts": "export function avisar(codigo: string): string {\n    return `aviso ${codigo}`;\n}\n" });
         const params = { query, terms: ["ERR-4099"] };
@@ -445,7 +447,7 @@ describe("experimental context list", () => {
         if (file === alert) expect(baseline).not.toContain(alert);
         vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "1");
         const active = await ask(params);
-        expect(readContextList(active).names).toContain(file);
+        expect(named(active)).toContain(file);
         expect(active.split("\n```\n")[0]).toEqual(baseline.split("\n```\n")[0]);
         vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "true");
         expect(await ask(params)).toBe(baseline);
@@ -459,7 +461,7 @@ describe("experimental context list", () => {
         const terms = ["ERR-4099", "ERR-5987"];
         for (const token_budget of [300, 600, 8000]) {
             const text = await ask({ query, terms, token_budget });
-            expect(readContextList(text).names.slice(0, 2)).toEqual([alert, other]);
+            expect(named(text)).toEqual(expect.arrayContaining([alert, other]));
             expect(estimateTokens(text)).toBeLessThanOrEqual(token_budget);
             expect(text).not.toContain("longFakePassword");
         }
@@ -472,14 +474,34 @@ describe("experimental context list", () => {
         const { ask } = await project({ ...near, [file]: Array.from({ length: 85 }, (_, i) =>
             `export function lookup${i}() { return 'ERR-4099'; }`).join("\n") });
         vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "1");
-        expect(readContextList(await ask({ query, terms: ["ERR-4099"] })).names[0]).toBe(file);
+        expect(named(await ask({ query, terms: ["ERR-4099"] }))).toContain(file);
+    });
+
+    it("names every file of a term that two or three files hold, however many similar ones there are", async () => {
+        const similar = Object.fromEntries(Array.from({ length: 260 }, (_, i) => [`errores/modulo${i}.json`, JSON.stringify({
+            codigo: "ERR-" + (1000 + i), mensaje: "Aviso de error del modulo " + i, nivel: "alto",
+        }, null, 2) + "\n"]));
+        const inText = ["despliegue/b.yml", "db/b.sql", "otros/b.toml"], inCode = ["src/uno.ts", "src/dos.ts"];
+        const { ask } = await project({ ...similar, ...Object.fromEntries(inText.map(f => [f, "codigo = 'ERR-4300'\n"])),
+            // Too many rows for the exact search to give any of them: only the words rank these two.
+            ...Object.fromEntries(inCode.map((f, n) => [f, Array.from({ length: 300 }, (_, i) =>
+                `export function f${n}x${i}() { return 'ERR-4200'; }`).join("\n")])) });
+        vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "1");
+        for (const [term, files] of [["ERR-4300", inText], ["ERR-4200", inCode]] as const) {
+            const text = await ask({ query: "Corregir el aviso de error del modulo", terms: [term] });
+            const { names, omitted } = readContextList(text);
+            expect(omitted).toBeGreaterThan(0);
+            expect(named(text)).toEqual(expect.arrayContaining([...files]));
+            expect(names).toHaveLength(new Set(names).size);
+        }
     });
 
     it("distinguishes a requested filename from its sole literal occurrence elsewhere", async () => {
         const { ask } = await project({ ...near, "docs/MODE.md": "# Reference\n", [alert]: "manual: MODE.md\n" });
         vi.stubEnv("NREKI_EXP_CONTEXT_LIST", "1");
         const text = await ask({ query, terms: ["MODE.md"], token_budget: 300 });
-        expect(readContextList(text).names.slice(0, 2)).toEqual(["docs/MODE.md", alert]);
+        expect(readContextList(text).names[0]).toBe("docs/MODE.md");
+        expect(named(text)).toContain(alert);
     });
 
     it("leaves room for the outer timeout notice without counting unchecked text files", async () => {

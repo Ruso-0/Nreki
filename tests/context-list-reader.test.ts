@@ -79,7 +79,7 @@ describe("context list round trips", () => {
     ];
     const docs = ["manual/a.md", "manual/b.md", "guía/index con espacio.md", "docs/{real,name}.md"];
     const input: Input = {
-        ranked, extra, docs, shown: [], required: [], budget: 2000,
+        ranked, extra, docs, shown: [], requested: [], few: [], budget: 2000,
         total: ranked.length + extra.length + docs.length,
     };
 
@@ -102,12 +102,13 @@ describe("context list round trips", () => {
         expect(seen.omitted).toBe(21);
     });
 
-    it("does not count repeated code headings toward the first ten distinct names", () => {
+    it("counts the code headings toward the first ten distinct names", () => {
         const shown = ["long/".repeat(140) + "only.ts", "a.ts", "b.ts"];
         const extra = Array.from({ length: 16 }, (_, i) => (i % 2 ? "src/" : "lib/") + i + ".ts");
-        const sent = buildContextList({ ranked: [], extra, docs: [], required: shown, shown, budget: Infinity, total: extra.length });
+        const sent = buildContextList({ ranked: [], extra: [...shown, ...extra], docs: [], requested: [], few: [], shown, budget: Infinity, total: extra.length });
         const seen = readContextList(sent.text);
-        expect([...new Set([...shown, ...seen.names])].slice(0, 10)).toEqual([...shown, ...extra.slice(0, 7)]);
+        expect(seen.names.slice(0, 7)).toEqual(extra.slice(0, 7));
+        expect(seen.names.filter(f => shown.includes(f))).toEqual([]);
         expect(seen.omitted).toBe(0);
     });
 

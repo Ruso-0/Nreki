@@ -10,6 +10,9 @@ import { codeTokenize } from "../utils/code-tokenizer.js";
 import { FlatKeywords, type FrozenKeywords, packKeywords, ROW_SPAN } from "./keyword-flat.js";
 import { PorterStemmer } from "../utils/porter-stemmer.js";
 
+/** A search for a term that so few files hold would give just those: the list of `context` always names them. */
+export const FEW_FILES = 3;
+
 export class KeywordIndex {
     // Mutable postings contain only additions to the last accepted snapshot.
     private base?: FlatKeywords;
@@ -186,6 +189,32 @@ export class KeywordIndex {
         return this.docTerms.get(rowid)?.file ?? this.base?.pathOf(rowid);
     }
 
+    /**
+     * How many files these rows are in, and their names when they are few. A common word can reach most of the rows:
+     * files count by number. An edit gives new ids to all the rows of its file, so none is in both halves.
+     */
+    filesOf(rowids: number[]): { count: number; files: string[] } {
+        const base = this.base, seen = base && new Uint8Array(base.data.files.length);
+        const live = new Set<string>(), files: string[] = [];
+        let count = 0;
+        const add = (file: string) => {
+            if (++count <= FEW_FILES) files.push(file);
+        };
+        for (const rowid of rowids) {
+            const added = this.docTerms.get(rowid);
+            const at = added ? undefined : base?.rows.get(rowid);
+            if (added) {
+                if (!live.has(added.file)) add(added.file);
+                live.add(added.file);
+            } else if (base && seen && at !== undefined) {
+                const id = base.data.fileIds[at];
+                if (!seen[id]) add(base.data.files[id]);
+                seen[id] = 1;
+            }
+        }
+        return { count, files: count <= FEW_FILES ? files : [] };
+    }
+
     /** Remove a row, with every passage of it. */
     delete(rowid: number): void {
         const distinct = new Set<string>();
@@ -296,12 +325,14 @@ export class KeywordIndex {
         const k1 = 1.8;
         const b = 0.35;
         const scores = new Map<number, { score: number; matched: number }>();
+        // The file of each score, in the same order: its number, or its path when it was indexed after packing.
+        const owners: (number | string)[] | undefined = bestByFile && [];
         const base = this.base, d = base?.data;
         for (const term of queryTerms) {
             const df = this.frequency(term);
             if (!df) continue;
             const idf = Math.log((this.rowCount - df + 0.5) / (df + 0.5) + 1);
-            const score = (doc: number, tf: number, docLen: number) => {
+            const score = (doc: number, tf: number, docLen: number, owner: number | string) => {
                 if (accepts && !accepts(doc % ROW_SPAN)) return;
                 const tfNorm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (docLen / (this.avgDocLen || 1))));
                 const value = idf * tfNorm;
@@ -309,17 +340,23 @@ export class KeywordIndex {
                 if (hit) {
                     hit.score += value;
                     hit.matched++;
-                } else scores.set(doc, { score: value, matched: 1 });
+                } else {
+                    scores.set(doc, { score: value, matched: 1 });
+                    owners?.push(owner);
+                }
             };
             const id = base?.words.get(term);
             if (base && d && id !== undefined) {
                 for (let i = d.wordOffsets[id]; i < d.wordOffsets[id + 1]; i++) {
                     const slot = d.wordDocs[i];
-                    if (!base.removed[slot]) score(d.docs[slot], d.tf[i], d.lengths[slot]);
+                    if (!base.removed[slot]) score(d.docs[slot], d.tf[i], d.lengths[slot], d.fileIds[slot]);
                 }
             }
             const added = this.invertedIndex.get(term);
-            if (added) for (const [doc, tf] of added) score(doc, tf, this.docTerms.get(doc)!.terms.length);
+            if (added) for (const [doc, tf] of added) {
+                const { terms, file } = this.docTerms.get(doc)!;
+                score(doc, tf, terms.length, file);
+            }
         }
 
         const boost = (doc: number) => {
@@ -339,20 +376,30 @@ export class KeywordIndex {
             if (added) for (const doc of added) boost(doc);
         }
 
+        if (!bestByFile || !owners) return rankScores(scores, limit);
         // Request-local maxima include permitted passages below the cut, without fetching their bodies.
-        return rankScores(scores, limit, bestByFile && ((rowid, score) => {
-            const file = this.pathOf(rowid);
-            if (file && score > (bestByFile.get(file) ?? -Infinity)) bestByFile.set(file, score);
-        }));
+        // By file number: a path per passage would cost more than ranking them.
+        const best = new Float64Array(d?.files.length ?? 0);
+        const keep = (file: string, score: number) => {
+            if (score > (bestByFile.get(file) ?? -Infinity)) bestByFile.set(file, score);
+        };
+        const ranked = rankScores(scores, limit, (i, score) => {
+            const file = owners[i];
+            if (typeof file === "string") keep(file, score);
+            else if (score > best[file]) best[file] = score;
+        });
+        if (d) for (let i = 0; i < best.length; i++) if (best[i] > 0) keep(d.files[i], best[i]);
+        return ranked;
     }
 }
 
 type Scored = { doc: number; score: number; order: number };
 
 /** Preserve stable sort ties by discovery order. For context we only need
- * the best 320 passages, including any permission filter applied above. */
+ * the best 320 passages, including any permission filter applied above.
+ * `observe` gets every score, with its place in that order. */
 function rankScores(scores: Map<number, { score: number; matched: number }>, limit?: number,
-    observe?: (rowid: number, score: number) => void) {
+    observe?: (order: number, score: number) => void) {
     const heap: Scored[] = [];
     const bounded = limit !== undefined && Number.isSafeInteger(limit) && limit >= 0 && limit < scores.size;
     if (limit === 0 && !observe) return [];
@@ -360,9 +407,9 @@ function rankScores(scores: Map<number, { score: number; matched: number }>, lim
     let order = 0;
     for (const [doc, hit] of scores) {
         const score = hit.matched > 1 ? hit.score * (1 + 0.25 * (hit.matched - 1)) : hit.score;
-        observe?.(doc % ROW_SPAN, score);
-        if (limit === 0) continue;
         const seq = order++;
+        observe?.(seq, score);
+        if (limit === 0) continue;
         if (!bounded) {
             heap.push({ doc, score, order: seq });
         } else if (heap.length < limit) {

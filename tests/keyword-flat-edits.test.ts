@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { expect, it } from "vitest";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
-import { KeywordIndex } from "../src/search/keyword-index.js";
+import { FEW_FILES, KeywordIndex } from "../src/search/keyword-index.js";
 
 // Fresh postings in SQL discovery order. Never restore a snapshot on the reference side.
 function rebuild(db: NrekiDB): KeywordIndex {
@@ -45,6 +45,25 @@ it("collects permitted file maxima before cutting passages, without changing the
         expect(best.get("a/1.ts")).toBe(all[0].score);
         index.searchPassages("pear", 1);
         expect(index.searchPassages(query, 0, accepts, new Map())).toEqual([]);
+    }
+});
+
+it("counts the files of many rows, with some of them edited after packing", () => {
+    const fresh = new KeywordIndex();
+    for (let i = 1; i <= 70; i++) fresh.insert(i, "apple", `a/${i % 7}.ts`, ["apple", "pear"]);
+    for (const index of [fresh, KeywordIndex.restore(fresh.freeze())]) {
+        const ids = Array.from({ length: 70 }, (_, i) => i + 1);
+        for (const edited of ["none", "a/3.ts", "a/6.ts"]) {
+            // An edit gives new ids to every row of the file.
+            for (const id of ids.filter(id => index.pathOf(id) === edited)) {
+                index.delete(id);
+                index.insert(ids[ids.indexOf(id)] = id + 100, "apple", edited, ["apple", "pear"]);
+            }
+            for (const rows of [ids, ids.slice(5, 7), ids.slice(4, 7), ids.slice(3, 7), ids.filter(id => id % 7 === 3), [...ids].reverse(), [999], []]) {
+                const files = [...new Set(rows.flatMap(id => index.pathOf(id) ?? []))];
+                expect(index.filesOf(rows)).toEqual({ count: files.length, files: files.length <= FEW_FILES ? files : [] });
+            }
+        }
     }
 });
 

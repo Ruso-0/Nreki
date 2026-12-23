@@ -2212,14 +2212,12 @@ export class NrekiDB {
 
     /** Both exact scans use the same cutoff and SQL row order. */
     chunksForHits(ids: number[], limit: number, verified?: ReadonlyMap<number, string>): {
-        rows: ChunkRecord[]; total: number; fileCount?: number; onlyFile?: string;
+        rows: ChunkRecord[]; total: number; beyond?: { count: number; files: string[] };
     } {
-        // Many matching rows can still name just one permitted file. Both scans have
+        // Many matching rows can still be in very few files. Both scans have
         // already checked these ids. Preserve the cutoff without fetching any bodies.
         if (ids.length > limit && process.env.NREKI_EXP_CONTEXT_LIST === "1") {
-            const files = new Set(ids.map(id => this.kwIndex.pathOf(id)));
-            return { rows: [], total: ids.length, fileCount: files.size,
-                onlyFile: files.size === 1 ? files.values().next().value : undefined };
+            return { rows: [], total: ids.length, beyond: this.kwIndex.filesOf(ids) };
         }
         return { rows: ids.length > limit ? [] : [...this.fetchChunksBatch(ids, verified).values()], total: ids.length };
     }

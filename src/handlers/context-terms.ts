@@ -14,10 +14,10 @@ import path from "node:path";
 import type { NrekiEngine } from "../engine.js";
 import type { ChunkRecord } from "../database.js";
 import type { McpToolResponse, RouterDependencies } from "../router.js";
-import { splitPassages } from "../search/keyword-index.js";
+import { FEW_FILES, splitPassages } from "../search/keyword-index.js";
 import { visibleEngramsForFile } from "../utils/engram-identity.js";
 import { auxiliaryStage, navigationScope, TEXT_FILES } from "../utils/navigation-timing.js";
-import { buildContextList, orderContextList } from "./context-list.js";
+import { buildContextList, orderContextList, type PathTraits } from "./context-list.js";
 import { HIDDEN_NOTE, shownText } from "../utils/settings-secrets.js";
 import { estimateTokens } from "../utils/token-estimator.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
@@ -152,7 +152,15 @@ export function listsIssues(task: string): boolean {
 interface ListEvidence {
     words: Map<string, number>[];
     textScores: Map<string, number>;
-    unique: Set<string>;
+    /** The files of each term that at most FEW_FILES hold. */
+    few: Set<string>;
+}
+
+const traitsByEngine = new WeakMap<NrekiEngine, Map<string, PathTraits>>();
+function pathTraits(engine: NrekiEngine): Map<string, PathTraits> {
+    let traits = traitsByEngine.get(engine);
+    if (!traits) traitsByEngine.set(engine, traits = new Map());
+    return traits;
 }
 
 /** `texts`: the files that are not code and hold some term (SQL, YAML, components NREKI does not parse, documents). */
@@ -165,7 +173,7 @@ async function rankExcerpts(
     const files = [...index.files(), ...texts.map(t => t.row.path)];
     const byName = filesNamed(terms, files);
     const evidence: ListEvidence | undefined = process.env.NREKI_EXP_CONTEXT_LIST === "1"
-        ? { words: [], textScores: new Map(), unique: new Set() } : undefined;
+        ? { words: [], textScores: new Map(), few: new Set() } : undefined;
     const found = new Map<string, Excerpt>();
     const passages = new Map<number, ReturnType<typeof splitPassages>>();
     const cut = (row: ChunkRecord) => {
@@ -225,7 +233,7 @@ async function rankExcerpts(
             break;
         }
         const matches = exactMatcher(term);
-        const { rows, total, fileCount, onlyFile } = index.holding(term, common, matches);
+        const { rows, total, beyond } = index.holding(term, common, matches);
         const holders = texts.filter(t => t.holds[i]);
         const all = total + holders.length;
         if (all === 0) {
@@ -233,15 +241,15 @@ async function rankExcerpts(
             continue;
         }
         if (evidence) {
-            const distinct = fileCount ?? new Set(rows.map(row => row.path)).size;
+            const inCode = beyond?.files ?? [...new Set(rows.map(row => row.path))], count = beyond?.count ?? inCode.length;
             // fileSearch also admits a filename alone. It cannot disqualify a different file's literal.
             const ending = pathEnding(term);
-            const literals = holders.filter(({ row }) => !row.path.toLowerCase().endsWith(ending) || matches(row.raw_code));
-            if (distinct + literals.length === 1) {
-                const file = onlyFile ?? rows[0]?.path ?? literals[0]?.row.path;
-                if (file) evidence.unique.add(file);
+            const literals = count > FEW_FILES ? [] : holders.filter(({ row }) => !row.path.toLowerCase().endsWith(ending) || matches(row.raw_code));
+            if (count + literals.length <= FEW_FILES) {
+                for (const file of inCode) evidence.few.add(file);
+                for (const { row } of literals) evidence.few.add(row.path);
             }
-            const weight = Math.log1p(files.length / (distinct + holders.length));
+            const weight = Math.log1p(files.length / (count + holders.length));
             for (const { row } of holders) {
                 evidence.textScores.set(row.path, (evidence.textScores.get(row.path) ?? 0) + weight);
             }
@@ -458,15 +466,20 @@ export async function contextForTerms(
     if (evidence) {
         const prefix = root.endsWith(path.sep) ? root : root + path.sep;
         const rel = (file: string) => (file.startsWith(prefix) ? file.slice(prefix.length) : path.relative(root, file)).replace(/\\/g, "/");
-        const allowed = (file: string) => !engine.isUnreadable(file) && accepts(file);
+        const verdicts = new Map<string, boolean>();
+        const allowed = (file: string) => {
+            let ok = verdicts.get(file);
+            if (ok === undefined) verdicts.set(file, ok = !engine.isUnreadable(file) && accepts(file));
+            return ok;
+        };
         const shown = new Set(chosen.map(e => e.file));
-        const requested = asked.filter(f => !shown.has(f) && allowed(f)).map(rel);
-        const required = [...requested, ...[...evidence.unique].filter(allowed).map(rel)];
-        const scores = new Map<string, number>();
-        for (const [file, score] of evidence.textScores) if (allowed(file)) scores.set(rel(file), score);
-        for (const issue of evidence.words) for (const file of issue.keys()) if (!allowed(file)) issue.delete(file);
-        const candidates = orderContextList(ranked.filter(e => allowed(e.file)), chosen, required, scores,
-            evidence.words, rel, file => engine.pathPrior(file, "function"), requested);
+        for (const file of evidence.textScores.keys()) if (!allowed(file)) evidence.textScores.delete(file);
+        // The word search already left out what this request cannot read: only the files that enter the list are asked again.
+        const candidates = orderContextList({
+            ranked: ranked.filter(e => allowed(e.file)), chosen, requested: asked.filter(f => !shown.has(f) && allowed(f)),
+            few: [...evidence.few].filter(allowed), textScores: evidence.textScores, issues: evidence.words,
+            relative: rel, allowed, prior: file => engine.pathPrior(file, "function"), traits: pathTraits(engine),
+        });
 
         // boundedNavigation appends the skipped-stage note after this handler returns.
         const skipped = navigationScope.getStore()?.skipped;
