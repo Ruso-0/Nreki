@@ -14,6 +14,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { safeParse } from "./utils/safe-parse.js";
 import { rustSyntaxErrors } from "./utils/rust-syntax.js";
+import { MIXED_TABS, pythonIndentationErrors } from "./utils/python-indentation.js";
 import { balancedCss, isFlowSource, scriptSyntaxErrors } from "./utils/syntax-second-opinion.js";
 import { ParserPool } from "./parser-pool.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
@@ -26,7 +27,7 @@ export interface AstError {
     line: number;
     /** 1-indexed column number. */
     column: number;
-    /** Node type: "ERROR" or "MISSING(<expected>)". */
+    /** Node type: "ERROR", "MISSING(<expected>)" or "UNEXPECTED(<what>)". */
     nodeType: string;
     /** The source line containing the error. */
     context: string;
@@ -233,12 +234,12 @@ export class AstSandbox {
             const [now, then] = [code, original].map(text => scriptSyntaxErrors(text, language, false));
             if (now && then) [after, had] = [now, then];
         }
-        const key = (e: AstError) => `${e.nodeType}\n${e.context.trim()}`;
+        const key = (e: AstError) => e.nodeType === MIXED_TABS ? e.nodeType : `${e.nodeType}\n${e.context.trim()}`;
         const before = new Map<string, number>();
         for (const e of had) before.set(key(e), (before.get(key(e)) ?? 0) + 1);
         const errors = after.filter(e => {
             const left = before.get(key(e)) ?? 0;
-            if (left > 0) before.set(key(e), left - 1);
+            if (left > 0 && e.nodeType !== MIXED_TABS) before.set(key(e), left - 1);
             return left === 0;
         });
         return errors.length === 0 ? { valid: true, errors: [], suggestion: "" }
@@ -282,19 +283,21 @@ export class AstSandbox {
                 return { valid: errors.length === 0, errors, suggestion: errors.length ? this.generateSuggestion(errors) : "" };
             }
             return safeParse(parser, code, (tree) => {
-                const emptyBlocks = language === "python" ? this.findEmptyPythonBlocks(tree, lang, code) : [];
+                const blockErrors = (located: boolean) => language === "python" ? this.findPythonBlockErrors(tree, lang, code, located) : [];
 
                 // Quick check: if no errors in the entire tree, skip the walk
                 if (!tree.rootNode.hasError) {
-                    return emptyBlocks.length === 0
+                    const errors = blockErrors(false);
+                    return errors.length === 0
                         ? { valid: true, errors: [], suggestion: "" }
-                        : { valid: false, errors: emptyBlocks, suggestion: this.generateSuggestion(emptyBlocks) };
+                        : { valid: false, errors, suggestion: this.generateSuggestion(errors) };
                 }
 
                 const lines = code.split("\n");
-                const errors: AstError[] = [...emptyBlocks];
+                const errors: AstError[] = [];
                 const walk = { truncated: false };
                 this.walkForErrors(tree.rootNode, lines, errors, 0, walk);
+                errors.unshift(...blockErrors(errors.length > 0 || walk.truncated));
 
                 // Safety net: check for trailing ERROR at EOF that walkForErrors
                 // might miss if tree-sitter recovery hides it from hasError propagation
@@ -519,9 +522,11 @@ export class AstSandbox {
      * followed by a line on the same column) is "expected an indented block" for
      * Python, but tree-sitter-python parses it as an EMPTY block and reports no
      * error — the code passed Layer 1 and, without a Python LSP, reached disk.
-     * No valid Python has an empty block (it needs at least `pass`).
+     * No valid Python has an empty block (it needs at least `pass`). Lines at a
+     * level of their own are not an error for it either (python-indentation.ts).
+     * `located`: the tree has errors with a place of their own.
      */
-    private findEmptyPythonBlocks(tree: Parser.Tree, lang: Parser.Language, code: string): AstError[] {
+    private findPythonBlockErrors(tree: Parser.Tree, lang: Parser.Language, code: string, located: boolean): AstError[] {
         let captures: Parser.QueryCapture[];
         try {
             this.pythonBlockQuery ??= lang.query("(block) @b");
@@ -542,7 +547,7 @@ export class AstSandbox {
                 context: lines[row] ?? "",
             });
         }
-        return errors;
+        return [...errors, ...pythonIndentationErrors(tree.rootNode, code, located)];
     }
 
     /**
@@ -601,9 +606,15 @@ export class AstSandbox {
      */
     private generateSuggestion(errors: AstError[]): string {
         const parts: string[] = [];
+        const LISTED = 10;
 
-        for (const error of errors) {
+        for (const error of errors.slice(0, LISTED)) {
             let detail = `Syntax error at line ${error.line}, column ${error.column}`;
+            const unexpected = error.nodeType.match(/^UNEXPECTED\((.+)\)$/)?.[1];
+            if (unexpected) {
+                parts.push(`${detail}: unexpected ${unexpected}. The line reads: '${error.context.trim()}'`);
+                continue;
+            }
 
             // MISSING nodes tell us what was expected
             if (error.nodeType.startsWith("MISSING")) {
@@ -644,6 +655,7 @@ export class AstSandbox {
             parts.push(detail);
         }
 
+        if (errors.length > LISTED) parts.push(`... and ${errors.length - LISTED} more.`);
         return parts.join("\n");
     }
 }

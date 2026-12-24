@@ -197,6 +197,88 @@ describe("Layer 1 rejects a Python block without a body", () => {
     });
 });
 
+// ─── Layer 1: Python "unexpected indent" ────────────────────────────
+
+// Tree-sitter reads these without an error and Python refuses to run them.
+describe("Layer 1 rejects a Python line at a level of its own", () => {
+    it.each([
+        ["deeper than the line above", "def f(x):\n    y = 1\n        return y\n", 3],
+        ["after a block that column 0 closed", "def f(a):\n    if a:\n        b()\nc()\n    return a\n", 5],
+        ["a method", "class A:\n    x = 1\n\n        def g(self):\n            return 2\n", 4],
+        ["a decorated method", "class A:\n    x = 1\n\n        @cache\n        def g(self):\n            return 2\n", 4],
+        ["back to a level that nothing opened", "def f(a):\n    if a:\n        b()\n      c()\n    return a\n", 4],
+        ["else", "if a:\n    b()\n  else:\n    c()\n", 3],
+        ["except", "def f():\n    try:\n        b()\n      except E:\n        c()\n", 4],
+        ["in the middle of the file", "x = 1\n  y = 2\n", 2],
+        ["the first line of the file", "  x = 1\n", 1],
+        ["a tab after spaces", "def f():\n    x = 1\n\treturn x\n", 3],
+        ["a tab that reaches the same column as eight spaces", "if a:\n\tb()\n        c()\n", 3],
+        ["a block with a tab under a line with spaces", "def f():\n    if a:\n\treturn 1\n", 3],
+        ["a def deeper than its decorator", "class A:\n    @cache\n      def g(self):\n        return 2\n", 3],
+        ["an else that lost its if", "def f():\n    if a:\n        b()\n    c()\n    else:\n        d()\n", 5],
+        ["an else that lost its if, with a return", "def f():\n    if a:\n        b()\n    c()\n    else:\n        return 1\n", 5],
+        ["a finally at the margin", "def f():\n    try:\n        b()\n    except E:\n        c()\nfinally:\n    d()\n", 6],
+        ["with CRLF", "def f(x):\r\n    y = 1\r\n        return y\r\n", 3],
+    ])("%s", async (_label, code, line) => {
+        const res = await sandbox.validateCode(code, "python");
+        expect(res.valid).toBe(false);
+        expect(res.errors.map(e => e.line)).toContain(line);
+        expect(res.suggestion).toContain(`line ${line},`);
+    });
+
+    it.each([
+        ["calls, lists and conditions over several lines", "x = foo(1,\n      2)\ny = [\n1,\n]\nif (a and\n        b):\n    c()\nz = (a\n  .b())\n"],
+        ["comments at any level", "def f():\n    x = 1\n  # out\n        # in\n# margin\n    return x\n"],
+        ["text that starts at column 0", "def f():\n    x = \"\"\"\none\n  two\"\"\"\n    return x\n"],
+        ["lines joined with a backslash", "if a and \\\n  b:\n    x = 1; \\\n  y = 2\n    z = 3\nwith a() as b, \\\n     c() as d:\n    e()\n"],
+        ["statements on one line", "if a: b(); c()\nelse: d()\nx = 1; y = 2\n"],
+        ["every compound statement", "async def f():\n    try:\n        a()\n    except* E as e:\n        b()\n    else:\n        c()\n    finally:\n        d()\n    for x in y:\n        continue\n    else:\n        e()\n    while x:\n        break\n    async with g() as h:\n        pass\n    match x:\n        case 1:\n            return 1\n        case [a, b] if a:\n            return 2\n        case _:\n            pass\n    if x:\n        pass\n    elif y:\n        pass\n    else:\n        pass\n"],
+        ["blocks that each choose their level", "class A:\n  @property\n  def f(self):\n        return 1\n  if x:\n   y = 1\n   z = 2\n"],
+        ["tabs, and spaces after them inside a call", "class A:\n\tdef f(self):\n\t\tif a:\n\t\t\treturn g(1,\n\t\t\t         2)\n\t\treturn 3\n"],
+        ["names that begin like a keyword", "elsewhere: int = 1\ntrying: str\nfinally_: int = 2\n"],
+        ["a form feed", "x = 1\n\f\ndef f():\n    return 1\n\n\f\nclass A:\n    pass\n"],
+        ["a byte order mark", "\uFEFFx = 1\ny = 2\n"],
+        ["nothing", "\n\n"],
+    ])("valid Python still passes: %s", async (_label, code) => {
+        expect((await sandbox.validateCode(code, "python")).errors).toEqual([]);
+    });
+
+    it("what the file already had is not the edit's", async () => {
+        const before = "def f(x):\n    y = 1\n        return y\n\ndef g():\n    return 1\n";
+        expect((await sandbox.validateCode(before.replace("return 1", "return 2"), "python", before)).valid).toBe(true);
+        expect((await sandbox.validateCode(before.replace("    return 1", "    a = 1\n      return a"), "python", before)).valid).toBe(false);
+        // Python 2 takes a tab for eight spaces: a file that does so already may go on.
+        const mixed = "if a:\n\tb()\n        c()\n";
+        expect((await sandbox.validateCode(mixed + "\td()\n        e()\n", "python", mixed)).valid).toBe(true);
+    });
+
+    it("lines after another syntax error of the file are not judged", async () => {
+        const before = "class A:\n    def f(self):\n        x = $$\n        return x\n\n    def g(self):\n        return 1\n";
+        expect((await sandbox.validateCode(before.replace("return 1", "y = 1\n        return y"), "python", before)).errors).toEqual([]);
+    });
+
+    it("the answer lists the first ten lines of a block that is out of place", async () => {
+        const code = "def f():\n    x = 1\n" + Array.from({ length: 40 }, (_, i) => `        a${i}()\n`).join("");
+        const { errors, suggestion } = await sandbox.validateCode(code, "python");
+        expect(errors).toHaveLength(40);
+        expect(suggestion.split("\n")).toHaveLength(11);
+        expect(suggestion).toContain("... and 30 more.");
+    });
+
+    it("an edit that leaves one is refused and the file is untouched", async () => {
+        for (const via of ["edit", "batch_edit"] as const) {
+            const dir = tmp("nreki-pyindent-", { "a.py": PY_CLS });
+            const abs = path.join(dir, "a.py");
+            const res = via === "edit"
+                ? await semanticEdit(abs, "m", undefined, parser, sandbox, dir, "patch", false, "return 1", "x = 1\n      return x")
+                : await batchSemanticEdit([{ path: "a.py", symbol: "m", mode: "patch", search_text: "return 1", replace_text: "x = 1\n      return x" }], parser, sandbox, dir);
+            expect(res.success, via).toBe(false);
+            expect(res.error, via).toContain("unexpected indentation");
+            expect(fs.readFileSync(abs, "utf8"), via).toBe(PY_CLS);
+        }
+    });
+});
+
 // ─── Bug 4: batch_edit blind rule on small files ────────────────────
 
 describe("batch_edit has the small-file bypass that edit has", () => {
