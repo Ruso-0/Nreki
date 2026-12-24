@@ -393,6 +393,27 @@ function choose(ranked: Excerpt[], budget: number, costs: Map<string, number>, s
     const value = (e: Excerpt) => (e.anchor ? 20 : e.leads ? 10 : 0) + e.score * SAME_FILE ** (perFile.get(e.rel) ?? 0);
     const chosen: Excerpt[] = [];
     let used = 0;
+    // Reserve space only when both distinct files really fit. A failed attempt
+    // must not shorten an otherwise deliverable first result or consume a lead.
+    const first = pool[0];
+    if (matches && first && budget > 135 && first.score > 0 && !first.anchor && !pool.some(e => e.leads)) {
+        const second = pool.find(e => e.file !== first.file);
+        if (second && second.score >= 0.78 * first.score && measure(first, 135) > 135) {
+            const a = focus(first, matches, 125);
+            if (a) {
+                const left = budget - measure(a, 125);
+                const b = measure(second, left) <= left ? second : focus(second, matches, left);
+                if (b && measure(b, left) <= left) {
+                    chosen.push(a, b);
+                    used = budget - left + measure(b, left);
+                    perFile.set(a.rel, 1);
+                    perFile.set(b.rel, 1);
+                    pool.splice(pool.indexOf(second), 1);
+                    pool.shift();
+                }
+            }
+        }
+    }
     while (chosen.length < MAX_EXCERPTS && pool.length > 0) {
         let best = 0;
         for (let i = 1; i < pool.length; i++) if (value(pool[i]) > value(pool[best])) best = i;

@@ -242,6 +242,23 @@ describe("experimental precision for context with terms", () => {
         }
     });
 
+    it("shows both strong files as exact lines without waiting for a graph or granting full reads", async () => {
+        const source = (name: string) => [
+            `export function ${name}(x: number) {`,
+            ...Array.from({ length: 44 }, (_, i) => i === 20 ? "  x += sharedCharge(x);" : `  x += ${i} * x - ${i};`),
+            "  return x;", "}",
+        ].join("\n");
+        const { ask, deps, root } = await project({ "north.ts": source("north"), "south.ts": source("south") });
+        const graph = vi.spyOn(deps.engine, "findDependents");
+        const focused = vi.spyOn(deps.enforcer = new CognitiveEnforcer(root), "registerFocusedSymbols");
+        const text = await ask({ query: "Inspect sharedCharge", terms: ["sharedCharge"] });
+        const body = text.split("\n```")[0];
+        for (const file of ["north.ts", "south.ts"]) expect(body).toContain(`// ${file}:L`);
+        expect(body.match(/x \+= sharedCharge\(x\);/g)).toHaveLength(2);
+        expect(graph).not.toHaveBeenCalled();
+        expect(focused).not.toHaveBeenCalled();
+    });
+
     it("keeps a rare literal visible in E10 without changing the selected code", async () => {
         const rare = "config/dispatch.yml";
         const { ask } = await project({
