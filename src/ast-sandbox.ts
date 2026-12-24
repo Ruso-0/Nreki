@@ -31,6 +31,20 @@ export interface AstError {
     nodeType: string;
     /** The source line containing the error. */
     context: string;
+    /** The lines from this one to its own tell it, whatever the others say. */
+    since?: number;
+}
+
+/**
+ * Whether an error was in the text before an edit, where another one hid it: neither the lines that tell it changed, nor
+ * only those above them. It needs all its lines before the first that changes, or after the last.
+ */
+function hiddenBefore(original: string, code: string): (error: AstError) => boolean {
+    const old = original.split("\n"), now = code.split("\n"), shorter = Math.min(old.length, now.length);
+    let head = 0, tail = 0;
+    while (head < shorter && old[head] === now[head]) head++;
+    while (tail < shorter - head && old[old.length - 1 - tail] === now[now.length - 1 - tail]) tail++;
+    return ({ since, line }) => since !== undefined && (line <= head || since > now.length - tail);
 }
 
 export interface ValidationResult {
@@ -235,12 +249,12 @@ export class AstSandbox {
             if (now && then) [after, had] = [now, then];
         }
         const key = (e: AstError) => e.nodeType === MIXED_TABS ? e.nodeType : `${e.nodeType}\n${e.context.trim()}`;
-        const before = new Map<string, number>();
+        const before = new Map<string, number>(), hidden = hiddenBefore(original, code);
         for (const e of had) before.set(key(e), (before.get(key(e)) ?? 0) + 1);
         const errors = after.filter(e => {
             const left = before.get(key(e)) ?? 0;
             if (left > 0 && e.nodeType !== MIXED_TABS) before.set(key(e), left - 1);
-            return left === 0;
+            return left === 0 && !(had.length > 0 && hidden(e));
         });
         return errors.length === 0 ? { valid: true, errors: [], suggestion: "" }
             : { valid: false, errors, suggestion: this.generateSuggestion(errors) };

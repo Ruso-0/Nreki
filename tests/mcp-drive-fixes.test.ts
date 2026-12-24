@@ -252,6 +252,28 @@ describe("Layer 1 rejects a Python line at a level of its own", () => {
         expect((await sandbox.validateCode(mixed + "\td()\n        e()\n", "python", mixed)).valid).toBe(true);
     });
 
+    // The syntax error hid the line out of place: the edit that repaired it was refused, and so was every other one.
+    it.each([
+        ["its first error, above", "def f(a:\n    x = 1\n      y = 2\n    return x\n", "def f(a:", "def f(a):"],
+        ["its first error, below", "def g():\n    x = 1\n      y = 2\n    return (x\n", "return (x", "return x"],
+        ["the marks of a merge", "class A:\n<<<<<<< HEAD\n    x = 1\n=======\n    x = 2\n>>>>>>> b\n    def f(self):\n        return 1\n          z = 1\n",
+            "<<<<<<< HEAD\n    x = 1\n=======\n    x = 2\n>>>>>>> b\n", "    x = 1\n"],
+        ["its first error, before an else out of place", "x = (1\nif a:\n    b()\n  else:\n    c()\n", "x = (1", "x = 1"],
+    ])("an edit may repair %s and leave a line that was out of place", async (_label, before, search, replace) => {
+        const after = before.replace(search, replace);
+        expect(after).not.toBe(before);
+        expect((await sandbox.validateCode(after, "python")).valid).toBe(false);
+        expect((await sandbox.validateCode(after, "python", before)).errors).toEqual([]);
+    });
+
+    it("an edit of a file with a syntax error may not put a line out of place", async () => {
+        const before = "def f(a:\n    x = 1\n    y = 2\n    return x\n";
+        const check = async (after: string) => (await sandbox.validateCode(after, "python", before)).errors.map(e => e.line);
+        expect(await check("def f(a):\n    x = 1\n      y = 2\n    return x\n")).toEqual([3]);
+        // The lines are the same, and what is above them no longer opens their block.
+        expect(await check("f(a)\n    x = 1\n    y = 2\n    return x\n")).toEqual([2, 3, 4]);
+    });
+
     it("lines after another syntax error of the file are not judged", async () => {
         const before = "class A:\n    def f(self):\n        x = $$\n        return x\n\n    def g(self):\n        return 1\n";
         expect((await sandbox.validateCode(before.replace("return 1", "y = 1\n        return y"), "python", before)).errors).toEqual([]);

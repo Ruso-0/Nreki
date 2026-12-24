@@ -6,6 +6,7 @@
  */
 import type Parser from "web-tree-sitter";
 import type { AstError } from "../ast-sandbox.js";
+import { type Level, levelAfter } from "./python-lines.js";
 
 /** Python 2 allowed it: in a file that already did it, one more line is no error of the edit. */
 export const MIXED_TABS = "UNEXPECTED(mix of tabs and spaces in the indentation)";
@@ -17,23 +18,12 @@ const COMPOUND = /^(?:(?:if|for|while|try|with|match)_statement|(?:function|clas
 /** An `else:` that the lines above leave without its statement: the grammar takes it for a variable with a type, `else: b()`. */
 const STRAY = /(else|except|finally|try)[ \t]*:/y;
 
-/** Where a line's code begins, as Python counts it: a tab goes up to the next multiple of 8, and also counts as 1. */
-interface Level { column: number; narrow: number }
-
 /** The level of a node that starts a line of Python; null when code, or a `\` above, goes before it. */
 function levelOf(node: Parser.SyntaxNode, code: string): Level | null {
     const lineStart = node.startIndex - node.startPosition.column;
     const indentation = code.slice(lineStart, node.startIndex);
     if (!/^\uFEFF?[ \t\f]*$/.test(indentation) || /\\\r?\n$/.test(code.slice(Math.max(0, lineStart - 3), lineStart))) return null;
-    let column = 0, narrow = 0;
-    for (const mark of indentation) {
-        if (mark === "\f") column = narrow = 0;
-        else if (mark !== "\uFEFF") {
-            column += mark === "\t" ? 8 - column % 8 : 1;
-            narrow++;
-        }
-    }
-    return { column, narrow };
+    return levelAfter(indentation);
 }
 
 /**
@@ -43,15 +33,15 @@ function levelOf(node: Parser.SyntaxNode, code: string): Level | null {
 export function pythonIndentationErrors(root: Parser.SyntaxNode, code: string, located: boolean): AstError[] {
     const errors: AstError[] = [];
     let lines: string[] | undefined;
-    const report = (node: Parser.SyntaxNode, nodeType: string) => {
+    const report = (node: Parser.SyntaxNode, nodeType: string, since?: number) => {
         lines ??= code.split("\n");
         const { row, column } = node.startPosition;
-        errors.push({ line: row + 1, column: column + 1, nodeType, context: lines[row] ?? "" });
+        errors.push({ line: row + 1, column: column + 1, nodeType, context: lines[row] ?? "", since });
     };
-    const compare = (node: Parser.SyntaxNode, found: Level | null, expected: Level | null) => {
+    const compare = (node: Parser.SyntaxNode, found: Level | null, expected: Level | null, since?: number) => {
         if (!found || !expected) return;
-        if (found.column !== expected.column) report(node, `UNEXPECTED(indentation of ${found.column}, its block has ${expected.column})`);
-        else if (found.narrow !== expected.narrow) report(node, MIXED_TABS);
+        if (found.column !== expected.column) report(node, `UNEXPECTED(indentation of ${found.column}, its block has ${expected.column})`, since);
+        else if (found.narrow !== expected.narrow) report(node, MIXED_TABS, since);
     };
 
     // The blocks still to be read, each with the level of the statement it belongs to.
@@ -60,7 +50,7 @@ export function pythonIndentationErrors(root: Parser.SyntaxNode, code: string, l
         for (const part of statement.namedChildren) {
             if (part.type === "block") pending.push({ block: part, header: level });
             else if (PART.test(part.type)) {
-                if (!located || !statement.hasError) compare(part, levelOf(part, code), level);
+                if (!located || !statement.hasError) compare(part, levelOf(part, code), level, statement.startPosition.row + 1);
                 readParts(part, level);
             }
         }
@@ -69,6 +59,8 @@ export function pythonIndentationErrors(root: Parser.SyntaxNode, code: string, l
         const { block, header } = next;
         const judged = !located || !block.hasError;
         let expected: Level | null = block === root ? { column: 0, narrow: 0 } : null;
+        // The line of the last statement at the level of its block: what comes after it and goes deeper is out of place.
+        let settled = block === root ? 1 : undefined;
         for (const statement of block.namedChildren) {
             if (statement.type === "comment") continue;
             const compound = COMPOUND.test(statement.type);
@@ -76,10 +68,11 @@ export function pythonIndentationErrors(root: Parser.SyntaxNode, code: string, l
             if (judged && level) {
                 STRAY.lastIndex = statement.startIndex;
                 const stray = compound ? null : STRAY.exec(code);
-                if (stray) report(statement, `UNEXPECTED("${stray[1]}" without its statement)`);
-                else if (expected) compare(statement, level, expected);
+                if (stray) report(statement, `UNEXPECTED("${stray[1]}" without its statement)`, settled);
+                else if (expected) compare(statement, level, expected, level.column < expected.column ? undefined : settled);
                 else if (header && (level.column <= header.column || level.narrow <= header.narrow)) report(statement, MIXED_TABS);
                 expected ??= level;
+                if (level.column === expected.column) settled = statement.startPosition.row + 1;
             }
             if (compound) readParts(statement, level);
         }
