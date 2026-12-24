@@ -9,9 +9,12 @@ import { explicitAnyMessage, findNewAny } from "../utils/any-guard.js";
 import { newReactViolations } from "../eslint-sidecar.js";
 import { standaloneContractError } from "../kernel/backends/ts-compiler-wrapper.js";
 import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
+import { errorText } from "../ast-sandbox.js";
 import type { NativeEditRequest, NativeEditResponse } from "./native-edit-ipc.js";
 
 const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+/** One line at a wrong level leaves out of place all those of its block. */
+const ERRORS_SHOWN = 10;
 
 const deny = (error: string): NativeEditResponse => ({ status: "deny", error });
 
@@ -122,9 +125,9 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
         }
         const syntax = await deps.sandbox.validateCode(proposed, language, original ?? undefined);
         if (!syntax.valid) {
-            return deny(syntax.errors.length > 0
-                ? syntax.errors.map(e => `${target}:${e.line}:${e.column}: ${e.nodeType} — ${e.context}`).join("\n")
-                : syntax.suggestion);
+            const shown = syntax.errors.slice(0, ERRORS_SHOWN).map(e => `${target}:${e.line}:${e.column}: syntax error: ${errorText(e)}`);
+            if (syntax.errors.length > ERRORS_SHOWN) shown.push(`... and ${syntax.errors.length - ERRORS_SHOWN} more.`);
+            return deny(shown.join("\n") || syntax.suggestion);
         }
         const relative = path.relative(deps.engine.getProjectRoot(), file).replace(/\\/g, "/");
         const suppressions = await addedSuppressions(deps.sandbox, file, relative, language, original, proposed);

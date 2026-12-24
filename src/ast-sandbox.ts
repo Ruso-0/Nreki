@@ -35,6 +35,12 @@ export interface AstError {
     since?: number;
 }
 
+/** An error in one line: what is wrong, when the parser says it, and what the line reads. */
+export function errorText({ nodeType, context }: AstError): string {
+    const what = /^(MISSING|UNEXPECTED)\((.+)\)$/.exec(nodeType), line = context.split("\n")[0].trim();
+    return `${what ? `${what[1].toLowerCase()} ${what[2]}: ` : ""}${line.length > 200 ? `${line.slice(0, 200)}…` : line}`;
+}
+
 /**
  * Whether an error was in the text before an edit, where another one hid it: neither the lines that tell it changed, nor
  * only those above them. It needs all its lines before the first that changes, or after the last.

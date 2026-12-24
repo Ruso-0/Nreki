@@ -103,6 +103,27 @@ describe("native preflight validation", () => {
         expect((await validateNativeEdit(edit("= 1", "= ;"), deps)).status).toBe("deny");
         expect((await validateNativeEdit({ tool_name: "Write", tool_input: { file_path: "../escape.ts", content: "export {};" } }, deps)).status).toBe("deny");
     });
+    it("a line out of place in Python is refused, and its block does not fill the answer", async () => {
+        const { root, deps } = fixture();
+        deps.nrekiMode = "syntax";
+        const body = Array.from({ length: 200 }, (_, i) => `        self.value_${i} = compute(self.source, ${i}, retries=3)\n`).join("");
+        fs.writeFileSync(path.join(root, "a.py"), `class A:\n    def f(self):\n${body}        return self\n`);
+        const change = (old_string: string, new_string: string): NativeEditRequest => ({ tool_name: "Edit", tool_input: { file_path: "a.py", old_string, new_string } });
+        const { status, error = "" } = await validateNativeEdit(change("    def f(self):\n", "    def f(self):\n    log('f')\n"), deps);
+        expect(status).toBe("deny");
+        expect(error).toContain("a.py:4:9: syntax error: unexpected indentation of 8, its block has 4: self.value_0 = compute(self.source, 0, retries=3)");
+        expect(error.split("\n")).toHaveLength(11);
+        expect(error).toMatch(/\.\.\. and \d+ more\.$/);
+        expect((await validateNativeEdit(change("    def f(self):\n", "    def f(self):\n        log('f')\n"), deps)).status).toBe("allow");
+    });
+    it("a syntax error in a line of thousands of characters does not repeat it whole", async () => {
+        const { root, deps } = fixture();
+        deps.nrekiMode = "syntax";
+        fs.writeFileSync(path.join(root, "min.js"), `const a = [${"1, ".repeat(20_000)}1];\n`);
+        const { status, error = "" } = await validateNativeEdit({ tool_name: "Edit", tool_input: { file_path: "min.js", old_string: "const a = [", new_string: "const a = [(" } }, deps);
+        expect(status).toBe("deny");
+        expect(error.length).toBeLessThan(400);
+    });
     it("validates creation in syntax mode without creating the file", async () => {
         const { root, deps } = fixture();
         deps.nrekiMode = "syntax";

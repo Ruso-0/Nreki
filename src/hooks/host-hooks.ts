@@ -29,6 +29,7 @@ import type { NrekiInterceptResult, NrekiStructuredError } from "../kernel/types
 import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
 import { explicitAnyMessage, findNewAnys } from "../utils/any-guard.js";
 import { addedSuppressions, nativeEditContent } from "./native-edit-validator.js";
+import { errorText } from "../ast-sandbox.js";
 import { safePath } from "../utils/path-jail.js";
 import { logger } from "../utils/logger.js";
 import { sessionMemory } from "../session-memory.js";
@@ -175,7 +176,7 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
         if (!language) continue;
         const syntax = await deps.sandbox.validateCode(now, language, before ?? undefined);
         if (!syntax.valid) {
-            review.errors.push(...syntax.errors.slice(0, 3).map(e => ({ file: rel, line: e.line, column: e.column, code: "syntax", message: e.context })));
+            review.errors.push(...syntax.errors.slice(0, 3).map(e => ({ file: rel, line: e.line, column: e.column, code: "syntax", message: errorText(e) })));
             continue;
         }
         review.errors.push(...await lazinessIn(deps, file, rel, language, before, now));

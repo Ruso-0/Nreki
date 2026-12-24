@@ -288,6 +288,10 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.batch()).toContain("app/util.py:2");
         await s.edit("app/util.py", "return (a + b", "return a - b");
         expect(await s.batch()).toBe("NREKI: the errors it reported are fixed.");
+        await s.edit("app/util.py", "    return a - b", "    c = a\n      return c - b");
+        expect(await s.batch()).toContain("app/util.py:3:7 syntax unexpected indentation of 6, its block has 4: return c - b");
+        await s.edit("app/util.py", "      return c - b", "    return c - b");
+        expect(await s.batch()).toBe("NREKI: the errors it reported are fixed.");
         await s.edit("web/site.css", "color: red", "color: blue");
         expect(await s.batch()).toBe("");
     });
