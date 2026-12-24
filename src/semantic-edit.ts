@@ -31,6 +31,7 @@ import { saveBackup, getBackupPath, recordPostEdit } from "./undo.js";
 import { extractSignature, cleanSignature, extractImports, extractExports } from "./repo-map.js";
 import { countPayloadLines, payloadLineLimit, SYMBOL_REPLACE_LIMIT } from "./limits.js";
 import { findQualifiedChunk, findQualifiedChunks } from "./utils/qualified-name.js";
+import { pythonHeaderLine, pythonLogicalLine } from "./utils/python-lines.js";
 import crypto from "crypto";
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -369,56 +370,6 @@ export function suggestSymbolCase(chunks: ParsedChunk[], symbolName: string): st
 // ─── Indentation of a replace/insert payload ────────────────────────
 
 const leadingWs = (line: string): number => (/^[ \t]*/.exec(line) as RegExpExecArray)[0].length;
-
-/**
- * Last physical line of the Python logical line that starts at `start` (open
- * brackets, triple-quoted strings and a trailing backslash join lines), and
- * whether that logical line ends with ":" — i.e. it is a block header.
- */
-function pythonLogicalLine(lines: string[], start: number): { end: number; opensBlock: boolean } {
-    let depth = 0;
-    let quote: string | null = null; // delimiter of the string being scanned
-    for (let i = start; i < lines.length; i++) {
-        const line = lines[i];
-        let last = "";
-        let j = 0;
-        while (j < line.length) {
-            const ch = line[j];
-            if (quote !== null) {
-                if (ch === "\\") { j += 2; continue; }
-                if (line.startsWith(quote, j)) { j += quote.length; quote = null; last = "s"; continue; }
-                j++;
-                continue;
-            }
-            if (ch === "#") break;
-            if (ch === '"' || ch === "'") {
-                quote = line.startsWith(ch.repeat(3), j) ? ch.repeat(3) : ch;
-                j += quote.length;
-                continue;
-            }
-            if (ch === "(" || ch === "[" || ch === "{") depth++;
-            else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
-            if (ch !== " " && ch !== "\t") last = ch;
-            j++;
-        }
-        // Only a triple-quoted string spans lines.
-        if (quote !== null && quote.length === 1) quote = null;
-        if (depth === 0 && quote === null && last !== "\\") return { end: i, opensBlock: last === ":" };
-    }
-    return { end: lines.length - 1, opensBlock: false };
-}
-
-/** First declaration line after decorators, blank lines and comments. */
-function pythonHeaderLine(lines: string[]): number {
-    let header = 0;
-    while (header < lines.length) {
-        const t = lines[header].trim();
-        if (t === "" || t.startsWith("#")) header++;
-        else if (t.startsWith("@")) header = pythonLogicalLine(lines, header).end + 1;
-        else break;
-    }
-    return header;
-}
 
 /**
  * Python: the indentation — in the payload's own coordinates — that its lines

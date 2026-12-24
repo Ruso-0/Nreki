@@ -312,10 +312,13 @@ describe("a patch copied with another indentation takes the file's", () => {
         fs.writeFileSync(file, PYTHON);
         const flat = (replace: string) => batchSemanticEdit([{ path: file, symbol: "", mode: "patch",
             search_text: "if ready:\nfirst()\nsecond()\nreturn done", replace_text: replace }], parser, sandbox, root);
-        const guessed = await flat("if ready:\nfirst()\nsecond()\nreturn None");
+        const guessed = await flat("if ready:\nfirst()\nsecond()\nthird()\nreturn done");
         expect(guessed.success).toBe(false);
         expect(guessed.error).toContain("Copy its lines as the file has them");
         expect(fs.readFileSync(file, "utf8")).toBe(PYTHON);
+        // One that takes the place of another goes where that one was.
+        expect((await flat("if ready:\nfirst()\nsecond()\nreturn None")).error).toBeUndefined();
+        expect(fs.readFileSync(file, "utf8")).toBe(PYTHON.replace("return done", "return None"));
         // Either the first line alone lost its indentation, and LIMIT is the file's, or all of them did, and it is outer's.
         fs.writeFileSync(file, PYTHON + "\n\ndef inner():\n    return 1\n");
         const between = await batchSemanticEdit([{ path: file, symbol: "", mode: "patch",
@@ -336,6 +339,200 @@ describe("a patch copied with another indentation takes the file's", () => {
         expect(result.error?.length).toBeLessThan(2_000);
         expect(result.error).toMatch(/not found/);
     }, 60_000);
+});
+
+// Until 2026-12-24 the answer to these was that the edit was done, with lines in a block that is not theirs.
+describe("a patch whose two texts do not say in one way only how it writes the file's levels", () => {
+    const LOAD = "def load(path):\n    if path:\n        check(path)\n        log(path)\n    return open(path)\n";
+    const ENV = "class A:\n    def env(self):\n        if not self._env:\n            self.reset()\n        assert self._env\n        return self._env\n";
+    const TAIL = "class A:\n    def f(self):\n        return 1\n\n\ndef inner():\n    pass\n";
+    const SUM = "class A:\n    def f(self):\n        a = 1\n        b = 2\n        return a + b\n";
+    const SUM_JS = "class A {\n    f() {\n        const a = 1;\n        const b = 2;\n        return a + b;\n    }\n}\n";
+    const TABS = "class A:\n\tdef f(self):\n\t\treturn 1\n\n\ndef top():\n\treturn 0\n";
+    const ROWS = "def f(rows):\n\tfor r in rows:\n\t\tuse(r)\n\n\ndef g():\n\treturn 0\n";
+    const TWO = "def f(a):\n  if a:\n    x()\n\n\ndef g():\n  return 0\n";
+    const DEEP = "def f(a):\n\tif a:\n\t\tif b:\n\t\t\tif c:\n\t\t\t\tx()\n\n\ndef g():\n\treturn 0\n";
+    const IF = "class A:\n    def f(self, x):\n        if x:\n            x = g(x)\n        return x\n";
+    const IF_LOGS = IF.replace("x = g(x)\n", "x = g(x)\n            log(x)\n");
+    const IF_JS = "class A {\n    f(x) {\n        if (x) {\n            x = g(x);\n        }\n        return x;\n    }\n}\n";
+    const IF_JS_LOGS = IF_JS.replace("x = g(x);\n", "x = g(x);\n            log(x);\n");
+    // A lone mark of a text of several lines, in one of one line above.
+    const DOC = "def is_doc(line):\n    return line.startswith('\"\"\"')\n\n\n" + SUM;
+    const FENCE = "const FENCE = \"```\";\n\n" + SUM_JS;
+    const HEADER = "class A:\n    def f(self,\n              limit=1):\n        return limit\n";
+    const COLOR = "def f():\n    css = \"p { color: #222; }\"\n    return css\n";
+    const GO = "package a\n\nfunc f() {\n\tq := 1\n\trun(q)\n}\n";
+    const RUST = "impl<'a> A<'a> {\n    fn f(&'a self) {\n        let a = 1;\n        run(a);\n    }\n}\n";
+    const CPP = "struct A {\n    void f() {\n        auto a = 1;\n        run(a);\n    }\n};\n";
+    const KOTLIN = "class A {\n    val path = \"\"\"C:\\\"\"\"\n\n    fun f() {\n        val a = 1\n        run(a)\n    }\n}\n";
+    const SWITCH = "class A {\n    f(x) {\n        switch (x) {\n            case 1:\n                return 1;\n            default:\n                return 0;\n        }\n    }\n}\n";
+    const LIST = "export function List() {\n  return (\n    <div>\n      <Field>\n      </Field>\n\n      {/* The rows. */}\n    </div>\n  );\n}\n";
+    // [what, file, source, symbol, search, replacement, result]
+    const cases: Array<[string, string, string, string, string, string, string]> = [
+        ["all dedented, and the first line goes out of its block", "a.py", LOAD, "load",
+            "    log(path)\nreturn open(path)\n", "log(path)\nreturn open(path)\n", LOAD.replace("        log(path)", "    log(path)")],
+        ["search_text lost part of it and replace_text all", "a.py", ENV, "env",
+            "    assert self._env\n    return self._env\n", "assert self._env is not None\nreturn self._env\n",
+            ENV.replace("assert self._env\n", "assert self._env is not None\n")],
+        ["part of the first line's, before code at the margin", "a.py", TAIL, "",
+            "    return 1\n\n\ndef inner():", "    x = 1\n    y = 2\n    return x\n\n\ndef inner():",
+            TAIL.replace("return 1", "x = 1\n        y = 2\n        return x")],
+        ["part of the first line's, and at the end of the next line's", "a.py", SUM, "f",
+            "    b = 2\n    ", "    b = 2\n    c = 3\n    ", SUM.replace("b = 2\n", "b = 2\n        c = 3\n")],
+        ["the same in JavaScript", "a.js", SUM_JS, "f",
+            "    const b = 2;\n    ", "    const b = 2;\n    const c = 3;\n    ", SUM_JS.replace("b = 2;\n", "b = 2;\n        const c = 3;\n")],
+        ["eight spaces for a tab", "tabs.py", TABS, "f",
+            "                return 1", "                return 1\n\n        def g(self):\n                return 2",
+            TABS.replace("\t\treturn 1", "\t\treturn 1\n\n\tdef g(self):\n\t\treturn 2")],
+        ["eight spaces for a tab, back to a level it does not quote", "tabs.py", ROWS, "f",
+            "                use(r)", "                use(r)\n        done()", ROWS.replace("\t\tuse(r)", "\t\tuse(r)\n\tdone()")],
+        ["a tab for two spaces", "two.py", TWO, "f", "\t\tx()", "\t\tx()\n\ty()", TWO.replace("    x()", "    x()\n  y()")],
+        ["two spaces for a tab, two levels back", "tabs.py", DEEP, "f",
+            "        x()", "        x()\n    y()", DEEP.replace("\t\t\t\tx()", "\t\t\t\tx()\n\t\ty()")],
+        ["none in search_text, the file's in replace_text", "a.py", IF, "f",
+            "x = g(x)\nreturn x", "            x = g(x)\n            log(x)\n        return x", IF_LOGS],
+        ["part of it in search_text, the file's in replace_text", "a.py", IF, "f",
+            "    x = g(x)\nreturn x", "            x = g(x)\n            log(x)\n        return x", IF_LOGS],
+        ["a whole block dedented in search_text, the file's in replace_text", "a.py", IF, "f",
+            "if x:\n    x = g(x)\nreturn x", "        if x:\n            x = g(x)\n            log(x)\n        return x", IF_LOGS],
+        ["part of it after a line break, the file's in replace_text", "a.py", IF, "f",
+            "\n    return x\n", "\n        log(x)\n        return x\n", IF.replace("        return x", "        log(x)\n        return x")],
+        ["part of it, the file's in replace_text", "a.py", IF, "f",
+            "    return x", "        log(x)\n        return x", IF.replace("        return x", "        log(x)\n        return x")],
+        ["none in search_text, the file's in replace_text, in JavaScript", "a.js", IF_JS, "f",
+            "x = g(x);\n}\nreturn x;", "            x = g(x);\n            log(x);\n        }\n        return x;", IF_JS_LOGS],
+        ["a whole block dedented in search_text, the file's in replace_text, in JavaScript", "a.js", IF_JS, "f",
+            "if (x) {\n    x = g(x);\n}", "        if (x) {\n            x = g(x);\n            log(x);\n        }", IF_JS_LOGS],
+        ["a lone mark of a text above, part of the first line's", "a.py", DOC, "f",
+            "    b = 2", "    b = 2\n        c = 3", DOC.replace("b = 2\n", "b = 2\n        c = 3\n")],
+        ["a lone mark of a text above, the file's but for the first line", "a.py", DOC, "f",
+            "b = 2\nreturn a + b", "b = 2\n        c = 3\n        return a + b", DOC.replace("b = 2\n", "b = 2\n        c = 3\n")],
+        ["a lone mark of a template above", "a.js", FENCE, "f",
+            "const b = 2;\nreturn a + b;", "const b = 2;\n        const c = 3;\n        return a + b;",
+            FENCE.replace("b = 2;\n", "b = 2;\n        const c = 3;\n")],
+        ["none, a line before the one it quotes", "a.py", IF, "f",
+            "return x", "log(x)\nreturn x", IF.replace("        return x", "        log(x)\n        return x")],
+        ["none, a function at the margin after the line it quotes", "a.py", IF, "",
+            "return x", "return x\n\n\ndef top():\n    return 1", IF + "\n\ndef top():\n    return 1\n"],
+        ["none, under the end of a header of several lines", "a.py", HEADER, "f",
+            "      limit=1):\nreturn limit", "      limit=1):\nlog(limit)\nreturn limit", HEADER.replace("        return limit", "        log(limit)\n        return limit")],
+        ["none, under a text that looks like a header", "a.py", COLOR, "f",
+            "css = \"p { color: #222; }\"\nreturn css", "css = \"p { color: #222; }\"\nlog(css)\nreturn css", COLOR.replace("    return css", "    log(css)\n    return css")],
+        ["none, a line before the one it quotes, in JavaScript", "a.js", SUM_JS, "f",
+            "return a + b;", "log(a);\nreturn a + b;", SUM_JS.replace("        return", "        log(a);\n        return")],
+        ["none, a new block around the line it quotes, in JavaScript", "a.js", SUM_JS, "f",
+            "return a + b;", "if (a) {\n    return a + b;\n}", SUM_JS.replace("        return a + b;", "        if (a) {\n            return a + b;\n        }")],
+        ["none, a new block around the line it quotes, in Go", "a.go", GO, "f",
+            "run(q)", "if q > 0 {\n\trun(q)\n}", GO.replace("\trun(q)", "\tif q > 0 {\n\t\trun(q)\n\t}")],
+        ["none, in CSS", "a.css", ".a {\n  color: red;\n}\n", "", "color: red;", "color: red;\nmargin: 0;", ".a {\n  color: red;\n  margin: 0;\n}\n"],
+        ["none, in JSON", "a.json", "{\n  \"a\": {\n    \"b\": 1\n  }\n}\n", "", "\"b\": 1", "\"b\": 1,\n\"c\": 2", "{\n  \"a\": {\n    \"b\": 1,\n    \"c\": 2\n  }\n}\n"],
+        ["none, in HTML", "a.html", "<div>\n  <p>one</p>\n</div>\n", "", "<p>one</p>", "<p>one</p>\n<p>two</p>", "<div>\n  <p>one</p>\n  <p>two</p>\n</div>\n"],
+        ["none on the first line, a case under another", "a.js", SWITCH, "f",
+            "case 1:\n                return 1;", "case 1:\n            case 2:\n                return 1;", SWITCH.replace("            case 1:\n", "            case 1:\n            case 2:\n")],
+        ["none, around a template, which stays as given", "a.js", SUM_JS, "f",
+            "const a = 1;", "const a = `\nselect 1\n  from t\n`;\nlog(a);", SUM_JS.replace("a = 1;", "a = `\nselect 1\n  from t\n`;\n        log(a);")],
+        ["part of the first line's, around a template, which stays as given", "a.js", SUM_JS, "f",
+            "    const a = 1;", "    const a = `\nselect 1\n  \n  from t\n`;\n    log(a);", SUM_JS.replace("a = 1;", "a = `\nselect 1\n  \n  from t\n`;\n        log(a);")],
+        ["none, around a Rust text, which stays as given", "a.rs", RUST, "f",
+            "let a = 1;", "let a = \"\nselect *\n  from t\n\";\nlog(a);", RUST.replace("a = 1;", "a = \"\nselect *\n  from t\n\";\n        log(a);")],
+        ["none, around a raw Rust text, which stays as given", "a.rs", RUST, "f",
+            "let a = 1;", "let a = r#\"\n{\n  \"a\": 1\n}\n\"#;\nlog(a);", RUST.replace("a = 1;", "a = r#\"\n{\n  \"a\": 1\n}\n\"#;\n        log(a);")],
+        ["none, around a raw C++ text, which stays as given", "a.cpp", CPP, "f",
+            "auto a = 1;", "auto a = R\"sql(\nselect \"b\"\n  from t\n)sql\";\nlog(a);", CPP.replace("a = 1;", "a = R\"sql(\nselect \"b\"\n  from t\n)sql\";\n        log(a);")],
+        ["none, around a Go text, which stays as given", "a.go", GO, "f",
+            "q := 1", "q := `\nselect 1\n  from t\n`\nlog(q)", GO.replace("q := 1", "q := `\nselect 1\n  from t\n`\n\tlog(q)")],
+        ["none, under a Go text that ends in a backslash", "a.go", "package a\n\nconst sep = `\n\\`\n" + GO.slice(9), "f",
+            "run(q)", "if q > 0 {\n\trun(q)\n}", "package a\n\nconst sep = `\n\\`\n" + GO.slice(9).replace("\trun(q)", "\tif q > 0 {\n\t\trun(q)\n\t}")],
+        ["none, under a Kotlin text that ends in a backslash", "a.kt", KOTLIN, "f",
+            "run(a)", "log(a)\nrun(a)", KOTLIN.replace("        run(a)", "        log(a)\n        run(a)")],
+        ["none, around a <pre>, which stays as given", "a.html", "<div>\n    <section>\n        <p>one</p>\n    </section>\n</div>\n", "",
+            "<p>one</p>", "<pre>\nline 1\n  line 2\n</pre>\n<p>two</p>", "<div>\n    <section>\n        <pre>\nline 1\n  line 2\n</pre>\n        <p>two</p>\n    </section>\n</div>\n"],
+        ["none on the first line, under a comment of JSX", "a.jsx", LIST, "List",
+            "\n{/* The rows. */}\n", "\n{/* The rows. */}\n      <Rows />\n", LIST.replace("The rows. */}\n", "The rows. */}\n      <Rows />\n")],
+        ["tabs for spaces, none on the first line", "a.js", SUM_JS, "A",
+            "return a + b;\n    }\n}", "return a + b;\n    }\n\n\tg() {\n\t\treturn 0;\n\t}\n}", SUM_JS.replace("b;\n    }\n", "b;\n    }\n\n    g() {\n        return 0;\n    }\n")],
+        ["tabs of four for spaces, and two spaces left over", "a.jsx", LIST, "List",
+            "\n\t  <Field>\n", "\n\t  <Field>\n\t\t<Input />\n", LIST.replace("<Field>\n", "<Field>\n        <Input />\n")],
+    ];
+    const routes: Array<[string, Apply]> = [...tools,
+        ["batch_edit without a symbol", (file, _symbol, search, replace) =>
+            batchSemanticEdit([{ path: file, symbol: "", mode: "patch", search_text: search, replace_text: replace }], parser, sandbox, root)]];
+    describe.each(routes)("%s", (route, apply) => {
+        it.each(cases.filter(([, , , symbol]) => symbol !== "" || route.endsWith("symbol")))("%s (%s)", async (_name, base, source, symbol, search, replace, expected) => {
+            expect(expected).not.toBe(source);
+            for (const eol of ["\n", "\r\n"]) {
+                const inFile = (text: string) => text.replace(/\n/g, eol);
+                const file = path.join(root, "levels-" + route.replace(/\W/g, "-") + base);
+                fs.writeFileSync(file, inFile(source));
+                const result = await apply(file, symbol, search, replace);
+                expect(result.error).toBeUndefined();
+                expect(fs.readFileSync(file, "utf8")).toBe(inFile(expected));
+            }
+        });
+
+        // [what, source, symbol, search, replacement]
+        const doubts: Array<[string, string, string, string, string]> = [
+            ["a line in the place of two of different levels", LOAD, "load", "    log(path)\nreturn open(path)", "return open(path, 'rb')"],
+            ["one new line where search_text lost part of its indentation and replace_text all", "class A:\n    def f(self):\n        foo()\n", "f",
+                "    foo()", "foo(1)\nbar()"],
+        ];
+        it.each(doubts)("Python: %s is a doubt, and nothing is written", async (_name, source, symbol, search, replace) => {
+            const file = path.join(root, "doubt-" + route.replace(/\W/g, "-") + "a.py");
+            fs.writeFileSync(file, source);
+            const result = await apply(file, symbol, search, replace);
+            expect(result.success).toBe(false);
+            expect(result.error).toContain("Copy its lines as the file has them");
+            expect(fs.readFileSync(file, "utf8")).toBe(source);
+        });
+
+        // Each left the file broken as it reads, and was made to fit with lines that both texts write alike in another block.
+        const mistakes: Array<[string, string, string, string, string]> = [
+            ["a block left without its only line",
+                "class A:\n    def e(self):\n        return 0\n\n    # Whether it takes x.\n    def f(self, x):\n        y = g(x)\n        if y:\n            return False\n        return True\n\n    def h(self):\n        return 1\n", "A",
+                "# Whether it takes x.\ndef f(self, x):\n    y = g(x)\n    if y:\n        return False", "# Whether it takes x.\ndef f(self, x):\n    y = g(x)\n    if y:"],
+            ["a block left without its header", "def f(x):\n    if x:\n        x = g(x)\n\n    return x\n", "f",
+                "\nif x:\n    x = g(x)\n\nreturn x", "\n    x = g(x)\n\nreturn x"],
+        ];
+        it.each(mistakes)("Python: %s is a syntax error, and nothing is written", async (_name, source, symbol, search, replace) => {
+            const file = path.join(root, "mistake-" + route.replace(/\W/g, "-") + "a.py");
+            fs.writeFileSync(file, source);
+            const result = await apply(file, symbol, search, replace);
+            expect(result.success).toBe(false);
+            expect(result.error).toMatch(/syntax|indent/i);
+            expect(fs.readFileSync(file, "utf8")).toBe(source);
+        });
+
+        it.each([["a.js", SUM_JS, "const a = 1;\nconst b = 2;"], ["a.py", SUM, "      a = 1\n      b = 2"], ["b.py", LOAD, "    log(path)\nreturn open(path)"]])(
+            "two texts that are the same change nothing (%s)", async (base, source, text) => {
+                const file = path.join(root, "same-" + route.replace(/\W/g, "-") + base);
+                fs.writeFileSync(file, source);
+                await apply(file, source === LOAD ? "load" : "f", text, text);
+                expect(fs.readFileSync(file, "utf8")).toBe(source);
+            });
+
+        it("a line with part of an indentation is not taken for the end of a deeper one", async () => {
+            const source = "def f(x):\n    if x:\n        if g(x):\n            return x\n    return x\n";
+            const file = path.join(root, "deeper-" + route.replace(/\W/g, "-") + "a.py");
+            fs.writeFileSync(file, source);
+            const result = await apply(file, "f", "      return x", "      return x + 1");
+            expect(result.success).toBe(false);
+            expect(result.error).toMatch(/ambiguous/);
+            expect(fs.readFileSync(file, "utf8")).toBe(source);
+        });
+    });
+
+    it("a text that fits in no way is written as given: another patch brings its block", async () => {
+        const source = "def f(a):\n    x = 1\n    y = 2\n    z = 3\n    return a\n";
+        const file = path.join(root, "block-by-another.py");
+        fs.writeFileSync(file, source);
+        const patch = (search_text: string, replace_text: string) => ({ path: file, symbol: "", mode: "patch" as const, search_text, replace_text });
+        const result = await batchSemanticEdit([
+            patch("    x = 1\n", "    if a:\n        x = 1\n"),
+            patch("y = 2\n    z = 3", "    y = 2\n        z = 3"),
+        ], parser, sandbox, root);
+        expect(result.error).toBeUndefined();
+        expect(fs.readFileSync(file, "utf8")).toBe("def f(a):\n    if a:\n        x = 1\n        y = 2\n        z = 3\n    return a\n");
+    });
 });
 
 // The spaces before the deleted line were left there, in front of the next line: Python code with a line at a level
