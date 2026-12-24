@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **An error that was already there no longer refuses a correct edit.** `edit`, `batch_edit` and the check of native edits refuse only the errors an edit adds, but an old error counted as a new one when TypeScript worded it differently afterwards. That happened when "Did you mean…?" came or went, since only the first ten unknown names get it; when a type was printed with its fields in another order, or with the field or the `undefined` that the edit gave it; when an object or a call lacked less than before; and when the edit renamed the function, the test or the type that the error names. In a copy of this repository without its packages, adding a function to `src/monitor.ts` was refused for a `Buffer` that had always been there. In four packages of public projects, 87 of 297 correct renames around an old error were refused, and none is now. A name that the edit gets wrong is still refused, also when it takes the place of another wrong one.
+
 ## [14.4.0] - 2026-12-24
 
 **Upgrade soon.** Earlier versions can put the passwords, tokens and keys of settings files, Kubernetes Secrets included, in an agent's conversation. They can also write a Python patch in the wrong column and answer success. For a project installation, run `npx nreki@14.4.0 init --project` in that project. For a user installation, run `npx nreki@14.4.0 init --global`. Restart the editors and agent sessions that use NREKI. Indexes and memory of 14.3.0 stay valid.

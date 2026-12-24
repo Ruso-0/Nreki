@@ -17,7 +17,6 @@
 
 import * as ts from "typescript";
 import * as path from "path";
-import * as crypto from "crypto";
 import picomatch from "picomatch";
 // ─── Inlined Types (formerly in language-backend.ts) ────────────────
 
@@ -178,153 +177,8 @@ export function isAdditiveDeclarationChange(preDts: string, postDts: string): bo
     return addedCount > 0;
 }
 
-/** The name a declaration gives its scope ("Class", "method", "CONFIG"), or null. */
-function declarationName(node: ts.Node): string | null {
-    const name = (node as ts.NamedDeclaration).name;
-    if (!name || !(ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name))) return null;
-    return ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isVariableDeclaration(node)
-        || ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node) || ts.isInterfaceDeclaration(node)
-        || ts.isTypeAliasDeclaration(node) || ts.isEnumDeclaration(node) || ts.isModuleDeclaration(node)
-        ? name.text : null;
-}
-
-/** A function or class value with no name of its own: arrow functions, function and class expressions, constructors, static blocks, computed-name methods. */
-function isAnonymousScope(node: ts.Node): boolean {
-    if (ts.isArrowFunction(node) || ts.isConstructorDeclaration(node) || ts.isClassStaticBlockDeclaration(node)) return true;
-    if (ts.isFunctionExpression(node) || ts.isClassExpression(node) || ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) {
-        return node.name === undefined;
-    }
-    return (ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node))
-        && declarationName(node) === null;
-}
-
-/**
- * How an anonymous scope is told from its siblings: `it("lists")`, `then()`,
- * `[1]` (array element), `onClick`, `default`, `constructor`. null when the
- * declaration holding it names it (`const f = () => …`, `{ key: () => … }`).
- * `ancestors` ends with its parent (syntactic diagnostics come from files the
- * binder may not have given parent pointers yet).
- */
-function anonymousLabel(node: ts.Node, ancestors: readonly ts.Node[], sf: ts.SourceFile): string | null {
-    if (ts.isConstructorDeclaration(node)) return "constructor";
-    if (ts.isClassStaticBlockDeclaration(node)) return "static";
-    if (ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) {
-        return `[${node.name.getText(sf).slice(0, 60)}]`;
-    }
-    if (ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some(m => m.kind === ts.SyntaxKind.DefaultKeyword)) return "default";
-    let child: ts.Node = node;
-    let i = ancestors.length - 1;
-    // Look through (…), `as T`, `satisfies T`, `<T>x`, `x!`.
-    while (i >= 0 && (ts.isParenthesizedExpression(ancestors[i]) || ts.isAsExpression(ancestors[i]) || ts.isSatisfiesExpression(ancestors[i])
-        || ts.isTypeAssertionExpression(ancestors[i]) || ts.isNonNullExpression(ancestors[i]))) {
-        child = ancestors[i--];
-    }
-    const parent = ancestors[i];
-    if (!parent) return "fn";
-    if (declarationName(parent) !== null) return null;
-    if (ts.isExportAssignment(parent)) return "default";
-    if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) {
-        const args = parent.arguments ?? [];
-        if (!args.some(a => a === child)) return "fn"; // the callee: an IIFE
-        const callee = ts.isPropertyAccessExpression(parent.expression) ? parent.expression.name.text
-            : ts.isIdentifier(parent.expression) ? parent.expression.text : "call";
-        const first = args[0];
-        const tag = first && first !== child && (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first))
-            ? JSON.stringify(first.text.slice(0, 60)) : "";
-        return `${callee}(${tag})`;
-    }
-    if (ts.isArrayLiteralExpression(parent)) return `[${parent.elements.findIndex(e => e === child)}]`;
-    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.right === child) {
-        return ts.isPropertyAccessExpression(parent.left) ? parent.left.name.text
-            : ts.isIdentifier(parent.left) ? parent.left.text : "fn";
-    }
-    const attribute = ancestors[i - 1];
-    if (ts.isJsxExpression(parent) && attribute && ts.isJsxAttribute(attribute)) return attribute.name.getText(sf);
-    return "fn";
-}
-
-/** What a position belongs to, for the error baseline (see baselineEntry). */
-interface DiagnosticSite {
-    /** "Class.method", "CONFIG", "handlers.[1]#1.count", `describe("api")#1.it("lists")#1`. */
-    owners: string;
-    /**
-     * The same chain without what an insertion shifts (`#k`, an array index):
-     * "handlers.[].count", `describe("api").it("lists")`. A test's name stays:
-     * the body of `it("adds")` moved into `it("subtracts")` is a new error.
-     */
-    shape: string;
-    /** Source of the innermost anonymous scope in `owners`, or null. */
-    anonymousText: string | null;
-}
-
-/**
- * "Class.method", "fn", "CONFIG": the declarations that hold a position. A
- * baseline error is tied to its declaration, not to its line (lines move with
- * every edit above them). Keyed by file + code + message only, fixing an old
- * error in one function and adding the same one in another function of the
- * file kept the count, and the new error was accepted.
- *
- * Anonymous scopes (callbacks, array elements) count too, as their label and
- * place among same-label siblings of their scope: two callbacks of a
- * `handlers` array that each declared `count` both read "handlers.count", and
- * moving an error from the first to the second was accepted (audit of 0d48ca4).
- */
-function diagnosticSite(sf: ts.SourceFile, pos: number): DiagnosticSite {
-    const owners: string[] = [];
-    const shape: string[] = [];
-    let anonymousText: string | null = null;
-    const ancestors: ts.Node[] = [];
-    /** Anonymous scopes of each label seen before `pos` in the current scope. */
-    let before = new Map<string, number>();
-    const countBefore = (node: ts.Node): void => {
-        if (isAnonymousScope(node)) {
-            const label = anonymousLabel(node, ancestors, sf);
-            if (label !== null) before.set(label, (before.get(label) ?? 0) + 1);
-            return;
-        }
-        if (declarationName(node) !== null) return; // a scope of its own
-        ancestors.push(node);
-        ts.forEachChild(node, countBefore);
-        ancestors.pop();
-    };
-    let node: ts.Node = sf;
-    for (;;) {
-        ancestors.push(node);
-        // The child holding `pos`; the ones before it are counted on the way.
-        const next = ts.forEachChild(node, (child): ts.Node | undefined => {
-            if (child.end <= pos) { countBefore(child); return undefined; }
-            return pos >= child.pos ? child : undefined;
-        });
-        if (!next) break;
-        const name = declarationName(next);
-        if (name !== null) {
-            owners.push(name);
-            shape.push(name);
-            before = new Map();
-        } else if (isAnonymousScope(next)) {
-            const label = anonymousLabel(next, ancestors, sf);
-            if (label !== null) {
-                owners.push(`${label}#${(before.get(label) ?? 0) + 1}`);
-                shape.push(/^\[\d+\]$/.test(label) ? "[]" : label);
-                anonymousText = sf.text.slice(next.getStart(sf), next.end);
-            }
-            before = new Map();
-        }
-        node = next;
-    }
-    return { owners: owners.join("."), shape: shape.join("."), anonymousText };
-}
-
 /** Member names of lib.dom's concrete element and event interfaces, by lib.dom's source file (programs share it). */
 const domMembersOf = new WeakMap<ts.SourceFile, ReadonlySet<string>>();
-
-/** One error of the baseline, findable by either key (see getDiagnostics). */
-interface BaselineEntry {
-    /** File, owner chain (anonymous scopes by label and place), code, message. */
-    fine: string;
-    /** File, shape (owner chain minus what an insertion shifts), code, message and the innermost anonymous scope's source; null outside one. */
-    content: string | null;
-}
 
 /** A script's top-level declarations are global; `declare global` and `declare module "x"` reach files that never import this one. */
 function declaresGlobals(sf: ts.SourceFile): boolean {
@@ -352,8 +206,8 @@ interface ContractWalk {
 }
 
 import { detectFileSignatureRegressions } from "../ttrd.js";
-import { dependenciesMissing } from "../missing-dependencies.js";
-import { escapeRegExp } from "../../utils/imports.js";
+import { asksForPackage, dependenciesMissing } from "../missing-dependencies.js";
+import { TsErrorBaseline, errorText, withoutSuggestion } from "./ts-error-baseline.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
 import { logger } from "../../utils/logger.js";
@@ -440,7 +294,7 @@ export async function standaloneContractError(
         const sf = preProg.getProgram().getSourceFile(dts);
         if (!sf) continue;
         for (const d of [...preProg.getProgram().getSyntacticDiagnostics(sf), ...preProg.getProgram().getSemanticDiagnostics(sf)]) {
-            preDtsErrors.add(`TS${d.code}|${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`);
+            preDtsErrors.add(errorText(d));
         }
     }
     const postProg = buildProgram(proposed);
@@ -449,8 +303,7 @@ export async function standaloneContractError(
         const sf = postProg.getProgram().getSourceFile(dts);
         if (!sf) continue;
         for (const d of [...postProg.getProgram().getSyntacticDiagnostics(sf), ...postProg.getProgram().getSemanticDiagnostics(sf)]) {
-            const key = `TS${d.code}|${ts.flattenDiagnosticMessageText(d.messageText, "\n")}`;
-            if (!preDtsErrors.has(key)) {
+            if (!preDtsErrors.has(errorText(d))) {
                 return `NREKI: ${path.basename(dts)} has declaration error TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`;
             }
         }
@@ -549,7 +402,7 @@ export class TsCompilerWrapper {
     private activeSubconfig?: { path: string; backend: TsCompilerWrapper };
     public implicitJsMode = false;
     public projectRoot = "";
-    private dtsBaseline = { byFine: new Map<string, BaselineEntry[]>(), byContent: new Map<string, BaselineEntry[]>() };
+    private dtsBaseline = new TsErrorBaseline("");
 
     // ─── Compiler Infrastructure (owned by backend, referenced by kernel) ───
     public host!: ts.CompilerHost;
@@ -575,17 +428,14 @@ export class TsCompilerWrapper {
     private programGeneration = 0;
 
     // ─── Diagnostic State (moved from kernel) ───
-    /** The errors before the edit, by each of their keys (see BaselineEntry). */
-    private baseline = { byFine: new Map<string, BaselineEntry[]>(), byContent: new Map<string, BaselineEntry[]>(), size: 0 };
+    /** The errors before the edit. */
+    private baseline = new TsErrorBaseline("");
+    /** Those that implicit JS mode does not report. A similar name that the edit declares can bring one out. */
+    private unreported = new TsErrorBaseline("");
     private lastRawDiagnostics: ts.Diagnostic[] = [];
 
     // POSIX normalization — delegates to shared utility
     private toPosix(p: string): string { return toPosixUtil(p); }
-
-    // Pre-compiled regexes for baselineEntry (avoids 3 RegExp per diagnostic)
-    private rootRegex?: RegExp;
-    private nativeRootRegex?: RegExp;
-    private nativePosixRegex?: RegExp;
 
     /**
      * Read tsconfig.json and initialize compilerOptions + rootNames.
@@ -1040,31 +890,6 @@ export class TsCompilerWrapper {
 
     // ─── Diagnostic Methods (moved from kernel) ───
 
-    private baselineEntry(diag: ts.Diagnostic): BaselineEntry {
-        const file = diag.file
-            ? this.toPosix(path.resolve(this.projectRoot, diag.file.fileName))
-            : "GLOBAL";
-        let msg = ts.flattenDiagnosticMessageText(diag.messageText, "\n");
-        // FIX: Use pre-compiled regexes instead of creating 3 new RegExp per diagnostic.
-        if (!this.rootRegex) {
-            const nativeRoot = path.resolve(this.projectRoot);
-            const nativePosix = nativeRoot.replace(/\\/g, "/");
-            this.rootRegex = new RegExp(escapeRegExp(this.projectRoot), "ig");
-            this.nativeRootRegex = new RegExp(escapeRegExp(nativeRoot), "ig");
-            this.nativePosixRegex = new RegExp(escapeRegExp(nativePosix), "ig");
-        }
-        msg = msg.replace(this.rootRegex, "<ROOT>");
-        msg = msg.replace(this.nativeRootRegex!, "<ROOT>");
-        msg = msg.replace(this.nativePosixRegex!, "<ROOT>");
-        const site = diag.file && diag.start !== undefined ? diagnosticSite(diag.file, diag.start) : null;
-        const hash = (s: string): string => crypto.createHash("sha256").update(s).digest("hex");
-        const tail = `TS${diag.code}|${msg}`;
-        return {
-            fine: hash(`${file}|${site?.owners ?? ""}|${tail}`),
-            content: site && site.anonymousText !== null ? hash(`${file}|${site.shape}|${tail}|${site.anonymousText}`) : null,
-        };
-    }
-
     /** The installation can deprive a callback of its contextual type. It cannot
      * justify dropping unrelated untyped parameters, even in the same file. */
     private lostCallbackContext(diag: ts.Diagnostic, program: ts.Program): boolean {
@@ -1085,6 +910,14 @@ export class TsCompilerWrapper {
         return unresolved && dependenciesMissing(diag.file.fileName, this.projectRoot);
     }
 
+    /** The installation causes it, not the edit. An unknown name that asks for a
+     * package reads as a typo once the file has a similar one (`Buffer`, next to a `buffer`). */
+    private missesPackages(diag: ts.Diagnostic, program: ts.Program): boolean {
+        const { code } = withoutSuggestion(diag);
+        if (diag.file && code !== diag.code && asksForPackage(code)) return dependenciesMissing(diag.file.fileName, this.projectRoot);
+        return this.lostCallbackContext(diag, program);
+    }
+
     private toStructured(diag: ts.Diagnostic): NrekiStructuredError {
         const pos = diag.file && diag.start != null
             ? ts.getLineAndCharacterOfPosition(diag.file, diag.start)
@@ -1101,20 +934,11 @@ export class TsCompilerWrapper {
     }
 
     public captureBaseline(targetFiles: Set<string> | undefined, mode: string): void {
-        const baseline = { byFine: new Map<string, BaselineEntry[]>(), byContent: new Map<string, BaselineEntry[]>(), size: 0 };
-        this.baseline = baseline;
-        if (!this.builderProgram) return;
-        const program = this.builderProgram.getProgram();
-        const add = (map: Map<string, BaselineEntry[]>, key: string, entry: BaselineEntry): void => {
-            const list = map.get(key);
-            if (list) list.push(entry); else map.set(key, [entry]);
-        };
-        const processDiag = (diag: ts.Diagnostic) => {
-            const entry = this.baselineEntry(diag);
-            add(baseline.byFine, entry.fine, entry);
-            if (entry.content !== null) add(baseline.byContent, entry.content, entry);
-            baseline.size++;
-        };
+        const builder = this.builderProgram;
+        const program = builder?.getProgram();
+        const baseline = this.baseline = new TsErrorBaseline(this.projectRoot, program);
+        const unreported = this.unreported = new TsErrorBaseline(this.projectRoot, program);
+        if (!builder || !program) return;
 
         const filesToScan = mode !== "project" && targetFiles
             ? Array.from(targetFiles)
@@ -1127,21 +951,18 @@ export class TsCompilerWrapper {
         // checked again, not the whole project (audit 2026-12-04 M3). The affected
         // files go first: until then the builder still holds an importer's old
         // diagnostics. getDiagnostics reads this mode's errors from the builder too.
-        const builder = this.builderProgram;
         if (mode === "project") while (builder.getSemanticDiagnosticsOfNextAffectedFile()) { /* drain */ }
         const semanticOf = (sf: ts.SourceFile): readonly ts.Diagnostic[] =>
             mode === "project" ? builder.getSemanticDiagnostics(sf) : program.getSemanticDiagnostics(sf);
 
         for (const sf of filesToScan) {
-            for (const diag of program.getSyntacticDiagnostics(sf)) processDiag(diag);
-            for (const diag of semanticOf(sf)) {
-                if (this.keepSemanticDiagnostic(diag, sf)) processDiag(diag);
-            }
+            for (const diag of program.getSyntacticDiagnostics(sf)) baseline.add(diag);
+            for (const diag of semanticOf(sf)) (this.keepSemanticDiagnostic(diag, sf) ? baseline : unreported).add(diag);
         }
         // getDiagnostics checks both kinds when an environment file is edited: an
         // options error that was already there must not count as the edit's.
-        for (const diag of program.getGlobalDiagnostics()) processDiag(diag);
-        for (const diag of program.getOptionsDiagnostics()) processDiag(diag);
+        for (const diag of program.getGlobalDiagnostics()) baseline.add(diag);
+        for (const diag of program.getOptionsDiagnostics()) baseline.add(diag);
     }
 
     /**
@@ -1759,9 +1580,7 @@ export class TsCompilerWrapper {
 
     /** Capture pre-edit semantic diagnostics on edited `.d.ts` files when `skipLibCheck` would hide them. */
     public captureDtsBaseline(dtsFiles: readonly string[]): void {
-        const byFine = new Map<string, BaselineEntry[]>();
-        const byContent = new Map<string, BaselineEntry[]>();
-        this.dtsBaseline = { byFine, byContent };
+        this.dtsBaseline = new TsErrorBaseline(this.projectRoot);
         if (dtsFiles.length === 0 || !this.compilerOptions?.skipLibCheck || !this.builderProgram) return;
         const baseProg = this.builderProgram.getProgram();
         const checkProg = ts.createProgram(
@@ -1770,18 +1589,12 @@ export class TsCompilerWrapper {
             this.host,
             baseProg,
         );
-        const add = (map: Map<string, BaselineEntry[]>, key: string, entry: BaselineEntry): void => {
-            const list = map.get(key);
-            if (list) list.push(entry); else map.set(key, [entry]);
-        };
+        this.dtsBaseline = new TsErrorBaseline(this.projectRoot, checkProg);
         for (const file of dtsFiles) {
             const sf = checkProg.getSourceFile(file);
             if (!sf) continue;
             for (const diag of checkProg.getSemanticDiagnostics(sf)) {
-                if (isThirdPartyDiagnostic(diag)) continue;
-                const entry = this.baselineEntry(diag);
-                add(byFine, entry.fine, entry);
-                if (entry.content !== null) add(byContent, entry.content, entry);
+                if (!isThirdPartyDiagnostic(diag)) this.dtsBaseline.add(diag);
             }
         }
     }
@@ -1794,23 +1607,11 @@ export class TsCompilerWrapper {
             this.host,
             program,
         );
-        const used = new Set<BaselineEntry>();
-        const free = (list: BaselineEntry[] | undefined): BaselineEntry | undefined => list?.find(b => !used.has(b));
-        const take = (hit: BaselineEntry | undefined): boolean => {
-            if (hit) used.add(hit);
-            return hit !== undefined;
-        };
+        const added = this.dtsBaseline.compare(checkProg);
         const out: ts.Diagnostic[] = [];
         for (const file of dtsFiles) {
             const sf = checkProg.getSourceFile(file);
-            if (!sf) continue;
-            for (const diag of checkProg.getSemanticDiagnostics(sf)) {
-                if (isThirdPartyDiagnostic(diag)) continue;
-                const entry = this.baselineEntry(diag);
-                if (entry.content !== null && take(free(this.dtsBaseline.byContent.get(entry.content)))) continue;
-                if (take(free(this.dtsBaseline.byFine.get(entry.fine)))) continue;
-                out.push(diag);
-            }
+            if (sf) out.push(...added(checkProg.getSemanticDiagnostics(sf).filter(d => !isThirdPartyDiagnostic(d))));
         }
         return out;
     }
@@ -1899,41 +1700,24 @@ export class TsCompilerWrapper {
             const preBuilder = snapshot(beforeOverlay);
             const preContracts = await subWrapper.extractCanonicalTypes(targetSet);
             const preProg = preBuilder.getProgram();
-            const baselineFine = new Map<string, BaselineEntry[]>();
-            const baselineContent = new Map<string, BaselineEntry[]>();
-            const addBase = (map: Map<string, BaselineEntry[]>, k: string, e: BaselineEntry): void => {
-                const list = map.get(k);
-                if (list) list.push(e); else map.set(k, [e]);
-            };
+            const before = new TsErrorBaseline(this.projectRoot, preProg);
             const targetKeys = new Set([...targetSet].map(norm));
             for (const sf of preProg.getSourceFiles()) {
                 if (preProg.isSourceFileDefaultLibrary(sf) || NODE_MODULES_PATH.test(sf.fileName)) continue;
                 if (sf.isDeclarationFile && !targetKeys.has(norm(sf.fileName)) && parsed.options.skipLibCheck) continue;
                 for (const d of [...preProg.getSyntacticDiagnostics(sf), ...preBuilder.getSemanticDiagnostics(sf)]) {
-                    if (isThirdPartyDiagnostic(d)) continue;
-                    const entry = this.baselineEntry(d);
-                    addBase(baselineFine, entry.fine, entry);
-                    if (entry.content !== null) addBase(baselineContent, entry.content, entry);
+                    if (!isThirdPartyDiagnostic(d)) before.add(d);
                 }
             }
 
             const postBuilder = snapshot(afterOverlay);
             const postProg = postBuilder.getProgram();
-            const used = new Set<BaselineEntry>();
-            const free = (list: BaselineEntry[] | undefined): BaselineEntry | undefined => list?.find(b => !used.has(b));
-            const take = (hit: BaselineEntry | undefined): boolean => {
-                if (hit) used.add(hit);
-                return hit !== undefined;
-            };
+            const added = before.compare(postProg);
             for (const sf of postProg.getSourceFiles()) {
                 if (postProg.isSourceFileDefaultLibrary(sf) || NODE_MODULES_PATH.test(sf.fileName)) continue;
                 if (sf.isDeclarationFile && !targetKeys.has(norm(sf.fileName)) && parsed.options.skipLibCheck) continue;
-                for (const d of [...postProg.getSyntacticDiagnostics(sf), ...postBuilder.getSemanticDiagnostics(sf)]) {
-                    if (!countsForEdit(d)) continue;
-                    const entry = this.baselineEntry(d);
-                    if (entry.content !== null && take(free(baselineContent.get(entry.content)))) continue;
-                    if (take(free(baselineFine.get(entry.fine)))) continue;
-                    if (!this.lostCallbackContext(d, postProg)) errors.push(this.toStructured(d));
+                for (const d of added([...postProg.getSyntacticDiagnostics(sf), ...postBuilder.getSemanticDiagnostics(sf)].filter(countsForEdit))) {
+                    if (!this.missesPackages(d, postProg)) errors.push(this.toStructured(d));
                 }
             }
 
@@ -2033,7 +1817,7 @@ export class TsCompilerWrapper {
     }
 
     get baselineCount(): number {
-        return this.baseline.byFine.size;
+        return this.baseline.size;
     }
 
 
@@ -2054,27 +1838,16 @@ export class TsCompilerWrapper {
         const errorThreshold = Math.min(500, 50 + (editedFiles.size * 20));
         const touchedEnvironment = Array.from(editedFiles).some(isEnvironmentFile);
 
-        /** Baseline errors already matched by a diagnostic of this check. */
-        const used = new Set<BaselineEntry>();
-        const free = (list: BaselineEntry[] | undefined): BaselineEntry | undefined => list?.find(b => !used.has(b));
-        /**
-         * The diagnostics of one file (or the global ones) the baseline does not
-         * account for: each old error accounts for one. Matched first by the source
-         * of their anonymous scope (a callback that only moved, or got a sibling
-         * inserted before it, keeps its old error), then by their owner chain.
-         */
+        const added = this.baseline.compare(program), broughtOut = this.unreported.compare(program);
+        /** A name that another script of the page may declare is a missing import once the file is a module. */
+        const isMissingImport = (d: ts.Diagnostic): boolean =>
+            d.file !== undefined && withoutSuggestion(d).code === 2304 && isModuleSource(d.file);
+        /** The diagnostics of one file (or the global ones) the baseline does not account for. */
         const newDiagnostics = (diags: readonly ts.Diagnostic[]): ts.Diagnostic[] => {
-            const keyed = diags
-                .filter(d => (d.file !== undefined || touchedEnvironment) && countsForEdit(d))
-                .map(d => ({ d, entry: this.baselineEntry(d) }));
-            const take = (hit: BaselineEntry | undefined): boolean => {
-                if (hit) used.add(hit);
-                return hit !== undefined;
-            };
-            return keyed
-                .filter(x => !(x.entry.content !== null && take(free(this.baseline.byContent.get(x.entry.content)))))
-                .filter(x => !take(free(this.baseline.byFine.get(x.entry.fine))))
-                .map(x => x.d);
+            const left = added(diags.filter(d => (d.file !== undefined || touchedEnvironment) && countsForEdit(d)));
+            if (this.unreported.size === 0) return left;
+            const news = new Set(broughtOut(left.filter(d => !isMissingImport(d))));
+            return left.filter(d => news.has(d) || isMissingImport(d));
         };
 
         // Shield 1: Global diagnostics
@@ -2144,7 +1917,7 @@ export class TsCompilerWrapper {
         // Store raw diagnostics for attemptAutoHealing bridge (until Act 5)
         this.lastRawDiagnostics = fatalErrors;
 
-        return fatalErrors.filter(d => !this.lostCallbackContext(d, program)).map(d => this.toStructured(d));
+        return fatalErrors.filter(d => !this.missesPackages(d, program)).map(d => this.toStructured(d));
     }
 
     // Safe fix whitelist: only 100% structural fixes that don't mutate business logic.

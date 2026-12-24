@@ -17,6 +17,9 @@ const ENVIRONMENT_CODES = new Set([
     "TS7026",
 ]);
 
+/** An error that asks for a package, by its TypeScript code. */
+export const asksForPackage = (code: number): boolean => ENVIRONMENT_CODES.has(`TS${code}`);
+
 /** The package `file` belongs to declares dependencies, and no node_modules from there up holds any. */
 export function dependenciesMissing(file: string, root: string): boolean {
     const top = path.resolve(root);
