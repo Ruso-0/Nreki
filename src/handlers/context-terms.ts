@@ -18,6 +18,7 @@ import { FEW_FILES, splitPassages } from "../search/keyword-index.js";
 import { visibleEngramsForFile } from "../utils/engram-identity.js";
 import { auxiliaryStage, navigationScope, TEXT_FILES } from "../utils/navigation-timing.js";
 import { buildContextList, orderContextList, type PathTraits } from "./context-list.js";
+import { prioritize } from "./context-precision.js";
 import { HIDDEN_NOTE, shownText } from "../utils/settings-secrets.js";
 import { estimateTokens } from "../utils/token-estimator.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
@@ -52,7 +53,7 @@ interface TextRow {
     holds: boolean[];
 }
 
-interface Excerpt {
+export interface Excerpt {
     file: string;
     rel: string;
     name: string;
@@ -69,6 +70,12 @@ interface Excerpt {
     leads?: true;
     /** Its code is shown without the secret values it holds. */
     hides?: boolean;
+    /** One-based diagnostic location, inside this passage. */
+    anchor?: number;
+    terms?: string[];
+    passage?: number;
+    pathWeight?: number;
+    hits?: Map<string, number>;
 }
 
 /**
@@ -166,12 +173,13 @@ function pathTraits(engine: NrekiEngine): Map<string, PathTraits> {
 /** `texts`: the files that are not code and hold some term (SQL, YAML, components NREKI does not parse, documents). */
 async function rankExcerpts(
     engine: NrekiEngine, root: string, issues: string[], separate: boolean, terms: string[], accepts: (file: string) => boolean,
-    texts: TextRow[],
+    texts: TextRow[], precision?: { task: string; read: (rel: string) => string | null; locations: RegExpMatchArray[] },
 ): Promise<{ ranked: Excerpt[]; absent: string[]; asked: string[]; notice: string; evidence?: ListEvidence }> {
     const index = await engine.passageIndex(accepts);
     texts = texts.filter(t => accepts(t.row.path));
     const files = [...index.files(), ...texts.map(t => t.row.path)];
-    const byName = filesNamed(terms, files);
+    const locations = precision?.locations ?? [];
+    const byName = filesNamed(locations.length ? [...new Set([...terms, ...locations.map(m => m[1])])] : terms, files);
     const evidence: ListEvidence | undefined = process.env.NREKI_EXP_CONTEXT_LIST === "1"
         ? { words: [], textScores: new Map(), few: new Set() } : undefined;
     const found = new Map<string, Excerpt>();
@@ -193,6 +201,7 @@ async function rankExcerpts(
             first: row.start_line + part.first, last: row.start_line + part.first + part.text.split("\n").length - 1,
             code: part.text, whole: cut(row).length === 1, row, words: 0, exact: 0, score: 0,
         };
+        if (precision) excerpt.passage = i;
         found.set(key, excerpt);
         return excerpt;
     };
@@ -221,9 +230,12 @@ async function rankExcerpts(
     const common = Math.max(60, Math.floor(index.total * 0.08));
     const started = performance.now();
     /** Gives a term's weight to the passages of a row that hold it; false when none does. */
-    const add = (row: ChunkRecord, matches: (text: string) => boolean, weight: number): boolean => {
+    const add = (row: ChunkRecord, matches: (text: string) => boolean, weight: number, term: string): boolean => {
         const hits = cut(row).flatMap((part, i) => matches(part.text) ? at(row, i) ?? [] : []);
-        for (const excerpt of hits) excerpt.exact += weight;
+        for (const excerpt of hits) {
+            excerpt.exact += weight;
+            if (precision) (excerpt.hits ??= new Map()).set(term, weight);
+        }
         return hits.length > 0;
     };
     let notice = "";
@@ -256,22 +268,28 @@ async function rankExcerpts(
         }
         if (total > 0) {
             const weight = Math.log(1 + index.total / total) / Math.log(1 + index.total);
-            weights.push(weight);
+            let credited = false;
             for (const row of rows) {
                 // A class repeats the text of its methods, which are rows of their own.
                 if (row.node_type === "class" && rows.some(o => o !== row && o.path === row.path && o.start_line >= row.start_line && o.end_line <= row.end_line)) continue;
-                add(row, matches, weight);
+                if (add(row, matches, weight, term)) credited = true;
             }
+            if (!precision || credited) weights.push(weight);
         }
         const size = index.total + texts.length;
         const weight = Math.log(1 + size / all) / Math.log(1 + size);
-        textWeights.push(weight);
+        let creditedText = false;
         if (all <= common) for (const { row } of holders) {
-            if (add(row, matches, weight)) continue;
+            if (add(row, matches, weight, term)) { creditedText = true; continue; }
             // Only its name holds the term: its first lines stand for it.
             const start = at(row, 0);
-            if (start) start.exact += weight;
+            if (start) {
+                start.exact += weight;
+                if (precision) (start.hits ??= new Map()).set(term, weight);
+                creditedText = true;
+            }
         }
+        if (!precision || creditedText) textWeights.push(weight);
     }
     const top = (list: number[]) => list.sort((a, b) => b - a).slice(0, 3).reduce((sum, w) => sum + w, 0) || 1;
     const strongest = top(weights), strongestInText = top(textWeights);
@@ -281,6 +299,13 @@ async function rankExcerpts(
         const prior = engine.pathPrior(e.file, e.row.node_type) / TOP_PATH_PRIOR * (text && PROSE.test(e.rel) ? PROSE_PRIOR : 1);
         const named = pathTerms.some(t => e.rel.toLowerCase().includes(t)) ? PATH_MATCH : 0;
         e.score = e.words + (Math.min(1, e.exact / (text ? strongestInText : strongest)) + named) * prior;
+        if (precision) {
+            e.pathWeight = prior;
+            if (e.hits) {
+                e.terms = [...e.hits.keys()];
+                for (const [term, value] of e.hits) e.hits.set(term, value / (text ? strongestInText : strongest));
+            }
+        }
     }
     const ranked = [...found.values()].sort((a, b) => b.score - a.score || (a.last - a.first) - (b.last - b.first));
     const inPath = (term: string) => byName.has(term) || ranked.some(e => e.rel.toLowerCase().includes(term.toLowerCase()));
@@ -289,30 +314,110 @@ async function rankExcerpts(
         const whole = files.filter(file => file.length === root.length + pathEnding(term).length);
         return whole.length > 0 ? whole : files.length <= PLACES_PER_FILE ? files : [];
     });
+    if (precision) {
+        for (const [, name, lineText] of locations) {
+            const candidates = byName.get(name);
+            if (candidates?.length !== 1) continue;
+            const file = candidates[0], line = Number(lineText);
+            if (!accepts(file) || engine.isUnreadable(file)) continue;
+            const hit = ranked.find(e => e.file === file && e.first <= line && e.last >= line);
+            if (hit) {
+                if (hit.anchor === undefined) hit.anchor = line;
+                else if (!ranked.some(e => e.file === file && e.anchor === line)) ranked.push({ ...hit, anchor: line });
+                continue;
+            }
+            // A compiler's line can be outside the lexical hits. Read only a uniquely
+            // resolved, admitted file. This window must never confer a symbol read.
+            const rel = path.relative(root, file).replace(/\\/g, "/");
+            const source = precision.read(rel);
+            if (!source) continue;
+            const lines = source.replace(/\r\n/g, "\n").split("\n");
+            if (line > lines.length) continue;
+            const first = Math.max(1, line - 8), last = Math.min(lines.length, line + 9);
+            const code = lines.slice(first - 1, last).join("\n");
+            const row: ChunkRecord = {
+                id: Number.MIN_SAFE_INTEGER + ranked.length, path: file, shorthand: "", raw_code: code,
+                node_type: "top_level", symbol_name: "", start_line: first, end_line: last, start_index: 0, end_index: 0,
+            };
+            ranked.push({ file, rel, name: "", first, last, code, row, whole: false, words: 0, exact: 0, score: 0, anchor: line });
+        }
+        prioritize(ranked, precision.task, new Set(asked), terms, engine.fgCache);
+    }
     return { ranked, absent: absent.filter(term => !inPath(term)), asked: [...new Set(asked)], notice, evidence };
 }
 
+/** Keep complete lines around a cited line or a literal. A partial view never counts as reading the symbol. */
+function focus(e: Excerpt, matches: Array<(s: string) => boolean>, room: number): Excerpt | null {
+    if (room <= 22 || e.code.length > 64_000) return null;
+    const lines = e.code.split("\n");
+    let center = e.anchor === undefined ? -1 : e.anchor - e.first;
+    if (center < 0) {
+        let best = 0;
+        for (const [i, line] of lines.entries()) {
+            const count = matches.reduce((sum, match) => sum + Number(match(line)), 0);
+            if (count > best) { best = count; center = i; }
+        }
+    }
+    if (center < 0 || center >= lines.length) return null;
+    // Grow around the match, never truncate the line or synthesize ellipses in source.
+    let lo = center, hi = center;
+    for (let n = 1; n < 18; n++) {
+        const up = lo > 0 && (hi + 1 >= lines.length || n % 2 === 0);
+        if (up) lo--;
+        else if (hi + 1 < lines.length) hi++;
+        else break;
+    }
+    while (lo <= hi) {
+        const code = lines.slice(lo, hi + 1).join("\n");
+        if (code.length / 128 + 22 <= room && estimateTokens(code) + 22 <= room && code.trim()) {
+            return { ...e, code, first: e.first + lo, last: e.first + hi, whole: false };
+        }
+        if (hi - center >= center - lo) hi--;
+        else lo++;
+    }
+    return null;
+}
+
 /** Best first, with a discount for each excerpt a file already has, until the budget is spent. Each issue's lead goes before. */
-function choose(ranked: Excerpt[], budget: number, costs: Map<string, number>, small: (e: Excerpt) => Excerpt | null): Excerpt[] {
+function choose(ranked: Excerpt[], budget: number, costs: Map<string, number>, small: (e: Excerpt) => Excerpt | null,
+    terms?: string[], explicit = false): Excerpt[] {
     const pool = ranked.filter((e, i) => i < 200 || e.leads);
+    const matches = terms?.map(exactMatcher);
+    const measure = (e: Excerpt, room: number) => {
+        if (e.code.length / 128 + 22 > room) return Infinity;
+        const cost = costs.get(e.code) ?? (estimateTokens(e.code) + 22);
+        costs.set(e.code, cost);
+        return cost;
+    };
     const perFile = new Map<string, number>();
-    const value = (e: Excerpt) => (e.leads ? 10 : 0) + e.score * SAME_FILE ** (perFile.get(e.rel) ?? 0);
+    const value = (e: Excerpt) => (e.anchor ? 20 : e.leads ? 10 : 0) + e.score * SAME_FILE ** (perFile.get(e.rel) ?? 0);
     const chosen: Excerpt[] = [];
     let used = 0;
     while (chosen.length < MAX_EXCERPTS && pool.length > 0) {
         let best = 0;
         for (let i = 1; i < pool.length; i++) if (value(pool[i]) > value(pool[best])) best = i;
         const [found] = pool.splice(best, 1);
-        const e = small(found) ?? found;
-        if (chosen.some(o => holds(o, e) || holds(e, o))) continue;
-        const room = chosen.length ? budget - used : budget * 1.5;
+        if (matches && !found.anchor && chosen.some(o => o.rel === found.rel && o.anchor)) continue;
+        let e = small(found) ?? found;
+        const room = chosen.length ? budget - used : matches && explicit ? budget : budget * 1.5;
+        if (chosen.some(o => holds(o, e) || holds(e, o))) {
+            if (!matches || e === found) continue;
+            e = found;
+        }
         // No o200k_base token spans more than 128 bytes. Even a short file
         // can contain a minified line that cannot fit, including its heading.
-        let cost = Infinity;
-        if (e.code.length / 128 + 22 <= room) {
-            cost = costs.get(e.code) ?? (estimateTokens(e.code) + 22);
-            costs.set(e.code, cost);
+        let cost = measure(e, room);
+        if (matches && cost > room) {
+            if (e !== found) {
+                e = found;
+                cost = measure(e, room);
+            }
+            if (cost > room && (found === ranked[0] || found === ranked[1] || found.anchor !== undefined)) {
+                const window = focus(found, matches, room);
+                if (window) { e = window; cost = measure(e, room); }
+            }
         }
+        if (matches && chosen.some(o => o.rel === e.rel && o.first <= e.last && e.first <= o.last)) continue;
         if (cost > room) {
             if (used > budget * 0.8) break;
             continue;
@@ -346,7 +451,14 @@ export async function contextForTerms(
     const codeTokens = tokenBudget === undefined ? CODE_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.66);
     const listTokens = tokenBudget === undefined ? LIST_TOKENS * shares : Math.floor((tokenBudget - 60) * 0.34);
     const costs = new Map<string, number>();
-    const search = fileSearch(terms);
+    const preciseTerms = process.env.NREKI_EXP_CONTEXT_PRECISION === "1" ? terms : undefined;
+    const locations = preciseTerms ? [...task.matchAll(/(?:^|[\s("'`])((?:[\w.-]+[\\/])*[\w-]+\.[\w.-]+):L?([1-9]\d{0,7})\b/g)].slice(0, MAX_TERMS) : [];
+    // Append names only for admission. The first terms.length flags retain their
+    // exact meanings, including for a document named only by a diagnostic.
+    const literals = fileSearch(terms);
+    const endings = locations.map(m => pathEnding(m[1]));
+    const search = !endings.length ? literals : (file: string, text: string) =>
+        [...literals(file, text), endings.some(end => file.toLowerCase().endsWith(end))];
     const texts = await auxiliaryStage(TEXT_FILES, late => textRows(engine, search, accepts, late), null, undefined, TEXT_FILES_MS);
     const textOf = new Map(texts?.map(t => [path.relative(root, t.row.path).replace(/\\/g, "/"), t]));
     const read = (rel: string): string | null => textOf.get(rel)?.row.raw_code ?? readCode(rel);
@@ -361,7 +473,8 @@ export async function contextForTerms(
         text.holds = search(e.file, text.row.raw_code);
         return true;
     };
-    let { ranked, absent, asked, notice, evidence } = await rankExcerpts(engine, root, issues, separate, terms, accepts, texts ?? []);
+    const precision = preciseTerms ? { task, read, locations } : undefined;
+    let { ranked, absent, asked, notice, evidence } = await rankExcerpts(engine, root, issues, separate, terms, accepts, texts ?? [], precision);
     let chosen: Excerpt[] = [];
     const small = (e: Excerpt, preview?: Map<string, string>): Excerpt | null => {
         const raw = read(e.rel);
@@ -382,7 +495,7 @@ export async function contextForTerms(
         // Reuse at most one admitted read between synchronous selection and
         // the first disk check. Never use it after an await or a new ranking.
         const preview = new Map<string, string>();
-        chosen = choose(ranked, codeTokens, costs, e => small(e, preview));
+        chosen = choose(ranked, codeTokens, costs, e => small(e, preview), preciseTerms, tokenBudget !== undefined);
         let changed = false;
         for (const e of chosen) {
             if (sources.has(e.rel)) continue;
@@ -392,8 +505,8 @@ export async function contextForTerms(
             if (await refreshed(e, source)) changed = true;
         }
         if (!changed && [...sources.values()].every(s => s !== null)) break;
-        ({ ranked, absent, asked, notice, evidence } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null, texts ?? []));
-        chosen = choose(ranked, codeTokens, costs, small);
+        ({ ranked, absent, asked, notice, evidence } = await rankExcerpts(engine, root, issues, separate, terms, file => accepts(file) && sources.get(path.relative(root, file).replace(/\\/g, "/")) !== null, texts ?? [], precision));
+        chosen = choose(ranked, codeTokens, costs, small, preciseTerms, tokenBudget !== undefined);
     }
     /** The excerpt as whole lines of the current file, or nothing when the file says something else there. */
     const current = (e: Excerpt): Excerpt[] => {
@@ -433,6 +546,7 @@ export async function contextForTerms(
     if (chosen.length === 0) return { fallbackNotice: notice };
 
     const blocks: string[] = [];
+    const rendered: Excerpt[] = [];
     for (const rel of new Set(chosen.map(e => e.rel))) {
         const notes = await visibleEngramsForFile(engine, path.resolve(root, rel), sources.get(rel) ?? "");
         const inFile = chosen.filter(e => e.rel === rel).sort((a, b) => a.first - b.first);
@@ -450,24 +564,47 @@ export async function contextForTerms(
             const place = e.name && !e.whole ? ` in ${e.name} (L${e.row.start_line}-L${e.row.end_line})` : "";
             const noted = notes.filter(n => n.qualified === e.name).map(n => `\n// [Engram ${n.qualified}]: ${n.insight}`).join("");
             blocks.push(`// ${rel}:L${e.first}-L${e.last}${place}${noted}\n${e.code}`);
+            if (precision) rendered.push(e);
             if (e.whole && e.name && !e.hides) read.push(e.name);
         }
-        if (read.length > 0) {
+        if (!precision && read.length > 0) {
             deps.enforcer?.registerFocusedSymbols(rel, read);
             deps.chronos?.markReadUncompressed(path.resolve(root, rel), read);
         }
     }
 
     // No receipt here: in 110 recorded sessions one call used one, and its line came with every answer.
-    const hint = !deps.sessionOutput || deps.sessionOutput.changed("context-edit", editHint) ? editHint : "";
+    let hint = precision || !deps.sessionOutput || deps.sessionOutput.changed("context-edit", editHint) ? editHint : "";
+    const skipped = navigationScope.getStore()?.skipped;
+    const suffix = skipped?.size ? `\n\n[Left out to stay within the time budget: ${[...skipped].join("; ")}.]` : "";
+    let missing = absent.length ? `not in the ${texts ? "files NREKI reads" : "indexed code"}: ${absent.join(", ")}` : "";
     const render = (list: string) => [
         `\`\`\`\n${blocks.join("\n\n")}\n\`\`\``,
         ...(chosen.some(e => e.hides) ? [HIDDEN_NOTE] : []),
         ...(list ? [list] : []),
-        ...(absent.length ? [`not in the ${texts ? "files NREKI reads" : "indexed code"}: ${absent.join(", ")}`] : []),
+        ...(missing ? [missing] : []),
         ...(notice ? [notice] : []),
         ...(hint ? [hint] : []),
     ].join("\n");
+    if (precision && tokenBudget !== undefined && estimateTokens(render("") + suffix) > tokenBudget) {
+        // Account for the rendered header, engrams, long absent terms, skipped
+        // stages and masks before granting any symbol reads.
+        if (missing) missing = `${absent.length} term(s) not found.`;
+        if (notice) notice = "Exact search reached its time limit. Some terms were not checked.";
+        hint = "";
+        for (const [i, e] of rendered.entries()) blocks[i] = `// ${e.rel}:L${e.first}-L${e.last}\n${e.code}`;
+        while (blocks.length > 1 && estimateTokens(render("") + suffix) > tokenBudget) {
+            blocks.pop();
+            rendered.pop();
+            chosen = rendered;
+        }
+        if (estimateTokens(render("") + suffix) > tokenBudget) {
+            const message = ["No complete excerpt fits the token budget.", notice].filter(Boolean).join("\n");
+            return { content: [{ type: "text", text: message }] };
+        }
+    }
+    // Do not consume the session's first edit hint when the budget discarded it.
+    if (precision && hint && deps.sessionOutput && !deps.sessionOutput.changed("context-edit", editHint)) hint = "";
     let text: string;
     if (evidence) {
         const prefix = root.endsWith(path.sep) ? root : root + path.sep;
@@ -488,8 +625,6 @@ export async function contextForTerms(
         });
 
         // boundedNavigation appends the skipped-stage note after this handler returns.
-        const skipped = navigationScope.getStore()?.skipped;
-        const suffix = skipped?.size ? `\n\n[Left out to stay within the time budget: ${[...skipped].join("; ")}.]` : "";
         let budget = tokenBudget === undefined ? Infinity : Math.min(listTokens, tokenBudget - estimateTokens(render("") + suffix));
         for (;;) {
             const list = buildContextList({ ...candidates, budget });
@@ -515,9 +650,11 @@ export async function contextForTerms(
         const rows: string[] = [];
         const shown = new Set(chosen.map(e => e.rel));
         let listed = 0;
-        for (const [rel, list] of places) {
-            const row = line(rel, list);
+        const entries = precision ? [...places].sort(([a], [b]) => Number(shown.has(a)) - Number(shown.has(b))) : places;
+        for (const [rel, list] of entries) {
+            const row = precision ? `${rel}:L${list[0].first}-L${list[0].last}` : line(rel, list);
             const cost = estimateTokens(row) + 1;
+            if (precision && listed + cost > listTokens) continue;
             if (listed + cost > listTokens) break;
             listed += cost;
             rows.push(row);
@@ -530,9 +667,17 @@ export async function contextForTerms(
         }
         const list = () => rows.length ? `more candidates, best first:\n${rows.join("\n")}` : "";
         text = render(list());
-        while (tokenBudget !== undefined && rows.length > 0 && estimateTokens(text) > tokenBudget) {
+        while (tokenBudget !== undefined && rows.length > 0 && estimateTokens(precision ? text + suffix : text) > tokenBudget) {
             rows.pop();
             text = render(list());
+        }
+    }
+    if (precision) {
+        for (const rel of new Set(rendered.map(e => e.rel))) {
+            const names = rendered.filter(e => e.rel === rel && e.whole && e.name && !e.hides).map(e => e.name);
+            if (!names.length) continue;
+            deps.enforcer?.registerFocusedSymbols(rel, names);
+            deps.chronos?.markReadUncompressed(path.resolve(root, rel), names);
         }
     }
     const tokens = estimateTokens(text);
