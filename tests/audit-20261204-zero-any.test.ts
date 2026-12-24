@@ -156,6 +156,24 @@ describe("M1: edit and batch_edit refuse a new any before writing", () => {
         expect(ok.success, ok.error).toBe(true);
     });
 
+    // The parameters of a JSDoc `function(...)` have no name: asking for it stopped every edit of the file.
+    it.each(["edit", "batch_edit"])("%s: a file with a JSDoc function type stays editable, and a new one with {*} is refused", async (tool) => {
+        const original = "/** @returns {function(*, *): void} */\nexport function a() { return () => {}; }\n\nexport function b() {\n    return 2;\n}\n";
+        const dir = project({ "a.js": original });
+        const patch = (search: string, replace: string) => tool === "edit"
+            ? semanticEdit(path.join(dir, "a.js"), "b", undefined, parser, sandbox, dir, "patch", false, search, replace)
+            : batchSemanticEdit([{ path: "a.js", symbol: "b", mode: "patch", search_text: search, replace_text: replace }], parser, sandbox, dir);
+
+        const blocked = await patch("return 2;", "/** @type {function(*): void} */\n    const log = () => {};\n    return log;");
+        expect(blocked.success).toBe(false);
+        expect(blocked.error).toContain("a JSDoc 'any' type is forbidden (a.js:5:");
+        expect(read(dir, "a.js")).toBe(original);
+
+        const ok = await patch("return 2;", "return 3;");
+        expect(ok.success, ok.error).toBe(true);
+        expect(read(dir, "a.js")).toBe(original.replace("return 2;", "return 3;"));
+    });
+
     it("batchSemanticEdit: a new Python Any is refused", async () => {
         const dir = project({ "svc.py": "def total(xs: list[int]) -> int:\n    return sum(xs)\n" });
         const blocked = await batchSemanticEdit([

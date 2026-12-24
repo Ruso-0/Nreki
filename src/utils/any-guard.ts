@@ -87,7 +87,8 @@ function referenceTo(sf: ts.SourceFile, lines: readonly string[], node: ts.Node)
     const owners: string[] = [];
     for (let current: ts.Node | undefined = node; current; current = current.parent) {
         if (ts.isParameter(current)) {
-            owners.push("parameter:" + current.name.getText(sf));
+            // Those of a JSDoc `function(string): void` have no name.
+            owners.push("parameter:" + (ts.getNameOfDeclaration(current)?.getText(sf) ?? ""));
         } else if (ts.isAsExpression(current) || ts.isTypeAssertionExpression(current)) {
             owners.push("cast:" + (ts.isIdentifier(current.expression) ? current.expression.text : ""));
         } else if (ts.isJSDoc(current) && ts.isVariableStatement(current.parent)) {
