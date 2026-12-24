@@ -11,16 +11,23 @@
 
 **NREKI checks `edit` and `batch_edit` in memory before writing files.** Use `nreki_code` with `batch_edit` to change a signature and its callers together. A validation error rejects the batch. Read the `[Validated]` footer for the checks performed and the work left to run.
 
-## What's new in 14.3.0
+## What's new in 14.4.0
+
+- `context`, `fast_grep`, `search` and `definition` keep the passwords, tokens and keys of settings files, data and documents out of the conversation, and show `<redacted>` in their place. Earlier versions could show them beside the lines an agent asked for, Kubernetes Secrets included. The code NREKI indexes (`.ts`, `.py` and others) is shown as it is, and so is a file read on purpose. This is a precaution, not access control.
+- A patch copied with another indentation goes where it belongs. Before, `edit` and `batch_edit` could leave some of its lines in the wrong column and answer success: of 6,600 statements put back into public Python projects, 1,832 ended up broken or with another meaning, and 5 do now. Patches that do not touch one another go in one `batch_edit`, a Python line out of its place is refused, and files marked `// @flow` can be edited.
+- Huge projects no longer run out of memory while NREKI indexes them, which could happen from around 30,000 files. In the TypeScript compiler repository the keyword index takes 105 MB instead of 1,018. NREKI now keeps that index between sessions, except in the very largest projects. In a copy of this repository, the first question after a restart takes half a second instead of three.
+- `context` with `terms` also reads the text files NREKI does not index, such as `.sql`, `.yaml` and `.vue`, and names every file that a term names. Files that Git tracks are found even when an ignore rule names them, and code outside functions is no longer left out in files with Windows line endings.
+
+**Upgrade in the same scope you already use.** Run `npx nreki@14.4.0 init --project` in each project installation or `npx nreki@14.4.0 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
+
+<details>
+<summary>Earlier releases</summary>
+
+**v14.3 — A Windows watcher fix, faster `fast_grep` regex searches and a page audit that takes folders and addresses.**
 
 - On Windows, files left unread for an hour no longer stall startup and the first searches. In the TypeScript compiler repository (42,334 files), a normal start takes 40 % less time. Two writes of the same size in one clock tick are no longer taken for one; before, the index kept the first version until the file changed again.
 - `fast_grep` reuses its regex worker and skips files that lack text the pattern requires. In the same repository a warm regex search takes 28 % less time, and 20 % less right after an edit. Pass `symbol_ranges: true` to add the enclosing symbol's lines (`[Lstart-Lend]`) to matches inside named symbols. `NREKI_FASTGREP_INDEX_MB` sets how much search data each project keeps (128 MiB by default, 0 turns it off).
 - The page audit accepts the project folder, a folder with an `index.html` or an http(s) address in `path`, and reports only the requests the page made, naming where they were going. The shell hook lets a script through when every file it writes is a document or data file it names. In JavaScript without a tsconfig, a property of a concrete DOM element is no longer reported as a typo (TS2551).
-
-**Upgrade in the same scope you already use.** Run `npx nreki@14.3.0 init --project` in each project installation or `npx nreki@14.3.0 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
-
-<details>
-<summary>Earlier releases</summary>
 
 **v14.2 — Checks for native Claude Code edits, patches across declarations and index recovery.**
 
