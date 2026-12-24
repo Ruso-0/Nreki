@@ -1,0 +1,152 @@
+{
+  "group": "pilot",
+  "all": {
+    "A": {
+      "top1": 4,
+      "top3": 4,
+      "anyCode": 4,
+      "anyNamed": 6,
+      "allNamed": 5,
+      "timeout": 0,
+      "graph": 0,
+      "textFiles": 0,
+      "exact": 0
+    },
+    "B": {
+      "top1": 6,
+      "top3": 8,
+      "anyCode": 8,
+      "anyNamed": 8,
+      "allNamed": 7,
+      "timeout": 0,
+      "graph": 0,
+      "textFiles": 0,
+      "exact": 0
+    },
+    "C": {
+      "top1": 4,
+      "top3": 4,
+      "anyCode": 4,
+      "anyNamed": 6,
+      "allNamed": 5,
+      "timeout": 0,
+      "graph": 0,
+      "textFiles": 0,
+      "exact": 0
+    }
+  },
+  "withoutAnyDeadline": {
+    "n": 8,
+    "counts": {
+      "A": {
+        "top1": 4,
+        "top3": 4,
+        "anyCode": 4,
+        "anyNamed": 6,
+        "allNamed": 5,
+        "timeout": 0,
+        "graph": 0,
+        "textFiles": 0,
+        "exact": 0
+      },
+      "B": {
+        "top1": 6,
+        "top3": 8,
+        "anyCode": 8,
+        "anyNamed": 8,
+        "allNamed": 7,
+        "timeout": 0,
+        "graph": 0,
+        "textFiles": 0,
+        "exact": 0
+      },
+      "C": {
+        "top1": 4,
+        "top3": 4,
+        "anyCode": 4,
+        "anyNamed": 6,
+        "allNamed": 5,
+        "timeout": 0,
+        "graph": 0,
+        "textFiles": 0,
+        "exact": 0
+      }
+    }
+  },
+  "changedControl": {
+    "n": 0,
+    "sameBody": 0,
+    "order": {
+      "ABC": 0,
+      "BCA": 0,
+      "CAB": 0
+    },
+    "affectedMetrics": []
+  },
+  "top1ByWinner": {
+    "A": {
+      "firstOnly": 0,
+      "candidateOnly": 0,
+      "absent": 0,
+      "withAnyDeadline": 0
+    },
+    "B": {
+      "firstOnly": 0,
+      "candidateOnly": 1,
+      "absent": 1,
+      "withAnyDeadline": 0
+    }
+  },
+  "deltas": [
+    {
+      "id": "p-01efb5957d0a8e6f",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "top3",
+        "anyCode",
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-454dffb254433c96",
+      "lang": "en",
+      "order": "CAB",
+      "gained": [
+        "top1",
+        "top3",
+        "anyCode",
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-0a30cfbba62316af",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [
+        "top1",
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-521e37a2fdb2cc41",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": []
+    }
+  ]
+}

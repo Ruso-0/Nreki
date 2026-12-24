@@ -1,0 +1,234 @@
+{
+  "group": "pilot",
+  "wins": {
+    "top1": {
+      "baseChanged": 0,
+      "winVsV1": 1,
+      "lossVsV1": 1
+    },
+    "top3": {
+      "baseChanged": 0,
+      "winVsV1": 2,
+      "lossVsV1": 0
+    },
+    "anyCode": {
+      "baseChanged": 0,
+      "winVsV1": 2,
+      "lossVsV1": 0
+    },
+    "anyNamed": {
+      "baseChanged": 0,
+      "winVsV1": 0,
+      "lossVsV1": 0
+    },
+    "allNamed": {
+      "baseChanged": 0,
+      "winVsV1": 0,
+      "lossVsV1": 0
+    }
+  },
+  "lostFirstInV1": 0,
+  "recoveredFirst": 0,
+  "full": {
+    "n": 8,
+    "p50": 379,
+    "p95": 496,
+    "max": 496,
+    "total": 3180
+  },
+  "fenced": {
+    "n": 8,
+    "p50": 196,
+    "p95": 302,
+    "max": 302,
+    "total": 1683
+  },
+  "bodyEstimate": {
+    "n": 8,
+    "p50": 143,
+    "p95": 277,
+    "max": 277,
+    "total": 1296
+  },
+  "ramMs": {
+    "n": 8,
+    "p50": 0.12,
+    "p95": 1.6276,
+    "max": 1.6276,
+    "total": 4.8606
+  },
+  "noRamPass": 0,
+  "overOrEqual1ms": 2,
+  "rewarded": 2,
+  "graph": 0,
+  "pilot": [
+    {
+      "id": "p-6347ac7bca12ad63",
+      "positions": [
+        {
+          "hit": true,
+          "first": 33,
+          "last": 35
+        },
+        {
+          "hit": true,
+          "first": 39,
+          "last": 44
+        },
+        {
+          "hit": true,
+          "first": 2228,
+          "last": 2231
+        }
+      ],
+      "tokens": 411,
+      "fenced": 215,
+      "raw": 134,
+      "ramMs": 0.1198,
+      "passages": 360,
+      "boosts": 0
+    },
+    {
+      "id": "p-1cfcc42239446354",
+      "positions": [
+        {
+          "hit": true,
+          "first": 66,
+          "last": 77
+        },
+        {
+          "hit": false,
+          "first": 1299,
+          "last": 1299
+        }
+      ],
+      "tokens": 362,
+      "fenced": 180,
+      "raw": 148,
+      "ramMs": 0.0575,
+      "passages": 274,
+      "boosts": 0
+    },
+    {
+      "id": "p-22851eb68c0135a9",
+      "positions": [
+        {
+          "hit": true,
+          "first": 1151,
+          "last": 1153
+        },
+        {
+          "hit": false,
+          "first": 82,
+          "last": 87
+        }
+      ],
+      "tokens": 377,
+      "fenced": 196,
+      "raw": 143,
+      "ramMs": 0.999,
+      "passages": 175,
+      "boosts": 0
+    },
+    {
+      "id": "p-15e670f52a5e9892",
+      "positions": [
+        {
+          "hit": true,
+          "first": 1531,
+          "last": 1548
+        }
+      ],
+      "tokens": 379,
+      "fenced": 202,
+      "raw": 166,
+      "ramMs": 0.12,
+      "passages": 548,
+      "boosts": 0
+    },
+    {
+      "id": "p-01efb5957d0a8e6f",
+      "positions": [
+        {
+          "hit": false,
+          "first": 246,
+          "last": 254
+        },
+        {
+          "hit": true,
+          "first": 1658,
+          "last": 1668
+        }
+      ],
+      "tokens": 405,
+      "fenced": 215,
+      "raw": 157,
+      "ramMs": 1.6276,
+      "passages": 580,
+      "boosts": 3
+    },
+    {
+      "id": "p-454dffb254433c96",
+      "positions": [
+        {
+          "hit": true,
+          "first": 139,
+          "last": 143
+        },
+        {
+          "hit": true,
+          "first": 295,
+          "last": 308
+        },
+        {
+          "hit": false,
+          "first": 192,
+          "last": 194
+        }
+      ],
+      "tokens": 367,
+      "fenced": 186,
+      "raw": 131,
+      "ramMs": 1.3768,
+      "passages": 82,
+      "boosts": 11
+    },
+    {
+      "id": "p-0a30cfbba62316af",
+      "positions": [
+        {
+          "hit": true,
+          "first": 12,
+          "last": 26
+        }
+      ],
+      "tokens": 496,
+      "fenced": 302,
+      "raw": 277,
+      "ramMs": 0.0599,
+      "passages": 167,
+      "boosts": 0
+    },
+    {
+      "id": "p-521e37a2fdb2cc41",
+      "positions": [
+        {
+          "hit": false,
+          "first": 312,
+          "last": 322
+        },
+        {
+          "hit": true,
+          "first": 971,
+          "last": 973
+        }
+      ],
+      "tokens": 383,
+      "fenced": 187,
+      "raw": 140,
+      "ramMs": 0.5,
+      "passages": 224,
+      "boosts": 0
+    }
+  ]
+}

@@ -1,0 +1,533 @@
+{
+  "group": "main",
+  "all": {
+    "A": {
+      "top1": 31,
+      "top3": 35,
+      "anyCode": 35,
+      "anyNamed": 59,
+      "allNamed": 25,
+      "timeout": 18,
+      "graph": 0,
+      "textFiles": 18,
+      "exact": 3
+    },
+    "B": {
+      "top1": 32,
+      "top3": 44,
+      "anyCode": 44,
+      "anyNamed": 76,
+      "allNamed": 38,
+      "timeout": 16,
+      "graph": 0,
+      "textFiles": 16,
+      "exact": 3
+    },
+    "C": {
+      "top1": 31,
+      "top3": 35,
+      "anyCode": 35,
+      "anyNamed": 59,
+      "allNamed": 25,
+      "timeout": 17,
+      "graph": 0,
+      "textFiles": 17,
+      "exact": 3
+    }
+  },
+  "withoutAnyDeadline": {
+    "n": 70,
+    "counts": {
+      "A": {
+        "top1": 24,
+        "top3": 28,
+        "anyCode": 28,
+        "anyNamed": 50,
+        "allNamed": 22,
+        "timeout": 0,
+        "graph": 0,
+        "textFiles": 0,
+        "exact": 0
+      },
+      "B": {
+        "top1": 27,
+        "top3": 37,
+        "anyCode": 37,
+        "anyNamed": 62,
+        "allNamed": 34,
+        "timeout": 0,
+        "graph": 0,
+        "textFiles": 0,
+        "exact": 0
+      },
+      "C": {
+        "top1": 24,
+        "top3": 28,
+        "anyCode": 28,
+        "anyNamed": 50,
+        "allNamed": 22,
+        "timeout": 0,
+        "graph": 0,
+        "textFiles": 0,
+        "exact": 0
+      }
+    }
+  },
+  "changedControl": {
+    "n": 7,
+    "sameBody": 7,
+    "order": {
+      "ABC": 2,
+      "BCA": 1,
+      "CAB": 4
+    },
+    "affectedMetrics": []
+  },
+  "top1ByWinner": {
+    "A": {
+      "firstOnly": 3,
+      "candidateOnly": 2,
+      "absent": 0,
+      "withAnyDeadline": 3
+    },
+    "B": {
+      "firstOnly": 2,
+      "candidateOnly": 4,
+      "absent": 0,
+      "withAnyDeadline": 1
+    }
+  },
+  "deltas": [
+    {
+      "id": "p-00abb5bd497fc536",
+      "lang": "es",
+      "order": "BCA",
+      "gained": [
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-03ed92abc6ecfc4f",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [],
+      "lost": [
+        "top1",
+        "top3",
+        "anyCode"
+      ],
+      "timed": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "id": "p-067edc84654a3245",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-07eb3c84ddaae167",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [],
+      "lost": [
+        "top1"
+      ],
+      "timed": []
+    },
+    {
+      "id": "p-08ddba3287a67956",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-0b2640872f41ed72",
+      "lang": "es",
+      "order": "ABC",
+      "gained": [
+        "top1",
+        "top3",
+        "anyCode",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-0b366fa99d3fa7f3",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [],
+      "lost": [
+        "top1",
+        "top3",
+        "anyCode"
+      ],
+      "timed": []
+    },
+    {
+      "id": "p-0c4325875e9fea77",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-106748c8c2db2ee0",
+      "lang": "es",
+      "order": "BCA",
+      "gained": [
+        "top1"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-11b5c9fbed6c2139",
+      "lang": "es",
+      "order": "CAB",
+      "gained": [
+        "anyNamed"
+      ],
+      "lost": [],
+      "timed": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "id": "p-124a2e42e6ea43fb",
+      "lang": "es",
+      "order": "ABC",
+      "gained": [
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-143f0fac20a6d3c8",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [
+        "anyNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-1d384688ab350a87",
+      "lang": "en",
+      "order": "CAB",
+      "gained": [],
+      "lost": [
+        "top1"
+      ],
+      "timed": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "id": "p-1e6eb4815c6ea308",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [
+        "anyNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-25a49815fb0988d5",
+      "lang": "en",
+      "order": "CAB",
+      "gained": [
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-29f95ebd3d5788f7",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [
+        "anyNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-3a43fd5b7253c215",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-3c7123ff09f38d40",
+      "lang": "es",
+      "order": "CAB",
+      "gained": [
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "id": "p-3e803cb1d375b0b3",
+      "lang": "es",
+      "order": "ABC",
+      "gained": [
+        "anyNamed"
+      ],
+      "lost": [],
+      "timed": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "id": "p-3fc238dc67f2b895",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-48c012eeee90cdcf",
+      "lang": "es",
+      "order": "BCA",
+      "gained": [
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-49570687cb17eed5",
+      "lang": "en",
+      "order": "CAB",
+      "gained": [
+        "top3",
+        "anyCode",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-4acf4ce2b1af99d0",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "anyNamed"
+      ],
+      "lost": [],
+      "timed": [
+        "C"
+      ]
+    },
+    {
+      "id": "p-508ec4011f78f6eb",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-559429903bf7d1c7",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [
+        "top1",
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-560df01280ea67c7",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-5c80bc8785c72476",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-5d2f40ccff908908",
+      "lang": "en",
+      "order": "CAB",
+      "gained": [
+        "anyNamed",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-608653e5ab83e751",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-63490111866ec0cd",
+      "lang": "en",
+      "order": "ABC",
+      "gained": [
+        "top1",
+        "top3",
+        "anyCode",
+        "allNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-6f089c87738ad7cd",
+      "lang": "en",
+      "order": "CAB",
+      "gained": [
+        "top1",
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": [
+        "B"
+      ]
+    },
+    {
+      "id": "p-8b4d51090eedea37",
+      "lang": "es",
+      "order": "ABC",
+      "gained": [],
+      "lost": [
+        "top1"
+      ],
+      "timed": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "id": "p-8d9edc52f8d09f7e",
+      "lang": "en",
+      "order": "BCA",
+      "gained": [
+        "anyNamed"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-b05ee0b86f182965",
+      "lang": "es",
+      "order": "CAB",
+      "gained": [
+        "anyNamed"
+      ],
+      "lost": [],
+      "timed": [
+        "A",
+        "B",
+        "C"
+      ]
+    },
+    {
+      "id": "p-e1d0f52f4264fa29",
+      "lang": "es",
+      "order": "ABC",
+      "gained": [
+        "top3",
+        "anyCode"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-e616934d74e46fbd",
+      "lang": "es",
+      "order": "BCA",
+      "gained": [
+        "top1"
+      ],
+      "lost": [],
+      "timed": []
+    },
+    {
+      "id": "p-fbd4cc25eb3fca66",
+      "lang": "es",
+      "order": "BCA",
+      "gained": [
+        "anyNamed"
+      ],
+      "lost": [],
+      "timed": []
+    }
+  ]
+}

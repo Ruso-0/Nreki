@@ -1,0 +1,326 @@
+{
+  "phase": "main",
+  "all": {
+    "n": 92,
+    "A": {
+      "top1": 31,
+      "top3": 35,
+      "anyCode": 35,
+      "anyNamed": 59,
+      "allNamed": 25,
+      "noCode": 0,
+      "empty": 0,
+      "exception": 0,
+      "error": 0,
+      "timeout": 18,
+      "ms": {
+        "n": 92,
+        "total": 17057.184,
+        "p50": 88.565,
+        "p95": 677.843
+      },
+      "tokens": {
+        "n": 92,
+        "total": 37136,
+        "p50": 390,
+        "p95": 490
+      }
+    },
+    "B": {
+      "top1": 32,
+      "top3": 44,
+      "anyCode": 44,
+      "anyNamed": 76,
+      "allNamed": 38,
+      "noCode": 0,
+      "empty": 0,
+      "exception": 0,
+      "error": 0,
+      "timeout": 16,
+      "ms": {
+        "n": 92,
+        "total": 17191.647,
+        "p50": 88.447,
+        "p95": 645.211
+      },
+      "tokens": {
+        "n": 92,
+        "total": 36073,
+        "p50": 385,
+        "p95": 466
+      }
+    },
+    "C": {
+      "top1": 31,
+      "top3": 35,
+      "anyCode": 35,
+      "anyNamed": 59,
+      "allNamed": 25,
+      "noCode": 0,
+      "empty": 0,
+      "exception": 0,
+      "error": 0,
+      "timeout": 17,
+      "ms": {
+        "n": 92,
+        "total": 16834.9,
+        "p50": 91.828,
+        "p95": 535.627
+      },
+      "tokens": {
+        "n": 92,
+        "total": 37114,
+        "p50": 390,
+        "p95": 493
+      }
+    },
+    "pairs": {
+      "top1": {
+        "won": 6,
+        "lost": 5
+      },
+      "top3": {
+        "won": 11,
+        "lost": 2
+      },
+      "anyCode": {
+        "won": 11,
+        "lost": 2
+      },
+      "anyNamed": {
+        "won": 17,
+        "lost": 0
+      },
+      "allNamed": {
+        "won": 13,
+        "lost": 0
+      }
+    },
+    "sameAC": 85,
+    "differentACWithoutDeadline": 0,
+    "noiseMs": {
+      "n": 92,
+      "total": 1905.285,
+      "p50": 5.898,
+      "p95": 120.98
+    }
+  },
+  "byLanguage": {
+    "en": {
+      "n": 52,
+      "A": {
+        "top1": 16,
+        "top3": 18,
+        "anyCode": 18,
+        "anyNamed": 33,
+        "allNamed": 17,
+        "noCode": 0,
+        "empty": 0,
+        "exception": 0,
+        "error": 0,
+        "timeout": 5,
+        "ms": {
+          "n": 52,
+          "total": 6769.11,
+          "p50": 52.11,
+          "p95": 463.792
+        },
+        "tokens": {
+          "n": 52,
+          "total": 21172,
+          "p50": 390,
+          "p95": 468
+        }
+      },
+      "B": {
+        "top1": 15,
+        "top3": 23,
+        "anyCode": 23,
+        "anyNamed": 45,
+        "allNamed": 27,
+        "noCode": 0,
+        "empty": 0,
+        "exception": 0,
+        "error": 0,
+        "timeout": 4,
+        "ms": {
+          "n": 52,
+          "total": 7116.534,
+          "p50": 59.029,
+          "p95": 518.107
+        },
+        "tokens": {
+          "n": 52,
+          "total": 20341,
+          "p50": 380,
+          "p95": 473
+        }
+      },
+      "C": {
+        "top1": 16,
+        "top3": 18,
+        "anyCode": 18,
+        "anyNamed": 33,
+        "allNamed": 17,
+        "noCode": 0,
+        "empty": 0,
+        "exception": 0,
+        "error": 0,
+        "timeout": 5,
+        "ms": {
+          "n": 52,
+          "total": 6676.33,
+          "p50": 52.493,
+          "p95": 456.998
+        },
+        "tokens": {
+          "n": 52,
+          "total": 21169,
+          "p50": 390,
+          "p95": 468
+        }
+      },
+      "pairs": {
+        "top1": {
+          "won": 3,
+          "lost": 4
+        },
+        "top3": {
+          "won": 7,
+          "lost": 2
+        },
+        "anyCode": {
+          "won": 7,
+          "lost": 2
+        },
+        "anyNamed": {
+          "won": 12,
+          "lost": 0
+        },
+        "allNamed": {
+          "won": 10,
+          "lost": 0
+        }
+      },
+      "sameAC": 50,
+      "differentACWithoutDeadline": 0,
+      "noiseMs": {
+        "n": 52,
+        "total": 697.519,
+        "p50": 4.985,
+        "p95": 58.983
+      }
+    },
+    "es": {
+      "n": 40,
+      "A": {
+        "top1": 15,
+        "top3": 17,
+        "anyCode": 17,
+        "anyNamed": 26,
+        "allNamed": 8,
+        "noCode": 0,
+        "empty": 0,
+        "exception": 0,
+        "error": 0,
+        "timeout": 13,
+        "ms": {
+          "n": 40,
+          "total": 10288.074,
+          "p50": 142.752,
+          "p95": 677.843
+        },
+        "tokens": {
+          "n": 40,
+          "total": 15964,
+          "p50": 389,
+          "p95": 490
+        }
+      },
+      "B": {
+        "top1": 17,
+        "top3": 21,
+        "anyCode": 21,
+        "anyNamed": 31,
+        "allNamed": 11,
+        "noCode": 0,
+        "empty": 0,
+        "exception": 0,
+        "error": 0,
+        "timeout": 12,
+        "ms": {
+          "n": 40,
+          "total": 10075.113,
+          "p50": 124.09,
+          "p95": 645.211
+        },
+        "tokens": {
+          "n": 40,
+          "total": 15732,
+          "p50": 400,
+          "p95": 462
+        }
+      },
+      "C": {
+        "top1": 15,
+        "top3": 17,
+        "anyCode": 17,
+        "anyNamed": 26,
+        "allNamed": 8,
+        "noCode": 0,
+        "empty": 0,
+        "exception": 0,
+        "error": 0,
+        "timeout": 12,
+        "ms": {
+          "n": 40,
+          "total": 10158.57,
+          "p50": 158.904,
+          "p95": 535.627
+        },
+        "tokens": {
+          "n": 40,
+          "total": 15945,
+          "p50": 389,
+          "p95": 493
+        }
+      },
+      "pairs": {
+        "top1": {
+          "won": 3,
+          "lost": 1
+        },
+        "top3": {
+          "won": 4,
+          "lost": 0
+        },
+        "anyCode": {
+          "won": 4,
+          "lost": 0
+        },
+        "anyNamed": {
+          "won": 5,
+          "lost": 0
+        },
+        "allNamed": {
+          "won": 3,
+          "lost": 0
+        }
+      },
+      "sameAC": 35,
+      "differentACWithoutDeadline": 0,
+      "noiseMs": {
+        "n": 40,
+        "total": 1207.766,
+        "p50": 7.791,
+        "p95": 166.83
+      }
+    }
+  },
+  "prepareMs": {
+    "n": 92,
+    "total": 146141.389,
+    "p50": 275.323,
+    "p95": 6721.405
+  }
+}
