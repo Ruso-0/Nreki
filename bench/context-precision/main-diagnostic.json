@@ -1,0 +1,64 @@
+{
+  "group": "main",
+  "wins": {
+    "top1": {
+      "baseChanged": 0,
+      "winVsV1": 12,
+      "lossVsV1": 7
+    },
+    "top3": {
+      "baseChanged": 0,
+      "winVsV1": 16,
+      "lossVsV1": 6
+    },
+    "anyCode": {
+      "baseChanged": 0,
+      "winVsV1": 16,
+      "lossVsV1": 6
+    },
+    "anyNamed": {
+      "baseChanged": 0,
+      "winVsV1": 3,
+      "lossVsV1": 2
+    },
+    "allNamed": {
+      "baseChanged": 0,
+      "winVsV1": 2,
+      "lossVsV1": 2
+    }
+  },
+  "lostFirstInV1": 12,
+  "recoveredFirst": 8,
+  "full": {
+    "n": 92,
+    "p50": 385,
+    "p95": 466,
+    "max": 807,
+    "total": 36073
+  },
+  "fenced": {
+    "n": 92,
+    "p50": 197,
+    "p95": 278,
+    "max": 602,
+    "total": 18917
+  },
+  "bodyEstimate": {
+    "n": 92,
+    "p50": 153,
+    "p95": 261,
+    "max": 510,
+    "total": 15245
+  },
+  "ramMs": {
+    "n": 92,
+    "p50": 0.1151,
+    "p95": 6.5312,
+    "max": 17.1458,
+    "total": 102.619
+  },
+  "noRamPass": 0,
+  "overOrEqual1ms": 19,
+  "rewarded": 0,
+  "graph": 0
+}
