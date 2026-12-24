@@ -14,7 +14,7 @@
 
 import fs from "fs";
 import * as ts from "typescript";
-import { blanksAround, locatePatch, matchPatch, PatchOutsideSymbol, quotes, topLevelPatchTarget, TOP_LEVEL, type PatchSpan } from "./patch-target.js";
+import { locatePatch, matchPatch, PatchOutsideSymbol, quotes, topLevelPatchTarget, TOP_LEVEL, wholeLines, type PatchSpan } from "./patch-target.js";
 import path from "path";
 import { ASTParser, type ParsedChunk, normalizeWebSymbol } from "./parser.js";
 import { AstSandbox } from "./ast-sandbox.js";
@@ -281,18 +281,20 @@ function spliceEol(rawCode: string, fileEol?: "\n" | "\r\n", content?: string): 
  * The change a patch makes to a symbol of `content`, in the coordinates of `content`. It may begin
  * before the symbol or end after it, in the blanks around it. `found`: that change, when known.
  */
-function symbolPatch(content: string, target: Pick<SpliceTarget, "startIndex" | "rawCode" | "symbolName" | "sharedCallable" | "decoratedFunction">,
+function symbolPatch(content: string, target: Pick<SpliceTarget, "startIndex" | "rawCode" | "symbolName" | "language" | "sharedCallable" | "decoratedFunction">,
     search: string | undefined, replace: string | undefined, eol: "\n" | "\r\n", found?: PatchSpan): PatchSpan {
-    const { startIndex, rawCode, sharedCallable } = target;
+    const { startIndex, rawCode, sharedCallable, language } = target;
     if (typeof replace !== "string") throw new Error('Patch requires "replace_text". Pass "" to delete the matched text.');
-    const patch = found ?? shifted(matchPatch(rawCode, target.symbolName, search, replace, eol, { content, startIndex }), startIndex);
+    const patch = found ?? shifted(matchPatch(rawCode, target.symbolName, search, replace, eol, { content, startIndex, language }), startIndex);
     if (sharedCallable && (patch.start < startIndex + sharedCallable.start || patch.end > startIndex + sharedCallable.end)) {
         throw new Error(`Patch for "${target.symbolName}" overlaps a shared binding. Target the function itself.`);
     }
-    if (target.decoratedFunction && !patch.replacement.trim() && !rawCode.slice(patch.end - startIndex).trim()) {
+    if (target.decoratedFunction && !patch.replacement.trim() && !rawCode.slice(Math.max(0, patch.end - startIndex)).trim()) {
         // Deleting just the def must not attach its decorators to the next statement.
         const remaining = (content.slice(startIndex, patch.start) + patch.replacement).split(/\r?\n/);
-        if (pythonHeaderLine(remaining) === remaining.length) return { start: Math.min(startIndex, patch.start), end: patch.end, replacement: "" };
+        if (pythonHeaderLine(remaining) === remaining.length) {
+            return wholeLines(content, { start: Math.min(startIndex, patch.start), end: patch.end, replacement: "" });
+        }
     }
     return patch;
 }
@@ -300,17 +302,29 @@ function symbolPatch(content: string, target: Pick<SpliceTarget, "startIndex" | 
 const shifted = ({ start, end, replacement }: PatchSpan, by: number): PatchSpan => ({ start: start + by, end: end + by, replacement });
 
 /**
- * A declaration's text once `changes` (in order and apart, in the coordinates of `content`) are made.
- * Of a change that begins before the declaration, the part from where the declaration begins again.
+ * What a change that begins before a declaration leaves of it: all it writes when only blanks went before (a comment it puts
+ * there is no other declaration), and otherwise from the last line that begins as the declaration did.
  */
+function restarted(content: string, startIndex: number, endIndex: number, change: PatchSpan): string {
+    const written = change.replacement.trimStart();
+    if (content.slice(change.start, startIndex).trim() === "") return written;
+    const firstLine = content.slice(startIndex, Math.min(change.end, endIndex)).split(/\r?\n/, 1)[0];
+    let from = 0;
+    for (const line of written.matchAll(/^[ \t]*/gm)) {
+        const code = line.index + line[0].length;
+        if (written.startsWith(firstLine, code)) from = code;
+    }
+    return written.slice(from);
+}
+
+/** A declaration's text once `changes` (in order and apart, in the coordinates of `content`) are made. */
 function changedText(content: string, declaration: { startIndex: number; endIndex: number }, changes: PatchSpan[]): string {
     const { startIndex, endIndex } = declaration;
     let text = "", at = startIndex;
     for (const change of changes) {
         if (change.end <= startIndex || change.start >= endIndex) continue;
         if (change.start < startIndex) {
-            const firstLine = content.slice(startIndex, Math.min(change.end, endIndex)).split(/\r?\n/, 1)[0];
-            text = change.replacement.slice(Math.max(0, change.replacement.lastIndexOf(firstLine)));
+            text = restarted(content, startIndex, endIndex, change);
         } else {
             text += content.slice(at, change.start) + change.replacement;
         }
@@ -701,7 +715,7 @@ function spliceAnchoredBatch(content: string, original: string, groups: BatchChu
             if (edit.mode !== "patch") {
                 throw new Error(`Overlapping edits on "${root.symbolName}" and "${edit.symbol}". Use disjoint patches or one insert_before the outer declaration.`);
             }
-            const change = symbolPatch(content, chunk, edit.search_text, edit.replace_text, spliceEol(chunk.rawCode, fileEol), spans.get(edit));
+            const change = symbolPatch(content, { ...chunk, language }, edit.search_text, edit.replace_text, spliceEol(chunk.rawCode, fileEol), spans.get(edit));
             if (content.slice(change.start, change.end) !== original.slice(change.start, change.end)) {
                 throw new Error(`An adjacent edit changed the lines beside "${chunk.symbolName}". Send the edits in separate batches.`);
             }
@@ -734,6 +748,53 @@ function spliceAnchoredBatch(content: string, original: string, groups: BatchChu
         result = result.slice(0, start + offset) + replacement + result.slice(end + offset);
     }
     return result;
+}
+
+/** A stretch of a file's text. `rewritten`: a change made since took part of it. */
+interface Stretch { start: number; end: number; rewritten?: boolean }
+
+/** Moves a stretch to where it is once `change` is made: with what that one wrote, when it took part of it. */
+function follow(stretch: Stretch, change: PatchSpan): void {
+    const grown = change.replacement.length - (change.end - change.start);
+    if (change.end <= stretch.start) {
+        stretch.start += grown;
+        stretch.end += grown;
+    } else if (change.start < stretch.end) {
+        stretch.start = Math.min(stretch.start, change.start);
+        stretch.end = Math.max(stretch.end, change.end) + grown;
+        stretch.rewritten = true;
+    }
+}
+
+/**
+ * Make the patches of one symbol one after another, in the order of the edits array: each sees what the ones before it
+ * left, so P2 may change a line that P1 wrapped in a try/catch, with its new indentation. This is INTENTIONAL. A patch whose
+ * text is in the original is made where that text was, or in what an earlier patch wrote over it: the same lines
+ * further on in the symbol are not the ones it quotes.
+ */
+function splicePatchesInOrder(content: string, { chunk, edits }: BatchChunk, spans: ReadonlyMap<BatchEditOp, PatchSpan>,
+    fileEol: "\n" | "\r\n", language: string | undefined): SpliceResult {
+    const symbolName = chunk.symbolName || extractName(chunk);
+    const eol = spliceEol(chunk.rawCode, fileEol);
+    const own: Stretch = { start: chunk.startIndex, end: chunk.endIndex };
+    const places = new Map<BatchEditOp, Stretch & { replacement: string }>();
+    for (const edit of edits) {
+        const span = spans.get(edit);
+        if (span) places.set(edit, { ...span });
+    }
+    for (const edit of edits) {
+        const rawCode = content.slice(own.start, own.end);
+        const sharedCallable = chunk.sharedCallable && { ...chunk.sharedCallable, end: chunk.sharedCallable.end + rawCode.length - chunk.rawCode.length };
+        const place = places.get(edit);
+        const found = !place?.rewritten ? place : shifted(matchPatch(content.slice(place.start, place.end), symbolName,
+            edit.search_text, edit.replace_text, eol, { content, startIndex: place.start, language }), place.start);
+        // A copy: the places move below.
+        const change = { ...symbolPatch(content, { ...chunk, symbolName, language, startIndex: own.start, rawCode, sharedCallable },
+            edit.search_text, edit.replace_text, eol, found) };
+        content = content.slice(0, change.start) + change.replacement + content.slice(change.end);
+        for (const stretch of [own, ...places.values()]) follow(stretch, change);
+    }
+    return { newContent: content, newRawCode: content.slice(own.start, own.end).trimStart() };
 }
 
 /**
@@ -826,11 +887,7 @@ export async function batchSemanticEdit(
     // Patches that do not touch one another in the original text are all made there, whatever
     // their order and whatever declarations they cross.
     //
-    // Patches of ONE symbol that do (P1 wraps two lines in a try/catch, P2 changes the second)
-    // are applied one after another, in the order of the edits array, inside an isolated string
-    // ("the Limbo") that is then spliced back into the global virtualCode. When a preceding patch
-    // alters indentation, the tolerant match lets the next one inherit it. This is INTENTIONAL —
-    // it keeps sequential patches causally consistent.
+    // Patches of ONE symbol that do are made one after another (splicePatchesInOrder).
     for (const [filePath, fileEdits] of editsByFile.entries()) {
         let virtualCode = vfs.get(filePath)!;
         const parseResult = await parser.parse(filePath, virtualCode);
@@ -920,7 +977,7 @@ export async function batchSemanticEdit(
             if (edit.mode !== "patch") continue;
             try {
                 spans.set(edit, shifted(matchPatch(chunk.rawCode, chunk.symbolName || extractName(chunk), edit.search_text, edit.replace_text,
-                    spliceEol(chunk.rawCode, fileEol), { content: original, startIndex: chunk.startIndex }), chunk.startIndex));
+                    spliceEol(chunk.rawCode, fileEol), { content: original, startIndex: chunk.startIndex, language: fileLanguage }), chunk.startIndex));
             } catch (err) {
                 // A text that is not there, or is there twice, is reported when the patch is applied:
                 // a preceding patch of the same symbol may settle it.
@@ -930,20 +987,27 @@ export async function batchSemanticEdit(
             }
         }
 
+        const uniqueChunks = [...chunkGroups.values(), ...filePatches];
+
         // A named insert, replace or delete changes lines around its declaration as well (an
-        // attached comment, a blank separator): it goes in one call with a file-scope patch only
-        // when neither reaches the other's lines.
+        // attached comment, a blank separator): it goes in one call with a patch that changes lines
+        // outside its own declaration only when neither reaches the other's.
         for (const group of chunkGroups.values()) {
             const named = group.edits.find(e => (e.mode || "replace") !== "patch");
-            if (!named || filePatches.length === 0) continue;
+            if (!named) continue;
             const [from, to] = reachOf(virtualCode, group.chunk);
-            if (filePatches.some(p => p.chunk.startIndex < to && from < p.chunk.endIndex)) {
+            const other = uniqueChunks.filter(g => g !== group).flatMap(({ chunk, edits }) => edits.filter(edit => {
+                const span = spans.get(edit);
+                if (!span || span.start >= to || from >= span.end) return false;
+                const within = ({ startIndex, endIndex }: ParsedChunk) => startIndex <= span.start && span.end <= endIndex;
+                return edit.symbol === TOP_LEVEL || !(within(chunk) || within(group.chunk));
+            })).at(0);
+            if (other) {
                 return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                    error: `The <top-level> patch and the ${named.mode || "replace"} of "${named.symbol}" change the same lines in ` +
-                        `${path.relative(projectRoot, filePath)}. Send them in two calls.` };
+                    error: `The ${other.symbol === TOP_LEVEL ? "<top-level> patch" : `patch of "${other.symbol}"`} and the ${named.mode || "replace"} ` +
+                        `of "${named.symbol}" change the same lines in ${path.relative(projectRoot, filePath)}. Send them in two calls.` };
             }
         }
-        const uniqueChunks = [...chunkGroups.values(), ...filePatches];
 
         // ─── PHASE B: Structural & ACID validation ───
 
@@ -1037,101 +1101,36 @@ export async function batchSemanticEdit(
             const group = cluster[0];
             const chunk = group.chunk;
             const symName = chunk.symbolName || extractName(chunk);
-
-            // Isolated string — the "Limbo". Each patch mutates this, not virtualCode. It holds the
-            // blanks around the symbol too, which a patch copied from the file may quote.
-            const { before, after } = blanksAround(virtualCode, chunk.startIndex, chunk.endIndex);
-            const limbo = { start: chunk.startIndex - before.length, end: chunk.endIndex + after.length };
-            let currentRawCode = virtualCode.slice(limbo.start, limbo.end);
-            // replace/insert (always the only edit of its symbol, see B.2) is spliced
-            // in the FILE instead, exactly as a single `edit` does. Inside the
-            // detached chunk string the indentation around the symbol is unknown, so
-            // a nested symbol's new lines went to column 0 — mis-formatted in brace
-            // languages, and in Python a body that is no longer inside its `def`.
-            let splicedInFile: string | null = null;
-
-            for (const edit of group.edits) {
-                const batchMode = edit.mode || "replace";
-                const batchOldLines = chunk.rawCode.split("\n").length;
-                if (batchMode === "replace" && edit.new_code !== "" && batchOldLines > SYMBOL_REPLACE_LIMIT) {
-                    return {
-                        success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                        error: `Blocked: Symbol "${symName}" is ${batchOldLines}L (>${SYMBOL_REPLACE_LIMIT}L). Use mode:"patch" with search_text and replace_text, or override via NREKI_SYMBOL_LIMIT env.`,
-                    };
-                }
-
-                try {
-                    if (batchMode !== "patch") {
-                        // Chunks are processed bottom-up, so the text at and before
-                        // this chunk is still the original and its indices hold.
-                        const inFile = applySemanticSplice(
-                            virtualCode,
-                            {
-                                startIndex: chunk.startIndex,
-                                endIndex: chunk.endIndex,
-                                rawCode: chunk.rawCode,
-                                symbolName: symName,
-                                startLine: chunk.startLine,
-                                language: fileLanguage,
-                                decoratedFunction: chunk.decoratedFunction,
-                                sharedCallable: chunk.sharedCallable,
-                            },
-                            edit.new_code,
-                            batchMode as EditMode,
-                            edit.search_text,
-                            undefined,
-                            fileEol,
-                        );
-                        virtualCode = inFile.newContent;
-                        splicedInFile = inFile.newRawCode;
-                        continue;
-                    }
-
-                    // Fake target: treat currentRawCode as if it were the whole file.
-                    // applySemanticSplice's ±500-byte AST offset check is bypassed because
-                    // content.substring(0, currentRawCode.length) === currentRawCode trivially.
-                    const fakeTarget: SpliceTarget = {
-                        startIndex: 0,
-                        endIndex: currentRawCode.length,
-                        rawCode: currentRawCode,
-                        symbolName: symName,
-                        startLine: chunk.startLine,
-                        decoratedFunction: chunk.decoratedFunction,
-                        sharedCallable: chunk.sharedCallable && {
-                            start: before.length + chunk.sharedCallable.start,
-                            end: before.length + chunk.sharedCallable.end + currentRawCode.length - (limbo.end - limbo.start),
-                        },
-                    };
-
-                    const spliceRes = applySemanticSplice(
-                        currentRawCode,
-                        fakeTarget,
-                        edit.new_code,
-                        batchMode as EditMode,
-                        edit.search_text,
-                        edit.replace_text,
-                        fileEol,
-                    );
-
-                    currentRawCode = spliceRes.newContent;
-                } catch (err) {
-                    // FIX-3 (audit): clarify sequencing — "in array order", not "top-to-bottom".
-                    return {
-                        success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                        error: `Error splicing "${symName}" in ${path.relative(projectRoot, filePath)}: ${(err as Error).message}\n` +
-                               `(Note: multiple patches to the same symbol are applied in array order; each patch sees mutations from preceding patches.) No files modified.`,
-                    };
-                }
+            // Bottom-up, the text up to this chunk is still the original, unless an insertion went in its own line.
+            if (virtualCode.slice(chunk.startIndex, chunk.endIndex) !== original.slice(chunk.startIndex, chunk.endIndex)) {
+                return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                    error: `${path.relative(projectRoot, filePath)}: An adjacent edit moved or changed "${symName}". Send the edits in separate batches.` };
             }
 
-            if (splicedInFile !== null) {
-                saveSnapshot(group, splicedInFile);
-                continue;
+            // A replace or an insert is the only edit of its symbol (see B.2).
+            const single = group.edits.find(e => (e.mode || "replace") !== "patch");
+            const batchOldLines = chunk.rawCode.split("\n").length;
+            if (single && (single.mode || "replace") === "replace" && single.new_code !== "" && batchOldLines > SYMBOL_REPLACE_LIMIT) {
+                return {
+                    success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                    error: `Blocked: Symbol "${symName}" is ${batchOldLines}L (>${SYMBOL_REPLACE_LIMIT}L). Use mode:"patch" with search_text and replace_text, or override via NREKI_SYMBOL_LIMIT env.`,
+                };
             }
-
-            // ─── PHASE D: Macro-splice — inject the final mutated chunk into virtualCode ───
-            virtualCode = virtualCode.slice(0, limbo.start) + currentRawCode + virtualCode.slice(limbo.end);
-            saveSnapshot(group, (currentRawCode.endsWith(after) ? currentRawCode.slice(0, currentRawCode.length - after.length) : currentRawCode).trimStart());
+            try {
+                const done = single
+                    ? applySemanticSplice(virtualCode, { ...chunk, symbolName: symName, language: fileLanguage }, single.new_code,
+                        single.mode || "replace", single.search_text, undefined, fileEol)
+                    : splicePatchesInOrder(virtualCode, group, spans, fileEol, fileLanguage);
+                virtualCode = done.newContent;
+                saveSnapshot(group, done.newRawCode);
+            } catch (err) {
+                // FIX-3 (audit): clarify sequencing — "in array order", not "top-to-bottom".
+                return {
+                    success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                    error: `Error splicing "${symName}" in ${path.relative(projectRoot, filePath)}: ${(err as Error).message}\n` +
+                           `(Note: multiple patches to the same symbol are applied in array order; each patch sees mutations from preceding patches.) No files modified.`,
+                };
+            }
         }
 
         vfs.set(filePath, virtualCode);

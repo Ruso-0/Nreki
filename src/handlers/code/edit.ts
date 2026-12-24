@@ -1052,7 +1052,7 @@ export async function handleBatchEdit(
                         const changed = (edit.encloses === true && oldRaw !== newRaw) ||
                             (newRaw === "" ? oldRaw.trim().startsWith("export") : detectSignatureChange(oldRaw, newRaw));
                         if (changed) {
-                            changedSymbols.add(edit.encloses ? `${edit.symbol} (members patched)` : edit.symbol);
+                            changedSymbols.add(edit.encloses && newRaw !== "" ? `${edit.symbol} (members patched)` : edit.symbol);
                             // The graph is keyed like result.files ("./src/a.ts" or an absolute path would miss).
                             changedCodeFiles.add(path.relative(engine.getProjectRoot(), absPath).replace(/\\/g, "/"));
                         }

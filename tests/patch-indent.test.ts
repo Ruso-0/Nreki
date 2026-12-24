@@ -214,6 +214,10 @@ describe("a patch of a named symbol applies where its text is", () => {
 describe("a patch copied with another indentation takes the file's", () => {
     const SOURCE = "function outer() {\n    if (ready) {\n        first();\n        second();\n    }\n    return done;\n}\n";
     const PYTHON = "def outer():\n    if ready:\n        first()\n        second()\n    return done\n";
+    const TABS = "def outer():\n\tif ready:\n\t\tfirst()\n\treturn done\n";
+    const GO = "package a\n\nfunc outer() {\n\tif ready {\n\t\tfirst()\n\t}\n}\n";
+    const LOOP = "def outer(items):\n    total = 0\n\n    for item in items:\n        if item:\n            first()\n    return items\n";
+    const QUERY = "class Report:\n    limit = 1\n\n    def run(self):\n        sql = \"\"\"\nselect 1\n\"\"\"\n        return sql\n";
     // [what differs, file, source, search, replacement, result]
     const cases: Array<[string, string, string, string, string, string]> = [
         ["without any, ending in a line break", "a.js", SOURCE,
@@ -243,6 +247,54 @@ describe("a patch copied with another indentation takes the file's", () => {
         ["Python, a line of its own level put in a block", "a.py", PYTHON,
             "first()\nsecond()", "if more:\n    first()\nsecond()",
             PYTHON.replace("        first()\n", "        if more:\n            first()\n")],
+        ["spaces for tabs, back to a level it does not quote", "tabs.py", TABS,
+            "        first()", "        first()\n    second()",
+            TABS.replace("\t\tfirst()\n", "\t\tfirst()\n\tsecond()\n")],
+        ["spaces for tabs, a block it does not quote", "tabs.py", TABS,
+            "    if ready:\n        first()", "    if ready:\n        first()\n        if more:\n            second()",
+            TABS.replace("\t\tfirst()\n", "\t\tfirst()\n\t\tif more:\n\t\t\tsecond()\n")],
+        ["spaces for tabs, without the first level", "tabs.go", GO,
+            "if ready {\n  first()", "if ready {\n  if more {\n    first()\n  }",
+            GO.replace("\t\tfirst()\n", "\t\tif more {\n\t\t\tfirst()\n\t\t}\n")],
+        ["tabs for spaces", "a.js", SOURCE,
+            "\tif (ready) {\n\t\tfirst();", "\tif (ready) {\n\t\tif (more) {\n\t\t\tfirst();\n\t\t}",
+            SOURCE.replace("        first();\n", "        if (more) {\n            first();\n        }\n")],
+        ["two spaces for four, a level it does not quote", "a.py", LOOP,
+            "      first()\n  return items", "      first()\n    second()\n  return items",
+            LOOP.replace("            first()\n", "            first()\n        second()\n")],
+        ["part of it", "a.py", PYTHON,
+            "    second()", "    second()\n    third()",
+            PYTHON.replace("        second()\n", "        second()\n        third()\n")],
+        ["part of it, on a line that opens a block", "a.py", PYTHON,
+            "    second()", "    if more:\n        second()",
+            PYTHON.replace("        second()\n", "        if more:\n            second()\n")],
+        ["part of it, with the new lines as the file has them", "a.py", PYTHON,
+            "    second()", "    second()\n        third()",
+            PYTHON.replace("        second()\n", "        second()\n        third()\n")],
+        ["none, around a string that starts at column 0", "a.py", QUERY,
+            "sql = \"\"\"\nselect 1\n\"\"\"\nreturn sql", "sql = \"\"\"\nselect 1\n\"\"\"\nlog(sql)\nreturn sql",
+            QUERY.replace("        return sql", "        log(sql)\n        return sql")],
+        ["none, from inside that string", "a.py", QUERY,
+            "select 1\n\"\"\"\nreturn sql", "select 2\n\"\"\"\nreturn sql.strip()",
+            QUERY.replace("select 1", "select 2").replace("return sql", "return sql.strip()")],
+        ["none on the first line, before code at the margin", "a.js", SOURCE,
+            "\nreturn done;\n}\n", "\nreturn done;\n} // outer\n",
+            SOURCE.replace("done;\n}", "done;\n} // outer")],
+        ["Python, none on the first line, before code at the margin", "a.py", PYTHON + "\n\ndef inner():\n    return 1\n",
+            "\nreturn done\n\n\ndef inner():\n    return 1\n", "\nreturn done\n\n\nLIMIT = 1\n\n\ndef inner():\n    return 1\n",
+            PYTHON + "\n\nLIMIT = 1\n\n\ndef inner():\n    return 1\n"],
+        ["none on the line after a blank one", "a.py", LOOP,
+            "\nfor item in items:\n        if item:\n            first()\n", "\nfor item in items:\n        if item:\n            first()\n    second()\n",
+            LOOP.replace("            first()\n", "            first()\n    second()\n")],
+        ["none on a def after a blank line, and a method more", "a.py", QUERY,
+            "\ndef run(self):\n        sql = \"\"\"", "\ndef first(self):\n        return 1\n\n    def run(self):\n        sql = \"\"\"",
+            QUERY.replace("    def run", "    def first(self):\n        return 1\n\n    def run")],
+        ["none, under a new header with a comment", "a.py", "def outer():\n    first()\n    second()\n",
+            "first()\nsecond()", "if more:  # both\n    first()\n    second()",
+            "def outer():\n    if more:  # both\n        first()\n        second()\n"],
+        ["a blank line of a string keeps its spaces", "a.py", "def outer():\n    text = \"\"\"one\n    \n    two\"\"\"\n    return text\n",
+            "text = \"\"\"one\n\ntwo\"\"\"\nreturn text", "text = \"\"\"one\n\ntwo\"\"\"\nreturn text + text",
+            "def outer():\n    text = \"\"\"one\n    \n    two\"\"\"\n    return text + text\n"],
     ];
     it.each(cases)("%s (%s)", async (_name, base, source, search, replace, expected) => {
         for (const eol of ["\n", "\r\n"]) {
@@ -253,5 +305,105 @@ describe("a patch copied with another indentation takes the file's", () => {
             expect(result.error).toBeUndefined();
             expect(fs.readFileSync(file, "utf8")).toBe(inFile(expected));
         }
+    });
+
+    it("Python: a level that the file writes in two ways is not guessed", async () => {
+        const file = path.join(root, "flat.py");
+        fs.writeFileSync(file, PYTHON);
+        const flat = (replace: string) => batchSemanticEdit([{ path: file, symbol: "", mode: "patch",
+            search_text: "if ready:\nfirst()\nsecond()\nreturn done", replace_text: replace }], parser, sandbox, root);
+        const guessed = await flat("if ready:\nfirst()\nsecond()\nreturn None");
+        expect(guessed.success).toBe(false);
+        expect(guessed.error).toContain("Copy its lines as the file has them");
+        expect(fs.readFileSync(file, "utf8")).toBe(PYTHON);
+        // Either the first line alone lost its indentation, and LIMIT is the file's, or all of them did, and it is outer's.
+        fs.writeFileSync(file, PYTHON + "\n\ndef inner():\n    return 1\n");
+        const between = await batchSemanticEdit([{ path: file, symbol: "", mode: "patch",
+            search_text: "\nreturn done\n\n\ndef inner():\n", replace_text: "\nreturn done\n\n\nLIMIT = 1\n\n\ndef inner():\n" }], parser, sandbox, root);
+        expect(between.error).toContain("Copy its lines as the file has them");
+        fs.writeFileSync(file, PYTHON);
+        // The lines it keeps need no guess.
+        expect((await flat("if ready:\nsecond()\nreturn done")).error).toBeUndefined();
+        expect(fs.readFileSync(file, "utf8")).toBe(PYTHON.replace("        first()\n", ""));
+    });
+
+    it("a text too long to be looked for that way is not found, and the answer does not repeat it", async () => {
+        const file = path.join(root, "long.js");
+        fs.writeFileSync(file, SOURCE);
+        const line = "    const value = [1, 2, 3].map(x => x * 2).filter(Boolean); // $^{}()\n";
+        const result = await batchSemanticEdit([{ path: file, symbol: "outer", mode: "patch", search_text: line.repeat(200_000), replace_text: "" }], parser, sandbox, root);
+        expect(result.success).toBe(false);
+        expect(result.error?.length).toBeLessThan(2_000);
+        expect(result.error).toMatch(/not found/);
+    }, 60_000);
+});
+
+// The spaces before the deleted line were left there, in front of the next line: Python code with a line at a level
+// of its own was written, and the answer was that the edit was done.
+describe("deleting whole lines leaves nothing of theirs", () => {
+    const TS = "export class Cache {\n    rows = \"\";\n\n    populate(db: string): void {\n        this.rows = db;\n        this.count = 2;\n    }\n\n    clear(): void {\n        this.rows = \"\";\n    }\n}\n";
+    const PYTHON = "class Account:\n    limit = 1\n\n    @property\n    def balance(self):\n        print(self)\n        return 1\n\n    def close(self):\n        return False\n";
+    const METHOD = "    @property\n    def balance(self):\n        print(self)\n        return 1\n\n";
+    // [what, file, source, symbol, search, what goes away]
+    const cases: Array<[string, string, string, string, string, string]> = [
+        ["a line copied without its indentation", "a.py", PYTHON, "balance", "print(self)\n", "        print(self)\n"],
+        ["a line copied with part of it", "a.py", PYTHON, "balance", "    print(self)\n", "        print(self)\n"],
+        ["a decorated method with the blank line after it", "a.py", PYTHON, "balance", "    def balance(self):\n        print(self)\n        return 1\n\n", METHOD],
+        ["the same without its first indentation", "a.py", PYTHON, "balance", "def balance(self):\n        print(self)\n        return 1\n\n", METHOD],
+        ["the same with its decorator", "a.py", PYTHON, "balance", "@property\n    def balance(self):\n        print(self)\n        return 1\n\n", METHOD],
+        ["two lines of a method", "a.ts", TS, "populate", "this.rows = db;\n        this.count = 2;\n", "        this.rows = db;\n        this.count = 2;\n"],
+        ["a method with the blank line after it", "a.ts", TS, "populate", "populate(db: string): void {\n        this.rows = db;\n        this.count = 2;\n    }\n\n", "    populate(db: string): void {\n        this.rows = db;\n        this.count = 2;\n    }\n\n"],
+    ];
+    const routes: Array<[string, Apply]> = [...tools,
+        ["batch_edit without a symbol", (file, _symbol, search, replace) =>
+            batchSemanticEdit([{ path: file, symbol: "", mode: "patch", search_text: search, replace_text: replace }], parser, sandbox, root)]];
+    describe.each(routes)("%s", (route, apply) => {
+        it.each(cases)("%s (%s)", async (_name, base, source, symbol, search, gone) => {
+            for (const eol of ["\n", "\r\n"]) {
+                const inFile = (text: string) => text.replace(/\n/g, eol);
+                expect(source.split(gone)).toHaveLength(2);
+                const file = path.join(root, "gone-" + route.replace(/\W/g, "-") + base);
+                fs.writeFileSync(file, inFile(source));
+                const result = await apply(file, symbol, search, "");
+                expect(result.error).toBeUndefined();
+                expect(fs.readFileSync(file, "utf8")).toBe(inFile(source.replace(gone, "")));
+            }
+        });
+    });
+});
+
+describe("a patch whose text an earlier one took away is not made in another place", () => {
+    it("two patches of one symbol over the same lines", async () => {
+        const source = "function f(a) {\n    if (!a) {\n        return null;\n    }\n    go(a);\n    return null;\n}\n";
+        const file = path.join(root, "twin.js");
+        fs.writeFileSync(file, source);
+        const patch = (search_text: string, replace_text: string) => ({ path: file, symbol: "f", mode: "patch" as const, search_text, replace_text });
+        const result = await batchSemanticEdit([
+            patch("    if (!a) {\n        return null;\n    }", "    if (!a) throw new Error();"),
+            patch("        return null;", "        return undefined;"),
+        ], parser, sandbox, root);
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(/not found/);
+        expect(fs.readFileSync(file, "utf8")).toBe(source);
+        // One that is still in what the first one wrote is made there.
+        const built = await batchSemanticEdit([
+            patch("    if (!a) {\n        return null;\n    }", "    if (!a) {\n        log();\n        return null;\n    }"),
+            patch("        return null;", "        return undefined;"),
+        ], parser, sandbox, root);
+        expect(built.error).toBeUndefined();
+        expect(fs.readFileSync(file, "utf8")).toBe(source.replace("        return null;", "        log();\n        return undefined;"));
+    });
+
+    it("a declaration that an insertion on the same line has moved", async () => {
+        const source = "const a = () => 1; const b = () => 2;\n";
+        const file = path.join(root, "one-line.js");
+        fs.writeFileSync(file, source);
+        const result = await batchSemanticEdit([
+            { path: file, symbol: "b", mode: "insert_before", new_code: "const z = () => 1;" },
+            { path: file, symbol: "a", mode: "patch", search_text: "=> 1", replace_text: "=> 5" },
+        ], parser, sandbox, root);
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(/Send the edits in separate/);
+        expect(fs.readFileSync(file, "utf8")).toBe(source);
     });
 });

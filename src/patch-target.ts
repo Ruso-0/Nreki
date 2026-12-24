@@ -1,81 +1,21 @@
 import type { ParsedChunk, ParseResult } from "./parser.js";
 import { detectEol } from "./utils/file-traits.js";
 import { qualifiedNames } from "./utils/engram-identity.js";
+import { type Eol, findLines, opensText, withFileIndentation } from "./utils/patch-indentation.js";
 
 export const TOP_LEVEL = "<top-level>";
 
 /** The text a patch takes out, from `start` up to `end`, and what it puts in its place. */
 export interface PatchSpan { start: number; end: number; replacement: string }
 
-type Eol = "\n" | "\r\n";
-
 const withEol = (text: string, eol: Eol): string =>
     eol === "\r\n" ? text.replace(/(?<!\r)\n/g, "\r\n") : text.replace(/\r\n/g, "\n");
-
-const indentOf = (line: string): string => /^[ \t]*/.exec(line)?.[0] ?? "";
-
-/**
- * The lines of a patch as a pattern that accepts another indentation on each. Text that begins or
- * ends with a line break begins or ends inside a line: what that line holds beyond the break stays
- * out of the match, or the patch would take away the indentation of the next line.
- */
-function anyIndentation(lines: string[], eol: Eol): string {
-    return lines.map((line, i) => {
-        const text = line.trimStart();
-        if (text !== "") return `[ \\t]*${text.replace(/[.*+?^${}()|[\]\\]/g, m => "\\" + m)}`;
-        const beyondTheBreak = lines.length > 1 && (i === lines.length - 1 || (i === 0 && line === ""));
-        return beyondTheBreak ? "" : "[ \\t]*";
-    }).join(eol === "\r\n" ? "\\r\\n" : "\\n");
-}
 
 /** Whether `text` holds the lines of `search`, as they are or with another indentation. */
 export function quotes(text: string, search: string): boolean {
     const eol = text.includes("\r\n") ? "\r\n" : "\n";
     const adapted = withEol(search, eol);
-    return text.includes(adapted) || new RegExp(anyIndentation(adapted.split(eol), eol)).test(text);
-}
-
-/**
- * The lines of a replacement with the file's indentation, for a patch that quotes the file's lines
- * (`found`) with another one (`search`). `startsLine`: the match begins where its line does.
- */
-function withFileIndentation(search: string[], found: string[], replacement: string[], startsLine: boolean): string[] {
-    const [first, ...rest] = search.map((line, i) => ({ blank: line.trim() === "", from: indentOf(line), to: indentOf(found[i]) }));
-    const later = rest.filter(q => !q.blank);
-    // How the patch writes each indentation (`from`) and how the file does (`to`). The first line is
-    // often copied without its own while the others keep theirs: then it says nothing about them.
-    const firstTells = startsLine && !first.blank && !later.some(q => q.to !== "" && q.from === q.to);
-    const known = firstTells ? [...later, first] : later;
-    const rebase = (line: string): string => {
-        const own = indentOf(line);
-        const under = known.filter(q => own.startsWith(q.from)).sort((a, b) => b.from.length - a.from.length).at(0);
-        if (under) return under.to + line.slice(under.from.length);
-        // Shallower than every line the patch quotes: as much shallower in the file.
-        const above = known.filter(q => q.from.startsWith(own)).sort((a, b) => a.from.length - b.from.length).at(0);
-        if (!above) return line;
-        return above.to.slice(0, Math.max(0, above.to.length - above.from.length + own.length)) + line.slice(own.length);
-    };
-    // Later lines that carry the file's indentation already, after a first line and a search_text
-    // without any. Not when search_text has such lines itself, or the first line opens a block.
-    const inner = replacement.slice(1).filter(line => line.trim() !== "");
-    const alreadyThere = startsLine && !first.blank && first.from === "" && first.to !== "" && inner.length > 0 &&
-        inner.every(line => line.startsWith(first.to)) && !later.some(q => q.from.startsWith(first.to)) &&
-        !/[{([:,]\s*$/.test(replacement[0]);
-
-    let next = 0;
-    return replacement.map((line, i) => {
-        if (line.trim() === "") return "";
-        // A line the patch keeps stays as the file has it.
-        const kept = search.indexOf(line, next);
-        if (kept >= 0 && (startsLine || (kept === 0) === (i === 0))) {
-            next = kept + 1;
-            return found[kept];
-        }
-        if (i > 0) return alreadyThere ? line : rebase(line);
-        if (first.blank) return line;
-        if (line.startsWith(first.from)) return first.to + line.slice(first.from.length);
-        return startsLine && indentOf(line) !== "" ? rebase(line) : first.to + line.trimStart();
-    });
+    return text.includes(adapted) || findLines(text, adapted.split(eol), eol) !== null;
 }
 
 /**
@@ -92,13 +32,29 @@ export function blanksAround(content: string, start: number, end: number): { bef
     return { before: from === 0 || before.includes("\n") ? before : "", after: rest.exec(content)?.[0] ?? "" };
 }
 
-/** Leaves out what the patch keeps outside the symbol, `from` to `to`: only one that changes that goes beyond it. */
+/**
+ * Leaves out the blanks that the patch quotes outside the symbol, `from` to `to`, on the side where it keeps them all. One
+ * that changes some of them has them all: of two neighbours that take a line break each, neither would keep the other's.
+ */
 function keepBlanks(source: string, { start, end, replacement }: PatchSpan, from: number, to: number): PatchSpan {
-    let head = 0, tail = 0;
-    while (start + head < Math.min(from, end) && head < replacement.length && source[start + head] === replacement[head]) head++;
-    while (end - tail > Math.max(to, start + head) && tail < replacement.length - head &&
-        source[end - tail - 1] === replacement[replacement.length - tail - 1]) tail++;
-    return { start: start + head, end: end - tail, replacement: replacement.slice(head, replacement.length - tail) };
+    const head = source.slice(start, Math.max(start, Math.min(from, end)));
+    if (replacement.startsWith(head)) {
+        start += head.length;
+        replacement = replacement.slice(head.length);
+    }
+    const tail = source.slice(Math.min(end, Math.max(to, start)), end);
+    if (replacement.endsWith(tail)) {
+        end -= tail.length;
+        replacement = replacement.slice(0, replacement.length - tail.length);
+    }
+    return { start, end, replacement };
+}
+
+/** A deletion up to the start of a line takes the indentation of its own first line too, or that one goes before the next line's. */
+export function wholeLines(content: string, span: PatchSpan): PatchSpan {
+    if (span.replacement !== "" || span.start === 0 || content[span.end - 1] !== "\n") return span;
+    const lineStart = content.lastIndexOf("\n", span.start - 1) + 1;
+    return content.slice(lineStart, span.start).trim() === "" ? { ...span, start: lineStart } : span;
 }
 
 /** The text of a patch is in the file, but not all of it in the symbol its edit names. */
@@ -120,7 +76,7 @@ function runsAcross(content: string, text: string, from: number, to: number): bo
  * `start` below 0, or an `end` beyond the symbol's text.
  */
 export function matchPatch(symbolContent: string, symbolName: string, searchText: string | undefined,
-    replaceText: string | undefined, eol: Eol, file?: { content: string; startIndex: number }): PatchSpan {
+    replaceText: string | undefined, eol: Eol, file?: { content: string; startIndex: number; language?: string }): PatchSpan {
     if (!searchText || searchText.length < 2) {
         throw new Error(
             `[NREKI] Patch mode requires 'search_text' of at least 2 characters.`
@@ -131,33 +87,16 @@ export function matchPatch(symbolContent: string, symbolName: string, searchText
     const { before, after } = file ? blanksAround(file.content, file.startIndex, symbolEnd) : { before: "", after: "" };
     const source = before + symbolContent + after;
     const search = withEol(searchText, eol);
-    let replacement = withEol(replaceText ?? "", eol);
-    let start = source.indexOf(search);
-    let end = start + search.length;
-    let occurrences = start < 0 ? 0 : source.indexOf(search, start + 1) < 0 ? 1 : 2;
-
-    if (occurrences === 0) {
-        if (file && runsAcross(file.content, search, file.startIndex - before.length, symbolEnd + after.length)) {
-            throw new PatchOutsideSymbol(`[NREKI] Patch failed: part of search_text lies outside "${symbolName}". ` +
-                `Leave the symbol out: a unique search_text finds its own place.`);
-        }
-        const lines = search.split(eol);
-        const pattern = new RegExp(anyIndentation(lines, eol), "g");
-        const match = pattern.exec(source);
-        if (match) {
-            start = match.index;
-            end = start + match[0].length;
-            // Include a second match that overlaps later lines of the first.
-            // Starting inside its initial indentation would rediscover the same anchor.
-            pattern.lastIndex = start + indentOf(match[0]).length + 1;
-            occurrences = pattern.test(source) ? 2 : 1;
-            const startsLine = start > 0 ? source[start - 1] === "\n"
-                : before !== "" || !file || file.startIndex === 0 || file.content[file.startIndex - 1] === "\n";
-            replacement = withFileIndentation(lines, match[0].split(eol), replacement.split(eol), startsLine).join(eol);
-        }
+    const given = withEol(replaceText ?? "", eol);
+    const exact = source.indexOf(search);
+    if (exact < 0 && file && runsAcross(file.content, search, file.startIndex - before.length, symbolEnd + after.length)) {
+        throw new PatchOutsideSymbol(`[NREKI] Patch failed: part of search_text lies outside "${symbolName}". ` +
+            `Leave the symbol out: a unique search_text finds its own place.`);
     }
-
-    if (occurrences === 0) {
+    const match = exact >= 0
+        ? { start: exact, end: exact + search.length, twice: source.indexOf(search, exact + 1) >= 0 }
+        : findLines(source, search.split(eol), eol);
+    if (!match) {
         const preview = symbolContent.length > 300
             ? symbolContent.substring(0, 300) + "..."
             : symbolContent;
@@ -166,14 +105,30 @@ export function matchPatch(symbolContent: string, symbolName: string, searchText
             `Target AST content starts with:\n\`\`\`\n${preview}\n\`\`\``
         );
     }
-    if (occurrences > 1) {
+    if (match.twice) {
         throw new Error(
-            `[NREKI] Patch ambiguous: "${searchText}" found ${occurrences} times or more ` +
+            `[NREKI] Patch ambiguous: "${searchText.length > 300 ? searchText.slice(0, 300) + "..." : searchText}" found 2 times or more ` +
             `inside "${symbolName}". Provide more surrounding context to disambiguate.`
         );
     }
+
+    const { end } = match;
+    let { start } = match, replacement = given;
+    const lineStart = start === 0 ? 0 : source.lastIndexOf("\n", start - 1) + 1;
+    // The text as given, but with only part of its first line's indentation: the lines it adds have another one as well.
+    const cutShort = exact >= 0 && lineStart < start && source.slice(lineStart, start).trim() === "" &&
+        /^[ \t]+\S/.test(search) && given.trim().includes("\n");
+    if (exact < 0 || cutShort) {
+        if (cutShort) start = lineStart;
+        const startsLine = start > 0 ? source[start - 1] === "\n"
+            : before !== "" || !file || file.startIndex === 0 || file.content[file.startIndex - 1] === "\n";
+        const python = file?.language === "python";
+        const insideText = opensText((file?.content.slice(0, file.startIndex - before.length) ?? "") + source.slice(0, start), python);
+        replacement = withFileIndentation(search.split(eol), source.slice(start, end).split(eol), given.split(eol),
+            { startsLine, insideText, python }).join(eol);
+    }
     const lead = before.length;
-    const span = keepBlanks(source, { start, end, replacement }, lead, lead + symbolContent.length);
+    const span = wholeLines(source, keepBlanks(source, { start, end, replacement }, lead, lead + symbolContent.length));
     return { start: span.start - lead, end: span.end - lead, replacement: span.replacement };
 }
 
@@ -214,7 +169,7 @@ function withoutSharedBreaks(text: string, span: PatchSpan, head: number, tail: 
 export function locatePatch(file: ParseResult, content: string, search: string | undefined, replace?: string): PatchLocation {
     if (file.language === "unsupported") throw new Error("Unsupported file type for syntax validation.");
     if (!search?.trim()) throw new Error("A patch without a named symbol requires a non-blank search_text.");
-    const span = matchPatch(content, TOP_LEVEL, search, replace, detectEol(content));
+    const span = matchPatch(content, TOP_LEVEL, search, replace, detectEol(content), { content, startIndex: 0, language: /^pyi?$/.test(file.language) ? "python" : undefined });
     const text = content.slice(span.start, span.end);
     if (!["html", "css", "json"].includes(file.language)) {
         const names = qualifiedNames(file.chunks);
@@ -246,7 +201,7 @@ export function locatePatch(file: ParseResult, content: string, search: string |
             // Line breaks and spaces that search_text and replace_text share at their ends stay as
             // they are: without them, the change may lie inside one declaration.
             const lead = /^\s*\n/.exec(search)?.[0] ?? "";
-            const trail = /\s*$/.exec(search)?.[0] ?? "";
+            const trail = search.slice(search.trimEnd().length);
             const dropLead = lead !== "" && replace.startsWith(lead);
             const dropTrail = trail !== "" && replace.endsWith(trail) && replace.length >= (dropLead ? lead.length : 0) + trail.length;
             if (dropLead || dropTrail) {
@@ -259,6 +214,12 @@ export function locatePatch(file: ParseResult, content: string, search: string |
                     texts = { search: cut(search), replace: cut(replace) };
                     change = withoutSharedBreaks(text, span, dropLead ? lead.split("\n").length - 1 : 0, dropTrail ? trail : "");
                 }
+            }
+            if (replace.trim() === "") {
+                // A decorated def deleted with the blank lines around it goes as one deleted without them: with its decorators.
+                const bare = classify(span.start + text.length - text.trimStart().length, span.end - text.length + text.trimEnd().length);
+                const chunk = bare.inner >= 0 && bare.crossed.size === 0 && bare.enclosed.length === 0 ? file.chunks[bare.inner] : undefined;
+                if (chunk?.decoratedFunction) return { kind: "symbol", chunk, name: names[bare.inner], span, encloses: true };
             }
         }
         const { crossed, enclosed, inner } = found;

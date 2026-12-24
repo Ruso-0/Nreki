@@ -245,4 +245,83 @@ describe("patches at the edge of a declaration and inside it go in one batch", (
         expect(before).toBe("export function open(): Store {\n    const store = new Store();\n    return store;\n}");
         expect(detectSignatureChange(before, after)).toBe(true);
     });
+
+    // [what, file, patches as [symbol, search, replacement]]
+    const PAIR = "function first() {\n    a();\n}\n\nfunction second() {\n    b();\n}\n";
+    const PAIR_PY = "def first():\n    a()\n\n\ndef second():\n    b()\n";
+    it.each<[string, string, string, Array<[string, string, string]>]>([
+        ["both leave out the only blank line", "pair.js", PAIR, [
+            ["first", "    a();\n}\n\n", "    a(1);\n}\n"], ["second", "\n\nfunction second() {", "\nfunction second() {"]]],
+        ["both leave out one of two", "pair.py", PAIR_PY, [
+            ["first", "    a()\n\n\n", "    a(1)\n\n"], ["second", "\n\n\ndef second():", "\n\ndef second():"]]],
+    ])("refuses two neighbours that change the blank lines between them: %s", async (_name, base, source, patches) => {
+        for (const order of [patches, [...patches].reverse()]) {
+            const file = write(base, source);
+            const result = await batchSemanticEdit(order.map(([symbol, search_text, replace_text]) =>
+                ({ path: base, symbol, mode: "patch" as const, search_text, replace_text })), parser, sandbox, dir);
+            expect(result.success).toBe(false);
+            expect(result.error).toMatch(/Overlapping patch.*Join them in one patch/);
+            expect(fs.readFileSync(file, "utf8")).toBe(source);
+        }
+    });
+
+    it("two neighbours that quote those lines go together when only one changes them", async () => {
+        const file = write("pair.js", PAIR);
+        const result = await batchSemanticEdit([
+            { path: "pair.js", symbol: "first", mode: "patch", search_text: "    a();\n}\n\n", replace_text: "    a(1);\n}\n\n" },
+            { path: "pair.js", symbol: "second", mode: "patch", search_text: "\n\nfunction second() {", replace_text: "\n\n// The other one.\nfunction second(c) {" },
+        ], parser, sandbox, dir);
+        expect(result.error).toBeUndefined();
+        expect(fs.readFileSync(file, "utf8")).toBe("function first() {\n    a(1);\n}\n\n// The other one.\nfunction second(c) {\n    b();\n}\n");
+    });
+
+    it("refuses to delete a declaration and change the blank lines above it from its neighbour", async () => {
+        const file = write("pair.js", PAIR);
+        const remove: BatchEditOp = { path: "pair.js", symbol: "second", mode: "replace", new_code: "" };
+        const shared = await batchSemanticEdit([{ ...remove },
+            { path: "pair.js", symbol: "first", mode: "patch", search_text: "    a();\n}\n\n", replace_text: "    a(1);\n}\n" }], parser, sandbox, dir);
+        expect(shared.error).toMatch(/change the same lines in pair\.js\. Send them in two calls/);
+        expect(fs.readFileSync(file, "utf8")).toBe(PAIR);
+        // Without changing them it is no conflict.
+        const apart = await batchSemanticEdit([{ ...remove },
+            { path: "pair.js", symbol: "first", mode: "patch", search_text: "    a();\n}\n\n", replace_text: "    a(1);\n}\n\n" }], parser, sandbox, dir);
+        expect(apart.error).toBeUndefined();
+        expect(fs.readFileSync(file, "utf8")).toBe("function first() {\n    a(1);\n}\n");
+    });
+
+    it("an insertion before a class goes with a patch between its methods", async () => {
+        const file = write("store.ts", STORE);
+        const result = await batchSemanticEdit([
+            { path: "store.ts", symbol: "Store", mode: "insert_before", new_code: "const more = 2;" },
+            { path: "store.ts", symbol: "saveSoon", mode: "patch", search_text: "        this.timer = 1;\n    }\n\n", replace_text: "        this.timer = 2;\n    }\n" },
+        ], parser, sandbox, dir);
+        expect(result.error).toBeUndefined();
+        expect(fs.readFileSync(file, "utf8")).toBe(STORE.replace("export class Store", "const more = 2;\n\nexport class Store")
+            .replace("this.timer = 1;\n    }\n\n", "this.timer = 2;\n    }\n"));
+    });
+
+    it.each([
+        ["with the old header in a comment", "\n\n// before: export function open(): Store {\nexport function open(count: number): Store {", true],
+        ["with one line less above", "\nexport function open(count: number): Store {", true],
+        ["with only a comment above", "\n\n// Opens it.\nexport function open(): Store {", false],
+    ])("sees whether a header changed when the patch quotes the lines above: %s", async (_name, replace_text, changed) => {
+        write("store.ts", STORE);
+        const op: BatchEditOp = { path: "store.ts", symbol: "open", mode: "patch", search_text: "\n\nexport function open(): Store {", replace_text };
+        const result = await batchSemanticEdit([op], parser, sandbox, dir);
+        expect(result.error).toBeUndefined();
+        const key = op.rawCodeKey ?? "";
+        expect(detectSignatureChange(result.oldRawCodes?.get(key) ?? "", result.newRawCodes?.get(key) ?? "")).toBe(changed);
+    });
+
+    it("a header that another patch exports counts as changed", async () => {
+        write("pair.js", PAIR);
+        const ops = [
+            byText("pair.js", "}\n\nfunction second() {", "}\n\nexport function second() {"),
+            byText("pair.js", "b();", "b(1);"),
+        ];
+        const result = await batchSemanticEdit(ops, parser, sandbox, dir);
+        expect(result.error).toBeUndefined();
+        const key = ops[1].rawCodeKey ?? "";
+        expect(detectSignatureChange(result.oldRawCodes?.get(key) ?? "", result.newRawCodes?.get(key) ?? "")).toBe(true);
+    });
 });
