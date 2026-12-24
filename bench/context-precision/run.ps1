@@ -15,7 +15,10 @@ try{
     Get-ChildItem Env:|Where-Object Name -Match '^(NREKI_|VOYAGE_|CLAUDE|ANTHROPIC_|OPENAI_|NODE_OPTIONS)'|ForEach-Object{Remove-Item -LiteralPath ('Env:'+$_.Name)}
     $env:NREKI_SEMANTIC='off'
     $env:NREKI_VOYAGE_RERANK='0'
-    $env:NREKI_TRUST_DIR="$lab\trust"
+    # These copies belong to the first lab. Do not invalidate their existing
+    # signatures by opening them with the fresh pilot trust directory.
+    $env:NREKI_TRUST_DIR=if($Stage -eq 'main'){"$plan\context-precision\trust"}else{"$lab\trust"}
+    if(-not (Test-Path "$env:NREKI_TRUST_DIR\trust.key")){throw 'Existing local trust directory required'}
     $env:NREKI_USER_HOME="$lab\home"
     $env:NODE_OPTIONS="--require=$lab\vigilante.cjs"
     $p=Get-Process -Id $PID

@@ -10,7 +10,7 @@ const phase = process.argv[3];
 assert(["pilot", "main"].includes(phase));
 assert.deepEqual(process.argv.slice(2), ["--uno", phase, "--phase", "precision"]);
 const lab = path.resolve("D:/Nreki/.nreki/plan/context-precision-v2");
-// Use the original on-disk indexes. The frozen input rows retain their absolute dbPath.
+// Keep the original paths in the hashed inputs. Work only on private copies.
 const indexDir = path.resolve(lab, "../context-precision/db");
 const lock = path.resolve(lab, "../MIDIENDO.lock");
 const check = () => {
@@ -110,7 +110,9 @@ try {
         assert(group.every(r => r.dbPath === dbPath));
         assert(path.isAbsolute(dbPath) && path.dirname(dbPath) === indexDir && fs.statSync(dbPath).isFile());
         process.chdir(root);
-        const engine = new NrekiEngine({ watchPaths: [root], dbPath });
+        const database = path.join(lab, phase === "pilot" ? "db" : "main-db", path.basename(dbPath));
+        assert(fs.statSync(database).isFile());
+        const engine = new NrekiEngine({ watchPaths: [root], dbPath: database });
         try {
             // Do not start the watcher or build an import graph explicitly.
             const start = performance.now();
