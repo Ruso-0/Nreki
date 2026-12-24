@@ -405,6 +405,9 @@ export async function standaloneContractError(
     const options = dtsFiles.length > 0 && baseOptions.skipLibCheck
         ? { ...baseOptions, skipLibCheck: false, skipDefaultLibCheck: true }
         : baseOptions;
+    // Both programs read the same libraries and, but for the edit, the same project: a file is parsed once for the two,
+    // while its text and its module format stay. The first one is done with when the second is built.
+    const parsed = new Map<string, ts.SourceFile>();
     const buildProgram = (texts: ReadonlyMap<string, string | null>) => {
         const overlay = new Map([...texts].map(([file, text]) => [toPosixUtil(file), text]));
         const host = ts.createIncrementalCompilerHost(options, {
@@ -419,6 +422,14 @@ export async function standaloneContractError(
                 return content === undefined ? ts.sys.fileExists(file) : content !== null;
             },
         });
+        const parse = host.getSourceFile.bind(host);
+        host.getSourceFile = (fileName, how, ...rest) => {
+            const known = parsed.get(fileName), format = typeof how === "object" ? how.impliedNodeFormat : undefined;
+            if (known && known.impliedNodeFormat === format && known.text === host.readFile(fileName)) return known;
+            const file = parse(fileName, how, ...rest);
+            if (file) parsed.set(fileName, file);
+            return file;
+        };
         return ts.createEmitAndSemanticDiagnosticsBuilderProgram(roots, options, host);
     };
     const preProg = buildProgram(original);

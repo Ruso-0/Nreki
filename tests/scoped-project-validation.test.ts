@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import ts from "typescript";
 import { afterEach, expect, it, vi } from "vitest";
 import { ensureHologramReady } from "../src/handlers/code/kernel-bridge.js";
 import { standaloneContractError, TsCompilerWrapper } from "../src/kernel/backends/ts-compiler-wrapper.js";
@@ -39,6 +40,30 @@ it("checks the worktree's own consumers and ignores pre-existing errors in stand
     expect(await check("null")).toMatch(/consumer\.ts.*TS2322/);
     expect(await check('"21"')).toBeNull();
     expect(fs.readFileSync(file, "utf8")).toBe(before.get(file));
+});
+
+it("parses once, for the code before an edit and after it, what the edit leaves as it was", async () => {
+    const files = {
+        "package.json": '{"type":"commonjs"}',
+        "tsconfig.json": '{"compilerOptions":{"strict":true,"module":"nodenext","moduleResolution":"nodenext","types":[]}}',
+        "price.ts": "export const price: number = 1;",
+        "client.ts": "import { price } from './price.js'; export const copy: number = price;",
+    };
+    const dir = project(files), at = (name: string) => path.join(dir, name);
+    const programs = vi.spyOn(TsCompilerWrapper.prototype, "_injectBuilderProgram");
+    const check = async (changes: Partial<typeof files>) => {
+        programs.mockClear();
+        const before = new Map(Object.keys(changes).map(name => [at(name), fs.readFileSync(at(name), "utf8")]));
+        const error = await standaloneContractError(dir, before, new Map(Object.entries(changes).map(([name, text]) => [at(name), text])));
+        const [old, now] = programs.mock.calls.map(([builder]) => builder.getProgram());
+        const parsedAgain = now.getSourceFiles().filter(file => old.getSourceFile(file.fileName) !== file).map(file => path.basename(file.fileName));
+        return { error, parsedAgain, format: now.getSourceFile(at("client.ts"))?.impliedNodeFormat };
+    };
+    expect(await check({ "price.ts": "export const price: number = 2;" }))
+        .toEqual({ error: null, parsedAgain: ["price.ts"], format: ts.ModuleKind.CommonJS });
+    // The same text is another module once package.json says so.
+    expect(await check({ "price.ts": "export const price: number = 2;", "package.json": '{"type":"module"}' }))
+        .toEqual({ error: null, parsedAgain: ["price.ts", "client.ts"], format: ts.ModuleKind.ESNext });
 });
 
 it.each(["file", "hologram"] as const)("scopes diagnostics after a %s commit and validates the next edit from disk", async mode => {
