@@ -141,7 +141,7 @@ function importers(ranked: Excerpt[], task: string, terms: string[], bonuses: Ma
         const modules = new Set<string>(), callers = new Set<string>();
         const uses: Array<{ hit: Excerpt; dispatch: boolean }> = [];
         // 'stem' comes from the identifier set, never arbitrary user regex syntax.
-        const use = new RegExp("\\b" + stem + "\\s*\\.\\s*(\\w+)\\s*\\(", "i");
+        const use = new RegExp("\\b" + stem + "\\s*\\.\\s*(\\w+)\\s*\\(", "gi");
         const imported = new RegExp('(?:^|\\n)\\s*(?:import\\s+)?(?:\\w+\\s+)?"[^"\\r\\n]*/' + stem + '"', "i");
         for (const e of ranked) {
             if (!e.rel.endsWith(".go")) continue;
@@ -149,10 +149,15 @@ function importers(ranked: Excerpt[], task: string, terms: string[], bonuses: Ma
             const body = e.code.slice(0, 8192);
             if (imported.test(body)) callers.add(e.file);
             if (callers.size > 3 || modules.size > 1) break;
-            const call = use.exec(body);
-            if (!call || uninformative(e) || TEST.test(e.rel)) continue;
+            if (TEST.test(e.rel)) continue;
+            let found = false, forwards = false;
+            for (const call of body.matchAll(use)) {
+                found = true;
+                if (/^(?:update|handle|process)/i.test(call[1])) { forwards = true; break; }
+            }
+            if (!found || uninformative(e)) continue;
             const handler = /(?:^|\.)(?:update|handle|process)\w*$/i.test(e.name);
-            uses.push({ hit: e, dispatch: handler && /^(?:update|handle|process)/i.test(call[1]) });
+            uses.push({ hit: e, dispatch: handler && forwards });
         }
         if (modules.size !== 1 || !callers.size || callers.size > 3) continue;
         for (const { hit, dispatch } of uses) {

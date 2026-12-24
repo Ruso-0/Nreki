@@ -72,7 +72,6 @@ export interface Excerpt {
     hides?: boolean;
     /** One-based diagnostic location, inside this passage. */
     anchor?: number;
-    terms?: string[];
     passage?: number;
     pathWeight?: number;
     hits?: Map<string, number>;
@@ -302,7 +301,6 @@ async function rankExcerpts(
         if (precision) {
             e.pathWeight = prior;
             if (e.hits) {
-                e.terms = [...e.hits.keys()];
                 for (const [term, value] of e.hits) e.hits.set(term, value / (text ? strongestInText : strongest));
             }
         }

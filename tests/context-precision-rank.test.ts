@@ -27,7 +27,7 @@ function hit(id: number, rel: string, code: string, terms: string[], words = 0.6
     const last = code.split("\n").length;
     return {
         file: rel, rel, name: "", code, first: 1, last, whole: true, passage: 0,
-        pathWeight: 1, hits, terms, words, exact, score: words + exact,
+        pathWeight: 1, hits, words, exact, score: words + exact,
         row: { id, path: rel, shorthand: "", raw_code: code, node_type: "function", symbol_name: "",
             start_index: 0, end_index: code.length, start_line: 1, end_line: last },
     };
@@ -124,13 +124,13 @@ it("can promote a Go use after 160 other hits only when the module has few impor
             hit(2 + i, `pkg/view${i}_test.go`, "func Example() { render(palette) }", ["palette"], 0.5));
         const imports = Array.from({ length: importers }, (_, i) =>
             hit(200 + i, `pkg/screen${i}.go`, 'import "example/internal/palette"', ["palette"], 0.1));
-        const use = hit(300, "pkg/screen0.go", "return m.palette.Update(event)", ["palette"], 0);
+        const use = hit(300, "pkg/screen0.go", "m.palette.View()\nreturn m.palette.Update(event)", ["palette"], 0);
         use.row.node_type = "method";
         use.row.symbol_name = "Update";
         use.row.qualified_name = use.name = "Screen.Update";
         const ranked = [module, ...noise, ...imports, use];
         prioritize(ranked, "palette", new Set(), ["palette"]);
-        if (importers === 1) expect(use.score).toBeGreaterThan(noise[0].score);
+        if (importers === 1) expect(use.score).toBeGreaterThan(module.score);
         return use.score;
     }
     expect(updateScore(1)).toBeGreaterThan(updateScore(4));
