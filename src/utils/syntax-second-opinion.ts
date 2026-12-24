@@ -18,11 +18,14 @@ const SCRIPT_KINDS: Record<string, ts.ScriptKind> = {
     javascript: ts.ScriptKind.JSX,
 };
 
+/** What goes before a file's first code: comments, a `#!` line and directives (`'use strict';`). */
+const FILE_HEADER = /^\uFEFF?(?:#!.*)?(?:\s+|\/\/.*|\/\*[\s\S]*?\*\/|'[^'\n]*'|"[^"\n]*"|;)*/;
+
 /**
- * A Flow file (`// @flow`) writes types neither grammar reads. In the A/B of 2026-12-17 its valid annotations were
- * reported as new errors, and the agent spent three requests on them.
+ * A Flow file (`// @flow` in its header) writes types neither grammar reads. In the A/B of 2026-12-17 its valid
+ * annotations were reported as new errors, and the agent spent three requests on them.
  */
-export const isFlowSource = (code: string): boolean => /^\s*(?:\/\/|\/?\*+)\s*@flow\b/m.test(code.slice(0, 4000));
+export const isFlowSource = (code: string): boolean => /^\s*(?:\/\/|\/?\*+)\s*@flow\b/m.test(FILE_HEADER.exec(code)?.[0] ?? "");
 
 /**
  * The two parsers that read Flow. Hermes is Flow's own and knows its newest types; Babel knows decorators, static
@@ -63,35 +66,31 @@ function errorPlace(error: unknown): { line: number; column: number } | null {
         ? { line: loc.line, column: loc.column } : null;
 }
 
-/** The first place where neither parser can read Flow code, or null. */
-function flowSyntaxError(code: string): SyntaxError | null {
+/** The first error of Flow code that no parser reads: none when one of them does, null when none can say. */
+function flowSyntaxErrors(code: string): SyntaxError[] | null {
     let first: SyntaxError | null = null;
     for (const [module, options] of FLOW_PARSERS) {
         const parse = flowParser(module);
         if (!parse) continue;
         try {
             parse(code, { ...options });
-            return null;
+            return [];
         } catch (error) {
             const place = errorPlace(error);
-            if (!place) return null;
-            first ??= { line: place.line, column: place.column + 1, nodeType: "ERROR", context: code.split("\n")[place.line - 1] ?? "" };
+            if (place) first ??= { line: place.line, column: place.column + 1, nodeType: "ERROR", context: code.split("\n")[place.line - 1] ?? "" };
         }
     }
-    return first;
+    return first && [first];
 }
 
 /**
- * TypeScript's own parse errors (Flow's parsers' for a Flow file), or null when it cannot say. An empty list: no error
- * it can judge. Flow's parsers stop at the first one: when `original` already had it, they cannot tell what the edit broke.
+ * TypeScript's own parse errors, or those of Flow's parsers for a `flow` file (they stop at the first one). Null when
+ * they cannot say. An empty list: no error they can judge.
  */
-export function scriptSyntaxErrors(code: string, language: string, original?: string): SyntaxError[] | null {
+export function scriptSyntaxErrors(code: string, language: string, flow = isFlowSource(code)): SyntaxError[] | null {
     const kind = SCRIPT_KINDS[language];
     if (kind === undefined) return null;
-    if (language === "javascript" && isFlowSource(code)) {
-        const error = flowSyntaxError(code);
-        return error === null || (original !== undefined && flowSyntaxError(original) !== null) ? [] : [error];
-    }
+    if (language === "javascript" && flow) return flowSyntaxErrors(code);
     let file: ts.SourceFile & { parseDiagnostics?: readonly ts.DiagnosticWithLocation[] };
     try {
         file = ts.createSourceFile(`edit.${language === "tsx" ? "tsx" : language === "typescript" ? "ts" : "jsx"}`, code, ts.ScriptTarget.Latest, false, kind);

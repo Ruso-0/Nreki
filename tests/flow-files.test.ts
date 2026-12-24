@@ -15,6 +15,7 @@ import { handleBatchEdit, handleEdit } from "../src/handlers/code/edit.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { TokenMonitor } from "../src/monitor.js";
 import type { RouterDependencies } from "../src/router.js";
+import { isFlowSource } from "../src/utils/syntax-second-opinion.js";
 
 let root: string;
 let engine: NrekiEngine | undefined;
@@ -92,6 +93,27 @@ describe.each(PROJECTS)("a Flow file in %s", (_, dir, setup) => {
         expect(read(file)).toBe(FLOW);
     });
 
+    // Tree-sitter reads these without an error, and only TypeScript used to refuse them.
+    it.each([
+        ["a closing tag left behind", "<b>{list}</b>", "<i>{list}</b>"],
+        ["a constant without a value", "const one = 1;", "const one;"],
+        ["await in a function that is no longer async", "async function load(", "function load("],
+    ])("still refuses %s", async (_name, search_text, replace_text) => {
+        const source = "// @flow\nexport async function load(list) {\n  const one = 1;\n  await list;\n  return <b>{list}</b>;\n}\n";
+        const deps = open({ ...setup, [`${dir}view.js`]: source });
+        const patch = { path: `${dir}view.js`, search_text, replace_text };
+        for (const { refused, text } of [await batch(deps, patch), await single(deps, patch)]) expect(refused, text).toBe(true);
+        expect(read(`${dir}view.js`)).toBe(source);
+    });
+
+    it("a file that only holds a Flow sample in a string is judged as any other", async () => {
+        const source = "/** The sample of a test. */\nexport const sample = `\n// @flow\ntype A = string;\n`;\nexport function total(x) {\n  return x;\n}\n";
+        const deps = open({ ...setup, [`${dir}sample.js`]: source });
+        const typed = await batch(deps, { path: `${dir}sample.js`, search_text: "return x;", replace_text: "const y: number = x;\n  return y;" });
+        expect(typed.refused, typed.text).toBe(true);
+        expect(read(`${dir}sample.js`)).toBe(source);
+    });
+
     it("keeps judging the other files of the batch", async () => {
         const deps = open({ ...setup, [`${dir}name.js`]: FLOW, [`${dir}thing.js`]: THING, [`${dir}plain.js`]: "export function total(x) {\n  return x;\n}\n" });
         const good = { path: file, search_text: "return a + 1;", replace_text: "const b: number = a;\n  return b;" };
@@ -130,6 +152,7 @@ describe("the syntax of a Flow file", () => {
     it.each([
         "function f(a: number { return a; }\n", "const a: ?string = f(1;\n", "type A = {| a: string };\n", "function f(): void { } }\n", "const a = <div><span></div>;\n",
         "const a: string = b!;\n", "class A { constructor(private b: string) {} }\n", // TypeScript's own syntax: Flow does not read it
+        "const a;\n", "const a = <b></i>;\n", "function f() { await g(); }\n", // the grammar finds nothing wrong here
     ])("%s is one", async code => {
         expect(await valid(code)).toBe(false);
     });
@@ -138,6 +161,36 @@ describe("the syntax of a Flow file", () => {
         const unknown = "const a: number = match (b) { 1 => 2, _ => 3 };\nconst c: string = 'c';\n";
         expect(await valid(unknown)).toBe(false);
         expect(await valid(unknown.replace("'c'", "'d'"), unknown)).toBe(true);
-        expect(await valid(unknown.replace("1 => 2", "1 => 4"), unknown)).toBe(true);
+    });
+
+    // Flow's parsers stop at the first error: an edit was free to add more after it.
+    it("a file that was already broken takes a repair, not one break more", async () => {
+        const broken = "export function f(a: ?number): number {\n  return (a;\n}\nexport function g(b: ?number): number {\n  return 2;\n}\n";
+        const after = (...changes: Array<[string, string]>) => valid(changes.reduce((text, [from, to]) => text.replace(from, to), broken), broken);
+        expect(await after(["return 2;", "return 3;"])).toBe(true);
+        expect(await after(["return (a;", "return a;"])).toBe(true);
+        expect(await after(["return 2;", "return (2;"])).toBe(false);
+        expect(await after(["f(a: ?number)", "f(a: ?number"])).toBe(false);
+        expect(await after(["return (a;", "return a;"], ["return 2;", "return (2;"])).toBe(false);
+    });
+
+    it("code nested past what the parsers can follow takes good edits and refuses broken ones", async () => {
+        for (const long of [Array(20_000).fill("'a'").join(" + "), "[".repeat(500) + "1" + "]".repeat(500)]) {
+            const source = `const long = ${long};\nfunction f(a: ?string): number {\n  return 1;\n}\n`;
+            expect(await valid(source.replace("return 1;", "return 2;"), source)).toBe(true);
+            expect(await valid(source.replace("return 1;", "return (1;"), source)).toBe(false);
+        }
+    }, 60_000);
+});
+
+describe("which files are Flow's", () => {
+    it.each([
+        ["// @flow\nf();\n", true], ["/* @flow strict-local */\n", true], ["/**\n * Copyright.\n *\n * @flow\n * @format\n */\n'use strict';\n", true],
+        ["#!/usr/bin/env node\n// @flow\nf();\n", true], ["\uFEFF// @flow\n", true], ["'use strict';\n// @flow\nf();\n", true], ["/* eslint-disable */\n/* @flow */\nf();\n", true],
+        ["// @flow", true], ["/**\r\n * @flow\r\n */\r\nf();\r\n", true], [`/*${" long".repeat(2_000)}\n * @flow */\nf();\n`, true],
+        ["f();\n// @flow\n", false], ["const a = `\n// @flow\n`;\n", false], ["// @noflow\nf();\n", false], ["// @flowtype\nf();\n", false], ["import a from 'a';\n/* @flow */\n", false],
+        ["/* a comment that never ends @flow\nf();\n", false], ["", false],
+    ])("%j: %s", (code, flow) => {
+        expect(isFlowSource(code)).toBe(flow);
     });
 });

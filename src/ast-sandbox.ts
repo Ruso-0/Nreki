@@ -14,7 +14,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { safeParse } from "./utils/safe-parse.js";
 import { rustSyntaxErrors } from "./utils/rust-syntax.js";
-import { balancedCss, scriptSyntaxErrors } from "./utils/syntax-second-opinion.js";
+import { balancedCss, isFlowSource, scriptSyntaxErrors } from "./utils/syntax-second-opinion.js";
 import { ParserPool } from "./parser-pool.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
 import type { AnyReference } from "./utils/any-guard.js";
@@ -226,10 +226,17 @@ export class AstSandbox {
         const found = await this.confirmedErrors(code, language, original);
         // Rust compares with the original itself. An unsupported language has nothing to compare.
         if (found.valid || language === "rust" || original === undefined || !(language in LANGUAGE_MAP)) return found;
+        let after = found.errors, had = (await this.confirmedErrors(original, language)).errors;
+        if (had.length > 0 && language === "javascript" && isFlowSource(code)) {
+            // Flow's parsers stop at the first error, so what they say of a file that had one does not tell what the
+            // edit adds. TypeScript lists them all.
+            const [now, then] = [code, original].map(text => scriptSyntaxErrors(text, language, false));
+            if (now && then) [after, had] = [now, then];
+        }
         const key = (e: AstError) => `${e.nodeType}\n${e.context.trim()}`;
         const before = new Map<string, number>();
-        for (const e of (await this.confirmedErrors(original, language)).errors) before.set(key(e), (before.get(key(e)) ?? 0) + 1);
-        const errors = found.errors.filter(e => {
+        for (const e of had) before.set(key(e), (before.get(key(e)) ?? 0) + 1);
+        const errors = after.filter(e => {
             const left = before.get(key(e)) ?? 0;
             if (left > 0) before.set(key(e), left - 1);
             return left === 0;
@@ -241,9 +248,10 @@ export class AstSandbox {
     /** The tree's errors, when a second reading of the language agrees that they are errors. */
     private async confirmedErrors(code: string, language: string, original?: string): Promise<ValidationResult> {
         const found = await this.treeErrors(code, language, original);
-        if (found.valid) return found;
+        // The grammar has no Flow types: it takes some broken ones for something else and sees no error.
+        if (found.valid && !(language === "javascript" && isFlowSource(code))) return found;
         const valid: ValidationResult = { valid: true, errors: [], suggestion: "" };
-        const script = scriptSyntaxErrors(code, language, original);
+        const script = scriptSyntaxErrors(code, language);
         if (script) return script.length === 0 ? valid : { valid: false, errors: script, suggestion: this.generateSuggestion(script) };
         return language === "css" && balancedCss(code) ? valid : found;
     }
