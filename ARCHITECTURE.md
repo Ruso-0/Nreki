@@ -104,8 +104,10 @@ The codebase follows a strict **Directed Acyclic Graph** — no circular imports
 | `ast-navigator.ts` | Deterministic go-to-definition and find-references via AST | ~338 |
 | `ast-sandbox.ts` | Pre-write syntax validation — rejects broken code before it reaches disk | ~334 |
 | `pin-memory.ts` | Persistent pinned rules that survive context compaction | ~203 |
-| `search/keyword-index.ts` | In-memory BM25 index (built lazily on the first search) | ~240 |
+| `search/keyword-index.ts` | In-memory BM25 index: a packed part, usually restored from an earlier session, and what was added since | ~400 |
+| `search/keyword-flat.ts` | The packed part: the passages of each word and pair of words in typed columns, and how the whole index is packed into them | ~230 |
 | `search/keyword-live.ts` | What that index received since it was last packed: the passages of each word and pair of words, one to three bytes per entry in shared blocks, so that a huge project fits in memory | ~350 |
+| `search/keyword-snapshot.ts` | The packed part on disk (`.nreki/keyword.snapshot`), signed, and checked before it is read. Projects over 327,680 chunks do not save it | ~240 |
 | `search/fastgrep-cache.ts` | RAM-resident chunk cache behind `fast_grep`, with each indexed file's physical text once read | — |
 | `search/text-files.ts` | The project's text files NREKI does not index (`.md`, `.yml`, `.toml`, `.d.ts`, scripts, `.github/`…), searched by `fast_grep` after the code and by `context` with `terms`: never parsed, stored or sent to Voyage. The server reads them ahead once its watcher runs | ~240 |
 | `utils/git-tracked.ts` | Which files Git tracks, read from `.git/index` without running Git: `utils/project-filter.ts` keeps those that `.gitignore` or a folder named `build` or `coverage` would hide | ~90 |
@@ -317,7 +319,7 @@ There is no local embedding model: ONNX embeddings were removed in v11.0.0, and 
 - Deep-copy isolation between WASM memory and Node.js to prevent SharedArrayBuffer corruption
 
 ### Indexes
-- **KeywordIndex:** BM25. It is rebuilt in memory from the stored chunk text on the first search of a session.
+- **KeywordIndex:** BM25, in memory. A session restores the one saved in `.nreki/keyword.snapshot` when its signature is valid and it matches the stored chunks. Otherwise it is rebuilt from their text: after the disk check at start-up, or on the first search in projects over 65,536 chunks.
 - **VectorIndex** (only with Voyage enabled): int8 vectors stored in `.nreki.db`, keyed by the hash of each chunk's text. Restarts and unchanged chunks cost no API call.
 
 ---

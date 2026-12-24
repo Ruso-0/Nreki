@@ -203,8 +203,23 @@ it("keeps nothing that only deleted rows had", () => {
     expect([files, words, pairs]).toEqual([["a.ts"], ["ledger", "total"], ["ledger_total"]]);
 });
 
+it("still counts the packed rows of a word that comes back after a clean-up", () => {
+    // How rare a word is depends on every row that has it. A clean-up starts a new list of the words added since packing.
+    const ask = (clear: boolean) => {
+        let index = new KeywordIndex();
+        for (let id = 1; id <= 5; id++) index.insert(id, "", `${id}.ts`, ["ledger total"]);
+        for (let id = 6; id <= 9; id++) index.insert(id, "", `${id}.ts`, ["invoice"]);
+        index = KeywordIndex.restore(index.freeze());
+        if (clear) index["live"] = index["live"].compact();
+        index.insert(10, "", "10.ts", ["ledger paid"]);
+        return index.search("ledger invoice", 20);
+    };
+    expect(ask(true)).toEqual(ask(false));
+});
+
 it("indexes what did not fit in memory with an object for every word and pair", () => {
     // 1.6 million pairs of words, nearly all different. The index of 14.3.0 used up these 128 MB before row 5,000.
+    // It prints one string: with FORCE_COLOR, console.log colours a number even into a pipe.
     const script = `
         import { KeywordIndex } from "./src/search/keyword-index.ts";
         const index = new KeywordIndex();
@@ -214,7 +229,7 @@ it("indexes what did not fit in memory with an object for every word and pair", 
             index.insert(i, "head", "src/" + i % 500 + ".ts", [Array.from({ length: 100 }, word).join(" ")]);
         }
         index.insert(20000, "needle", "found.ts", ["1000 2000"]);
-        console.log(index.searchPassages("needle 1000 2000", 1)[0].rowid, Math.round(process.memoryUsage().arrayBuffers / 2 ** 20));
+        console.log(index.searchPassages("needle 1000 2000", 1)[0].rowid + " " + Math.round(process.memoryUsage().arrayBuffers / 2 ** 20));
     `;
     const out = execFileSync(process.execPath, ["--max-old-space-size=128", "--import", "tsx", "--input-type=module", "-e", script], {
         cwd: new URL("../", import.meta.url), encoding: "utf8", stdio: "pipe",
