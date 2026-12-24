@@ -18,4 +18,6 @@ Los ocho ejemplos del piloto y las otras 92 consultas (40 en español y 52 en in
 
 ## Decisiones de implementación
 
+El banco interpone en memoria un reloj alrededor de las dos funciones de relaciones. Conserva los milisegundos, el número de candidatos y el número de pasajes premiados. No toca archivos compilados, puntuaciones ni textos. El desglose es orientativo, pues incluye el coste de las llamadas al reloj. La instrumentación comprueba la ausencia de estas funciones en A y C.
+
 La propuesta deja pesos sin definir. Se usa la evidencia exacta normalizada por los tres pesos mayores admitidos de cada colección y los factores de ruta de la base. Cada término cuenta una sola vez en el nivel más cercano. Se limita la lectura de relaciones a candidatos autorizados del índice de memoria, sin ampliar el conjunto de archivos. Importadores y puentes se calculan sobre las puntuaciones anteriores a cualquier premio, sin propagación. Se conserva el límite y la comprobación del documento real antes de mostrarlo. Las pruebas de producción no incorporan nombres, rutas ni identificadores de tareas del banco.

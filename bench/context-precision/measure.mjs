@@ -5,9 +5,6 @@ import fs from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { NrekiEngine } from "../../dist/engine.js";
-import { handleContext } from "../../dist/handlers/context-pack.js";
-import { SessionOutput } from "../../dist/session-output.js";
 
 const phase = process.argv[3];
 assert(["pilot", "main"].includes(phase));
@@ -39,6 +36,16 @@ const source = url => fs.readFileSync(url, "utf8").replaceAll("\r\n", "\n");
 assert(source(timing) === source(baseTiming), "Navigation timing changed between builds");
 let redirects = 0;
 const hooks = registerHooks({
+    // A stopwatch around the two synchronous RAM passes, with no paths, terms or labels.
+    load(url, context, next) {
+        const result = next(url, context);
+        if (url !== new URL("../../dist/handlers/context-precision.js", import.meta.url).href) return result;
+        const before = "importers(ranked, task, terms, bonuses);", after = "bridges(ranked, files, bonuses, cache);";
+        const js = result.source.toString();
+        assert(js.includes(before) && js.includes(after));
+        return { ...result, source: js.replace(before, "const since = performance.now(); " + before)
+            .replace(after, after + " globalThis.precisionTrace.push([performance.now()-since, ranked.length, bonuses.size]);") };
+    },
     resolve(name, context, next) {
         if (context.parentURL?.startsWith(base.href) && name.endsWith("/navigation-timing.js")
             && new URL(name, context.parentURL).href === baseTiming.href) {
@@ -49,6 +56,9 @@ const hooks = registerHooks({
     },
 });
 let control;
+const { NrekiEngine } = await import("../../dist/engine.js");
+const { handleContext } = await import("../../dist/handlers/context-pack.js");
+const { SessionOutput } = await import("../../dist/session-output.js");
 try {
     control = (await import(new URL("handlers/context-pack.js", base))).handleContext;
     assert(redirects > 0);
@@ -66,6 +76,7 @@ async function ask(engine, row, arm) {
         assert(Object.hasOwn(sessionOutput, "prefix"));
         sessionOutput.prefix = digest(row.id).slice(0, 10);
         const params = { action: "context", query: row.prompt, terms: [...row.terms] };
+        globalThis.precisionTrace = [];
         const start = performance.now();
         let answer;
         try {
@@ -75,8 +86,11 @@ async function ask(engine, row, arm) {
         }
         const ms = performance.now() - start;
         assert(answer.content.length === 1 && typeof answer.content[0].text === "string");
-        return { ms, error: !!answer.isError, text: answer.content[0].text, stages: engine.getLastNavigationMetrics() };
+        const relations = globalThis.precisionTrace;
+        assert(arm === "B" || !relations.length);
+        return { ms, error: !!answer.isError, text: answer.content[0].text, stages: engine.getLastNavigationMetrics(), relations };
     } finally {
+        delete globalThis.precisionTrace;
         delete process.env.NREKI_EXP_CONTEXT_PRECISION;
     }
 }
