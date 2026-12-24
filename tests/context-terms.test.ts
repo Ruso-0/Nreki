@@ -367,6 +367,26 @@ create policy "lectura publica" on public.certificados
         expect(await ask({ ...ordinary, terms: [...ordinary.terms, "form3/list.ts"], path: "src/pages" })).not.toContain("src/form3");
     });
 
+    it.each(["LF", "CRLF", "mixed"])("redacts a partial Secret using the whole document with %s line endings", async mode => {
+        // A top-level pair without the 'kind' line is not enough to recognize a Secret.
+        // The long trailing field prevents extending the pair to the whole final line.
+        const marker = "UXdFclR5";
+        const data = ["{", '  "kind": "Secret",', '  "data": {', `    "host": "${marker}"`,
+            `  }, "filler": "${"a1-".repeat(400)}",`,
+            ...Array.from({ length: 61 }, (_, i) => `  "label${i}": ${i},`), '  "name": "example"', "}"];
+        const source = data.map((line, i) => {
+            const eol = mode === "LF" || (mode === "mixed" && i % 2 === 0) ? "\n" : "\r\n";
+            return i ? eol + line : line;
+        }).join("");
+        const { ask } = await project({ "config/pod.json": source });
+        const text = await ask({ query: "Inspect host", terms: ["host"], token_budget: 300 });
+        expect(text).toContain("config/pod.json:L3-L5");
+        expect(text).not.toContain(marker);
+        expect(text).toContain('"data": {\n    "host": "<redacted>"\n  }');
+        expect(text).not.toContain('"filler"');
+        expect(estimateTokens(text)).toBeLessThanOrEqual(300);
+    });
+
     it("blanks what looks like a secret beside the lines that were asked for, and nothing else", async () => {
         const keyLine = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
         const { ask } = await project({

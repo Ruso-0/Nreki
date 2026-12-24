@@ -418,9 +418,15 @@ export async function contextForTerms(
         // A symbol can start after its indentation: with it, the text can be patched as shown. Not a minified line.
         const wide = lines.length <= e.code.length + 400, part = wide ? 0 : raw.indexOf(e.code);
         // Settings, data and documents hold passwords beside what was asked for. The whole file says which of its values are.
-        const shown = part === -1
-            ? shownText(e.rel, e.code).slice()
-            : shownText(e.rel, source).slice(start + part, wide ? end : start + part + e.code.length).replace(/\r\n/g, "\n");
+        if (part === -1) {
+            // A multiline LF passage can match only after CRLF normalization.
+            // Its enclosing document may be what identifies the value as a secret.
+            const normalized = source.replace(/\r\n/g, "\n");
+            const offset = source.slice(0, start).replace(/\r\n/g, "\n").length + lines.indexOf(e.code);
+            const code = shownText(e.rel, normalized).slice(offset, offset + e.code.length);
+            return [{ ...e, code, hides: code !== e.code }];
+        }
+        const shown = shownText(e.rel, source).slice(start + part, wide ? end : start + part + e.code.length).replace(/\r\n/g, "\n");
         return [{ ...e, code: shown, hides: shown !== (wide ? lines : e.code) }];
     };
     chosen = chosen.flatMap(current);
