@@ -135,19 +135,10 @@ export interface TsHealingContext extends BaseHealingContext {
 }
 
 // ─── LSP Protocol Shapes (Patch 5 / v10.5.9) ──────────────────────
-// Canonical LSP types shared by healer.ts, lsp-sidecar-base.ts, and
-// nreki-kernel.ts. Equivalent to the legacy local definitions in
-// lsp-sidecar-base.ts; centralized here for the grouped-CodeAction contract.
+// The LSP types that healer.ts, lsp-sidecar-base.ts and nreki-kernel.ts share.
 
-export interface LspPosition {
-    line: number;
-    character: number;
-}
-
-export interface LspRange {
-    start: LspPosition;
-    end: LspPosition;
-}
+export type LspPosition = { line: number; character: number };
+export type LspRange = { start: LspPosition; end: LspPosition };
 
 export interface LspDiagnostic {
     range: LspRange;

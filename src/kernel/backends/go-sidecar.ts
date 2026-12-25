@@ -19,6 +19,7 @@
 
 import * as fs from "fs";
 import * as path from "path";
+import type { JsonObject } from "../../utils/json.js";
 import { LspSidecarBase } from "./lsp-sidecar-base.js";
 
 export class GoLspSidecar extends LspSidecarBase {
@@ -26,7 +27,7 @@ export class GoLspSidecar extends LspSidecarBase {
         super(projectRoot, ["gopls", "serve"], "go");
     }
 
-    protected override initializationOptions(): Record<string, unknown> {
+    protected override initializationOptions(): JsonObject {
         return { pullDiagnostics: true };
     }
 

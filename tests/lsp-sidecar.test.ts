@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import { fileURLToPath } from "url";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
+import type { Json } from "../src/utils/json.js";
 
 // ─── Paths ──────────────────────────────────────────────────────────
 
@@ -31,13 +32,13 @@ class MockLspSidecar extends LspSidecarBase {
         return this.supportsPullDiagnostics;
     }
 
-    protected override request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
+    protected override request(method: string, params: Json, timeoutMs?: number): Promise<Json | undefined> {
         this.sent.push(method);
         return super.request(method, params, timeoutMs);
     }
 
     /** A raw request to the mock server (test hooks). */
-    public ask(method: string): Promise<unknown> {
+    public ask(method: string): Promise<Json | undefined> {
         return this.request(method, null);
     }
 }
@@ -168,6 +169,20 @@ describe("LspSidecarBase (mock LSP server)", () => {
 
         expect(fixes.length).toBe(1);
         expect(fixes[0].title.toLowerCase()).toContain("remove");
+    });
+
+    it("reports an error that lacks its place and text, and drops whole a fix that it cannot read", async () => {
+        tmpDir = createTempDir();
+        sidecar = new MockLspSidecar(tmpDir, "odd_answers");
+        await sidecar.boot();
+
+        const testFile = path.join(tmpDir, "test.py");
+        const errors = await sidecar.validateEdits([{ filePath: testFile, content: "x = 1" }]);
+        expect(errors.map(e => [e.line, e.column, e.message])).toEqual([[1, 1, "{\"severity\":1}"]]);
+
+        const place = { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
+        const fixes = await sidecar.requestCodeActions(testFile, { range: place, message: errors[0].message });
+        expect(fixes.map(fix => [fix.title, fix.edits.map(edit => edit.newText)])).toEqual([["Add import 'c'", ["c\n"]]]);
     });
 
     // ─── Test 6: pull diagnostics works when supported ──────────────
