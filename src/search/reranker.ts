@@ -6,6 +6,7 @@ import { codeTokenize } from "../utils/code-tokenizer.js";
 import { jsonAt } from "../utils/json.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 import { parseRateLimits, type RateLimits } from "./voyage.js";
+import { dropOldest } from "../utils/drop-oldest.js";
 
 const WORDS = /[\p{L}_$][\p{L}\p{M}\p{N}_$]*/gu;
 const WINDOW_STOPWORDS = new Set((
@@ -67,7 +68,7 @@ function selectExcerpt(body: string, length: number, focus: ExcerptFocus): strin
             }
             while (left < hits.length && at - hits[left].at > length - lead - 1) {
                 const term = hits[left++].term;
-                const remaining = counts.get(term)! - 1;
+                const remaining = (counts.get(term) ?? 1) - 1;
                 if (remaining) counts.set(term, remaining);
                 else counts.delete(term);
             }
@@ -147,7 +148,7 @@ export class VoyageReranker {
 
         const result = this.request(safeQuery, documents, pool.map(c => c.row.id)).then(items => {
             if (typeof items !== "string") {
-                if (this.cache.size >= 128) this.cache.delete(this.cache.keys().next().value!);
+                if (this.cache.size >= 128) dropOldest(this.cache);
                 this.cache.set(key, items);
             }
             return items;

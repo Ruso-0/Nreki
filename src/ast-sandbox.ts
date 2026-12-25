@@ -152,7 +152,7 @@ export class AstSandbox {
     private languageCache = new Map<string, Parser.Language>();
     /** `(block) @b` query for the Python grammar (see findEmptyPythonBlocks). */
     private pythonBlockQuery: Parser.Query | null = null;
-    private loadGate: Promise<unknown> = Promise.resolve();
+    private loadGate: Promise<void> = Promise.resolve();
     private wasmDir: string;
     private initialized = false;
     private initGate: Promise<void> | null = null;
@@ -200,14 +200,12 @@ export class AstSandbox {
 
     /** A-08: Serializes WASM loads — concurrent Parser.Language.load() is unsafe. */
     private async loadLanguage(language: string): Promise<Parser.Language | null> {
-        if (this.languageCache.has(language)) {
-            return this.languageCache.get(language)!;
-        }
+        const known = this.languageCache.get(language);
+        if (known) return known;
 
         const load = this.loadGate.then(async () => {
-            if (this.languageCache.has(language)) {
-                return this.languageCache.get(language)!;
-            }
+            const loaded = this.languageCache.get(language);
+            if (loaded) return loaded;
 
             const wasmFile = LANGUAGE_MAP[language];
             if (!wasmFile) return null;

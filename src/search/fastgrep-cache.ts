@@ -152,7 +152,7 @@ export class FastGrepRAMCache {
         this.lineMaps = [];
 
         for (let i = 0; i < count; i++) {
-            const row = rows[i] as FastGrepCacheRow;
+            const row = rows[i];
             this.chunkIds[i] = row[0];
             this.startLines[i] = row[3];
             this.startIndexes[i] = row[5] ?? 0;

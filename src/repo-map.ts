@@ -230,7 +230,7 @@ export function extractExports(content: string, ext: string): string[] {
         const namedRe = /export\s*\{([^}]+)\}/g;
         while ((m = namedRe.exec(content)) !== null) {
             for (const name of m[1].split(",")) {
-                const clean = name.trim().split(/\s+as\s+/).pop()!.trim();
+                const names = name.trim().split(/\s+as\s+/), clean = names[names.length - 1].trim();
                 if (clean && /^\w+$/.test(clean)) exports.add(clean);
             }
         }
@@ -444,7 +444,7 @@ function* pageRankSteps(
         // Sink nodes: files that don't import anything (rank leaks without redistribution)
         let sinkSum = 0;
         for (const f of files) {
-            if (outDegree.get(f) === 0) sinkSum += pr.get(f)!;
+            if (outDegree.get(f) === 0) sinkSum += pr.get(f) ?? 0;
         }
 
         for (const target of files) {
@@ -452,7 +452,7 @@ function* pageRankSteps(
             const consumers = importedBy.get(target);
             if (consumers) {
                 for (const consumer of consumers) {
-                    rankSum += pr.get(consumer)! / (outDegree.get(consumer) || 1);
+                    rankSum += (pr.get(consumer) ?? 0) / (outDegree.get(consumer) || 1);
                 }
             }
             nextPr.set(target, ((1 - d) / N) + d * (rankSum + sinkSum / N));
@@ -1238,7 +1238,8 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
     // Static header (prefix cache safe — no volatile data)
     lines.push(`=== NREKI STATIC REPO MAP ===\n`);
 
-    if (!map.graph || !map.graph.clusters) {
+    const { graph } = map;
+    if (!graph || !graph.clusters) {
         // Fallback for pre-v7.5 caches — render flat list
         for (const entry of map.entries) {
             const purposeSuffix = entry.purpose ? ` — ${entry.purpose}` : "";
@@ -1258,16 +1259,17 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
     const dirs = new Map<string, { leafs: number; cores: RepoMapEntry[] }>();
     for (const entry of map.entries) {
         const dir = path.dirname(entry.filePath);
-        if (!dirs.has(dir)) dirs.set(dir, { leafs: 0, cores: [] });
+        let inDir = dirs.get(dir);
+        if (!inDir) dirs.set(dir, inDir = { leafs: 0, cores: [] });
 
-        const tier = map.graph.tiers.get(entry.filePath);
-        const cluster = map.graph.clusters.get(entry.filePath);
+        const tier = graph.tiers.get(entry.filePath);
+        const cluster = graph.clusters.get(entry.filePath);
         const isCritical = tier === "core" || cluster === "bridge";
 
         if (isSkeleton && !isCritical) {
-            dirs.get(dir)!.leafs++;
+            inDir.leafs++;
         } else {
-            dirs.get(dir)!.cores.push(entry);
+            inDir.cores.push(entry);
         }
     }
 
@@ -1289,14 +1291,14 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
         data.cores.sort((a, b) => stableCompare(a.filePath, b.filePath));
 
         for (const core of data.cores) {
-            const tier = map.graph!.tiers.get(core.filePath) || "leaf";
+            const tier = graph.tiers.get(core.filePath) || "leaf";
             const relPath = path.relative(dir, core.filePath).replace(/\\/g, "/");
             const cleanName = relPath.startsWith("../") ? path.basename(core.filePath) : relPath;
 
             if (isSkeleton) {
                 // SKELETON: Zero volatile metrics. Cache safe.
                 let exportStr = "";
-                const isCrit = tier === "core" || map.graph!.clusters?.get(core.filePath) === "bridge";
+                const isCrit = tier === "core" || graph.clusters.get(core.filePath) === "bridge";
                 if (isCrit && core.exports.length > 0 && pressure <= 0.7) {
                     const topExports = core.exports.slice(0, 3).join(", ");
                     const more = core.exports.length > 3 ? ", ..." : "";
@@ -1306,9 +1308,9 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
                 lines.push(`  [${tier.toUpperCase()}] ${cleanName} (${core.lineCount}L)${exportStr}${purposeStr}`);
             } else {
                 // FULL: All topology metadata
-                const inDeg = map.graph!.inDegree.get(core.filePath) || 0;
-                const v2 = map.graph!.v2Score?.get(core.filePath)?.toFixed(3) || "0";
-                const cluster = map.graph!.clusters?.get(core.filePath) || "orphan";
+                const inDeg = graph.inDegree.get(core.filePath) || 0;
+                const v2 = graph.v2Score?.get(core.filePath)?.toFixed(3) || "0";
+                const cluster = graph.clusters.get(core.filePath) || "orphan";
                 const purposeStr = core.purpose ? ` — ${core.purpose}` : "";
                 lines.push(`  [${tier.toUpperCase()}] ${cleanName} (${core.lineCount}L) (In:${inDeg}, v2:${v2}, ${cluster})${purposeStr}`);
                 // Token cost: a JSON/CSS/HTML file has no signatures (its keys were

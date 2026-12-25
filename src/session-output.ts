@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
+import { dropOldest } from "./utils/drop-oldest.js";
 
 type DeliveredRange = { start: number; end: number; hash: string };
 export type DeliveredCode = { file: string; start: number; body: string };
@@ -32,7 +33,7 @@ export class SessionOutput {
         }
         const id = `${this.prefix}-${++this.sequence}`;
         this.receipts.set(id, files);
-        if (this.receipts.size > 64) this.receipts.delete(this.receipts.keys().next().value!);
+        if (this.receipts.size > 64) dropOldest(this.receipts);
         return id;
     }
 

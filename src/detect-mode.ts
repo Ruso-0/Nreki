@@ -56,8 +56,7 @@ export function detectMode(dir: string): Mode {
     const filter = new ProjectFilter(dir);
     const probe = new ModeProbe(dir);
     const stack = [filter.root];
-    while (stack.length && !probe.decided) {
-        const current = stack.pop()!;
+    for (let current = stack.pop(); current !== undefined && !probe.decided; current = stack.pop()) {
         let entries: fs.Dirent[];
         try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
         for (const entry of entries) {

@@ -47,17 +47,18 @@ interface NativeBinding {
     dotTopK(matrix: Int8Array, dim: number, query: Float64Array, k: number): { indices: number[]; scores: number[] };
 }
 
-const isBinding = (addon: object): addon is NativeBinding =>
-    "abiVersion" in addon && typeof addon.abiVersion === "function" &&
-    "RegexScanner" in addon && typeof addon.RegexScanner === "function" &&
-    "dotTopK" in addon && typeof addon.dotTopK === "function";
+/** What an addon has. One built for another NREKI version may lack any of it. */
+export type Addon = Partial<NativeBinding>;
+
+const isBinding = (addon: Addon): addon is NativeBinding =>
+    typeof addon.abiVersion === "function" && typeof addon.RegexScanner === "function" && typeof addon.dotTopK === "function";
 
 /** The addon's file name for this platform, as napi-rs names it. */
 export function addonFileName(platform: string = process.platform, arch: string = process.arch): string {
     let abi = "";
     if (platform === "win32") abi = "-msvc";
     if (platform === "linux") {
-        const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
+        const report: { header?: { glibcVersionRuntime?: string } } | undefined = process.report?.getReport();
         abi = report?.header?.glibcVersionRuntime ? "-gnu" : "-musl";
     }
     return `nreki-core.${platform}-${arch}${abi}.node`;
@@ -80,9 +81,9 @@ function loadBinding(): NativeBinding | null {
     } catch {
         return null; // not built for this platform
     }
-    let mod: object;
+    let mod: Addon;
     try {
-        const load: (addon: string) => object = createRequire(import.meta.url);
+        const load: (addon: string) => Addon = createRequire(import.meta.url);
         mod = load(file);
     } catch (err) {
         logger.warn(`Native accelerator ${file} failed to load (JavaScript runs): ${messageOf(err)}`);

@@ -252,7 +252,7 @@ export class ReactEslintSidecar {
             // The fixed config only needs the extension. ESLint ignores absolute files outside its cwd.
             const posixFilePath = 'nreki-lint' + ext;
 
-            let timeoutId: NodeJS.Timeout;
+            let timeoutId: NodeJS.Timeout | undefined;
             const lintTask = this.eslint.lintText(content, { filePath: posixFilePath });
 
             // Previene UnhandledPromiseRejection si lintTask falla después del timeout
@@ -267,7 +267,7 @@ export class ReactEslintSidecar {
                 results = await Promise.race([lintTask, timeoutTask]);
             } finally {
                 // Cleanup del timer para no contaminar event loop en batch de 50+ edits
-                clearTimeout(timeoutId!);
+                clearTimeout(timeoutId);
             }
 
             if (results.length === 0) return [];

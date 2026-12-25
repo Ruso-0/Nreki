@@ -17,7 +17,7 @@ function* cTokens(source: string): Generator<CToken, void, void> {
     let token: RegExpExecArray | null;
     while ((token = lexer.exec(source)) !== null) {
         const prefix = token[0];
-        const groups = token.groups!;
+        const groups = token.groups ?? {};
         if (groups.delimiter !== undefined || prefix === "/*") {
             const delimiter = prefix === "/*" ? "*/" : ")" + groups.delimiter + '"';
             const end = source.indexOf(delimiter, lexer.lastIndex);

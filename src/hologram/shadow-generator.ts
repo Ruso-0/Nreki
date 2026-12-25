@@ -292,8 +292,8 @@ function isOverloadImplementation(
     funcName: string,
 ): boolean {
     for (let j = idx - 1; j >= 0; j--) {
-        const prev = root.child(j)!;
-        if (prev.type !== "export_statement") continue;
+        const prev = root.child(j);
+        if (prev?.type !== "export_statement") continue;
         const prevDecl = prev.childForFieldName("declaration");
         if (!prevDecl) continue;
 
@@ -330,9 +330,7 @@ function generateShadow(
     const lines: string[] = [];
     const root = tree.rootNode;
 
-    for (let i = 0; i < root.childCount; i++) {
-        const node = root.child(i)!;
-
+    for (const [i, node] of root.children.entries()) {
         // ─── Import statements: keep them (needed for type resolution) ───
         if (node.type === "import_statement") {
             // Skip side-effect imports: import "foo" / import 'foo'
@@ -443,9 +441,7 @@ function emitClassShadow(
     let result = content.substring(exportNode.startIndex, bodyNode.startIndex + 1) + "\n";
 
     // Walk class body members
-    for (let j = 0; j < bodyNode.childCount; j++) {
-        const member = bodyNode.child(j)!;
-
+    for (const member of bodyNode.children) {
         // Skip { and } tokens
         if (member.type === "{" || member.type === "}") continue;
 
@@ -821,8 +817,7 @@ export function classifyAndGenerateShadow(
         let hasExports = false;
         let allPrunable = true;
 
-        for (let i = 0; i < root.childCount; i++) {
-            const node = root.child(i)!;
+        for (const node of root.children) {
             const classification = classifyNode(node);
             if (classification === null) continue;
 
@@ -858,8 +853,7 @@ function walkDirectory(dir: string): string[] {
     const files: string[] = [];
     const stack = [dir];
 
-    while (stack.length > 0) {
-        const current = stack.pop()!;
+    for (let current = stack.pop(); current !== undefined; current = stack.pop()) {
         let entries: fs.Dirent[];
         try {
             entries = fs.readdirSync(current, { withFileTypes: true });

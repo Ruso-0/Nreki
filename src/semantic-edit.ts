@@ -34,10 +34,12 @@ import { findQualifiedChunk, findQualifiedChunks } from "./utils/qualified-name.
 import { pythonHeaderLine, pythonLogicalLine } from "./utils/python-lines.js";
 import crypto from "crypto";
 import { messageOf } from "./utils/errors.js";
+import { present } from "./utils/present.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
-export type EditMode = "replace" | "insert_before" | "insert_after" | "patch";
+export const EDIT_MODES = ["replace", "insert_before", "insert_after", "patch"] as const;
+export type EditMode = typeof EDIT_MODES[number];
 
 export interface EditResult {
     success: boolean;
@@ -370,7 +372,7 @@ export function suggestSymbolCase(chunks: ParsedChunk[], symbolName: string): st
 
 // ─── Indentation of a replace/insert payload ────────────────────────
 
-const leadingWs = (line: string): number => (/^[ \t]*/.exec(line) as RegExpExecArray)[0].length;
+const leadingWs = (line: string): number => line.search(/[^ \t]|$/);
 
 /**
  * Python: the indentation — in the payload's own coordinates — that its lines
@@ -841,7 +843,7 @@ export async function batchSemanticEdit(
     //
     // Patches of ONE symbol that do are made one after another (splicePatchesInOrder).
     for (const [filePath, fileEdits] of editsByFile.entries()) {
-        let virtualCode = vfs.get(filePath)!;
+        let virtualCode = present(vfs.get(filePath), `${filePath} was not read`);
         const parseResult = await parser.parse(filePath, virtualCode);
         const ext = path.extname(filePath).toLowerCase();
         const fileEol = detectEol(virtualCode);

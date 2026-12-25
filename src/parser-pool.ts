@@ -45,10 +45,10 @@ export class ParserPool {
         const pool = this.pools.get(langKey) ?? [];
         this.pools.set(langKey, pool);
 
-        if (pool.length > 0) {
-            const parser = pool.pop()!;
-            parser.setLanguage(lang);
-            return parser;
+        const idle = pool.pop();
+        if (idle) {
+            idle.setLanguage(lang);
+            return idle;
         }
 
         const count = this.counts.get(langKey) ?? 0;
@@ -84,9 +84,8 @@ export class ParserPool {
 
     /** Return a parser to the pool or hand it to a waiting caller. */
     release(langKey: string, parser: Parser): void {
-        const q = this.waiters.get(langKey);
-        if (q && q.length > 0) {
-            const next = q.shift()!;
+        const next = this.waiters.get(langKey)?.shift();
+        if (next) {
             next(parser);
             return;
         }

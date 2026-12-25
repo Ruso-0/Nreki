@@ -20,6 +20,7 @@ import { registerTestResource } from "./utils/test-resource-registry.js";
 import { detectHeaderLanguage } from "./utils/header-router.js";
 import { normalizeRust2024, rustCharLiteralClose, rustRawStringClose } from "./utils/rust-lexer.js";
 import { messageOf } from "./utils/errors.js";
+import { present } from "./utils/present.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -462,13 +463,12 @@ function jsTarget(node: Parser.SyntaxNode | null): JsTarget | null {
 function jsCallableSymbol(capture: string, node: Parser.SyntaxNode):
     (Pick<ParsedChunk, "symbolName" | "aliases" | "sharedCallable"> & { node: Parser.SyntaxNode }) | null {
     if (capture === "js_var_func") {
-        const symbolName = node.childForFieldName("name")!.text;
-        const declaration = node.parent!;
+        const symbolName = node.childForFieldName("name")?.text, value = node.childForFieldName("value"), declaration = node.parent;
+        if (symbolName === undefined || !value || !declaration) return null; // the query asks for the three
         if (declaration.namedChildren.filter(c => c.type === "variable_declarator").length === 1) {
             const statement = declaration.parent?.type === "export_statement" ? declaration.parent : declaration;
             return { node: statement, symbolName };
         }
-        const value = node.childForFieldName("value")!;
         return { node, symbolName, sharedCallable: { start: value.startIndex - node.startIndex, end: value.endIndex - node.startIndex } };
     }
     if (capture === "js_getter_func") {
@@ -496,13 +496,15 @@ function jsCallableSymbol(capture: string, node: Parser.SyntaxNode):
 
 // ─── Parser ──────────────────────────────────────────────────────────
 
+const NOT_STARTED = "The parser is used before initialize()";
+
 export class ASTParser {
-    private parser!: Parser;
+    /** Made by initialize(). */
+    private parser: Parser | null = null;
     private languageCache = new Map<string, Parser.Language>();
-    private loadGate: Promise<unknown> = Promise.resolve();
+    private loadGate: Promise<void> = Promise.resolve();
     private queryCache = new Map<string, Parser.Query>();
     private wasmDir: string;
-    private initialized = false;
     private initGate: Promise<void> | null = null;
 
     constructor(wasmDir?: string) {
@@ -514,11 +516,10 @@ export class ASTParser {
 
     /** Initialize the Tree-sitter WASM runtime. Must be called once. */
     async initialize(): Promise<void> {
-        if (this.initialized) return;
+        if (this.parser) return;
         if (!this.initGate) {
             this.initGate = Parser.init().then(() => {
                 this.parser = new Parser();
-                this.initialized = true;
             });
         }
         return this.initGate;
@@ -541,14 +542,12 @@ export class ASTParser {
     private async loadLanguage(ext: string, overrideWasm?: string): Promise<Parser.Language | null> {
         const cacheKey = overrideWasm ? `${ext}:${overrideWasm}` : ext;
 
-        if (this.languageCache.has(cacheKey)) {
-            return this.languageCache.get(cacheKey)!;
-        }
+        const known = this.languageCache.get(cacheKey);
+        if (known) return known;
 
         const load = this.loadGate.then(async () => {
-            if (this.languageCache.has(cacheKey)) {
-                return this.languageCache.get(cacheKey)!;
-            }
+            const loaded = this.languageCache.get(cacheKey);
+            if (loaded) return loaded;
 
             const config = LANGUAGE_CONFIGS[ext];
             if (!config) return null;
@@ -577,9 +576,8 @@ export class ASTParser {
     private getQuery(ext: string, language: Parser.Language, overrideQuery?: string): Parser.Query | null {
         const cacheKey = overrideQuery ? `${ext}:cpp` : ext;
 
-        if (this.queryCache.has(cacheKey)) {
-            return this.queryCache.get(cacheKey)!;
-        }
+        const known = this.queryCache.get(cacheKey);
+        if (known) return known;
 
         const config = LANGUAGE_CONFIGS[ext];
         if (!config) return null;
@@ -641,7 +639,8 @@ export class ASTParser {
             };
         }
 
-        this.parser.setLanguage(language);
+        const parser = present(this.parser, NOT_STARTED);
+        parser.setLanguage(language);
         const query = this.getQuery(ext, language, overrideQuery);
 
         if (!query) {
@@ -655,7 +654,7 @@ export class ASTParser {
 
         let truncated = false;
         // Use safeParse to ensure tree.delete() is always called (FIX 2: WASM memory)
-        const chunks = safeParse(this.parser, ext === ".rs" ? normalizeRust2024(content) : content, (tree) => {
+        const chunks = safeParse(parser, ext === ".rs" ? normalizeRust2024(content) : content, (tree) => {
             const matches = query.matches(tree.rootNode);
             truncated = query.didExceedMatchLimit();
             const result: ParsedChunk[] = [];
@@ -1032,9 +1031,10 @@ export class ASTParser {
         const ext = grammarExtension(rawExt);
         const language = await this.loadLanguage(ext);
         if (!language) return null;
-        this.parser.setLanguage(language);
+        const parser = present(this.parser, NOT_STARTED);
+        parser.setLanguage(language);
         const source = rawExt === ".rs" ? normalizeRust2024(content) : content;
-        return safeParse(this.parser, source, (tree) => callback(tree, language));
+        return safeParse(parser, source, (tree) => callback(tree, language));
     }
 
     // ─── Shorthand Generation ─────────────────────────────────────
@@ -1166,13 +1166,13 @@ export class ASTParser {
         // grammar memory stays resident (intentional, bounded).
         this.languageCache.clear();
 
-        if (this.initialized) {
+        if (this.parser) {
             try {
                 this.parser.delete();
             } catch (err) {
                 logger.warn(`Failed to delete Parser: ${messageOf(err)}`);
             }
-            this.initialized = false;
+            this.parser = null;
             this.initGate = null;
         }
     }
