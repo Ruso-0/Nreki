@@ -3,9 +3,9 @@
  * Sprint 6.0 addendum: paired bootstrap CI95 for NREKI-vs-BM25 R@K + MRR.
  */
 
-import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { mean } from "./metrics.js";
+import { readTaskResults } from "./task-results.js";
 
 const DEFAULT_INPUT = "results-c4b-v2-full.jsonl";
 const DEFAULT_RESAMPLES = 10_000;
@@ -59,24 +59,6 @@ function fmtSigned(n: number): string {
     if (Number.isNaN(n)) return "NaN";
     const sign = n >= 0 ? "+" : "";
     return `${sign}${n.toFixed(3)}`;
-}
-
-function parseJsonlStrict(inputPath: string): PerTaskResult[] {
-    const raw = readFileSync(inputPath, "utf-8");
-    const records: PerTaskResult[] = [];
-    const lines = raw.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
-        if (!line) continue;
-        try {
-            records.push(JSON.parse(line) as PerTaskResult);
-        } catch (err) {
-            throw new Error(
-                `Malformed JSONL at ${inputPath}:${i + 1}: ${(err as Error).message}`,
-            );
-        }
-    }
-    return records;
 }
 
 function rng(seed: number): () => number {
@@ -203,7 +185,7 @@ function parseInput(argv: string[]): string {
 
 export function main(argv = process.argv): void {
     const inputPath = parseInput(argv);
-    const records = parseJsonlStrict(inputPath);
+    const records = readTaskResults(inputPath);
     process.stdout.write(renderBootstrapReport(analyzeBootstrapRkMrr(records, inputPath)) + "\n");
 }
 

@@ -6,6 +6,7 @@
  * binary.
  */
 
+import path from "node:path";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
     runAider,
@@ -247,7 +248,7 @@ describe("resolveAiderBinary", () => {
         // to project root; the absolutised form must still end in it.
         expect(resolved.endsWith(DEFAULT_AIDER_BINARY)).toBe(true);
         // And it must be absolute so spawn(cwd=workspace) finds it.
-        expect(require("node:path").isAbsolute(resolved)).toBe(true);
+        expect(path.isAbsolute(resolved)).toBe(true);
     });
 
     it("honours AIDER_BINARY env override (kept absolute when already absolute)", () => {

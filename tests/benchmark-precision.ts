@@ -15,8 +15,8 @@ if (!fs.existsSync(tsConfigPath)) { console.error(`No tsconfig.json at ${project
 console.log(`=== NREKI PRECISION BENCHMARK (SPARSE + MARKOV) ===\n`);
 console.log(`Project: ${path.basename(projectRoot)}`);
 
-const configFile = ts.readConfigFile(tsConfigPath, ts.sys.readFile);
-const parsedConfig = ts.parseJsonConfigFileContent(configFile.config, ts.sys, projectRoot);
+const configFile = ts.readJsonConfigFile(tsConfigPath, ts.sys.readFile);
+const parsedConfig = ts.parseJsonSourceFileConfigFileContent(configFile, ts.sys, projectRoot);
 const program = ts.createProgram(parsedConfig.fileNames, parsedConfig.options);
 
 const allFiles = new Set<string>();

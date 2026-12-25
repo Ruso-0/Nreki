@@ -186,7 +186,9 @@ async function main() {
     try { fs.unlinkSync(path.join(ROOT, ".nreki-benchmark.vec")); } catch {}
 }
 
-main().catch(err => {
+try {
+    await main();
+} catch (err) {
     console.error("Benchmark failed:", err);
     process.exit(1);
-});
+}

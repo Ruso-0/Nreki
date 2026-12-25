@@ -58,8 +58,8 @@ const defaultSpawnFn: RgSpawnFn = (args, cwd) =>
         const child = spawn(resolveRgBinary(), args, { cwd, shell: false });
         let stdout = "";
         let stderr = "";
-        child.stdout.on("data", chunk => (stdout += chunk.toString("utf-8")));
-        child.stderr.on("data", chunk => (stderr += chunk.toString("utf-8")));
+        child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf-8")));
+        child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf-8")));
         child.on("error", err => {
             // ENOENT = rg not on PATH. Surface via stderr so caller
             // can produce a clear RetrievalResult.error.

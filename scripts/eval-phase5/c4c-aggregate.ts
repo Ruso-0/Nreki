@@ -6,18 +6,21 @@
  * Output: results-c4c-aggregate.json
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
+import { z } from "zod";
+import { readJsonLinesAs } from "../checked-json.js";
 
 const C4C_PATH = "results-c4c-full.jsonl";
 const AGG_PATH = "results-c4c-aggregate.json";
 const N_RESAMPLES = 10_000;
 
-interface C4CResult {
-    task_id: string;
-    retriever: string;
-    equiv_result: "YES" | "NO" | "AMBIGUOUS" | "NULL";
-    failure_mode: string | null;
-}
+const c4cResult = z.object({
+    task_id: z.string(),
+    retriever: z.string(),
+    equiv_result: z.enum(["YES", "NO", "AMBIGUOUS", "NULL"]),
+    failure_mode: z.string().nullable(),
+});
+type C4CResult = z.infer<typeof c4cResult>;
 
 function passRate(results: C4CResult[]): number {
     if (results.length === 0) return 0;
@@ -59,8 +62,7 @@ function bootstrapPairedCI(
 }
 
 function main() {
-    const lines = readFileSync(C4C_PATH, "utf-8").trim().split("\n").filter(Boolean);
-    const records: C4CResult[] = lines.map((l) => JSON.parse(l));
+    const records = readJsonLinesAs(C4C_PATH, c4cResult);
 
     const nrekiResults = records.filter((r) => r.retriever === "nreki-mbf-on");
     const bm25Results = records.filter((r) => r.retriever === "bm25");

@@ -41,7 +41,7 @@ function makeErrorResponse(status: number, body = ""): Response {
 }
 
 function makeUnitVec(dim: number, idx: number): number[] {
-    const v = new Array(dim).fill(0);
+    const v = Array.from({ length: dim }, () => 0);
     v[idx % dim] = 1;
     return v;
 }
@@ -79,7 +79,7 @@ describe("Phase 5 C.3.A: voyageEmbed", () => {
     });
 
     it("happy path: 3 strings → 3 embeddings, totals returned", async () => {
-        const fetchMock = vi.fn().mockResolvedValue(
+        const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
             makeOkResponse([makeUnitVec(4, 0), makeUnitVec(4, 1), makeUnitVec(4, 2)], 42),
         );
         vi.stubGlobal("fetch", fetchMock);
@@ -94,15 +94,15 @@ describe("Phase 5 C.3.A: voyageEmbed", () => {
     });
 
     it("splits batches of >128 into separate calls", async () => {
-        const inputs = Array(200).fill(0).map((_, i) => `text-${i}`);
-        const fetchMock = vi.fn()
+        const inputs = Array.from({ length: 200 }, (_, i) => `text-${i}`);
+        const fetchMock = vi.fn<typeof fetch>()
             // First batch: 128 embeddings
             .mockResolvedValueOnce(
-                makeOkResponse(Array(128).fill(0).map((_, i) => makeUnitVec(4, i)), 1280),
+                makeOkResponse(Array.from({ length: 128 }, (_, i) => makeUnitVec(4, i)), 1280),
             )
             // Second batch: 72 embeddings
             .mockResolvedValueOnce(
-                makeOkResponse(Array(72).fill(0).map((_, i) => makeUnitVec(4, i)), 720),
+                makeOkResponse(Array.from({ length: 72 }, (_, i) => makeUnitVec(4, i)), 720),
             );
         vi.stubGlobal("fetch", fetchMock);
 
@@ -116,14 +116,14 @@ describe("Phase 5 C.3.A: voyageEmbed", () => {
     });
 
     it("throws clear message on 401 (auth fail)", async () => {
-        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(makeErrorResponse(401, "unauthorized")));
+        vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(makeErrorResponse(401, "unauthorized")));
         await expect(
             voyageEmbed(["x"], "document", DUMMY_KEY),
         ).rejects.toThrow(/Check VOYAGE_API_KEY/);
     });
 
     it("backs off and retries on 429, eventually succeeds", async () => {
-        const fetchMock = vi.fn()
+        const fetchMock = vi.fn<typeof fetch>()
             .mockResolvedValueOnce(makeErrorResponse(429))
             .mockResolvedValueOnce(makeErrorResponse(429))
             .mockResolvedValueOnce(makeOkResponse([makeUnitVec(4, 0)], 10));
@@ -138,7 +138,7 @@ describe("Phase 5 C.3.A: voyageEmbed", () => {
     });
 
     it("throws after 3 persistent 429 retries", async () => {
-        const fetchMock = vi.fn().mockResolvedValue(makeErrorResponse(429));
+        const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(makeErrorResponse(429));
         vi.stubGlobal("fetch", fetchMock);
 
         const promise = voyageEmbed(["x"], "document", DUMMY_KEY);
@@ -208,7 +208,7 @@ describe("Phase 5 C.3.A: runVoyage", () => {
             [0, 0, 0, 1],
         ];
         const queryVec = [1, 0, 0, 0];
-        const fetchMock = vi.fn()
+        const fetchMock = vi.fn<typeof fetch>()
             .mockResolvedValueOnce(makeOkResponse(docVecs, 50))
             .mockResolvedValueOnce(makeOkResponse([queryVec], 10));
         vi.stubGlobal("fetch", fetchMock);
@@ -247,7 +247,7 @@ describe("Phase 5 C.3.A: runVoyage", () => {
         // Only src/foo.ts and src/real.ts should reach Voyage.
         const docVecs = [makeUnitVec(4, 0), makeUnitVec(4, 1)];
         const queryVec = [1, 0, 0, 0];
-        const fetchMock = vi.fn()
+        const fetchMock = vi.fn<typeof fetch>()
             .mockResolvedValueOnce(makeOkResponse(docVecs, 20))
             .mockResolvedValueOnce(makeOkResponse([queryVec], 5));
         vi.stubGlobal("fetch", fetchMock);
@@ -265,7 +265,7 @@ describe("Phase 5 C.3.A: runVoyage", () => {
         await writeFile("src/a.ts", "code");
         await writeFile("src/b.ts", "code");
         // First (doc embed) call fails with 500 + retry also fails.
-        const fetchMock = vi.fn()
+        const fetchMock = vi.fn<typeof fetch>()
             .mockResolvedValue(makeErrorResponse(500, "internal error"));
         vi.stubGlobal("fetch", fetchMock);
 
@@ -317,7 +317,7 @@ describe("Phase 5 C.4.B.1: Voyage subset gate", () => {
 
     it("task NOT in subset -> SKIPPED sentinel, no API call", async () => {
         await writeFile("src/a.ts", "production code");
-        const fetchMock = vi.fn();
+        const fetchMock = vi.fn<typeof fetch>();
         vi.stubGlobal("fetch", fetchMock);
 
         const skipTask = mkTask({ instance_id: "not_in_subset__task-999" });
@@ -335,7 +335,7 @@ describe("Phase 5 C.4.B.1: Voyage subset gate", () => {
     });
 
     it("subset SKIPs are latency-cheap (no API roundtrip)", async () => {
-        const fetchMock = vi.fn();
+        const fetchMock = vi.fn<typeof fetch>();
         vi.stubGlobal("fetch", fetchMock);
         const skipTask = mkTask({ instance_id: "definitely_not_in_subset" });
         const result = await runVoyage(skipTask, tmpRoot, 10, DUMMY_KEY);
@@ -348,7 +348,7 @@ describe("Phase 5 C.4.B.1: Voyage subset gate", () => {
         await writeFile("src/a.ts", "export const x = 1;");
         const docVecs = [[1, 0, 0, 0]];
         const queryVec = [[1, 0, 0, 0]];
-        const fetchMock = vi.fn()
+        const fetchMock = vi.fn<typeof fetch>()
             .mockResolvedValueOnce(makeOkResponse(docVecs, 5))
             .mockResolvedValueOnce(makeOkResponse(queryVec, 3));
         vi.stubGlobal("fetch", fetchMock);

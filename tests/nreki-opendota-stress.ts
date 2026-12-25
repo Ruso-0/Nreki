@@ -39,8 +39,8 @@ async function main() {
 
     try {
         kernel.boot(OPENDOTA_PROJECT);
-    } catch (err: any) {
-        console.error(`Boot failed: ${err.message}`);
+    } catch (err) {
+        console.error("Boot failed:", err);
         process.exit(1);
     }
 

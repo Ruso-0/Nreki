@@ -219,7 +219,9 @@ async function main() {
   try { fs.unlinkSync(path.join(ROOT, ".nreki-sim-session.db")); } catch { /* ok */ }
 }
 
-main().catch(err => {
+try {
+  await main();
+} catch (err) {
   console.error(err);
   process.exit(1);
-});
+}

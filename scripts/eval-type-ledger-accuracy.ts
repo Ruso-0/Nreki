@@ -327,8 +327,8 @@ async function main(): Promise<void> {
         };
         let rootNames: string[] = files;
         if (tsconfigPath) {
-            const parsed = ts.parseJsonConfigFileContent(
-                ts.readConfigFile(tsconfigPath, ts.sys.readFile).config,
+            const parsed = ts.parseJsonSourceFileConfigFileContent(
+                ts.readJsonConfigFile(tsconfigPath, ts.sys.readFile),
                 ts.sys,
                 absCorpus,
             );
@@ -609,7 +609,9 @@ async function main(): Promise<void> {
     }
 }
 
-main().catch((err) => {
+try {
+    await main();
+} catch (err) {
     console.error(err);
     process.exit(1);
-});
+}

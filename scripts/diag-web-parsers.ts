@@ -199,4 +199,4 @@ async function main() {
     console.log("\n=== DIAGNOSTIC COMPLETE ===");
 }
 
-main().catch(err => { console.error("FATAL:", err); process.exit(1); });
+try { await main(); } catch (err) { console.error("FATAL:", err); process.exit(1); }

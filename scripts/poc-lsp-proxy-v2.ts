@@ -14,13 +14,15 @@ import { spawn } from 'child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { diagnosticIn } from '../src/kernel/backends/lsp-sidecar-base.js';
+import { jsonAt, type Json } from '../src/utils/json.js';
 
 class LspProxy {
     private proc;
     private buffer = '';
     private msgId = 1;
-    private resolvers = new Map<number, (v: any) => void>();
-    private diagnostics = new Map<string, any[]>();
+    private resolvers = new Map<number, (v: Json) => void>();
+    private diagnostics = new Map<string, ReturnType<typeof diagnosticIn>[]>();
 
     constructor() {
         this.proc = spawn('gopls', ['serve'], { env: process.env });
@@ -41,16 +43,18 @@ class LspProxy {
             const msg = JSON.parse(this.buffer.substring(start, start + len));
             this.buffer = this.buffer.substring(start + len);
 
-            if (msg.id !== undefined && this.resolvers.has(msg.id)) {
-                this.resolvers.get(msg.id)!(msg.result);
-                this.resolvers.delete(msg.id);
-            } else if (msg.method === 'textDocument/publishDiagnostics') {
-                this.diagnostics.set(msg.params.uri, msg.params.diagnostics);
+            const id = jsonAt(msg, 'id'), resolve = typeof id === 'number' ? this.resolvers.get(id) : undefined;
+            if (typeof id === 'number' && resolve) {
+                resolve(jsonAt(msg, 'result') ?? null);
+                this.resolvers.delete(id);
+            } else if (jsonAt(msg, 'method') === 'textDocument/publishDiagnostics') {
+                const uri = jsonAt(msg, 'params', 'uri'), found = jsonAt(msg, 'params', 'diagnostics');
+                if (typeof uri === 'string') this.diagnostics.set(uri, Array.isArray(found) ? found.map(diagnosticIn) : []);
             }
         }
     }
 
-    async send(method: string, params: any) {
+    async send(method: string, params: Json): Promise<Json> {
         const id = this.msgId++;
         const msg = JSON.stringify({ jsonrpc: "2.0", id, method, params });
         const payload = `Content-Length: ${Buffer.byteLength(msg)}\r\n\r\n${msg}`;
@@ -58,7 +62,7 @@ class LspProxy {
         return new Promise(resolve => this.resolvers.set(id, resolve));
     }
 
-    notify(method: string, params: any) {
+    notify(method: string, params: Json) {
         const msg = JSON.stringify({ jsonrpc: "2.0", method, params });
         const payload = `Content-Length: ${Buffer.byteLength(msg)}\r\n\r\n${msg}`;
         this.proc.stdin!.write(payload);
@@ -129,7 +133,7 @@ async function runPoC() {
     // 2. BASELINE
     console.log("[2/4] Waiting for gopls cross-file semantic analysis...");
     await lsp.collectDiagnostics();
-    const baselineErrors = lsp.getDiagnostics(mainUri).filter((d: any) => d.severity === 1).length;
+    const baselineErrors = lsp.getDiagnostics(mainUri).filter(d => d.severity === 1).length;
     console.log(`      Baseline Errors: ${baselineErrors}`);
 
     // 3. AI EDIT — inject type error
@@ -143,7 +147,7 @@ async function runPoC() {
     console.log("[4/4] Computing Δ(P,E)...");
     await lsp.collectDiagnostics();
     const postDiags = lsp.getDiagnostics(mainUri);
-    const postErrors = postDiags.filter((d: any) => d.severity === 1);
+    const postErrors = postDiags.filter(d => d.severity === 1);
     const delta = postErrors.length - baselineErrors;
     const latency = (performance.now() - t0).toFixed(2);
 

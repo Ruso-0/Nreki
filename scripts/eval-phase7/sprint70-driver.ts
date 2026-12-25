@@ -31,6 +31,8 @@ import { fork } from "node:child_process";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
+import { z } from "zod";
+import { readJsonAs } from "../checked-json.js";
 
 const ROOT = path.resolve(process.cwd());
 const PHASE7 = path.join(ROOT, "scripts", "eval-phase7");
@@ -80,14 +82,10 @@ function loadTasks(n: number): PolyBenchTask[] {
     // ground_truth + base_commit). Production driver should re-parse the CSV
     // for full PolyBench fields. For scaffold dry-run we only need
     // (instance_id, repo, base_commit, problem_statement).
-    const raw = JSON.parse(readFileSync(FULL_RESULTS, "utf-8"));
-    const tasks = raw.per_task as Array<{
-        instance_id: string;
-        repo: string;
-        base_commit: string;
-        task_category: string;
-    }>;
-    const sorted = [...tasks].sort((a, b) => a.instance_id.localeCompare(b.instance_id));
+    const { per_task } = readJsonAs(FULL_RESULTS, z.object({
+        per_task: z.array(z.object({ instance_id: z.string(), repo: z.string(), base_commit: z.string(), task_category: z.string() })),
+    }));
+    const sorted = per_task.sort((a, b) => a.instance_id.localeCompare(b.instance_id));
     // Pre-registered selection: even indices [0, 2, 4, ..., 2(n-1)]
     const picked: PolyBenchTask[] = [];
     for (let i = 0; i < n && i * 2 < sorted.length; i++) {
@@ -227,7 +225,7 @@ async function main() {
         // Resume from prior partial run
         const seen = readFileSync(RESULTS_JSONL, "utf-8").trim().split("\n")
             .filter((l) => l.length > 0)
-            .map((l) => JSON.parse(l) as CellResult);
+            .map((l) => JSON.parse(l));
         process.stderr.write(`Resume: ${seen.length} prior cells already recorded.\n`);
     } else {
         writeFileSync(RESULTS_JSONL, "");
@@ -255,7 +253,9 @@ async function main() {
     process.stderr.write(`\nDone. Results in ${RESULTS_JSONL}\n`);
 }
 
-main().catch((e) => {
-    process.stderr.write(`Driver crashed: ${(e as Error).stack}\n`);
+try {
+    await main();
+} catch (e) {
+    process.stderr.write(`Driver crashed: ${e instanceof Error ? e.stack : String(e)}\n`);
     process.exit(2);
-});
+}

@@ -6,9 +6,9 @@
  * response, then computes NREKI on the exact same task subset.
  */
 
-import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { mean, percentile } from "./metrics.js";
+import { readTaskResults } from "./task-results.js";
 
 const DEFAULT_INPUT = "results-c4b-v2-full.jsonl";
 const DEFAULT_RESAMPLES = 10_000;
@@ -58,12 +58,6 @@ export interface PairedAnalysis {
 function fmt(n: number, decimals = 3): string {
     if (Number.isNaN(n)) return "NaN";
     return n.toFixed(decimals);
-}
-
-function readJsonl(inputPath: string): PerTaskResult[] {
-    const raw = readFileSync(inputPath, "utf-8").trim();
-    if (!raw) return [];
-    return raw.split("\n").filter(Boolean).map(line => JSON.parse(line) as PerTaskResult);
 }
 
 function rng(seed: number): () => number {
@@ -191,7 +185,7 @@ function parseInput(argv: string[]): string {
 
 export function main(argv = process.argv): void {
     const inputPath = parseInput(argv);
-    const records = readJsonl(inputPath);
+    const records = readTaskResults(inputPath);
     const analysis = analyzePairedVoyage(records, inputPath);
     process.stdout.write(renderPairedAnalysis(analysis) + "\n");
 }

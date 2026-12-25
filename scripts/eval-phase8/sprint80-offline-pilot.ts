@@ -38,8 +38,9 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { NrekiEngine } from "../../src/engine.js";
 import { tfcCompress } from "../../src/compressor-foveal.js";
-import { Tiktoken } from "tiktoken/lite";
-import cl100kBase from "tiktoken/encoders/cl100k_base.json" with { type: "json" };
+import { readJsonAs } from "../checked-json.js";
+import { get_encoding } from "tiktoken";
+import { z } from "zod";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -51,11 +52,7 @@ const OUT_MD = path.join(__dirname, "sprint80-offline-pilot.md");
 const SAMPLE_STRIDE = 3; // every 3rd task → N ≈ 33
 const LARGE_FILE_LOC_THRESHOLD = 300;
 
-const enc = new Tiktoken(
-    cl100kBase.bpe_ranks,
-    cl100kBase.special_tokens,
-    cl100kBase.pat_str,
-);
+const enc = get_encoding("cl100k_base");
 
 function tokens(s: string): number {
     return enc.encode(s).length;
@@ -111,10 +108,10 @@ function pickFocusSymbol(rawCode: string): string | null {
 }
 
 async function main() {
-    const full = JSON.parse(readFileSync(FULL_RESULTS, "utf-8"));
-    const tasks: any[] = full.per_task;
-    const sorted = [...tasks].sort((a, b) =>
-        a.instance_id.localeCompare(b.instance_id));
+    const { per_task } = readJsonAs(FULL_RESULTS, z.object({
+        per_task: z.array(z.object({ instance_id: z.string(), repo: z.string(), ground_truth: z.object({ strict_src: z.array(z.string()) }) })),
+    }));
+    const sorted = per_task.sort((a, b) => a.instance_id.localeCompare(b.instance_id));
     const picked = sorted.filter((_, i) => i % SAMPLE_STRIDE === 0);
     console.error(`Offline pilot N = ${picked.length} tasks (stride ${SAMPLE_STRIDE} of ${sorted.length})`);
 
@@ -126,7 +123,7 @@ async function main() {
 
     for (let i = 0; i < picked.length; i++) {
         const t = picked[i];
-        const gts: string[] = t.ground_truth.strict_src ?? [];
+        const gts = t.ground_truth.strict_src;
         if (gts.length === 0) {
             rows.push({
                 instance_id: t.instance_id,
@@ -342,7 +339,9 @@ async function main() {
     try { await engine.shutdown(); } catch { /* shutdown failures don't invalidate offline pilot results */ }
 }
 
-main().catch(e => {
-    console.error("Pilot crashed:", (e as Error).stack);
+try {
+    await main();
+} catch (e) {
+    console.error("Pilot crashed:", e instanceof Error ? e.stack : e);
     process.exit(2);
-});
+}

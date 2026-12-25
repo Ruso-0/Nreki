@@ -75,8 +75,8 @@ async function main() {
 
     try {
         kernel.boot(PRISMA_DIR, bootMode);
-    } catch (err: any) {
-        console.error(`Boot failed: ${err.message}`);
+    } catch (err) {
+        console.error("Boot failed:", err);
         process.exit(1);
     }
 
@@ -242,8 +242,9 @@ async function main() {
     console.log("═══════════════════════════════════════════════════");
 }
 
-main().catch(err => {
-    console.error(`\nFATAL: ${err.message}`);
-    console.error(err.stack);
+try {
+    await main();
+} catch (err) {
+    console.error("\nFATAL:", err);
     process.exit(1);
-});
+}

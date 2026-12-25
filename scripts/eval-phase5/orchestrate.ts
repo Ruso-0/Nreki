@@ -60,6 +60,8 @@ import {
     mean,
 } from "./metrics.js";
 import { printConsoleSummary, writeJsonReport } from "./report.js";
+import { taskResult } from "./task-results.js";
+import { jsonAt } from "../../src/utils/json.js";
 
 // Re-export for backwards compatibility with downstream tooling (report
 // generators, scripts/analyze-suspects-*.ts) that pulled these types
@@ -234,8 +236,8 @@ export async function readCompletedTaskIds(jsonlPath: string): Promise<Set<strin
         const trimmed = line.trim();
         if (!trimmed) continue;
         try {
-            const parsed = JSON.parse(trimmed) as { instance_id?: string };
-            if (parsed.instance_id) done.add(parsed.instance_id);
+            const id = jsonAt(JSON.parse(trimmed), "instance_id");
+            if (typeof id === "string" && id) done.add(id);
         } catch {
             process.stderr.write(
                 `[orchestrate] WARN: skipping malformed JSONL line in ${jsonlPath}\n`,
@@ -391,7 +393,7 @@ export async function orchestrate(options: OrchestrateOptions): Promise<Aggregat
             const trimmed = line.trim();
             if (!trimmed) continue;
             try {
-                const parsed = JSON.parse(trimmed) as PerTaskResult;
+                const parsed = taskResult.parse(JSON.parse(trimmed));
                 if (parsed.instance_id && !completedIds.has(parsed.instance_id)) {
                     completedIds.add(parsed.instance_id);
                     perTask.push(parsed);
@@ -551,9 +553,10 @@ const isDirectInvocation = (() => {
 })();
 
 if (isDirectInvocation) {
-    const opts = parseArgv(process.argv);
-    orchestrate(opts).catch(err => {
-        console.error(`Orchestrator threw: ${(err as Error).message}`);
+    try {
+        await orchestrate(parseArgv(process.argv));
+    } catch (err) {
+        console.error(`Orchestrator threw: ${err instanceof Error ? err.message : String(err)}`);
         process.exit(1);
-    });
+    }
 }

@@ -13,14 +13,9 @@
  *     (see utils/tokenizer.ts)
  */
 
-export type RetrieverName =
-    | "voyage-3"
-    | "fast_grep"
-    | "ripgrep"
-    | "bm25"
-    | "nreki"
-    | "hybrid-rrf"
-    | "aider";
+export const RETRIEVER_NAMES = ["voyage-3", "fast_grep", "ripgrep", "bm25", "nreki", "hybrid-rrf", "aider"] as const;
+
+export type RetrieverName = typeof RETRIEVER_NAMES[number];
 
 /**
  * Universal chunk representation for retrieved_chunks across all

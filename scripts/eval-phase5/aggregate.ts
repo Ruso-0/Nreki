@@ -6,9 +6,9 @@
  * headline, means as disclosure, and Aider separated as infra reliability.
  */
 
-import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { mean, percentile } from "./metrics.js";
+import { readTaskResults } from "./task-results.js";
 
 const DEFAULT_INPUT = "results-c4b-v2-full.jsonl";
 const AIDER = "aider";
@@ -50,12 +50,6 @@ interface AggregateRow {
 function fmt(n: number, digits = 3): string {
     if (Number.isNaN(n)) return "NaN";
     return n.toFixed(digits);
-}
-
-function readJsonl(inputPath: string): PerTaskResult[] {
-    const raw = readFileSync(inputPath, "utf-8").trim();
-    if (!raw) return [];
-    return raw.split("\n").filter(Boolean).map(line => JSON.parse(line) as PerTaskResult);
 }
 
 function retrievers(records: PerTaskResult[]): string[] {
@@ -144,7 +138,7 @@ function parseInput(argv: string[]): string {
 
 export function main(argv = process.argv): void {
     const inputPath = parseInput(argv);
-    const records = readJsonl(inputPath);
+    const records = readTaskResults(inputPath);
     process.stdout.write(renderAggregate(inputPath, records) + "\n");
 }
 

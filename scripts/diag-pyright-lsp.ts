@@ -13,7 +13,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
-import * as path from 'node:path';
+import { jsonAt, type Json, type JsonObject } from '../src/utils/json.js';
 
 // ── Config ──────────────────────────────────────────────────────────
 const TEST_FILE = 'C:\\tmp\\pyright-test\\test.py';
@@ -32,8 +32,8 @@ function encodeLspMessage(msg: object): string {
 // ── LSP Response Parser ────────────────────────────────────────────
 class LspParser {
   private buffer = '';
-  private handlers = new Map<number, (result: any) => void>();
-  private notificationHandlers = new Map<string, (params: any) => void>();
+  private handlers = new Map<number, (result: Json) => void>();
+  private notificationHandlers = new Map<string, (params: Json) => void>();
 
   feed(data: string): void {
     this.buffer += data;
@@ -63,50 +63,47 @@ class LspParser {
       this.buffer = this.buffer.slice(bodyEnd);
 
       try {
-        const msg = JSON.parse(body);
-        this.dispatch(msg);
+        this.dispatch(JSON.parse(body));
       } catch (e) {
         console.error('[PARSE ERROR]', e);
       }
     }
   }
 
-  private dispatch(msg: any): void {
-    if ('id' in msg && 'result' in msg) {
-      // Response
-      const handler = this.handlers.get(msg.id);
-      if (handler) {
-        this.handlers.delete(msg.id);
-        handler(msg.result);
-      }
-    } else if ('id' in msg && 'error' in msg) {
-      // Error response
-      const handler = this.handlers.get(msg.id);
-      if (handler) {
-        this.handlers.delete(msg.id);
-        handler({ __lspError: msg.error });
-      }
-    } else if ('method' in msg && !('id' in msg)) {
+  private dispatch(msg: Json): void {
+    const id = jsonAt(msg, 'id'), method = jsonAt(msg, 'method'), params = jsonAt(msg, 'params');
+    const result = jsonAt(msg, 'result'), error = jsonAt(msg, 'error');
+    if (typeof id === 'number' && (result !== undefined || error !== undefined)) {
+      // Response, or the error in its place
+      const handler = this.handlers.get(id);
+      this.handlers.delete(id);
+      handler?.(result ?? (error === undefined ? null : { __lspError: error }));
+    } else if (typeof method === 'string' && id === undefined) {
       // Notification
-      const handler = this.notificationHandlers.get(msg.method);
-      if (handler) handler(msg.params);
+      this.notificationHandlers.get(method)?.(params ?? null);
     }
     // Also log server requests (method + id but no result)
-    if ('method' in msg && 'id' in msg && !('result' in msg)) {
-      console.log(`\n[SERVER REQUEST] ${msg.method} (id=${msg.id})`);
-      console.log(JSON.stringify(msg.params, null, 2));
+    if (method !== undefined && id !== undefined && result === undefined) {
+      console.log(`\n[SERVER REQUEST] ${method} (id=${id})`);
+      console.log(JSON.stringify(params, null, 2));
     }
   }
 
-  onResponse(id: number): Promise<any> {
+  onResponse(id: number): Promise<Json> {
     return new Promise(resolve => {
       this.handlers.set(id, resolve);
     });
   }
 
-  onNotification(method: string, handler: (params: any) => void): void {
+  onNotification(method: string, handler: (params: Json) => void): void {
     this.notificationHandlers.set(method, handler);
   }
+}
+
+/** Where a diagnostic is, as `L1:2-L3:4`. */
+function place(diagnostic: Json): string {
+  const [from, to] = ['start', 'end'].map(end => `L${jsonAt(diagnostic, 'range', end, 'line')}:${jsonAt(diagnostic, 'range', end, 'character')}`);
+  return `${from}-${to}`;
 }
 
 // ── Main ────────────────────────────────────────────────────────────
@@ -161,18 +158,18 @@ async function main() {
     parser.feed(data.toString());
   });
 
-  function send(msg: object): void {
+  function send(msg: JsonObject): void {
     const encoded = encodeLspMessage(msg);
     proc.stdin?.write(encoded);
   }
 
-  function sendRequest(method: string, params: any): Promise<any> {
+  function sendRequest(method: string, params: Json): Promise<Json> {
     const id = nextId();
     send({ jsonrpc: '2.0', id, method, params });
     return parser.onResponse(id);
   }
 
-  function sendNotification(method: string, params: any): void {
+  function sendNotification(method: string, params: Json): void {
     send({ jsonrpc: '2.0', method, params });
   }
 
@@ -230,10 +227,9 @@ async function main() {
   });
 
   console.log('\n[INITIALIZE RESULT] Server capabilities (codeAction-related):');
-  const caps = initResult?.capabilities || {};
   console.log(JSON.stringify({
-    codeActionProvider: caps.codeActionProvider,
-    executeCommandProvider: caps.executeCommandProvider,
+    codeActionProvider: jsonAt(initResult, 'capabilities', 'codeActionProvider'),
+    executeCommandProvider: jsonAt(initResult, 'capabilities', 'executeCommandProvider'),
   }, null, 2));
 
   // Send initialized notification
@@ -254,41 +250,41 @@ async function main() {
   // ── Step 3: Wait for diagnostics ────────────────────────────────
   console.log('[STEP 3] Waiting for textDocument/publishDiagnostics...\n');
 
-  const diagnostics: any[] = await new Promise((resolve) => {
+  const diagnostics = await new Promise<Json[]>((resolve) => {
     parser.onNotification('textDocument/publishDiagnostics', (params) => {
+      const found = jsonAt(params, 'diagnostics'), list = Array.isArray(found) ? found : [];
       console.log('[DIAGNOSTICS RECEIVED]');
-      console.log(`  URI: ${params.uri}`);
-      console.log(`  Count: ${params.diagnostics?.length || 0}`);
+      console.log(`  URI: ${jsonAt(params, 'uri')}`);
+      console.log(`  Count: ${list.length}`);
       console.log('');
 
-      if (params.diagnostics && params.diagnostics.length > 0) {
-        for (const d of params.diagnostics) {
-          console.log(`  [${d.severity === 1 ? 'ERROR' : d.severity === 2 ? 'WARN' : 'INFO'}] L${d.range.start.line}:${d.range.start.character}-L${d.range.end.line}:${d.range.end.character}`);
-          console.log(`    message: ${d.message}`);
-          console.log(`    code: ${d.code}`);
-          console.log(`    source: ${d.source}`);
-          if (d.data) console.log(`    data: ${JSON.stringify(d.data)}`);
-          console.log('');
-        }
-        resolve(params.diagnostics);
+      for (const d of list) {
+        const severity = jsonAt(d, 'severity'), data = jsonAt(d, 'data');
+        console.log(`  [${severity === 1 ? 'ERROR' : severity === 2 ? 'WARN' : 'INFO'}] ${place(d)}`);
+        console.log(`    message: ${jsonAt(d, 'message')}`);
+        console.log(`    code: ${jsonAt(d, 'code')}`);
+        console.log(`    source: ${jsonAt(d, 'source')}`);
+        if (data) console.log(`    data: ${JSON.stringify(data)}`);
+        console.log('');
       }
+      if (list.length > 0) resolve(list);
     });
   });
 
   // ── Step 4: Request codeActions for each error diagnostic ───────
-  const errorDiags = diagnostics.filter((d: any) => d.severity === 1);
+  const errorDiags = diagnostics.filter(d => jsonAt(d, 'severity') === 1);
   console.log(`\n[STEP 4] Requesting codeActions for ${errorDiags.length} error diagnostics...\n`);
 
   for (let i = 0; i < errorDiags.length; i++) {
     const diag = errorDiags[i];
     console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
     console.log(`[CODEACTION REQUEST ${i + 1}/${errorDiags.length}]`);
-    console.log(`  Diagnostic: "${diag.message}" (code: ${diag.code})`);
-    console.log(`  Range: L${diag.range.start.line}:${diag.range.start.character}-L${diag.range.end.line}:${diag.range.end.character}`);
+    console.log(`  Diagnostic: "${jsonAt(diag, 'message')}" (code: ${jsonAt(diag, 'code')})`);
+    console.log(`  Range: ${place(diag)}`);
 
     const codeActionResult = await sendRequest('textDocument/codeAction', {
       textDocument: { uri: TEST_URI },
-      range: diag.range,
+      range: jsonAt(diag, 'range'),
       context: {
         diagnostics: [diag],
         only: ['quickfix'],
@@ -297,26 +293,22 @@ async function main() {
     });
 
     console.log(`\n  [CODEACTION RESPONSE]:`);
-    if (codeActionResult?.__lspError) {
-      console.log(`  ERROR: ${JSON.stringify(codeActionResult.__lspError, null, 2)}`);
-    } else if (!codeActionResult || codeActionResult.length === 0) {
+    const failure = jsonAt(codeActionResult, '__lspError');
+    if (failure) {
+      console.log(`  ERROR: ${JSON.stringify(failure, null, 2)}`);
+    } else if (!Array.isArray(codeActionResult) || codeActionResult.length === 0) {
       console.log(`  ⚠ EMPTY — No code actions returned.`);
     } else {
       console.log(`  ✓ ${codeActionResult.length} code action(s) returned:`);
       for (const action of codeActionResult) {
         console.log(`\n    ─── Action ───`);
-        console.log(`    title: "${action.title}"`);
-        console.log(`    kind:  ${action.kind}`);
-        if (action.command) {
-          console.log(`    command: ${JSON.stringify(action.command, null, 6)}`);
+        console.log(`    title: "${jsonAt(action, 'title')}"`);
+        console.log(`    kind:  ${jsonAt(action, 'kind')}`);
+        for (const part of ['command', 'edit', 'data']) {
+          const value = jsonAt(action, part);
+          if (value) console.log(`    ${part}: ${JSON.stringify(value, null, 6)}`);
         }
-        if (action.edit) {
-          console.log(`    edit: ${JSON.stringify(action.edit, null, 6)}`);
-        }
-        if (action.data) {
-          console.log(`    data: ${JSON.stringify(action.data, null, 6)}`);
-        }
-        if (action.isPreferred) {
+        if (jsonAt(action, 'isPreferred')) {
           console.log(`    isPreferred: true`);
         }
         // Full verbatim dump
@@ -330,9 +322,10 @@ async function main() {
   // ── Step 5: Also try executeCommand for pyright.addMissingImport ─
   console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
   console.log('[STEP 5] Checking executeCommandProvider commands...');
-  if (caps.executeCommandProvider?.commands) {
+  const commands = jsonAt(initResult, 'capabilities', 'executeCommandProvider', 'commands');
+  if (Array.isArray(commands)) {
     console.log('  Available commands:');
-    for (const cmd of caps.executeCommandProvider.commands) {
+    for (const cmd of commands) {
       console.log(`    - ${cmd}`);
     }
   } else {
@@ -346,7 +339,7 @@ async function main() {
     const diag = errorDiags[0];
     const unfilteredResult = await sendRequest('textDocument/codeAction', {
       textDocument: { uri: TEST_URI },
-      range: diag.range,
+      range: jsonAt(diag, 'range'),
       context: {
         diagnostics: [diag],
         triggerKind: 1,
@@ -354,14 +347,15 @@ async function main() {
     });
 
     console.log(`\n  [UNFILTERED CODEACTION RESPONSE]:`);
-    if (unfilteredResult?.__lspError) {
-      console.log(`  ERROR: ${JSON.stringify(unfilteredResult.__lspError, null, 2)}`);
-    } else if (!unfilteredResult || unfilteredResult.length === 0) {
+    const failure = jsonAt(unfilteredResult, '__lspError');
+    if (failure) {
+      console.log(`  ERROR: ${JSON.stringify(failure, null, 2)}`);
+    } else if (!Array.isArray(unfilteredResult) || unfilteredResult.length === 0) {
       console.log(`  ⚠ EMPTY — No code actions returned (even without filter).`);
     } else {
       console.log(`  ✓ ${unfilteredResult.length} code action(s) returned:`);
       for (const action of unfilteredResult) {
-        console.log(`    - [${action.kind}] "${action.title}"`);
+        console.log(`    - [${jsonAt(action, 'kind')}] "${jsonAt(action, 'title')}"`);
         console.log(`      ${JSON.stringify(action, null, 6)}`);
       }
     }
@@ -384,7 +378,9 @@ async function main() {
   process.exit(0);
 }
 
-main().catch((err) => {
+try {
+  await main();
+} catch (err) {
   console.error('[FATAL]', err);
   process.exit(1);
-});
+}

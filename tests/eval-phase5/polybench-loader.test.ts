@@ -9,7 +9,7 @@
  * (would make tests brittle to dataset version drift).
  */
 
-import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi, type MockInstance } from "vitest";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -98,7 +98,7 @@ async function writeTmpCsv(rows: MockRow[]): Promise<string> {
 }
 
 describe("Phase 5 C.2.B: parseModifiedNodes", () => {
-    let stderrSpy: ReturnType<typeof vi.spyOn>;
+    let stderrSpy: MockInstance<typeof process.stderr.write>;
 
     beforeEach(() => {
         stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
@@ -174,8 +174,8 @@ describe("Phase 5 C.2.B: parseModifiedNodes", () => {
 });
 
 describe("Phase 5 C.2.B: loadPolyBenchVerified", () => {
-    let stderrSpy: ReturnType<typeof vi.spyOn>;
-    let stdoutSpy: ReturnType<typeof vi.spyOn>;
+    let stderrSpy: MockInstance<typeof process.stderr.write>;
+    let stdoutSpy: MockInstance<typeof process.stdout.write>;
 
     beforeEach(() => {
         stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);

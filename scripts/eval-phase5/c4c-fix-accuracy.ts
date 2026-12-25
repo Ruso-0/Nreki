@@ -25,10 +25,15 @@
  */
 
 import { spawn, execSync } from "node:child_process";
-import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
+import { writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { encoding_for_model } from "tiktoken";
+import { z } from "zod";
+import { readJsonAs, readJsonLinesAs } from "../checked-json.js";
 import { loadPolyBenchVerified, DEFAULT_CSV_PATH } from "./polybench-loader.js";
+import { readTaskResults } from "./task-results.js";
+import type { PerTaskResult } from "./task-worker-body.js";
 import type { PolyBenchTask } from "./types.js";
+import type { ChunkResult } from "./types-runners.js";
 
 // ─────────────────────────────────────────────────────────────
 // CONFIG
@@ -47,55 +52,32 @@ const OPUS_INPUT_USD_PER_MTOK = 15;
 const OPUS_OUTPUT_USD_PER_MTOK = 75;
 
 // ─────────────────────────────────────────────────────────────
-// TYPES — match the actual results-c4b-full.jsonl shape
+// SHAPES of the files read and written
 // ─────────────────────────────────────────────────────────────
 
-interface C4BChunk {
-    file_path: string;
-    start_line: number;
-    end_line: number;
-    score: number;
-}
+const subsetShape = z.object({
+    subset_success_instance_ids: z.array(z.string()),
+    subset_failure_instance_ids: z.array(z.union([z.string(), z.object({ instance_id: z.string() })])),
+});
 
-interface C4BRunnerResult {
-    result?: {
-        instance_id: string;
-        retriever: string;
-        retrieved_files: string[];
-        retrieved_chunks: C4BChunk[];
-        latency_ms: number;
-        token_cost: { input_tokens: number; output_tokens: number; total_tokens: number };
-    };
-    metrics?: { first_hit_recall: number; strict_chunk_containment: number; token_cost: number; latency_ms: number };
-    err?: string;
-}
-
-interface C4BRecord {
-    instance_id: string;
-    repo: string;
-    base_commit: string;
-    task_category: string;
-    ground_truth: { strict_src: string[]; permissive: string[]; maximal: string[] };
-    runners: Record<string, C4BRunnerResult>;
-}
-
-interface FixProposalRecord {
-    task_id: string;
-    retriever: string;
-    repo: string;
-    base_commit: string;
-    problem_statement: string;
-    ground_truth_patch: string;
-    proposed_fix: string | null;        // extracted clean unified diff
-    proposed_fix_raw: string;            // full raw Opus output
-    chunks_unavailable: number;          // count of retrieved chunks that failed to materialise
-    opus_input_tokens: number;
-    opus_output_tokens: number;
-    cost_usd: number;
-    duration_ms: number;
-    timestamp: string;
-    failure_mode: string | null;
-}
+const fixProposal = z.object({
+    task_id: z.string(),
+    retriever: z.string(),
+    repo: z.string(),
+    base_commit: z.string(),
+    problem_statement: z.string(),
+    ground_truth_patch: z.string(),
+    proposed_fix: z.string().nullable(),    // extracted clean unified diff
+    proposed_fix_raw: z.string(),           // full raw Opus output
+    chunks_unavailable: z.number(),         // count of retrieved chunks that failed to materialise
+    opus_input_tokens: z.number(),
+    opus_output_tokens: z.number(),
+    cost_usd: z.number(),
+    duration_ms: z.number(),
+    timestamp: z.string(),
+    failure_mode: z.string().nullable(),
+});
+type FixProposalRecord = z.infer<typeof fixProposal>;
 
 // ─────────────────────────────────────────────────────────────
 // PROMPT (versioned — DO NOT modify post-batch start)
@@ -164,9 +146,9 @@ function readFileAtCommit(cacheDir: string, sha: string, filePath: string): stri
     }
 }
 
-interface ChunkResult { content: string | null; reason: string; }
+interface ChunkText { content: string | null; reason: string; }
 
-function materialiseChunk(cacheDir: string, sha: string, chunk: C4BChunk): ChunkResult {
+function materialiseChunk(cacheDir: string, sha: string, chunk: ChunkResult): ChunkText {
     const full = readFileAtCommit(cacheDir, sha, chunk.file_path);
     if (full === null) return { content: null, reason: "file_unreadable_at_base_commit" };
     const lines = full.split("\n");
@@ -176,9 +158,9 @@ function materialiseChunk(cacheDir: string, sha: string, chunk: C4BChunk): Chunk
     return { content: lines.slice(start - 1, end).join("\n"), reason: "" };
 }
 
-function buildContext(rec: C4BRecord, retriever: string): { text: string; missing: number } {
+function buildContext(rec: PerTaskResult, retriever: string): { text: string; missing: number } {
     const cacheDir = repoToCacheDir(rec.repo);
-    const chunks = rec.runners[retriever]?.result?.retrieved_chunks ?? [];
+    const chunks = rec.runners[retriever]?.result.retrieved_chunks ?? [];
     const parts: string[] = [];
     let missing = 0;
     for (const chunk of chunks) {
@@ -213,8 +195,8 @@ async function invokeOpus(prompt: string): Promise<{
         const proc = spawn("claude", ["-p"], { stdio: ["pipe", "pipe", "pipe"], shell: useShell });
         let stdout = "";
         let stderr = "";
-        proc.stdout.on("data", (c) => { stdout += c.toString(); });
-        proc.stderr.on("data", (c) => { stderr += c.toString(); });
+        proc.stdout.on("data", (c: Buffer) => { stdout += c.toString(); });
+        proc.stderr.on("data", (c: Buffer) => { stderr += c.toString(); });
         proc.on("error", (err) => reject(new Error(`Spawn failed: ${err.message}`)));
         proc.on("close", (code) => {
             const durationMs = Date.now() - startTime;
@@ -252,8 +234,7 @@ function extractUnifiedDiff(rawOutput: string): string | null {
 // ─────────────────────────────────────────────────────────────
 
 function writeSummary(recordsPath: string, outPath: string) {
-    const lines = readFileSync(recordsPath, "utf-8").trim().split("\n").filter(Boolean);
-    const records: FixProposalRecord[] = lines.map((l) => JSON.parse(l));
+    const records = readJsonLinesAs(recordsPath, fixProposal);
 
     const total = records.length;
     const parseable = records.filter((r) => r.proposed_fix !== null).length;
@@ -286,7 +267,7 @@ function writeSummary(recordsPath: string, outPath: string) {
     const sampled: FixProposalRecord[] = [];
     const used = new Set<number>();
     for (let i = 0; i < 5 && i < withFix.length; i++) {
-        let idx;
+        let idx: number;
         do { idx = Math.floor(Math.random() * withFix.length); } while (used.has(idx));
         used.add(idx);
         sampled.push(withFix[idx]);
@@ -337,22 +318,18 @@ function writeSummary(recordsPath: string, outPath: string) {
 
 async function main() {
     // Load subset task IDs
-    const subsetStats = JSON.parse(readFileSync(SUBSET_STATS_PATH, "utf-8"));
-    const subsetTaskIds: string[] = [
-        ...(subsetStats.subset_success_instance_ids ?? []),
-        ...((subsetStats.subset_failure_instance_ids ?? []).map((x: any) =>
-            typeof x === "string" ? x : x.instance_id,
-        )),
+    const subset = readJsonAs(SUBSET_STATS_PATH, subsetShape);
+    const subsetTaskIds = [
+        ...subset.subset_success_instance_ids,
+        ...subset.subset_failure_instance_ids.map(x => typeof x === "string" ? x : x.instance_id),
     ];
     process.stderr.write(`Loaded ${subsetTaskIds.length} subset task IDs\n`);
 
     const polyTasks: PolyBenchTask[] = await loadPolyBenchVerified(DEFAULT_CSV_PATH);
     const polyById = new Map(polyTasks.map((t) => [t.instance_id, t]));
 
-    const c4bRecords = new Map<string, C4BRecord>();
-    const c4bLines = readFileSync(C4B_RESULTS_PATH, "utf-8").trim().split("\n");
-    for (const line of c4bLines) {
-        const rec: C4BRecord = JSON.parse(line);
+    const c4bRecords = new Map<string, PerTaskResult>();
+    for (const rec of readTaskResults(C4B_RESULTS_PATH)) {
         if (subsetTaskIds.includes(rec.instance_id)) c4bRecords.set(rec.instance_id, rec);
     }
     process.stderr.write(`Loaded ${c4bRecords.size} matching C.4.B records\n`);
@@ -361,9 +338,7 @@ async function main() {
     const completedKeys = new Set<string>();
     let cumulativeCost = 0;
     if (existsSync(C4C_OUTPUT_PATH)) {
-        const existing = readFileSync(C4C_OUTPUT_PATH, "utf-8").trim().split("\n").filter(Boolean);
-        for (const line of existing) {
-            const r: FixProposalRecord = JSON.parse(line);
+        for (const r of readJsonLinesAs(C4C_OUTPUT_PATH, fixProposal)) {
             completedKeys.add(`${r.task_id}:${r.retriever}`);
             cumulativeCost += r.cost_usd;
         }
@@ -402,7 +377,7 @@ async function main() {
             process.stderr.write(`\n[${key}] starting...\n`);
 
             const runnerData = rec.runners[retriever];
-            if (!runnerData || runnerData.err || !runnerData.result?.retrieved_chunks) {
+            if (!runnerData || runnerData.result.error) {
                 const r: FixProposalRecord = {
                     task_id: taskId,
                     retriever,
@@ -421,7 +396,7 @@ async function main() {
                     failure_mode: "retriever_data_missing",
                 };
                 appendFileSync(C4C_OUTPUT_PATH, JSON.stringify(r) + "\n");
-                process.stderr.write(`  → NULL (retriever data missing: ${runnerData?.err ?? "no data"})\n`);
+                process.stderr.write(`  → NULL (retriever data missing: ${runnerData?.result.error ?? "no data"})\n`);
                 continue;
             }
 
@@ -431,7 +406,7 @@ async function main() {
             }
             const fixPrompt = FIX_PROMPT_TEMPLATE(poly.problem_statement, contextText);
 
-            let opusResult;
+            let opusResult: Awaited<ReturnType<typeof invokeOpus>>;
             try {
                 opusResult = await invokeOpus(fixPrompt);
             } catch (err) {
@@ -505,7 +480,9 @@ function sleep(ms: number) {
     return new Promise((res) => setTimeout(res, ms));
 }
 
-main().catch((err) => {
-    process.stderr.write(`FATAL: ${err.stack ?? err}\n`);
+try {
+    await main();
+} catch (err) {
+    process.stderr.write(`FATAL: ${err instanceof Error ? err.stack : String(err)}\n`);
     process.exit(1);
-});
+}

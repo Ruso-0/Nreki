@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { readSuspects } from "./suspects-file.js";
 
 const RESERVED = new Set([
     "typeof", "asserts", "keyof", "infer", "extends",
@@ -37,25 +37,6 @@ function classify(t: string, oracleEmpty: boolean): Cat {
     if (NON_IDENT_RX.test(t)) return "D_INLINE_OBJECT_LITERAL";
     if (oracleEmpty) return "E_ORACLE_PROXY_FAILURE_LIKELY";
     return "F_UNCATEGORIZED";
-}
-
-interface Suspect {
-    file: string;
-    symbol: string;
-    line: number;
-    tsx_consumes: string[];
-    tsx_produces: string[];
-    tsc_consumes: string[];
-    tsc_produces: string[];
-    spurious_consumes: string[];
-    spurious_produces: string[];
-}
-
-interface SuspectsFile {
-    corpus: string;
-    zone: string;
-    total_suspects: number;
-    suspects: Suspect[];
 }
 
 interface CorpusStats {
@@ -101,7 +82,7 @@ const FILES = [
 ];
 
 function processFile(file: string): CorpusStats {
-    const data = JSON.parse(fs.readFileSync(file, "utf-8")) as SuspectsFile;
+    const data = readSuspects(file);
     const stats = newStats(data.corpus);
     stats.totalSuspects = data.total_suspects;
 
@@ -194,7 +175,7 @@ for (const s of all) {
 // ─── Overlap ───
 console.log("\n=== OVERLAP — # chunks con N categorías distintas simultáneas ===\n");
 console.log(`${"Corpus".padEnd(28)} |    0 |    1 |    2 |    3 |    4 |    5 |    6`);
-console.log(`${"-".repeat(28)} | ${Array(7).fill("----").join(" | ")}`);
+console.log(`${"-".repeat(28)} | ${new Array<string>(7).fill("----").join(" | ")}`);
 for (const s of all) {
     const row = s.chunkCategoryCount.map(n => String(n).padStart(4));
     console.log(`${s.name.padEnd(28)} | ${row.join(" | ")}`);

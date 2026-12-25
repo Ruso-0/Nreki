@@ -145,9 +145,9 @@ function runSpectralBenchmark(): void {
         ? tsconfigPath
         : path.join(ZOD_REPO, "tsconfig.json");
 
-    const configFile = ts.readConfigFile(effectiveTsconfig, ts.sys.readFile);
-    const parsedConfig = ts.parseJsonConfigFileContent(
-        configFile.config, ts.sys, path.dirname(effectiveTsconfig),
+    const configFile = ts.readJsonConfigFile(effectiveTsconfig, ts.sys.readFile);
+    const parsedConfig = ts.parseJsonSourceFileConfigFileContent(
+        configFile, ts.sys, path.dirname(effectiveTsconfig),
     );
 
     // Gather every .ts file under packages/zod/src (excluding tests/dist).
@@ -199,7 +199,9 @@ function runSpectralBenchmark(): void {
     );
 }
 
-main().catch((err) => {
+try {
+    await main();
+} catch (err) {
     process.stderr.write(`demo failed: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
-});
+}

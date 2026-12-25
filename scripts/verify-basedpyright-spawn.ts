@@ -35,7 +35,9 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.log(`[verify] OUTCOME=UNCAUGHT error=${err?.message ?? err}`);
+try {
+    await main();
+} catch (err) {
+    console.log(`[verify] OUTCOME=UNCAUGHT error=${err instanceof Error ? err.message : String(err)}`);
     process.exit(2);
-});
+}

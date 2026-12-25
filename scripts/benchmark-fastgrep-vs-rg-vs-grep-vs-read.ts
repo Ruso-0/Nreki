@@ -359,4 +359,4 @@ async function main() {
     try { fs.unlinkSync(path.join(ROOT, ".nreki-benchmark-4way.vec")); } catch {}
 }
 
-main().catch(e => { console.error(e); process.exit(1); });
+try { await main(); } catch (e) { console.error(e); process.exit(1); }

@@ -49,7 +49,7 @@ async function main() {
     };
     await walkIdx(SRC);
 
-    const db = (engine as any).db; // acceso para pruebas
+    const db = engine["db"]; // acceso para pruebas
 
     // Phase X: SQLite export only
     const phaseX: number[] = [];
@@ -102,4 +102,4 @@ async function main() {
     try { fs.unlinkSync(path.join(ROOT, ".nreki-profile-fgcache.vec")); } catch {}
 }
 
-main().catch(e => { console.error(e); process.exit(1); });
+try { await main(); } catch (e) { console.error(e); process.exit(1); }

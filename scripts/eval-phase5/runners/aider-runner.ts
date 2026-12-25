@@ -113,8 +113,8 @@ const defaultSpawnFn: AiderSpawnFn = (args, cwd, env) =>
             }
         }, AIDER_TIMEOUT_MS);
 
-        child.stdout.on("data", chunk => (stdout += chunk.toString("utf-8")));
-        child.stderr.on("data", chunk => (stderr += chunk.toString("utf-8")));
+        child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf-8")));
+        child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf-8")));
         child.on("error", err => {
             clearTimeout(timeout);
             resolve({ stdout: "", stderr: `spawn error: ${err.message}`, code: null, timedOut });
