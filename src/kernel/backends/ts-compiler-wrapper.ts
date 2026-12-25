@@ -254,7 +254,7 @@ import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
 import { logger } from "../../utils/logger.js";
 import {
-    configOf, createProjectHost, defaultLibrary, haveOwnConfig, isNamedBy, readProjectConfig, selects, type ProjectConfig,
+    configOf, createProjectHost, defaultLibrary, haveOwnConfig, inNewPackages, isNamedBy, readProjectConfig, selects, type ProjectConfig,
 } from "../project-config.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
 
@@ -1729,7 +1729,7 @@ export class TsCompilerWrapper {
         const judges: { judge: Judge; files: Set<string> }[] = [], judged = new Set<string>(), build = this.builderProgram;
         if (!build) return { judges, judged };
         const program = build.getProgram();
-        for (const name of this.config?.assumesNew ? new Set([...broken, ...others]) : broken) {
+        for (const name of new Set([...broken, ...this.config?.assumesNew ? others : inNewPackages(others, this.projectRoot)])) {
             const source = program.getSourceFile(name);
             if (!source) continue;
             const asked = this.judgesFor(name, broken.has(name));

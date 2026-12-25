@@ -341,16 +341,32 @@ function namesFiles(config: string): boolean {
 /** Whether a config says itself that a file is its own. */
 export const isNamedBy = (config: string, file: string): boolean => namesFiles(config) && selects(config, path.dirname(config), file);
 
+const hasConfig = (folder: string): boolean => ["tsconfig.json", "jsconfig.json"].some(name => ts.sys.fileExists(path.posix.join(folder, name)));
+
 /** Whether some files are below a config of their own, as the packages of a monorepo. The config of a project that has no files points to others. */
 export function haveOwnConfig(files: readonly string[], base: string): boolean {
     const seen = new Set([toPosix(path.resolve(base))]);
     return files.length === 0 || files.some(file => {
         for (let folder = path.posix.dirname(file); !seen.has(folder); folder = path.posix.dirname(folder)) {
-            if (["tsconfig.json", "jsconfig.json"].some(name => ts.sys.fileExists(path.posix.join(folder, name)))) return true;
+            if (hasConfig(folder)) return true;
             seen.add(folder);
         }
         return false;
     });
+}
+
+/** Those of some files that are of a package with a config of its own and TypeScript 6 or 7, whatever the root of the project has. */
+export function inNewPackages(files: ReadonlySet<string>, root: string): string[] {
+    const known = new Map<string, boolean>();
+    const isNew = (folder: string): boolean => {
+        const said = known.get(folder), above = path.posix.dirname(folder);
+        if (said !== undefined) return said;
+        const found = path.relative(root, folder) !== "" && above !== folder
+            && (hasConfig(folder) ? (projectTypeScript(folder)?.major ?? 0) >= 6 : isNew(above));
+        known.set(folder, found);
+        return found;
+    };
+    return [...files].filter(file => isNew(path.posix.dirname(file)));
 }
 
 /**

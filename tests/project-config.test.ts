@@ -181,6 +181,23 @@ describe("a file that is not of the config of the project", () => {
         expect(await saysOf(root, "packages/a/src/port.ts", "export const port = [one];\n", ["packages/a/src/uses.ts"])).toEqual([["TS2365"], inProject]);
     });
 
+    it.each([["no TypeScript", {}], ["TypeScript 5", { typescript: "^5.9.3" }]])("goes by the one of its package, of TypeScript 7, when the root has %s", async (_what, devDependencies) => {
+        const FIVE = '{"name":"x","type":"module","devDependencies":{"typescript":"^5.9.3"}}', text = "export const b = 1;\n";
+        const root = project({
+            "package.json": JSON.stringify({ name: "x", type: "module", devDependencies }), "packages/a/package.json": SEVEN, "packages/b/package.json": FIVE, ...TYPES,
+            "packages/a/tsconfig.json": config({ types: ["one"] }), "packages/a/src/b.ts": text, "packages/a/src/uses.ts": 'import { b } from "./b.js";\nexport const n: number = b;\n',
+            "packages/b/tsconfig.json": config({}), "packages/b/src/b.ts": text,
+        });
+        for (const rootConfig of [{}, { files: [], references: [{ path: "./packages/a" }] }]) {
+            write(root, { "tsconfig.json": JSON.stringify(rootConfig) });
+            expect(await saysOf(root, "packages/a/src/b.ts", text + LOOSE)).toEqual(both("TS7006"));
+            expect(await saysOf(root, "packages/a/src/b.ts", "export const b: number = one;\n")).toEqual(both());
+            expect((await saysOf(root, "packages/a/src/b.ts", "export const b: number | null = null;\n", ["packages/a/src/uses.ts"]))[0]).toEqual(["TS2322"]);
+            // The one of a package of TypeScript 5 is only asked about the errors that the one of the root gives.
+            expect(await saysOf(root, "packages/b/src/b.ts", text + LOOSE)).toEqual(both());
+        }
+    });
+
     it("cannot use the types that only another package asks for", async () => {
         const root = project({
             "package.json": SEVEN, "tsconfig.json": "{}", "packages/a/tsconfig.json": config({ types: ["one"] }), "packages/a/src/b.ts": "export {};\n",
