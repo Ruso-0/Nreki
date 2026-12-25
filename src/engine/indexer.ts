@@ -7,7 +7,7 @@
 
 import fs from "fs";
 import path from "path";
-import { isInsidePath, isPermissionError, ProjectFilter, walkProjectFiles } from "../utils/project-filter.js";
+import { isInsidePath, ProjectFilter, walkProjectFiles } from "../utils/project-filter.js";
 import type { NrekiDB } from "../database.js";
 import type { ASTParser, ParseResult } from "../parser.js";
 import { shouldProcess } from "../utils/file-filter.js";
@@ -17,7 +17,7 @@ import { qualifiedNames } from "../utils/engram-identity.js";
 import { readSource } from "../utils/read-source.js";
 import { logger } from "../utils/logger.js";
 import type { EngineConfig } from "../engine-types.js";
-import { messageOf } from "../utils/errors.js";
+import { isPermissionError, messageOf } from "../utils/errors.js";
 
 /**
  * What a reconcile must also find unchanged, besides size and mtime, before it
@@ -50,9 +50,14 @@ export interface IndexFileOptions {
 /** null removes the file. An unchanged row can keep its published grep slots. */
 export type IndexFileResult = ParseResult | null | { unchanged: true; text?: string };
 
-export const newIndexProgress = () => ({
+export interface IndexProgress {
+    walkMs: number; reconcileMs: number; parseCount: number; filesIndexed: number; filesVerified: number;
+    totalFiles: number | null; filesSkippedGitignore: number; unreadable: number;
+}
+
+export const newIndexProgress = (): IndexProgress => ({
     walkMs: 0, reconcileMs: 0, parseCount: 0, filesIndexed: 0, filesVerified: 0,
-    totalFiles: null as number | null, filesSkippedGitignore: 0, unreadable: 0,
+    totalFiles: null, filesSkippedGitignore: 0, unreadable: 0,
 });
 
 export class IndexPipeline {

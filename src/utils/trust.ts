@@ -19,6 +19,7 @@ import path from "path";
 import { logger } from "./logger.js";
 import { unsafeWriteTarget } from "./path-jail.js";
 import { codeOf, messageOf } from "./errors.js";
+import type { Json } from "./json.js";
 
 const KEY_HEX = /^[0-9a-f]{64}$/;
 const TAG_HEX = /^[0-9a-f]{64}$/;
@@ -74,7 +75,8 @@ export function signState(purpose: string, payload: string): string {
     return crypto.createHmac("sha256", loadOrCreateKey()).update(`nreki:${purpose}:v1\n`).update(payload).digest("hex");
 }
 
-export function verifyState(purpose: string, payload: string, tag: unknown): boolean {
+/** `tag`: what a file or a database holds in its place, which can be anything that they hold. */
+export function verifyState(purpose: string, payload: string, tag: Json | bigint | Uint8Array | undefined): boolean {
     if (typeof tag !== "string" || !TAG_HEX.test(tag)) return false;
     const expected = Buffer.from(signState(purpose, payload), "hex");
     const got = Buffer.from(tag, "hex");

@@ -1,10 +1,9 @@
-import { once } from "node:events";
 import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { safePath } from "./path-jail.js";
 import { validatePath } from "./path-guard.js";
+import { listenLocally, portOf } from "./port-of.js";
 
 const mime: Record<string, string> = {
     ".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "text/javascript",
@@ -35,8 +34,9 @@ function isLinkLocalHost(hostname: string): boolean {
 export async function withAuditTarget<T>(
     root: string, target: { path?: string; url?: string; allow_remote?: boolean }, inspect: (url: string) => Promise<T>,
 ): Promise<T> {
-    if ((target.path === undefined) === (target.url === undefined)) throw new Error("Provide one HTML path or HTTP(S) URL.");
+    const oneTarget = "Provide one HTML path or HTTP(S) URL.";
     if (target.url !== undefined) {
+        if (target.path !== undefined) throw new Error(oneTarget);
         const url = new URL(target.url);
         if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) {
             throw new Error("Provide an HTTP(S) URL without embedded credentials.");
@@ -61,13 +61,14 @@ export async function withAuditTarget<T>(
         }
         return inspect(url.href);
     }
-    const file = safePath(root, target.path!);
+    if (target.path === undefined) throw new Error(oneTarget);
+    const file = safePath(root, target.path);
     const check = validatePath({ absolutePath: file, projectRoot: root, toolName: "audit" });
     if (!check.ok) throw new Error(check.error);
     if (!/\.html?$/i.test(file)) throw new Error("audit path expects an HTML file.");
 
     const server = createServer((req, res) => {
-        const host = "127.0.0.1:" + (server.address() as AddressInfo).port;
+        const host = "127.0.0.1:" + portOf(server);
         if (req.headers.host !== host || (req.method !== "GET" && req.method !== "HEAD")) {
             res.writeHead(403).end();
             return;
@@ -89,11 +90,10 @@ export async function withAuditTarget<T>(
             res.writeHead(404).end();
         }
     });
-    server.listen(0, "127.0.0.1");
     try {
-        await once(server, "listening");
+        const port = await listenLocally(server);
         const relative = path.relative(root, file).split(path.sep).map(encodeURIComponent).join("/");
-        return await inspect("http://127.0.0.1:" + (server.address() as AddressInfo).port + "/" + relative);
+        return await inspect("http://127.0.0.1:" + port + "/" + relative);
     } finally {
         server.closeAllConnections();
         await new Promise<void>(resolve => server.close(() => resolve()));

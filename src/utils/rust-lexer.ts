@@ -6,8 +6,8 @@ export function rustTokens(source: string): RustToken[] {
     // A lifetime such as 'db has no closing apostrophe and remains separate tokens.
     const token = /\s+|\/\/[^\n]*|\/\*|(?:br|cr|r)(#*)"|(?:b|c)?"(?:\\[\s\S]|[^"\\])*(?:"|$)|b?'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|[^\n])|[^'\\\n])'|(?:r#)?[_\p{ID_Start}][_\p{ID_Continue}]*|::|[\s\S]/uy;
     const out: RustToken[] = [];
-    while (token.lastIndex < source.length) {
-        const m = token.exec(source)!;
+    // Any character is a token when nothing else is: it only stops at the end.
+    for (let m = token.exec(source); m; m = token.exec(source)) {
         if (/^\s/.test(m[0]) || m[0].startsWith("//")) continue;
         if (m[0] === "/*") {
             const delimiters = /\/\*|\*\//g;

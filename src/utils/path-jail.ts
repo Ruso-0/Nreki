@@ -236,7 +236,7 @@ export function safePath(workspaceRoot: string, inputPath: string): string {
     let realTarget = resolved;
     try {
         realTarget = fs.realpathSync(resolved);
-    } catch (err: unknown) {
+    } catch (err) {
         // Only tolerate ENOENT (new file, no symlink to resolve).
         // Any other error (EACCES, EPERM, EIO) = fail-closed — block access.
         if (codeOf(err) !== "ENOENT") {

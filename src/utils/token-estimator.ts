@@ -10,7 +10,7 @@
  * tool response sizing.
  */
 
-import { createRequire } from "node:module";
+import { loadPackage } from "./load-package.js";
 import { createHash } from "node:crypto";
 import type { GrepBudget } from "../search/regex-texts.js";
 
@@ -59,7 +59,7 @@ function getEncoder(): import("tiktoken").Tiktoken | null {
     if (_encoderInitAttempted) return null;
     _encoderInitAttempted = true;
     try {
-        const { get_encoding } = createRequire(import.meta.url)("tiktoken");
+        const { get_encoding } = loadPackage("tiktoken");
         // o200k_base: the tokenizer of current OpenAI models (Codex) and of NREKI's
         // token-economy tests; cl100k_base set budgets in another unit.
         _encoder = get_encoding("o200k_base");

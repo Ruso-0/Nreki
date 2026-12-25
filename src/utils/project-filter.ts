@@ -7,7 +7,7 @@ import { SECONDARY_DIRS } from "./file-filter.js";
 import { GitIndex } from "./git-tracked.js";
 import { isSensitivePath } from "./path-jail.js";
 import { readSource } from "./read-source.js";
-import { codeOf } from "./errors.js";
+import { codeOf, isPermissionError } from "./errors.js";
 
 export const DEFAULT_EXTENSIONS = [
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
@@ -36,11 +36,6 @@ const TOOL_DIRS: ReadonlyMap<string, { atRoot: boolean; manifests: readonly stri
 const DATA_DIRS = new Set(["evidence", "runs", "artifacts", "__snapshots__", "snapshots", "test-results"]);
 const PRODUCTION_DIRS = new Set(["crates", "src", "lib", "core"]);
 const slash = (p: string) => p.split(path.sep).join("/");
-
-/** EACCES/EPERM: the entry exists, but this process may not list, probe or read it. */
-export function isPermissionError(error: unknown): boolean {
-    return error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM");
-}
 
 /** `child` is `parent` itself or lies below it. */
 export function isInsidePath(parent: string, child: string): boolean {

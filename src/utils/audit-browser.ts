@@ -1,5 +1,4 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isJsonObject, type Json, jsonAt, type JsonObject } from "./json.js";
 import { buildSafeChildEnv, killProcessTree, resolveExecutable } from "./safe-exec.js";
 import { asError, codeOf } from "./errors.js";
+import { onText } from "./chunks.js";
 
 export function findAuditBrowser(projectRoot: string): string | null {
     const standard = process.platform === "win32"
@@ -157,6 +157,17 @@ function startupTimedOut(startup: AbortSignal): boolean {
     }
 }
 
+/** Fails, with its reason, when the signal stops the work: now, if it already did. Nobody has to wait for it. */
+function cutBy(signal: AbortSignal): Promise<never> {
+    const cut = new Promise<never>((_, reject) => {
+        const stop = () => { try { signal.throwIfAborted(); } catch (reason) { reject(asError(reason)); } };
+        signal.addEventListener("abort", stop, { once: true });
+        stop();
+    });
+    cut.catch(() => undefined);
+    return cut;
+}
+
 /** The browser's last output for an error message; nothing when it printed nothing. */
 const stderrNote = (output: string): string => output ? `\nBrowser stderr (last 4 KB):\n${output}` : "";
 
@@ -170,10 +181,9 @@ const DEVTOOLS_REFUSED_RE = /DevTools remote debugging requires a non-default da
 /** Reads `stream` to its end, so the browser never blocks on a full pipe, keeping its last 4 KB. */
 function keepTail(stream: Readable | null, onUpdate: (output: string) => void): () => string {
     let tail = "";
-    stream?.setEncoding("utf8");
-    stream?.on("data", (chunk: string) => {
+    onText(stream, text => {
         // Match across chunk boundaries and before trimming a noisy chunk.
-        const output = tail + chunk;
+        const output = tail + text;
         tail = output.slice(-4096);
         onUpdate(output);
     });
@@ -288,7 +298,8 @@ export async function withAuditBrowser<T>(
         socket = ws;
         ws.addEventListener("close", () => stopped.abort(new Error("Browser disconnected.")));
         ws.addEventListener("error", () => stopped.abort(new Error("Local DevTools connection failed.")));
-        await once(ws, "open", { signal: startup });
+        const opened = new Promise<void>(resolve => ws.addEventListener("open", () => resolve(), { once: true }));
+        await Promise.race([opened, cutBy(startup)]);
         starting = false;
         progress.reach("running the audit");
         signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(AUDIT_RUN_MS)]);
@@ -296,11 +307,7 @@ export async function withAuditBrowser<T>(
         let nextId = 0;
         /** The commands that wait for their reply, by number. */
         const waiting = new Map<number, (reply: JsonObject) => void>();
-        const running = signal;
-        const cut = new Promise<never>((_, reject) => running.addEventListener("abort", () => {
-            try { running.throwIfAborted(); } catch (reason) { reject(asError(reason)); }
-        }, { once: true }));
-        cut.catch(() => undefined);
+        const running = signal, cut = cutBy(running);
         const send = async (method: string, params: JsonObject = {}): Promise<JsonObject> => {
             running.throwIfAborted();
             const id = ++nextId;

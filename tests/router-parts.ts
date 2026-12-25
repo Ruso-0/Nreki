@@ -5,6 +5,7 @@ import { AstSandbox } from "../src/ast-sandbox.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { NrekiEngine } from "../src/engine.js";
 import { TokenMonitor } from "../src/monitor.js";
+import type { ASTParser } from "../src/parser.js";
 import type { RouterDependencies } from "../src/router.js";
 
 /** The engine does not start when the router asks it to, so it opens no index and leaves nothing on the disk. */
@@ -14,7 +15,43 @@ export function routerParts(root: string): RouterDependencies {
     return { engine, monitor: new TokenMonitor(), sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker() };
 }
 
-/** The same, with an engine that answers every question at once, as if it had indexed ten files. */
+/** The parts that go with an engine the test already has. */
+export function partsOf(engine: NrekiEngine, more: Partial<Omit<RouterDependencies, "engine">> = {}): RouterDependencies {
+    return { engine, monitor: new TokenMonitor(), sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker(), ...more };
+}
+
+/**
+ * What an edit needs, over an engine that indexed nothing: `importers` says who imports each file, by its path from the root.
+ */
+export function editingParts(
+    root: string,
+    { parser, sandbox }: { parser: ASTParser; sandbox: AstSandbox },
+    importers: Record<string, string[]> = {},
+    more: Partial<Omit<RouterDependencies, "engine" | "sandbox">> = {},
+): RouterDependencies {
+    const { engine } = routerParts(root);
+    vi.spyOn(engine, "getParser").mockReturnValue(parser);
+    vi.spyOn(engine, "expectInternalEdit").mockReturnValue(undefined);
+    vi.spyOn(engine, "cancelInternalEdit").mockReturnValue(undefined);
+    vi.spyOn(engine, "invalidateCachedGraph").mockReturnValue(undefined);
+    vi.spyOn(engine, "logUsage").mockReturnValue(undefined);
+    vi.spyOn(engine, "findDependents").mockImplementation(async file => importers[file.replace(/\\/g, "/")] ?? []);
+    vi.spyOn(engine, "getDependencyGraph").mockResolvedValue({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() });
+    return partsOf(engine, { sandbox, ...more });
+}
+
+/** An engine that opens no index, for the tests of what fast_grep says of its hits: `fastGrep` gives them, out of `files` files. */
+export function grepParts(root: string, files: number, fastGrep: NrekiEngine["fastGrep"]): RouterDependencies {
+    const parts = routerParts(root), { engine } = parts;
+    vi.spyOn(engine, "getProjectRoot").mockReturnValue(root);
+    vi.spyOn(engine, "hasFreshIndex").mockReturnValue(true);
+    vi.spyOn(engine, "countIndexedFiles").mockReturnValue(files);
+    vi.spyOn(engine, "logUsage").mockReturnValue(undefined);
+    vi.spyOn(engine, "fastGrep").mockImplementation(fastGrep);
+    return parts;
+}
+
+/** An engine that answers every question at once, as if it had indexed ten files. */
 export function answeringRouterParts(root: string, answers: { search: Awaited<ReturnType<NrekiEngine["search"]>>; mapText: string }): RouterDependencies {
     const parts = routerParts(root), { engine } = parts;
     vi.spyOn(engine, "search").mockResolvedValue(answers.search);

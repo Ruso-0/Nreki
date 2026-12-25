@@ -12,27 +12,23 @@
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { HOST_HOOK_TOOL } from "../hooks/host-hooks.js";
+import { isJsonObject, type Json, type JsonObject } from "./json.js";
 
-type Fields = Record<string, unknown>;
-/** The tools of a tools/list answer, each with its fields in the order in which the SDK wrote them. */
-const TOOLS = z.array(z.looseObject({}));
-
-function isFields(value: unknown): value is Fields {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+/** The tools of a tools/list answer, each with its fields in the order in which the SDK wrote them: some are `undefined`. */
+const TOOLS = z.array(z.record(z.string(), z.json().optional()));
 
 /** An `execution` that only restates the default: no task support. */
-function isDefaultExecution(value: unknown): boolean {
-    return isFields(value)
+function isDefaultExecution(value: Json | undefined): boolean {
+    return isJsonObject(value)
         && Object.keys(value).every(key => key === "taskSupport")
         && (value.taskSupport === undefined || value.taskSupport === "forbidden");
 }
 
-function slimTool(tool: Fields): Fields {
-    const out: Fields = {};
+function slimTool(tool: JsonObject): JsonObject {
+    const out: JsonObject = {};
     for (const [key, value] of Object.entries(tool)) {
         if (key === "execution" && isDefaultExecution(value)) continue;
-        out[key] = key === "inputSchema" && isFields(value)
+        out[key] = key === "inputSchema" && isJsonObject(value)
             ? Object.fromEntries(Object.entries(value).filter(([field]) => field !== "$schema"))
             : value;
     }
@@ -41,8 +37,7 @@ function slimTool(tool: Fields): Fields {
 
 /** The message unchanged unless it is a tools/list result; never mutates it. */
 export function slimToolList(message: JSONRPCMessage): JSONRPCMessage {
-    if (!("result" in message) || !isFields(message.result)) return message;
-    if (!("tools" in message.result)) return message;
+    if (!("result" in message) || !("tools" in message.result)) return message;
     const listed = TOOLS.safeParse(message.result.tools);
     if (!listed.success) return message;
     return { ...message, result: { ...message.result, tools: listed.data.filter(tool => tool.name !== HOST_HOOK_TOOL).map(slimTool) } };

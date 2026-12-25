@@ -1,12 +1,14 @@
 import { Worker } from "node:worker_threads";
 import { registerTestResource } from "./test-resource-registry.js";
 import { asError } from "./errors.js";
+import { isJsonObject, type Json, jsonAt } from "./json.js";
+import type { Messages } from "./messages.js";
 
-export interface RegexMatch {
+export type RegexMatch = {
     at: number;
     len: number;
     value?: string;
-}
+};
 
 export class RegexExecutionTimeout extends Error {
     constructor() {
@@ -23,6 +25,17 @@ export class RegexMatchLimitExceeded extends Error {
 }
 
 type WorkerResult = { matches: RegexMatch[][]; truncated: boolean } | { error: string };
+
+const isMatch = (value: Json): value is RegexMatch => isJsonObject(value)
+    && typeof value.at === "number" && typeof value.len === "number" && (value.value === undefined || typeof value.value === "string");
+const areMatches = (value: Json): value is RegexMatch[] => Array.isArray(value) && value.every(isMatch);
+
+/** What the thread answered, looked at before it counts. */
+function resultOf(answer: Json): WorkerResult {
+    const matches = jsonAt(answer, "matches"), error = jsonAt(answer, "error");
+    if (Array.isArray(matches) && matches.every(areMatches)) return { matches, truncated: jsonAt(answer, "truncated") === true };
+    return { error: typeof error === "string" ? error : "Regex worker gave an answer without matches" };
+}
 
 /** True when a regex pattern explicitly spans across line breaks (\n, \r, [\s\S]). */
 export function isMultilineRegexPattern(source: string): boolean {
@@ -197,21 +210,22 @@ function scanBatch(
     if (remaining <= 0) throw new RegexExecutionTimeout();
     if (active.threadId === -1) throw new WorkerDied("Regex worker exited between batches");
     return new Promise<WorkerResult>((resolve, reject) => {
+        const answers: Messages = active;
         const done = (): void => {
             clearTimeout(timer);
-            active.off("message", onMessage);
+            answers.off("message", onMessage);
             active.off("error", onWorkerError);
             active.off("messageerror", onError);
             active.off("exit", onExit);
         };
-        const onMessage = (r: WorkerResult): void => { done(); resolve(r); };
+        const onMessage = (answer: Json): void => { done(); resolve(resultOf(answer)); };
         const onError = (error: Error): void => { done(); reject(error); };
         // An uncaught worker exception terminates its thread. A malformed
         // response or a normal reply carrying a regex error does not.
         const onWorkerError = (error: Error): void => onError(new WorkerDied(error.message, { cause: error }));
         const onExit = (code: number): void => onError(new WorkerDied(`Regex worker exited during batch (code ${code})`));
         const timer = setTimeout(() => onError(new RegexExecutionTimeout()), remaining);
-        active.on("message", onMessage);
+        answers.on("message", onMessage);
         active.on("error", onWorkerError);
         active.on("messageerror", onError);
         active.on("exit", onExit);

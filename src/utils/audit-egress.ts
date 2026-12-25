@@ -27,6 +27,8 @@
 import { promises as dns } from "node:dns";
 import http from "node:http";
 import net, { BlockList } from "node:net";
+import type { Duplex } from "node:stream";
+import { listenLocally } from "./port-of.js";
 
 export interface EgressOrigin {
     /** Host lowercase, without IPv6 brackets. */
@@ -199,10 +201,10 @@ export async function auditEgressPolicy(
  */
 function pinnedLookup(addresses: string[]): net.LookupFunction {
     const all = addresses.map(address => ({ address, family: net.isIP(address) }));
-    return ((_hostname: string, options: { all?: boolean }, callback: (...args: unknown[]) => void): void => {
+    return (_hostname, options, callback) => {
         if (options?.all) callback(null, all);
         else callback(null, all[0].address, all[0].family);
-    }) as unknown as net.LookupFunction;
+    };
 }
 
 /** Connect to host:port on one of the vetted addresses (tried in turn). */
@@ -245,8 +247,8 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
         blocked++;
         refused.add(`${stripBrackets(host)}:${port}`);
     };
-    const sockets = new Set<net.Socket>();
-    const track = (s: net.Socket): void => {
+    const sockets = new Set<Duplex>();
+    const track = (s: Duplex): void => {
         sockets.add(s);
         s.once("close", () => sockets.delete(s));
     };
@@ -294,7 +296,7 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
     });
 
     // HTTPS and WebSockets: "CONNECT host:port".
-    server.on("connect", (req: http.IncomingMessage, client: net.Socket, head: Buffer) => {
+    server.on("connect", (req, client, head) => {
         track(client);
         client.on("error", () => client.destroy());
         void (async () => {
@@ -333,7 +335,7 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
     });
 
     // A WebSocket upgrade sent as a plain request: Chromium tunnels them with CONNECT.
-    server.on("upgrade", (req: http.IncomingMessage, socket: net.Socket) => {
+    server.on("upgrade", (req, socket) => {
         let target: URL | null = null;
         try { target = new URL(req.url ?? ""); } catch { /* counted below without a destination */ }
         if (target) refuse(target.hostname, Number(target.port || 80), "plain WebSocket upgrade");
@@ -342,11 +344,7 @@ export async function startEgressProxy(policy: EgressPolicy, lookup: EgressLooku
     });
     server.on("connection", track);
 
-    await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", () => resolve());
-    });
-    const { port } = server.address() as net.AddressInfo;
+    const port = await listenLocally(server);
     return {
         url: `http://127.0.0.1:${port}`,
         blocked: () => blocked,

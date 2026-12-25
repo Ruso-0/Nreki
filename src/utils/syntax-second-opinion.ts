@@ -6,8 +6,9 @@
  * `import("x").T | null`, `in out T`, `export type * from`. And 13% of 603 stylesheets: nesting (`.dark & {`),
  * `@layer`, `:has(+ x)`. Each of those files refused every batch_edit.
  */
-import { createRequire } from "node:module";
 import ts from "typescript";
+import { placeOf } from "./errors.js";
+import { loadPackage } from "./load-package.js";
 
 export interface SyntaxError { line: number; column: number; nodeType: string; context: string }
 
@@ -33,18 +34,19 @@ export const isFlowSource = (code: string): boolean => /^\s*(?:\/\/|\/?\*+)\s*@f
  */
 const FLOW_PARSERS: ReadonlyArray<() => Parse> = [
     () => {
-        const { parse } = createRequire(import.meta.url)("hermes-parser");
+        const { parse } = loadPackage("hermes-parser");
         return code => parse(code, { flow: "all", sourceType: "unambiguous", allowReturnOutsideFunction: true });
     },
     () => {
-        const { parse } = createRequire(import.meta.url)("@babel/parser");
+        const { parse } = loadPackage("@babel/parser");
         return code => parse(code, {
             sourceType: "unambiguous", allowReturnOutsideFunction: true, allowUndeclaredExports: true,
             plugins: [["flow", { all: true }], "jsx", "decorators-legacy"],
         });
     },
 ];
-type Parse = (code: string) => object;
+/** Throws where the code does not read. */
+type Parse = (code: string) => void;
 const loadedParsers = new Map<() => Parse, Parse | null>();
 
 /** Loaded with the first Flow file (10 ms each); null when the package is not there. */
@@ -57,14 +59,6 @@ function flowParser(load: () => Parse): Parse | null {
     return parse;
 }
 
-/** The place a parser gives for a syntax error. Any other failure (its own, the call stack) says nothing of the code. */
-function errorPlace(error: unknown): { line: number; column: number } | null {
-    if (!(error instanceof Error) || !("loc" in error) || typeof error.loc !== "object" || error.loc === null) return null;
-    const { loc } = error;
-    return "line" in loc && typeof loc.line === "number" && "column" in loc && typeof loc.column === "number"
-        ? { line: loc.line, column: loc.column } : null;
-}
-
 /** The first error of Flow code that no parser reads: none when one of them does, null when none can say. */
 function flowSyntaxErrors(code: string): SyntaxError[] | null {
     let first: SyntaxError | null = null;
@@ -75,7 +69,7 @@ function flowSyntaxErrors(code: string): SyntaxError[] | null {
             parse(code);
             return [];
         } catch (error) {
-            const place = errorPlace(error);
+            const place = placeOf(error);
             if (place) first ??= { line: place.line, column: place.column + 1, nodeType: "ERROR", context: code.split("\n")[place.line - 1] ?? "" };
         }
     }

@@ -11,8 +11,7 @@ function collect(parser: Parser, source: string): RustError[] {
         const lines = source.split("\n");
         const problems: RustError[] = [];
         const pending = [tree.rootNode];
-        while (pending.length) {
-            const node = pending.pop()!;
+        for (let node = pending.pop(); node; node = pending.pop()) {
             if (node.type !== "ERROR" && !node.isMissing) {
                 if (node.hasError) for (const child of node.children) {
                     if (child.hasError || child.isMissing) pending.push(child);
