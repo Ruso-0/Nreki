@@ -1839,7 +1839,9 @@ export class NrekiKernel {
                         throw new Error(`[NREKI] Security rejection: auto-heal may not write "${p}".`);
                     }
                     this.vfs.set(p, content);
-                    this.vfsClock.set(p, new Date(this.logicalTime));
+                    // Its own time: with the one of the edit, the language service went on with the text from before the
+                    // patch, and the next fix was looked for in places that it does not have.
+                    this.vfsClock.set(p, new Date(this.logicalTime += 1000));
                     if (this.isTypeScriptFile(p) && !this.rootNames.has(p)) {
                         this.rootNames.add(p);
                     }

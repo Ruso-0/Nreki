@@ -1985,10 +1985,17 @@ export class TsCompilerWrapper {
         const formatOptions = ts.getDefaultFormatCodeSettings();
         const preferences: ts.UserPreferences = {};
 
-        const tsFixes = this.languageService.getCodeFixesAtPosition(
-            posixPath, rawDiag.start, rawDiag.start + rawDiag.length,
-            [errorCode], formatOptions, preferences
-        );
+        let tsFixes: readonly ts.CodeFixAction[];
+        try {
+            tsFixes = this.languageService.getCodeFixesAtPosition(
+                posixPath, rawDiag.start, rawDiag.start + rawDiag.length,
+                [errorCode], formatOptions, preferences
+            );
+        } catch (err) {
+            // For one argument too many in a call to a union of functions, for instance. The edit still has its errors to tell.
+            logger.warn(`TypeScript failed while it looked for a fix of ${error.code} in ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+            return [];
+        }
 
         // NREKI-GAR-04: when several modules export the missing name (e.g. two
         // `parseConfig` in ./a and ./b), TS offers one import per module and

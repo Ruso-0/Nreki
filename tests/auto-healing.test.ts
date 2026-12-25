@@ -68,6 +68,39 @@ describe("NREKI L3.3 Auto-Healing", () => {
         expect(diskContent).toContain("UserConfig");
     });
 
+    it("1b. Two missing imports in one edit → both are added; with an error of another kind → that one is told", async () => {
+        dir = createTempProject({
+            "types.ts": "export interface UserConfig { id: string; }", "names.ts": "export const nameOf = (id: string): string => id;", "app.ts": "export {};\n",
+        });
+        kernel = new NrekiKernel();
+        kernel.boot(dir);
+        const both = "export function processUser(c: UserConfig): string {\n    return nameOf(c.id);\n}\n";
+
+        const wrong = await kernel.interceptAtomicBatch([{ targetFile: "app.ts", proposedContent: `${both}export const count: number = "a";\n` }]);
+        expect(wrong.safe).toBe(false);
+        expect(wrong.structured?.map(e => e.code)).toContain("TS2322");
+        await kernel.rollbackAll();
+
+        const result = await kernel.interceptAtomicBatch([{ targetFile: "app.ts", proposedContent: both }]);
+        expect(result.safe).toBe(true);
+        await kernel.commitToDisk();
+        const written = fs.readFileSync(path.join(dir, "app.ts"), "utf-8");
+        expect(written).toMatch(/import .*UserConfig.* from "\.\/types"/);
+        expect(written).toMatch(/import .*nameOf.* from "\.\/names"/);
+        expect(written).toContain(both);
+    });
+
+    it("1c. TypeScript fails while it looks for a fix → the errors of the edit are told", async () => {
+        dir = createTempProject({ "app.ts": "export {};\n" });
+        kernel = new NrekiKernel();
+        kernel.boot(dir);
+
+        const result = await kernel.interceptAtomicBatch([{
+            targetFile: "app.ts", proposedContent: "export const run = (one: ((a: number) => void) | ((a: string) => void)): void => one(1, 2);\n",
+        }]);
+        expect(result.structured?.map(e => e.code)).toEqual(["TS2554"]);
+    });
+
     it("2. await without async → Healthy callers → safe: true", async () => {
         dir = createTempProject({
             "api.ts": "export async function fetchUser(): Promise<number> { return 1; }",
