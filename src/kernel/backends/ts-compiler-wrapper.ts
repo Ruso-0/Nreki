@@ -470,6 +470,7 @@ export class TsCompilerWrapper {
     public originalReadFile!: (fileName: string) => string | undefined;
     public originalFileExists!: (fileName: string) => boolean;
     public documentRegistry!: ts.DocumentRegistry;
+    /** It keeps its own count of the documents of the registry: nobody else may release one. */
     public languageService!: ts.LanguageService;
 
     // ─── Stored from createCompilerInfra for recovery paths ───
@@ -911,37 +912,6 @@ export class TsCompilerWrapper {
         noteFile(program);
         const old = before?.getProgram(), isTrue = !old || !(losesReach(old, program) || changesPlaces(old, program));
         return ts.createEmitAndSemanticDiagnosticsBuilderProgram(program, this.host, isTrue ? before ?? saved : undefined);
-    }
-
-    /**
-     * Release cached AST data for files that have been mutated.
-     * mutatedFiles is owned by the kernel — passed as parameter.
-     *
-     * Extracted from NrekiKernel.releaseMutatedDocuments().
-     */
-    public releaseMutatedDocuments(mutatedFiles: Set<string>): void {
-        if (!this.documentRegistry || mutatedFiles.size === 0) return;
-
-        const registryKey = this.documentRegistry.getKeyForCompilationSettings(
-            this.compilerOptions
-        );
-
-        for (const file of mutatedFiles) {
-            try {
-                const scriptKind =
-                    file.endsWith(".tsx") ? ts.ScriptKind.TSX :
-                    file.endsWith(".jsx") ? ts.ScriptKind.JSX :
-                    file.endsWith(".js") || file.endsWith(".mjs") || file.endsWith(".cjs") ? ts.ScriptKind.JS :
-                    ts.ScriptKind.TS;
-                this.documentRegistry.releaseDocumentWithKey(
-                    file as ts.Path,
-                    registryKey,
-                    scriptKind,
-                    undefined,
-                );
-            } catch { /* Best effort: version may already be released */ }
-        }
-        mutatedFiles.clear();
     }
 
     /**
