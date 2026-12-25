@@ -102,6 +102,10 @@ describe("fixed cost paid on every request", () => {
             // Undeclared advanced options still reach the handlers (passthrough).
             const map = await client.callTool({ name: "nreki_navigate", arguments: { action: "map", depth: "full" } });
             expect(JSON.stringify(map.content)).toContain("TOPOLOGY METADATA");
+            // One that no handler reads never stops the call, not even lists within lists within lists.
+            const nested = JSON.parse("[".repeat(3000) + "]".repeat(3000));
+            const odd = await client.callTool({ name: "nreki_navigate", arguments: { action: "map", depth: "full", nested } });
+            expect(JSON.stringify(odd.content)).toContain("TOPOLOGY METADATA");
             for (const d of defs) expect(tok(d.description ?? "")).toBeLessThan(160);
             // Every action is still reachable.
             const navActions = JSON.stringify(defs.find(d => d.name === "nreki_navigate"));

@@ -4,7 +4,7 @@ import net from "net";
 import os from "os";
 import path from "path";
 import { z } from "zod";
-import type { JsonObject } from "../utils/json.js";
+import { isJsonObject, jsonAt, type JsonObject } from "../utils/json.js";
 
 export interface NativeEditRequest {
     tool_name: string;
@@ -26,7 +26,6 @@ const MAX_BYTES = 4 * 1024 * 1024;
 const requestSchema = z.object({
     token: z.string().regex(/^[a-f0-9]{64}$/),
     tool_name: z.string().max(40),
-    tool_input: z.record(z.string(), z.json()),
 });
 
 /** Project-bound address; metadata cannot redirect the hook to arbitrary sockets. */
@@ -126,12 +125,13 @@ export async function startNativeEditServer(
             handled = true;
             void (async () => {
                 try {
-                    const parsed = requestSchema.safeParse(JSON.parse(buffer.subarray(0, end).toString("utf8")));
-                    if (!parsed.success || !crypto.timingSafeEqual(Buffer.from(parsed.data.token), Buffer.from(token))) {
+                    const request = JSON.parse(buffer.subarray(0, end).toString("utf8"));
+                    const parsed = requestSchema.safeParse(request), tool_input = jsonAt(request, "tool_input");
+                    if (!parsed.success || !isJsonObject(tool_input) || !crypto.timingSafeEqual(Buffer.from(parsed.data.token), Buffer.from(token))) {
                         reply({ status: "deny", error: "NREKI: invalid native-edit IPC request or session token." });
                         return;
                     }
-                    reply(await validate({ tool_name: parsed.data.tool_name, tool_input: parsed.data.tool_input }));
+                    reply(await validate({ tool_name: parsed.data.tool_name, tool_input }));
                 } catch {
                     reply({ status: "deny", error: "NREKI: native-edit validation failed. Use batch_edit to retry safely." });
                 }

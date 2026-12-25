@@ -1262,8 +1262,12 @@ async function withWorkspace(
     return response;
 }
 
-/** An argument that a tool takes without saying so. It arrives as JSON; the schema that the client sees leaves it open. */
-const UNLISTED_ARGUMENT = z.unknown().pipe(z.json().optional());
+const plainValue = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+/**
+ * An argument that a tool takes without saying so: a value or a list of values. Anything else counts as not sent, and
+ * never makes the call fail. The schema that the client sees leaves it open.
+ */
+const UNLISTED_ARGUMENT = z.unknown().pipe(z.union([plainValue, z.array(plainValue.catch(null))]).optional().catch(undefined));
 
 server.registerTool(
     "nreki_navigate",

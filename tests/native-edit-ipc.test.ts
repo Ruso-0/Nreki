@@ -84,6 +84,19 @@ describe("native-edit local IPC", () => {
         expect(fs.existsSync(path.join(root, "new.ts"))).toBe(false);
     });
 
+    it("passes on whatever the text of a tool input can hold", async () => {
+        const root = project();
+        const seen: NativeEditRequest[] = [];
+        const { endpoint, token } = await running(root, async request => { seen.push(request); return { status: "allow" }; });
+        const input = `{"file_path":"a.ts","size":1e999,"lists":${"[".repeat(3000)}${"]".repeat(3000)}}`;
+        expect(await send(endpoint, `{"token":"${token}","tool_name":"Edit","tool_input":${input}}`)).toEqual({ status: "allow" });
+        expect(seen.map(request => [request.tool_input.file_path, request.tool_input.size])).toEqual([["a.ts", Infinity]]);
+        for (const wrong of ["null", "[]", '"a.ts"']) {
+            expect((await send(endpoint, `{"token":"${token}","tool_name":"Edit","tool_input":${wrong}}`)).status).toBe("deny");
+        }
+        expect(seen).toHaveLength(1);
+    });
+
     it("keeps old empty markers and unreachable servers compatible", async () => {
         const root = project();
         fs.writeFileSync(path.join(root, ".nreki", "sessions", String(process.pid)), "");
