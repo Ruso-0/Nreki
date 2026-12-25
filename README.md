@@ -11,7 +11,14 @@
 
 **NREKI checks `edit` and `batch_edit` in memory before writing files.** Use `nreki_code` with `batch_edit` to change a signature and its callers together. A validation error rejects the batch. Read the `[Validated]` footer for the checks performed and the work left to run.
 
-## What's new in 14.4.0
+## What's new in 14.4.1
+
+- Projects of TypeScript 6 and 7 are checked with their own rules. NREKI read every tsconfig as TypeScript 5.9 does: with `target: es2026` it refused correct code that uses `Map` or `Promise`, and where `strict` is left out, which those versions turn on, it accepted an implicit `any`. In 10,310 edits compared with the `tsc` of 6.0.3, 7.0.2 and 7.1.2, 5,802 got the same answer before and all but one do now.
+- In a monorepo of TypeScript 6 or 7, each edited file goes by its own tsconfig. NREKI used the one at the root for all: it did not look at a rule that only the package turns on, and refused a method of a library that only the package asks for.
+- In projects of 201 to 1,000 files, an edit that breaks files it does not touch is refused. Some were accepted, above all with `isolatedModules` or `verbatimModuleSyntax` in the tsconfig, or when a refused edit was sent again.
+- On Windows, a mistake in a tsconfig no longer stops every edit of its project.
+
+14.4.0 was tagged on GitHub but never published to npm. 14.4.1 contains all of it:
 
 - `context`, `fast_grep`, `search` and `definition` keep the passwords, tokens and keys of settings files, data and documents out of the conversation, and show `<redacted>` in their place. Earlier versions could show them beside the lines an agent asked for, Kubernetes Secrets included. The code NREKI indexes (`.ts`, `.py` and others) is shown as it is, and so is a file read on purpose. This is a precaution, not access control.
 - A patch copied with another indentation goes where it belongs. Before, `edit` and `batch_edit` could leave some of its lines in the wrong column and answer success: of 6,600 statements put back into public Python projects, 1,832 ended up broken or with another meaning, and 5 do now. Patches that do not touch one another go in one `batch_edit`, a Python line out of its place is refused, and files marked `// @flow` can be edited.
@@ -20,7 +27,7 @@
 - Huge projects no longer run out of memory while NREKI indexes them, which could happen from around 30,000 files. In the TypeScript compiler repository the keyword index takes 105 MB instead of 1,018. NREKI now keeps that index between sessions, except in the very largest projects. In a copy of this repository, the first question after a restart takes half a second instead of three.
 - `context` with `terms` also reads the text files NREKI does not index, such as `.sql`, `.yaml` and `.vue`, and names every file that a term names. Files that Git tracks are found even when an ignore rule names them, and code outside functions is no longer left out in files with Windows line endings.
 
-**Upgrade in the same scope you already use.** Run `npx nreki@14.4.0 init --project` in each project installation or `npx nreki@14.4.0 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
+**Upgrade in the same scope you already use.** Run `npx nreki@14.4.1 init --project` in each project installation or `npx nreki@14.4.1 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
 
 <details>
 <summary>Earlier releases</summary>
@@ -222,6 +229,8 @@ Semantic checking is on whenever the project root has a `tsconfig.json`/`jsconfi
 | TypeScript, over 1000 files | the edited files and their direct importers (up to 50) |
 | Go | the edited files, the other files of their package and the files that import them (up to 50) |
 | Python | the edited files and the files that import them (up to 50) |
+
+NREKI checks TypeScript with its own compiler, version 5.9. In a project of TypeScript 6 or 7 it applies the defaults of that version and reads its library files, but never runs it. Until the packages are installed, methods newer than 5.9 are unknown. In a monorepo of TypeScript 6 or 7, an edited file goes by the nearest tsconfig that selects it, or by the one at the root when that one names it, and the footer names any other left to compile.
 
 For Go and Python only the errors an edit adds are fatal: an error that was already there does not block it. Transitive importers are not checked in any row but the second; run the compiler or the tests when the footer says so.
 
