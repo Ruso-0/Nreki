@@ -18,7 +18,10 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as ts from "typescript";
+import { AstSandbox } from "../src/ast-sandbox.js";
+import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { NrekiEngine } from "../src/engine.js";
+import { TokenMonitor } from "../src/monitor.js";
 import { handleOutline } from "../src/handlers/navigate.js";
 import type { RouterDependencies } from "../src/router.js";
 import { SpectralTopologist, SpectralMath } from "../src/kernel/spectral-topology.js";
@@ -107,7 +110,7 @@ async function main(): Promise<void> {
         });
         await engine.initialize();
         await engine.indexDirectory(work);
-        const deps = { engine } as unknown as RouterDependencies;
+        const deps: RouterDependencies = { engine, monitor: new TokenMonitor(), sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker() };
 
         for (const t of TARGETS) {
             process.stdout.write(
@@ -117,7 +120,7 @@ async function main(): Promise<void> {
             const t0 = Date.now();
             const response = await handleOutline({ action: "outline", path: t.relInWork }, deps);
             const ms = Date.now() - t0;
-            const text = (response.content[0] as { text?: string }).text ?? "";
+            const text = response.content[0].text;
             // Trim to first ~14 meaningful symbol lines so the GIF stays readable.
             const lines = text.split("\n");
             const trimmed = lines.length > 18 ? [...lines.slice(0, 18), `${DIM}... (truncated)${RESET}`] : lines;

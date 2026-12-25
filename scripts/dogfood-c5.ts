@@ -73,7 +73,7 @@ async function main() {
         const t = performance.now();
         const r = await handleTypeGraph(params, deps);
         const ms = (performance.now() - t).toFixed(0);
-        const text = r.content[0].text as string;
+        const text = r.content[0].text;
         console.log(`elapsed: ${ms}ms`);
         // Print first 80 lines of output
         const lines = text.split("\n");

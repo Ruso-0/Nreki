@@ -35,6 +35,7 @@ import type { PerTaskResult } from "./task-worker-body.js";
 import type { PolyBenchTask } from "./types.js";
 import type { ChunkResult } from "./types-runners.js";
 import { messageOf } from "../../src/utils/errors.js";
+import { onText } from "../../src/utils/chunks.js";
 
 // ─────────────────────────────────────────────────────────────
 // CONFIG
@@ -130,7 +131,8 @@ const fileCache = new Map<string, string | null>();
 
 function readFileAtCommit(cacheDir: string, sha: string, filePath: string): string | null {
     const cacheKey = `${cacheDir}@${sha}:${filePath}`;
-    if (fileCache.has(cacheKey)) return fileCache.get(cacheKey)!;
+    const read = fileCache.get(cacheKey);
+    if (read !== undefined) return read;
 
     try {
         const content = execSync(`git show ${sha}:${filePath}`, {
@@ -196,8 +198,8 @@ async function invokeOpus(prompt: string): Promise<{
         const proc = spawn("claude", ["-p"], { stdio: ["pipe", "pipe", "pipe"], shell: useShell });
         let stdout = "";
         let stderr = "";
-        proc.stdout.on("data", (c: Buffer) => { stdout += c.toString(); });
-        proc.stderr.on("data", (c: Buffer) => { stderr += c.toString(); });
+        onText(proc.stdout, text => { stdout += text; });
+        onText(proc.stderr, text => { stderr += text; });
         proc.on("error", (err) => reject(new Error(`Spawn failed: ${err.message}`)));
         proc.on("close", (code) => {
             const durationMs = Date.now() - startTime;

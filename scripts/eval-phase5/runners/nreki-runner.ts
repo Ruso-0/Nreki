@@ -179,8 +179,7 @@ export async function runNREKI(
         //    Phase 4 cross-file Type Ledger parafovea (Furia round 19 P1).
         const maxCrossFile = engine.isMarkovBlanketEnabled() ? topMaxCrossFile : 0;
         const compressedTexts: string[] = [];
-        for (const relPath of retrieved_files) {
-            const focusEntry = fileFocus.get(relPath)!;
+        for (const [relPath, focusEntry] of fileFocus) {
             const focus = extractFocus(focusEntry.rawCode, relPath);
             const absPath = path.join(repoRoot, relPath);
 

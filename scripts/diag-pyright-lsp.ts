@@ -13,6 +13,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
+import { onText } from '../src/utils/chunks.js';
 import { jsonAt, type Json, type JsonObject } from '../src/utils/json.js';
 
 // ── Config ──────────────────────────────────────────────────────────
@@ -24,7 +25,7 @@ const TIMEOUT_MS = 15_000;
 let msgId = 0;
 function nextId(): number { return ++msgId; }
 
-function encodeLspMessage(msg: object): string {
+function encodeLspMessage(msg: JsonObject): string {
   const body = JSON.stringify(msg);
   return `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
 }
@@ -138,8 +139,8 @@ async function main() {
     shell: true,
   });
 
-  proc.stderr?.on('data', (data: Buffer) => {
-    console.error(`[PYRIGHT STDERR] ${data.toString().trim()}`);
+  onText(proc.stderr, text => {
+    console.error(`[PYRIGHT STDERR] ${text.trim()}`);
   });
 
   proc.on('error', (err) => {
@@ -154,9 +155,7 @@ async function main() {
   });
 
   const parser = new LspParser();
-  proc.stdout?.on('data', (data: Buffer) => {
-    parser.feed(data.toString());
-  });
+  onText(proc.stdout, text => parser.feed(text));
 
   function send(msg: JsonObject): void {
     const encoded = encodeLspMessage(msg);

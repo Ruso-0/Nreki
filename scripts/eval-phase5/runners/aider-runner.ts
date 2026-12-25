@@ -36,6 +36,7 @@ import { isTestFile } from "../ground-truth.js";
 import { constructQuery } from "./query-construction.js";
 import { payloadTokens } from "../utils/tokenizer.js";
 import { messageOf } from "../../../src/utils/errors.js";
+import { onText } from "../../../src/utils/chunks.js";
 
 export const DEFAULT_AIDER_BINARY = path.join(
     ".venv-aider",
@@ -114,8 +115,8 @@ const defaultSpawnFn: AiderSpawnFn = (args, cwd, env) =>
             }
         }, AIDER_TIMEOUT_MS);
 
-        child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf-8")));
-        child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf-8")));
+        onText(child.stdout, text => { stdout += text; });
+        onText(child.stderr, text => { stderr += text; });
         child.on("error", err => {
             clearTimeout(timeout);
             resolve({ stdout: "", stderr: `spawn error: ${err.message}`, code: null, timedOut });

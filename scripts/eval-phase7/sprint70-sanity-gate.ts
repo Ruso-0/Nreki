@@ -75,8 +75,8 @@ gates.push(gate("aider --version present", () => {
 
 gates.push(gate("node ≥ v18", () => {
     const r = safeExec("node", ["--version"]);
-    const ok = r.ok && /^v(\d+)/.test(r.out)
-        && parseInt(r.out.match(/^v(\d+)/)![1], 10) >= 18;
+    const major = /^v(\d+)/.exec(r.out);
+    const ok = r.ok && major !== null && parseInt(major[1], 10) >= 18;
     return {
         name: "node ≥ v18", pass: ok, detail: r.out,
         blocker_level: "HARD",

@@ -54,8 +54,7 @@ function slugify(repoName: string): string {
 function dirSizeMb(dir: string): number {
   let total = 0;
   const stack: string[] = [dir];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
+  for (let cur = stack.pop(); cur !== undefined; cur = stack.pop()) {
     let entries: string[];
     try {
       entries = readdirSync(cur);

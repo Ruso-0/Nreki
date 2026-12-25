@@ -64,9 +64,7 @@ export function aggregateRows(records: PerTaskResult[]): AggregateRow[] {
     const tasks = records.filter(t => !t.error && t.ground_truth.strict_src.length > 0);
     const rows: AggregateRow[] = [];
     for (const retriever of retrievers(tasks)) {
-        const cells = tasks
-            .map(t => t.runners[retriever])
-            .filter((c): c is RunnerCell => c !== undefined);
+        const cells = tasks.flatMap(t => t.runners[retriever] ?? []);
         const okCells = cells.filter(c => !c.result.error);
         const allTokens = cells.map(c => c.result.error ? 0 : c.metrics.token_cost);
         const okLatencies = okCells.map(c => c.metrics.latency_ms);
@@ -94,8 +92,7 @@ export function aggregateRows(records: PerTaskResult[]): AggregateRow[] {
 function timeoutRate(records: PerTaskResult[], runner: string): number {
     const cells = records
         .filter(t => !t.error && t.ground_truth.strict_src.length > 0)
-        .map(t => t.runners[runner])
-        .filter((c): c is RunnerCell => c !== undefined);
+        .flatMap(t => t.runners[runner] ?? []);
     if (cells.length === 0) return 0;
     return cells.filter(c => /timeout/i.test(c.result.error ?? "")).length / cells.length;
 }

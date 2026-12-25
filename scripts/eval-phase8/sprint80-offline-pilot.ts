@@ -143,7 +143,7 @@ async function main() {
             continue;
         }
         // Pick the LARGEST GT file (the one where compression matters most).
-        const pullNumber = parseInt(t.instance_id.split("-").pop()!, 10);
+        const pullNumber = parseInt(t.instance_id.slice(t.instance_id.lastIndexOf("-") + 1), 10);
         const workspace = slugToTaskDir(t.repo, pullNumber);
 
         let chosenGt: { rel: string; abs: string; raw: string; loc: number } | null = null;
@@ -271,15 +271,16 @@ async function main() {
 
     // Aggregate
     function summarize(subset: PilotRow[], label: string): string[] {
-        const succ = subset.filter(r => r.gross_savings !== null && r.tfc_kind === "success");
+        const succ = subset.flatMap(r => r.tfc_kind === "success" && r.gross_savings !== null && r.gross_savings_pct !== null
+            ? [{ saved: r.gross_savings, pct: r.gross_savings_pct, raw: r.tokens_raw_file }] : []);
         if (succ.length === 0) return [`### ${label}: 0 successful compressions`];
-        const pcts = succ.map(r => r.gross_savings_pct!).sort((a, b) => a - b);
+        const pcts = succ.map(r => r.pct).sort((a, b) => a - b);
         const mean = pcts.reduce((s, x) => s + x, 0) / pcts.length;
         const median = pcts[Math.floor(pcts.length / 2)];
         const p10 = pcts[Math.floor(0.1 * pcts.length)];
         const p90 = pcts[Math.floor(0.9 * pcts.length)];
-        const grossAbs = succ.map(r => r.gross_savings!).reduce((s, x) => s + x, 0);
-        const rawAbs = succ.map(r => r.tokens_raw_file).reduce((s, x) => s + x, 0);
+        const grossAbs = succ.map(r => r.saved).reduce((s, x) => s + x, 0);
+        const rawAbs = succ.map(r => r.raw).reduce((s, x) => s + x, 0);
         const globalPct = rawAbs > 0 ? grossAbs / rawAbs : 0;
         const shieldCount = subset.filter(r => r.tfc_kind === "shield_tripped").length;
         const notFoundCount = subset.filter(r => r.tfc_kind === "not_found").length;

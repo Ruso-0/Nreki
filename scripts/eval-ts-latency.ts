@@ -74,8 +74,7 @@ function makeDiskVfsAdapter(): VfsAdapter {
 function collectTsFiles(dir: string, maxFiles: number): string[] {
     const out: string[] = [];
     const queue: string[] = [dir];
-    while (queue.length > 0 && out.length < maxFiles) {
-        const current = queue.shift()!;
+    for (let current = queue.shift(); current !== undefined && out.length < maxFiles; current = queue.shift()) {
         if (current.includes("node_modules") || current.includes(".git")) continue;
         let entries: fs.Dirent[];
         try {

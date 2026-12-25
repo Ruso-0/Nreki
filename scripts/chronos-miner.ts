@@ -5,6 +5,7 @@ import * as readline from 'readline';
 import { z } from 'zod';
 import { buildDependencyGraph, computePageRank, type RepoMapEntry } from '../src/repo-map.js';
 import { messageOf } from "../src/utils/errors.js";
+import { dropOldest } from "../src/utils/drop-oldest.js";
 
 /**
  * NREKI Chronos Miner v11.2 — Lanczos-PRO
@@ -396,8 +397,8 @@ class ImmortalityDrive {
         const deltaHours = Math.max(0, currentTs - this.prevTimestamp) / 3600.0;
         const decayFactor = Math.exp(-CHURN_LAMBDA * deltaHours);
 
-        for (const key of this.fileChurn.keys()) {
-            const decayed = this.fileChurn.get(key)! * decayFactor;
+        for (const [key, churn] of this.fileChurn) {
+            const decayed = churn * decayFactor;
             if (decayed < 0.01) this.fileChurn.delete(key);
             else this.fileChurn.set(key, decayed);
         }
@@ -440,7 +441,7 @@ class ImmortalityDrive {
 // ─── MAIN MINING LOOP ────────────────────────────────────────────────
 
 export async function mineIndestructibleHistory(repoUrl: string) {
-    const repoName = repoUrl.split('/').pop()!.replace('.git', '');
+    const repoName = repoUrl.slice(repoUrl.lastIndexOf('/') + 1).replace('.git', '');
     const cloneDir = path.resolve(`/tmp/nreki-bare-${repoName}`);
     const outputFile = path.resolve(process.cwd(), `${repoName}_stgt_dataset.jsonl`);
     const activeCommitFile = path.resolve(process.cwd(), `${repoName}_active.tmp`);
@@ -584,9 +585,7 @@ export async function mineIndestructibleHistory(repoUrl: string) {
                             if (oldSha && oldSha !== op.sha) {
                                 const cachedEntry = blobCache.get(oldSha);
                                 if (cachedEntry) {
-                                    if (blobCache.size >= MAX_CACHE_SIZE) {
-                                        blobCache.delete(blobCache.keys().next().value!);
-                                    }
+                                    if (blobCache.size >= MAX_CACHE_SIZE) dropOldest(blobCache);
                                     blobCache.set(op.sha, cachedEntry);
                                 }
                             }
@@ -689,9 +688,7 @@ export async function mineIndestructibleHistory(repoUrl: string) {
                                     imports: extractImportsFast(batchOutput.toString('utf8', nlIndex + 1, contentEnd)),
                                     exports: [], signatures: [], lineCount: 0
                                 };
-                                if (blobCache.size >= MAX_CACHE_SIZE) {
-                                    blobCache.delete(blobCache.keys().next().value!);
-                                }
+                                if (blobCache.size >= MAX_CACHE_SIZE) dropOldest(blobCache);
                                 blobCache.set(header[0], entry);
                             }
                             offset = contentEnd + 1;
@@ -745,8 +742,9 @@ export async function mineIndestructibleHistory(repoUrl: string) {
             let dotV2 = 0, dotV3 = 0, persistentNodes = 0;
             for (let idx = 0; idx < N; idx++) {
                 const file = currentFiles[idx];
-                if (drive.prevV2.has(file)) {
-                    dotV2 += drive.prevV2.get(file)! * (state.v2 ? state.v2[idx] : 0);
+                const before = drive.prevV2.get(file);
+                if (before !== undefined) {
+                    dotV2 += before * (state.v2 ? state.v2[idx] : 0);
                     if (state.v3) dotV3 += (drive.prevV3.get(file) || 0) * state.v3[idx];
                     persistentNodes++;
                 }
@@ -804,11 +802,11 @@ export async function mineIndestructibleHistory(repoUrl: string) {
             // when Ghost Snapshots accumulate and skip their exit cycle.
             // ══════════════════════════════════════════════════════════════
             while (drive.slidingWindow.length > LOOKAHEAD_WINDOW) {
-                const target = drive.slidingWindow.shift()!;
+                const target = drive.slidingWindow.shift();
 
                 // Ghost Snapshot desintegration: it fulfilled its prophecy.
                 // No topological features → silently destroy it.
-                if (!target.features) continue;
+                if (!target?.features) continue;
 
                 let t_collapse = 0;
                 let t_size = 0.0;

@@ -15,6 +15,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { diagnosticIn } from '../src/kernel/backends/lsp-sidecar-base.js';
+import { onText } from '../src/utils/chunks.js';
 import { jsonAt, type Json } from '../src/utils/json.js';
 
 class LspProxy {
@@ -26,18 +27,18 @@ class LspProxy {
 
     constructor() {
         this.proc = spawn('gopls', ['serve'], { env: process.env });
-        this.proc.stdout!.on('data', (data: Buffer) => {
-            this.buffer += data.toString();
+        onText(this.proc.stdout, text => {
+            this.buffer += text;
             this.processBuffer();
         });
     }
 
     private processBuffer() {
         while (true) {
-            const match = this.buffer.match(/Content-Length: (\d+)\r\n\r\n/);
+            const match = /Content-Length: (\d+)\r\n\r\n/.exec(this.buffer);
             if (!match) break;
             const len = parseInt(match[1], 10);
-            const start = match.index! + match[0].length;
+            const start = match.index + match[0].length;
             if (this.buffer.length < start + len) break;
 
             const msg = JSON.parse(this.buffer.substring(start, start + len));
@@ -58,14 +59,14 @@ class LspProxy {
         const id = this.msgId++;
         const msg = JSON.stringify({ jsonrpc: "2.0", id, method, params });
         const payload = `Content-Length: ${Buffer.byteLength(msg)}\r\n\r\n${msg}`;
-        this.proc.stdin!.write(payload);
+        this.proc.stdin.write(payload);
         return new Promise(resolve => this.resolvers.set(id, resolve));
     }
 
     notify(method: string, params: Json) {
         const msg = JSON.stringify({ jsonrpc: "2.0", method, params });
         const payload = `Content-Length: ${Buffer.byteLength(msg)}\r\n\r\n${msg}`;
-        this.proc.stdin!.write(payload);
+        this.proc.stdin.write(payload);
     }
 
     getDiagnostics(uri: string) {

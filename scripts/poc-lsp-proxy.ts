@@ -23,8 +23,9 @@
  * @author Jherson Eddie Tintaya Holguin (Ruso-0) + Claude Opus 4.6
  */
 
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { diagnosticIn } from '../src/kernel/backends/lsp-sidecar-base.js';
+import { onText } from '../src/utils/chunks.js';
 import { jsonAt, type Json, type JsonObject } from '../src/utils/json.js';
 import { messageOf } from "../src/utils/errors.js";
 
@@ -33,7 +34,7 @@ type Diagnostic = ReturnType<typeof diagnosticIn>;
 // ─── JSON-RPC over stdio (LSP Transport Layer) ────────────────────
 
 class LspClient {
-    private proc: ChildProcess;
+    private proc: ChildProcessWithoutNullStreams;
     private buffer = '';
     private contentLength = -1;
     private requestId = 0;
@@ -45,10 +46,10 @@ class LspClient {
             stdio: ['pipe', 'pipe', 'pipe'],
         });
 
-        this.proc.stdout!.on('data', (chunk: Buffer) => this.onData(chunk.toString('utf-8')));
-        this.proc.stderr!.on('data', (chunk: Buffer) => {
+        onText(this.proc.stdout, text => this.onData(text));
+        onText(this.proc.stderr, text => {
             // gopls logs to stderr — silent unless debugging
-            const msg = chunk.toString('utf-8').trim();
+            const msg = text.trim();
             if (msg && process.env.LSP_DEBUG) console.error(`[gopls stderr] ${msg}`);
         });
 
@@ -113,7 +114,7 @@ class LspClient {
     private send(payload: JsonObject): void {
         const body = JSON.stringify(payload);
         const header = `Content-Length: ${Buffer.byteLength(body, 'utf-8')}\r\n\r\n`;
-        this.proc.stdin!.write(header + body);
+        this.proc.stdin.write(header + body);
     }
 
     // Send a request (expects response)

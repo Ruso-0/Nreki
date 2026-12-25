@@ -24,35 +24,7 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import * as path from "node:path";
-
-interface PolyBenchTask {
-    instance_id: string;
-    repo: string;
-    base_commit: string;
-    task_category: string;
-    patch: string;
-    test_patch: string;
-    F2P: string;
-    P2P: string;
-    test_command: string;
-    Dockerfile: string;
-    problem_statement: string;
-}
-
-interface CellResult {
-    instance_id: string;
-    arm: "A" | "B" | "C";
-    rep: number;
-    pass: 0 | 1;
-    timeout: boolean;
-    edits_attempted: number;
-    edits_rejected_by_shield: number;
-    edits_rejected_then_corrected: number;
-    doom_loop: boolean;
-    llm_tokens: number;
-    wall_clock_ms: number;
-    error?: string;
-}
+import { cellRequest, type CellResult, type PolyBenchTask } from "./sprint70-cell.js";
 
 function fail(reason: string, task: PolyBenchTask, rep: number): CellResult {
     return {
@@ -105,8 +77,9 @@ async function runArmA(task: PolyBenchTask, rep: number): Promise<CellResult> {
      */
 }
 
-process.on("message", async (msg: { task: PolyBenchTask; rep: number }) => {
-    const result = await runArmA(msg.task, msg.rep);
+process.on("message", async message => {
+    const { task, rep } = cellRequest.parse(message);
+    const result = await runArmA(task, rep);
     if (process.send) process.send(result);
     process.exit(0);
 });

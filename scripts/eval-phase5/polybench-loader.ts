@@ -20,8 +20,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parse } from "csv-parse/sync";
-import type { PolyBenchTask, ModifiedNode } from "./types.js";
+import { TASK_CATEGORIES, type PolyBenchTask, type ModifiedNode } from "./types.js";
 import { messageOf } from "../../src/utils/errors.js";
+import { oneOf } from "../../src/utils/one-of.js";
 
 export const DEFAULT_CSV_PATH = path.join(
     "scripts",
@@ -46,12 +47,6 @@ const REQUIRED_COLUMNS: readonly string[] = [
     "test_command",
     "language",
 ];
-
-const VALID_TASK_CATEGORIES = new Set<PolyBenchTask["task_category"]>([
-    "Bug Fix",
-    "Feature",
-    "Refactoring",
-]);
 
 /**
  * Parse a single PolyBench modified_node string into a typed ModifiedNode.
@@ -221,7 +216,8 @@ export async function loadPolyBenchVerified(csvPath: string): Promise<PolyBenchT
     let skipped = 0;
 
     for (const r of tsRows) {
-        if (!VALID_TASK_CATEGORIES.has(r.task_category as PolyBenchTask["task_category"])) {
+        const task_category = oneOf(TASK_CATEGORIES, r.task_category);
+        if (!task_category) {
             process.stderr.write(
                 `[polybench-loader] WARN: skipping ${r.instance_id}: invalid task_category "${r.task_category}"\n`,
             );
@@ -253,7 +249,7 @@ export async function loadPolyBenchVerified(csvPath: string): Promise<PolyBenchT
             test_patch: r.test_patch,
             problem_statement: r.problem_statement,
             modified_nodes: parseModifiedNodes(modifiedNodesRaw),
-            task_category: r.task_category as PolyBenchTask["task_category"],
+            task_category,
             F2P,
             P2P,
             dockerfile: r.Dockerfile,

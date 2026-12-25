@@ -111,15 +111,19 @@ async function extractViaTreeSitter(
     return out;
 }
 
+/** A generic type with its arguments, such as `Promise<User>`. */
+const isReference = (type: ts.Type): type is ts.TypeReference =>
+    (type.flags & ts.TypeFlags.Object) !== 0 && "objectFlags" in type && typeof type.objectFlags === "number"
+    && (type.objectFlags & ts.ObjectFlags.Reference) !== 0;
+
 function unwrapTsType(type: ts.Type, depth: number = 0): string | null {
     if (depth > 8) return null;
     const sym = type.getSymbol();
     if (!sym) return null;
     const name = sym.getName();
     if (isDiscarded(name)) return null;
-    if (UNWRAP_GENERICS.has(name)) {
-        const ref = type as ts.TypeReference;
-        const args = ref.typeArguments;
+    if (UNWRAP_GENERICS.has(name) && isReference(type)) {
+        const args = type.typeArguments;
         if (args && args.length > 0) {
             return unwrapTsType(args[0], depth + 1);
         }
@@ -225,8 +229,7 @@ function compareExtractionsUnderUnwrapSafe(tsx: IO, tsc: IO):
 function collectTsFiles(dir: string, maxFiles: number): string[] {
     const out: string[] = [];
     const queue: string[] = [dir];
-    while (queue.length > 0 && out.length < maxFiles) {
-        const current = queue.shift()!;
+    for (let current = queue.shift(); current !== undefined && out.length < maxFiles; current = queue.shift()) {
         if (current.includes("node_modules") || current.includes(".git")) continue;
         let entries: fs.Dirent[];
         try {

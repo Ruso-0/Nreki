@@ -33,6 +33,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import * as path from "node:path";
 import { z } from "zod";
 import { readJsonAs } from "../checked-json.js";
+import { oneOf } from "../../src/utils/one-of.js";
+import { present } from "../../src/utils/present.js";
+import { type Arm, ARMS, cellResult, type CellResult, type PolyBenchTask } from "./sprint70-cell.js";
 
 const ROOT = path.resolve(process.cwd());
 const PHASE7 = path.join(ROOT, "scripts", "eval-phase7");
@@ -41,7 +44,7 @@ const FULL_RESULTS = path.join(ROOT, "results-c4b-full.json");
 const CACHE = path.join(ROOT, ".eval-phase5-cache", "task-workspaces");
 
 interface Cli {
-    arms: ("A" | "B" | "C")[];
+    arms: Arm[];
     n: number;
     reps: number;
     dryRun: boolean;
@@ -51,26 +54,12 @@ function parseCli(argv: string[]): Cli {
     const cli: Cli = { arms: ["A", "B"], n: 50, reps: 3, dryRun: false };
     for (let i = 2; i < argv.length; i++) {
         const a = argv[i];
-        if (a === "--arms") cli.arms = argv[++i].split(",") as Cli["arms"];
+        if (a === "--arms") cli.arms = argv[++i].split(",").map(arm => present(oneOf(ARMS, arm), `Unknown arm: ${arm}`));
         else if (a === "--n") cli.n = parseInt(argv[++i], 10);
         else if (a === "--reps") cli.reps = parseInt(argv[++i], 10);
         else if (a === "--dry-run") cli.dryRun = true;
     }
     return cli;
-}
-
-interface PolyBenchTask {
-    instance_id: string;
-    repo: string;
-    base_commit: string;
-    task_category: string;
-    patch: string;
-    test_patch: string;
-    F2P: string;
-    P2P: string;
-    test_command: string;
-    Dockerfile: string;
-    problem_statement: string;
 }
 
 function slugToTaskDir(repo: string, pullNumber: number): string {
@@ -107,23 +96,8 @@ function loadTasks(n: number): PolyBenchTask[] {
     return picked;
 }
 
-interface CellResult {
-    instance_id: string;
-    arm: "A" | "B" | "C";
-    rep: number;
-    pass: 0 | 1;
-    timeout: boolean;
-    edits_attempted: number;
-    edits_rejected_by_shield: number;
-    edits_rejected_then_corrected: number;
-    doom_loop: boolean;
-    llm_tokens: number;
-    wall_clock_ms: number;
-    error?: string;
-}
-
 function runArmSubprocess(
-    arm: "A" | "B" | "C",
+    arm: Arm,
     task: PolyBenchTask,
     rep: number,
     dryRun: boolean,
@@ -172,9 +146,18 @@ function runArmSubprocess(
         });
         const startedAt = Date.now();
         child.send({ task, rep });
-        child.on("message", (msg: CellResult) => {
+        child.on("message", message => {
             child.kill();
-            resolve({ ...msg, wall_clock_ms: Date.now() - startedAt });
+            const answer = cellResult.safeParse(message);
+            resolve(answer.success ? { ...answer.data, wall_clock_ms: Date.now() - startedAt } : {
+                instance_id: task.instance_id, arm, rep,
+                pass: 0, timeout: false, edits_attempted: 0,
+                edits_rejected_by_shield: 0,
+                edits_rejected_then_corrected: 0,
+                doom_loop: false, llm_tokens: 0,
+                wall_clock_ms: Date.now() - startedAt,
+                error: `the body of arm ${arm} did not answer with a result: ${answer.error.message}`,
+            });
         });
         child.on("exit", (code) => {
             if (code !== 0 && code !== null) {

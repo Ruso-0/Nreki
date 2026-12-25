@@ -158,7 +158,8 @@ function chunksForCell(cell: RunnerCell, label: string, strictChunks: boolean): 
     return fallbackChunks(assertDistinct(cell.result.retrieved_files, label));
 }
 
-function validateTask(task: PerTaskResult, strictChunks: boolean): void {
+/** The two cells that the fusion needs, once their files and chunks have been looked at. */
+function validCells(task: PerTaskResult, strictChunks: boolean): { nreki: RunnerCell; bm25: RunnerCell } {
     const nreki = task.runners["nreki-mbf-on"];
     const bm25 = task.runners.bm25;
     if (!nreki) throw new Error(`${task.instance_id} schema error: nreki-mbf-on missing`);
@@ -167,6 +168,7 @@ function validateTask(task: PerTaskResult, strictChunks: boolean): void {
     assertDistinct(bm25.result.retrieved_files, `${task.instance_id} bm25`);
     chunksForCell(nreki, `${task.instance_id} nreki-mbf-on`, strictChunks);
     chunksForCell(bm25, `${task.instance_id} bm25`, strictChunks);
+    return { nreki, bm25 };
 }
 
 function dedupeChunks(chunks: ChunkResult[]): ChunkResult[] {
@@ -421,11 +423,9 @@ function simulateChunkTasks(
     return records
         .filter(task => !task.error && task.ground_truth.strict_src.length > 0)
         .map(task => {
-            validateTask(task, strictChunks);
-            const nrekiCell = task.runners["nreki-mbf-on"]!;
-            const bm25Cell = task.runners.bm25!;
-            const nrekiChunks = chunksForCell(nrekiCell, `${task.instance_id} nreki-mbf-on`, strictChunks);
-            const bm25Chunks = chunksForCell(bm25Cell, `${task.instance_id} bm25`, strictChunks);
+            const { nreki, bm25 } = validCells(task, strictChunks);
+            const nrekiChunks = chunksForCell(nreki, `${task.instance_id} nreki-mbf-on`, strictChunks);
+            const bm25Chunks = chunksForCell(bm25, `${task.instance_id} bm25`, strictChunks);
             const rrfChunks = rrfFuseChunks(nrekiChunks, bm25Chunks, k, limit, hybridLimit);
             return {
                 instanceId: task.instance_id,
@@ -443,9 +443,9 @@ function simulateFileLevelTasks(records: PerTaskResult[], k: number, limit: numb
     return records
         .filter(task => !task.error && task.ground_truth.strict_src.length > 0)
         .map(task => {
-            validateTask(task, false);
-            const nrekiFiles = task.runners["nreki-mbf-on"]!.result.retrieved_files.slice(0, limit);
-            const bm25Files = task.runners.bm25!.result.retrieved_files.slice(0, limit);
+            const { nreki, bm25 } = validCells(task, false);
+            const nrekiFiles = nreki.result.retrieved_files.slice(0, limit);
+            const bm25Files = bm25.result.retrieved_files.slice(0, limit);
             const rrfFiles = rrfFuse(nrekiFiles, bm25Files, k, limit);
             return {
                 instanceId: task.instance_id,

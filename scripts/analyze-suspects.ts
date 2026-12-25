@@ -53,21 +53,20 @@ interface CorpusStats {
 }
 
 function newStats(name: string): CorpusStats {
-    const typeCounts = {} as Record<Cat, number>;
-    const chunkSets = {} as Record<Cat, number>;
-    const examples = {} as Record<Cat, Array<{ file: string; symbol: string; type: string }>>;
-    for (const c of CATS) {
-        typeCounts[c] = 0;
-        chunkSets[c] = 0;
-        examples[c] = [];
-    }
+    const none = (): Record<Cat, number> => ({
+        A_RESERVED_WORD: 0, B_SINGLE_SHORT_GENERIC: 0, C_UTILITY_TYPE: 0,
+        D_INLINE_OBJECT_LITERAL: 0, E_ORACLE_PROXY_FAILURE_LIKELY: 0, F_UNCATEGORIZED: 0,
+    });
     return {
         name,
         totalSuspects: 0,
         totalSpuriousTypes: 0,
-        typeCounts,
-        chunkSets,
-        examples,
+        typeCounts: none(),
+        chunkSets: none(),
+        examples: {
+            A_RESERVED_WORD: [], B_SINGLE_SHORT_GENERIC: [], C_UTILITY_TYPE: [],
+            D_INLINE_OBJECT_LITERAL: [], E_ORACLE_PROXY_FAILURE_LIKELY: [], F_UNCATEGORIZED: [],
+        },
         chunkCategoryCount: [0, 0, 0, 0, 0, 0, 0],
         fTypeFrequency: {},
         fEmptyOracleCount: 0,

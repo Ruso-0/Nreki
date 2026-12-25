@@ -128,7 +128,7 @@ export function computeMetrics(
 export function canonicalRetrieverName(name: ReportRunnerName): RetrieverName {
     if (name === "nreki-mbf-off" || name === "nreki-mbf-on") return "nreki";
     if (name === "hybrid-rrf") return "hybrid-rrf";
-    return name as RetrieverName;
+    return name;
 }
 
 /**

@@ -36,6 +36,8 @@ export interface ModifiedNode {
     terminal_name: string;
 }
 
+export const TASK_CATEGORIES = ["Bug Fix", "Feature", "Refactoring"] as const;
+
 /**
  * SWE-PolyBench Verified TS task instance.
  * Schema matches the columns of PolyBench `test.csv` that NREKI
@@ -61,7 +63,7 @@ export interface PolyBenchTask {
     /** AST nodes modified by the patch (tree-sitter resolved at curation). */
     modified_nodes: ModifiedNode[];
     /** Classification assigned by PolyBench annotators. */
-    task_category: "Bug Fix" | "Feature" | "Refactoring";
+    task_category: typeof TASK_CATEGORIES[number];
     /** Tests resolved by the PR (fail-before, pass-after). */
     F2P: string[];
     /** Tests that pass before and after PR application. */
