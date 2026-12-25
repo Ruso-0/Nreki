@@ -37,7 +37,7 @@ function isWebMarkupOrStyleFile(filePath: string): boolean {
 /** HTML documents that load the given CSS or JS file(s), through `<link>`, `<script>`, `@import` or JS imports. */
 async function htmlPagesLoading(
     engine: RouterDependencies["engine"],
-    cssRelPaths: Iterable<string>,
+    cssRelPaths: Iterable<string, void, void>,
 ): Promise<Set<string>> {
     const htmlConsumers = new Set<string>();
     const visited = new Set<string>();
@@ -133,7 +133,7 @@ async function collectWebEditWarnings(
     }
 
     const pagesCache = new Map<string, Set<string>>();
-    const pagesLoading = async (files: Iterable<string>): Promise<Set<string>> => {
+    const pagesLoading = async (files: Iterable<string, void, void>): Promise<Set<string>> => {
         const list = [...files];
         const key = [...list].sort().join("\0");
         let pages = pagesCache.get(key);
@@ -257,7 +257,7 @@ type OutsideScope = Pick<DependentsScope, "notInProgram" | "otherConfigs" | "uns
  * and the configs to compile too. An alias only tsconfig.test.json defined hid
  * a broken consumer, and the footer called tsc redundant (audit 2026-12-03 F6).
  */
-async function outsideProgramScope(deps: RouterDependencies, codeFiles: string[], outsideFromGraph: Iterable<string>): Promise<OutsideScope> {
+async function outsideProgramScope(deps: RouterDependencies, codeFiles: string[], outsideFromGraph: Iterable<string, void, void>): Promise<OutsideScope> {
     const outside = new Set<string>(outsideFromGraph);
     if (codeFiles.length === 0) return { notInProgram: outside.size };
     const impact = typeof deps.kernel?.findOtherConfigImpact === "function"
@@ -270,7 +270,7 @@ async function outsideProgramScope(deps: RouterDependencies, codeFiles: string[]
 }
 
 async function typeScriptImporters(
-    deps: RouterDependencies, files: string[], graphImporters: Iterable<string>,
+    deps: RouterDependencies, files: string[], graphImporters: Iterable<string, void, void>,
 ): Promise<{ inside: string[]; scope: OutsideScope }> {
     const codeFiles = files.filter(f => !isWebMarkupOrStyleFile(f));
     if (codeFiles.length === 0) return { inside: [], scope: { notInProgram: 0 } };

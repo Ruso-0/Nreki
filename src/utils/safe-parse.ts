@@ -33,10 +33,8 @@ export function safeParse<T>(
     }
 
     // If callback returned a Promise, defer tree.delete() until it settles
-    if (result instanceof Promise) {
-        return result.finally(() => tree.delete()) as unknown as T;
-    }
-
-    tree.delete();
+    const free = () => tree.delete();
+    if (result instanceof Promise) result.then(free, free);
+    else free();
     return result;
 }

@@ -40,7 +40,7 @@ function trackedPaths(root: string, timeout: number): Promise<string[]> {
 /** Return evidence from current disk bytes. Old RAM/SQLite chunks are never
  * candidates on their own, including when the index is being reopened. */
 export async function partialNavigation(
-    root: string, ignorePaths: string[], extensions: string[], priority: Iterable<string>, verified: Iterable<string>,
+    root: string, ignorePaths: string[], extensions: string[], priority: Iterable<string, void, void>, verified: Iterable<string, void, void>,
     query: PartialQuery, deadline: number,
 ): Promise<string[]> {
     const filter = new ProjectFilter(root, ignorePaths);

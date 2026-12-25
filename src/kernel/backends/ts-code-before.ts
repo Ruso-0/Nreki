@@ -11,7 +11,7 @@ import * as ts from "typescript";
 
 export const sha256 = (text: string): string => crypto.createHash("sha256").update(text).digest("hex");
 
-export function groupBy<T, K>(items: Iterable<T>, keyOf: (item: T) => K): Map<K, T[]> {
+export function groupBy<T, K>(items: Iterable<T, void, void>, keyOf: (item: T) => K): Map<K, T[]> {
     const groups = new Map<K, T[]>();
     for (const item of items) {
         const key = keyOf(item), group = groups.get(key);
@@ -378,7 +378,7 @@ export class CodeBefore {
     }
 
     /** Whether a new name is all that the edit gave to `things`, and to the renamed ones that they cite in turn. */
-    private areOnlyRenamed(things: Iterable<ts.Node>): boolean {
+    private areOnlyRenamed(things: Iterable<ts.Node, void, void>): boolean {
         const all = new Set(things);
         for (const thing of all) { // and what is added on the way
             if (this.onlyRenamed.has(thing)) continue;

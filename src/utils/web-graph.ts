@@ -196,7 +196,7 @@ export function extractWebImports(content: string, ext: string): string[] {
 
         const withoutScripts = masked
             .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, m => m.replace(/[^\n]/g, " "))
-            .replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_full, _a, cssBody: string) => {
+            .replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_full: string, _a: string, cssBody: string) => {
                 for (const imp of extractWebImports(cssBody, ".css")) out.add(imp);
                 return _full.replace(/[^\n]/g, " ");
             });
@@ -294,7 +294,7 @@ export function checkBrokenWebAssets(root: string, filePath: string, content: st
 
     if (ext === ".html" || ext === ".htm") {
         const masked = maskHtmlComments(content)
-            .replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full, attrs) => `<script${attrs}>` + " ".repeat(Math.max(0, full.length - `<script${attrs}></script>`.length)) + "</script>");
+            .replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full: string, attrs: string) => `<script${attrs}>` + " ".repeat(Math.max(0, full.length - `<script${attrs}></script>`.length)) + "</script>");
         const baseHref = extractHtmlBaseHref(masked);
         const tagRe = /<(script|link|img|source|video|audio)\b([^>]*)>/gi;
         let m: RegExpExecArray | null;

@@ -129,7 +129,7 @@ async function pageStyles(
 
 function expandTransitiveCssImports(
     root: string,
-    initialSheets: Iterable<string>,
+    initialSheets: Iterable<string, void, void>,
     readFile: (file: string) => string | null,
 ): Map<string, string> {
     const resolvedByKey = new Map<string, string>();
