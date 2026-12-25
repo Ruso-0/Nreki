@@ -10,18 +10,17 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { isJsonObject, type Json } from "./utils/json.js";
 import { logger } from "./utils/logger.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
 export interface UsageEntry {
-    timestamp: string;
-    model: string;
+    timestamp?: string | number;
     input_tokens: number;
     output_tokens: number;
-    cache_read_tokens?: number;
-    cache_write_tokens?: number;
-    total_cost_usd?: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
 }
 
 export interface BurnRateResult {
@@ -95,6 +94,26 @@ const DEFAULT_PRICING = {
 };
 
 // ─── Monitor ─────────────────────────────────────────────────────────
+
+const countOf = (value: Json | undefined): number => typeof value === "number" ? value : 0;
+
+/** What one line of the log says was used; null when the line is not an entry. */
+function usageEntryIn(line: string): UsageEntry | null {
+    try {
+        const entry = JSON.parse(line);
+        if (!isJsonObject(entry)) return null;
+        const { timestamp } = entry;
+        return {
+            timestamp: typeof timestamp === "string" || typeof timestamp === "number" ? timestamp : undefined,
+            input_tokens: countOf(entry.input_tokens),
+            output_tokens: countOf(entry.output_tokens),
+            cache_read_tokens: countOf(entry.cache_read_tokens),
+            cache_write_tokens: countOf(entry.cache_write_tokens),
+        };
+    } catch {
+        return null;
+    }
+}
 
 type ResolvedMonitorConfig = Omit<Required<MonitorConfig>, "pricing"> & {
     pricing: Required<NonNullable<MonitorConfig["pricing"]>>;
@@ -184,14 +203,8 @@ export class TokenMonitor {
                 const newLines = newContent
                     .split("\n")
                     .filter((line) => line.trim())
-                    .map((line) => {
-                        try {
-                            return JSON.parse(line) as UsageEntry;
-                        } catch {
-                            return null;
-                        }
-                    })
-                    .filter((entry): entry is UsageEntry => entry !== null);
+                    .map(usageEntryIn)
+                    .filter((entry) => entry !== null);
 
                 this.entries.push(...newLines);
                 this.lastReadPosition = stat.size;
@@ -231,10 +244,10 @@ export class TokenMonitor {
         let cacheWriteTokens = 0;
 
         for (const entry of this.entries) {
-            inputTokens += entry.input_tokens ?? 0;
-            outputTokens += entry.output_tokens ?? 0;
-            cacheReadTokens += entry.cache_read_tokens ?? 0;
-            cacheWriteTokens += entry.cache_write_tokens ?? 0;
+            inputTokens += entry.input_tokens;
+            outputTokens += entry.output_tokens;
+            cacheReadTokens += entry.cache_read_tokens;
+            cacheWriteTokens += entry.cache_write_tokens;
         }
 
         const totalConsumed = inputTokens + outputTokens;
@@ -242,7 +255,8 @@ export class TokenMonitor {
         // Calculate time span
         // Derive time span from actual min/max, not array order.
         // Async log entries can arrive out of order — subtraction gave negative.
-        const timestamps = this.entries.map(e => new Date(e.timestamp).getTime());
+        // An entry without a date that can be read counts its tokens, not its time.
+        const timestamps = this.entries.map(e => new Date(e.timestamp ?? NaN).getTime()).filter(time => !Number.isNaN(time));
         const firstTime = Math.min(...timestamps);
         const lastTime = Math.max(...timestamps);
         const durationMs = Math.max(lastTime - firstTime, 60_000); // At least 1 minute

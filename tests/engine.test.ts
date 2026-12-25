@@ -199,6 +199,19 @@ describe("TokenMonitor", () => {
         expect(burnRate.apiCalls).toBe(0);
     });
 
+    it("should count the tokens of an entry without a readable date, but not its time", () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-usage-"));
+        const logPath = path.join(dir, "usage.jsonl");
+        const at = (timestamp?: string) => JSON.stringify({ timestamp, input_tokens: 100, output_tokens: 20 });
+        fs.writeFileSync(logPath, [at("2026-01-01T00:00:00Z"), at("soon"), at(), "[1]", "not JSON", at("2026-01-01T00:10:00Z")].join("\n") + "\n");
+        try {
+            const rate = new TokenMonitor({ logPath }).computeBurnRate();
+            expect(rate).toMatchObject({ apiCalls: 4, totalConsumed: 480, sessionDurationMinutes: 10, tokensPerMinute: 48 });
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     it("should predict no exhaustion with no data", () => {
         const prediction = monitor.predictExhaustion();
         expect(prediction.minutesRemaining).toBe(Infinity);
@@ -244,28 +257,28 @@ describe("CognitiveEnforcer", () => {
     // the old block made "read" unreachable through MCP and cost 1-2 turns.
     it("allows read on large files (handleRead's auto-shield handles size)", () => {
         const tempFile = path.join(tmpDir, "large.ts");
-        fs.writeFileSync(tempFile, Array(150).fill("const x = 1;").join("\n"));
+        fs.writeFileSync(tempFile, new Array<string>(150).fill("const x = 1;").join("\n"));
         const result = enforcer.evaluate("nreki_code", "read", { path: tempFile });
         expect(result.blocked).toBe(false);
     });
 
     it("should allow compress with focus", () => {
         const tempFile = path.join(tmpDir, "focused.ts");
-        fs.writeFileSync(tempFile, Array(150).fill("const x = 1;").join("\n"));
+        fs.writeFileSync(tempFile, new Array<string>(150).fill("const x = 1;").join("\n"));
         const result = enforcer.evaluate("nreki_code", "compress", { path: tempFile, focus: "myFunc" });
         expect(result.blocked).toBe(false);
     });
 
     it("allows compress without focus (a skeleton is the cheap overview)", () => {
         const tempFile = path.join(tmpDir, "nofocus.ts");
-        fs.writeFileSync(tempFile, Array(150).fill("const x = 1;").join("\n"));
+        fs.writeFileSync(tempFile, new Array<string>(150).fill("const x = 1;").join("\n"));
         const result = enforcer.evaluate("nreki_code", "compress", { path: tempFile });
         expect(result.blocked).toBe(false);
     });
 
     it("still blocks a blind replace-mode edit until the symbol was seen", () => {
         const tempFile = path.join(tmpDir, "blind.ts");
-        fs.writeFileSync(tempFile, Array(150).fill("const x = 1;").join("\n"));
+        fs.writeFileSync(tempFile, new Array<string>(150).fill("const x = 1;").join("\n"));
         expect(enforcer.evaluate("nreki_code", "edit", { path: tempFile, symbol: "x", mode: "replace" }).blocked).toBe(true);
         enforcer.registerRawRead(tempFile);
         expect(enforcer.evaluate("nreki_code", "edit", { path: tempFile, symbol: "x", mode: "replace" }).blocked).toBe(false);
