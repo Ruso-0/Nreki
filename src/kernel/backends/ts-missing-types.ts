@@ -81,6 +81,36 @@ interface Given {
     value: ts.Expression;
 }
 
+/** A type that is named in the text of another one, and where. */
+interface Named {
+    name: string;
+    at: number;
+}
+
+/** What is asked for, as text, with what it names. */
+interface Asked {
+    value: ts.Expression;
+    type: string;
+    named: readonly Named[];
+}
+
+/**
+ * The types that the text of a type names, `unknown` too. A key, a text or the path of a file can have the same letters: of
+ * `{ T: "T"; of: import("/T/own").Result<T> }`, only the last `T` is one.
+ */
+function typesNamedIn(type: string): Named[] {
+    const named: Named[] = [], start = "let type: ";
+    const visit = (node: ts.Node): void => {
+        const isNamed = node.kind === SyntaxKind.UnknownKeyword || (ts.isIdentifier(node) && ts.isTypeReferenceNode(node.parent));
+        if (isNamed) named.push({ name: node.getText(), at: node.getStart() - start.length });
+        ts.forEachChild(node, visit);
+    };
+    visit(ts.createSourceFile("type.ts", start + type, ts.ScriptTarget.Latest, true));
+    return named;
+}
+
+const hasName = (named: readonly Named[], name: string): boolean => named.some(one => one.name === name);
+
 function valuesOf(node: ts.Expression, isLeft = false): Value[] {
     if (ts.isParenthesizedExpression(node)) return valuesOf(node.expression, isLeft);
     if (ts.isConditionalExpression(node)) return [...valuesOf(node.whenTrue, isLeft), ...valuesOf(node.whenFalse, isLeft)];
@@ -745,24 +775,27 @@ export class MissingTypes {
         const textOf = (type: ts.Type): string => this.textOf(type, node);
         const known = new Map(generic.flatMap(({ name, constraint }, at): [string, string][] => {
             const text = found[at] && textOf(found[at]);
-            return !text || /\bunknown\b/.test(text) || (constraint && text === textOf(checker.getTypeAtLocation(constraint))) ? [] : [[name.text, text]];
+            return !text || hasName(typesNamedIn(text), "unknown") || (constraint && text === textOf(checker.getTypeAtLocation(constraint))) ? [] : [[name.text, text]];
         }));
         if (known.size === generic.length) return [];
-        const parameters = declaration.parameters.filter(({ name }) => name.getText() !== "this"), given: Given[] = [];
+        const parameters = declaration.parameters.filter(({ name }) => name.getText() !== "this"), given: Asked[] = [];
         const take = (value: ts.Node, at: number): void => {
             const { type, dotDotDotToken } = parameters.at(at) ?? parameters.at(-1) ?? {};
             const asked = type && checker.getTypeAtLocation(type), one = dotDotDotToken && !ts.isSpreadElement(value) ? asked?.getNumberIndexType() : asked;
-            if (one) given.push(...this.givenTo(one, value));
+            for (const { asked: what, value: from } of one ? this.givenTo(one, value) : []) {
+                const text = textOf(what);
+                given.push({ value: from, type: text, named: typesNamedIn(text) });
+            }
         };
         if (ts.isCallOrNewExpression(node)) node.arguments?.forEach(take); else take(node.attributes, 0);
-        const mentions = (asked: ts.Type, name: string): boolean => new RegExp(`\\b${name}\\b`).test(textOf(asked));
         // What the project gives says what a type parameter is, `unknown` too.
         const lost = generic.map(({ name }) => name.text).filter(name => !known.has(name)
-            && !given.some(({ asked, value }) => mentions(asked, name) && !this.isUnseen(value)));
-        return given.filter(({ asked }) => lost.some(name => mentions(asked, name))).map(({ asked, value }) => ({
-            value, type: textOf(asked).replace(/\b[A-Za-z_$][\w$]*/g, name => known.get(name)
-                ?? (!lost.includes(name) ? name : this.isEnvironment(value) ? "(string | undefined)" : "__nrekiLost")),
-        }));
+            && !given.some(({ named, value }) => hasName(named, name) && !this.isUnseen(value)));
+        return given.filter(({ named }) => lost.some(name => hasName(named, name))).map(({ value, type, named }) => {
+            const other = (name: string): string => known.get(name) ?? (!lost.includes(name) ? name : this.isEnvironment(value) ? "(string | undefined)" : "__nrekiLost");
+            // From the last one to the first, for the others to stay where they are.
+            return { value, type: named.reduceRight((text, { name, at }) => text.slice(0, at) + other(name) + text.slice(at + name.length), type) };
+        });
     }
 
     /** What is given where a type is asked for, piece by piece: for `{ rows: T[] }`, the `rows` of `{ rows }`. */

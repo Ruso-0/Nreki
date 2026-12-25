@@ -51,6 +51,7 @@ const PROJECT: Files = {
         "export declare function valueBy<K, V>(keys: K[], pairs: [K, V][]): V;",
         "export declare function render<T>(how: { rows: T[]; cells: { title: string; text(row: T): string }[] }): T[];",
         "export declare function once<T>(run: T): T;",
+        "export declare function tagged<T>(box: { T: string; kind: \"T\"; value: T }): T;",
         "export declare function both(text: string, n: number): void;",
         "export declare function gone(value: never): never;",
         "export declare const maybe: string | undefined;",
@@ -62,6 +63,7 @@ const PROJECT: Files = {
     "src/all.ts": "export * from \"pkg\";\nexport * from \"./all-again.js\";\nexport const here = 1;\n",
     "src/all-again.ts": "export * from \"./all.js\";\n",
     "src/own-again.ts": "export * from \"./own.js\";\nexport { hash } from \"pkg\";\n",
+    "src/Item.ts": "export interface Box<Item> { item: Item }\nexport declare function itemOf<Item>(box: Box<Item>): Item;\n",
     "src/logo.svg": "<svg/>",
     "src/index.css": "a {}",
     "src/uses.ts": [
@@ -103,6 +105,7 @@ export function beforeEach(run: () => void): void;
 export const table: {
     load(key: string): Promise<Thing>; get(key: string): Promise<string | undefined>; read(): string | undefined; run(): (() => void) | undefined;
     all(): Thing[]; result(): { value: string }; list(): { value: string[] }; pairs(): [string, string][];
+    tagged(): { T: string; kind: "T"; value: string }; box(): { item: string }; states(): ["known" | "unknown", string][];
     findFirst(key: string): string | undefined; findMany(): string[]; findAll(): string[]; exit(): void;
     findFirstOrThrow(key: string): string; findOrCreate(key: string): string; findOrFail(key: string): string;
     at(place: number): string | undefined; first(): string | undefined; last(): string | undefined; pop(): string | undefined; shift(): string | undefined;
@@ -532,6 +535,14 @@ const RIGHT: Right[] = [
         interface Long extends Short { file: string; words: string[]; runs: unknown[]; at: number }
         const short: Short = one, long: Long = one;
         export const all = { first, short, long, ...valueOf({ value: thing }), ...one, name: one.name.trim() };`],
+    ["what an own function gives, with the name of its type parameter in a key, a text and the path of a file", `
+        import { table } from "pkg";
+        import { itemOf } from "./Item.js";
+        import { tagged, valueBy } from "./own.js";
+        tagged(table.tagged()).trim();
+        itemOf(table.box()).trim();
+        const states: ("known" | "unknown")[] = ["known"];
+        valueBy(states, table.states()).trim();`],
     ["what an own component is given, of a type that a package says", `
         import { thing } from "pkg";
         const List = <T,>(props: { rows: T[]; text: (row: T) => string }): string => props.rows.map(props.text).join();
@@ -944,6 +955,10 @@ const WRONG: Wrong[] = [
     ["nor one with the name of the process", ["TS2355"], `
         const process = { exit(code: number): number { return code; } };
         export function leave(): string { process.exit(1); }`],
+    ["a key and a text that are not the ones of a type, next to a value of a package", ["TS2322", "TS2322"], `
+        import { table } from "pkg";
+        import { tagged } from "./own.js";
+        tagged({ T: 1, kind: "S", value: table.read() });`],
     ["an own table read with any text", ["TS7053"], `
         import { STYLES } from "./own.js";
         export const style = ({ size = "md" }) => STYLES[size];`],
