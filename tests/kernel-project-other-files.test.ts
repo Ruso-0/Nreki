@@ -191,6 +191,18 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
         expect(errorsOf(await checkFile(kernel, "src/late.ts", "export const late = 1;\n"))).toEqual([]);
     });
 
+    it.each(["as it was checked", "in another way", "not at all"])("goes on well after the check of a native edit that is then written %s", async how => {
+        const waits = { "src/passes.ts": 'export { late } from "./late.js";\n', "src/reads.ts": 'import { late } from "./passes.js";\nexport const read = late(text => text.length);\n' };
+        const { root, kernel } = project(options, waits), late = "export const late = (measure: (text: string) => number): number => measure('a');\n";
+        const isThere = how !== "not at all"; // until that file is, `text` has no type
+        expect((await kernel.previewAtomicBatch([{ targetFile: path.join(root, "src/late.ts"), proposedContent: late }])).safe).toBe(true);
+        if (isThere) fs.writeFileSync(path.join(root, "src/late.ts"), how === "in another way" ? late.replace("text: string", "text: boolean") : late);
+        await kernel.notifyExternalChange([path.join(root, "src/late.ts")]);
+        expect(errorsOf(await checkFile(kernel, "src/passes.ts", `${waits["src/passes.ts"]}export const more = 1;\n`))).toEqual([]);
+        expect(errorsOf(await checkFile(kernel, "src/more.ts", 'import { read } from "./reads.js";\nexport const more: string = read;\n'))).toEqual(isThere ? ["src/more.ts TS2322"] : []);
+        expect(errorsOf(await checkFile(kernel, "src/passes.ts", "export {};\n"))).toEqual(["src/reads.ts TS2305", ...(isThere ? ["src/reads.ts TS7006"] : [])]);
+    });
+
     /** The first time and the ones after it: before, only the first good edit was refused. */
     const expectGoodAndBad = async (kernel: NrekiKernel): Promise<void> => {
         for (let turn = 0; turn < 3; turn++) expect(errorsOf(await checkFile(kernel, "src/alone.ts", ALONE.replace("1", String(turn + 2))))).toEqual([]);

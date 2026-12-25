@@ -165,6 +165,8 @@ export class NrekiKernel {
     private projectBaselineStale = false;
     /** The build from before the edits that wait for their commit. */
     private buildBeforeEdits?: ts.EmitAndSemanticDiagnosticsBuilderProgram;
+    /** The last edits that were checked and taken back. A native tool writes them next (see takeCheckedBuild). */
+    private checkedEdits?: { build: ts.EmitAndSemanticDiagnosticsBuilderProgram; files: readonly string[] };
     /**
      * Inside reviewAppliedEdits: a declaration file's contracts are not compared. On a 2,700-line index.d.ts each side
      * took 5.8 s, and the agent waited 48 s for three checks (A/B of 2026-12-17); its new errors are still reported.
@@ -826,7 +828,7 @@ export class NrekiKernel {
         await this.flushExternalChangesLocked();
         const isBehind = ({ targetFile }: NrekiEdit): boolean => this.tsBackend.isBehind(this.toPosix(path.resolve(this.projectRoot, targetFile)));
         if (this.mode === "project" && this.mutatedFiles.size === 0 && (this.projectBaselineStale || edits.some(isBehind))) {
-            this.tsBackend.updateProgram();
+            this.tsBackend.updateProgram(this.takeCheckedBuild());
             this.tsBackend.captureBaseline(undefined, this.mode);
             this.projectBaselineStale = false;
         }
@@ -1208,7 +1210,7 @@ export class NrekiKernel {
             /** Notes again the errors from before the edit, and checks the edit with them. */
             const lookAgain = async (): Promise<NrekiInterceptResult> => {
                 await undo();
-                const from = this.tsBackend.hasSavedErrors ? undefined : buildBefore;
+                const from = this.tsBackend.hasSavedErrors ? undefined : this.takeCheckedBuild() ?? buildBefore;
                 this.tsBackend.purgeCache();
                 this.tsBackend.updateProgram(from);
                 this.tsBackend.captureBaseline(undefined, this.mode);
@@ -2290,6 +2292,7 @@ export class NrekiKernel {
         this.mutatedFiles.clear();
         this.diskExpectations.clear();
         this.buildBeforeEdits = undefined;
+        this.checkedEdits = undefined;
 
         for (const { target, backup } of physicalUndoLog) {
             if (/\.pyi$/i.test(target) && (!backup || !fs.existsSync(target))) this.notifyStubPresence(target);
@@ -2372,6 +2375,8 @@ export class NrekiKernel {
             // WARM-PATH: Advance clock to invalidate cached files.
             // Only destroy builderProgram if it doesn't exist yet.
             this.logicalTime += 1000;
+            const build = this.tsBackend.tsBuilder;
+            this.checkedEdits = this.mode === "project" && this.buildBeforeEdits && build ? { build, files: touched } : undefined;
             this.tsBackend.updateProgram(this.buildBeforeEdits);
             this.buildBeforeEdits = undefined;
                 // DR/LS synced via tsBackend
@@ -2380,6 +2385,14 @@ export class NrekiKernel {
             // LSP overlays of the discarded transaction go back to disk content (I-01).
             await this.resyncSidecarsFromDisk(touched);
             if (!quiet) logger.warn("Hard rollback executed. VFS purged.");
+    }
+
+    /** The build of the last edits that were checked and taken back, if the disk has them now: their check is still good. */
+    private takeCheckedBuild(): ts.EmitAndSemanticDiagnosticsBuilderProgram | undefined {
+        const { checkedEdits } = this;
+        this.checkedEdits = undefined;
+        const isWritten = checkedEdits?.files.every(file => checkedEdits.build.getSourceFile(file)?.text === this.tsBackend.host.readFile(file));
+        return isWritten ? checkedEdits?.build : undefined;
     }
 
     // ─── Utilities ─────────────────────────────────────────────────
@@ -2752,7 +2765,7 @@ export class NrekiKernel {
                 if (this.mode === "hologram") this.buildShadowLookups();
                 this.tsBackend.releaseMutatedDocuments(new Set(changed));
                 this.logicalTime += 1000;
-                this.tsBackend.updateProgram();
+                this.tsBackend.updateProgram(this.takeCheckedBuild());
                 // Taken by the next edit that needs it. Taken here, it held the server 1 s after every native Edit
                 // of a 390-file project once the compiler had started, and the agent's next hook waited for it.
                 if (this.mode === "project") this.projectBaselineStale = true;
