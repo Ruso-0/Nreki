@@ -8,17 +8,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Addon } from "../src/native/accelerator.js";
 
 /** Every specifier accelerator.ts's require() was asked for. */
 const requested: string[] = [];
 let requireFails = false;
 
-vi.mock("module", async (importOriginal) => {
-    const actual = await importOriginal<typeof import("module")>();
+vi.mock(import("module"), async (importOriginal) => {
+    const actual = await importOriginal();
     return {
         ...actual,
         createRequire: (from: string | URL) => {
-            const real = actual.createRequire(from), load: (id: string) => object = real;
+            const real = actual.createRequire(from), load: (id: string) => Addon = real;
             return Object.assign((id: string) => {
                 requested.push(id);
                 if (requireFails && (id.endsWith(".node") || id.startsWith("@nreki/"))) throw new Error(`Cannot find module '${id}'`);
@@ -31,11 +32,12 @@ vi.mock("module", async (importOriginal) => {
 const realLstat = fs.lstatSync;
 /** lstat answers for the addon's path only; every other path is the real one. */
 function addonLstat(answer: "file" | "link" | "missing"): void {
-    vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike) => {
-        if (!String(target).endsWith(".node")) return realLstat(target);
+    vi.spyOn(fs, "lstatSync").mockImplementation(target => {
+        const stat = realLstat(String(target).endsWith(".node") ? __filename : target);
+        if (!String(target).endsWith(".node")) return stat;
         if (answer === "missing") throw Object.assign(new Error(`ENOENT: ${String(target)}`), { code: "ENOENT" });
-        return { isFile: () => answer === "file", isSymbolicLink: () => answer === "link" };
-    }) as typeof fs.lstatSync);
+        return Object.assign(stat, { isFile: () => answer === "file", isSymbolicLink: () => answer === "link" });
+    });
 }
 
 async function freshAccelerator() {

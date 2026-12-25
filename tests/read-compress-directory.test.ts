@@ -41,7 +41,7 @@ describe("nreki_code action:\"read\" — directory and missing-file guards", () 
 
         expect(result.isError).toBe(true);
         expect(result.content[0].type).toBe("text");
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path is a directory/i);
         expect(text).toMatch(/nreki_navigate/);
         expect(text).not.toMatch(/EISDIR/i);
@@ -51,7 +51,7 @@ describe("nreki_code action:\"read\" — directory and missing-file guards", () 
         const result = await handleCode("read", { action: "read", path: "does/not/exist.ts" }, deps);
 
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path not found/i);
         expect(text).toMatch(/nreki_navigate/);
     });
@@ -78,7 +78,7 @@ describe("nreki_code action:\"compress\" — directory and missing-file guards",
 
         expect(result.isError).toBe(true);
         expect(result.content[0].type).toBe("text");
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path is a directory/i);
         expect(text).toMatch(/nreki_navigate/);
         expect(text).not.toMatch(/EISDIR/i);
@@ -88,7 +88,7 @@ describe("nreki_code action:\"compress\" — directory and missing-file guards",
         const result = await handleCode("compress", { action: "compress", path: "ghost.ts" }, deps);
 
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path not found/i);
     });
 });

@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import { defined } from "./defined.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -143,10 +144,10 @@ export function getUserId(): string {
         expect(result.safe).toBe(false);
         expect(result.exitCode).toBe(2);
         expect(result.structured).toBeDefined();
-        expect(result.structured!.length).toBeGreaterThan(0);
+        expect(defined(result.structured).length).toBeGreaterThan(0);
 
         // Should mention a type error
-        const codes = result.structured!.map(e => e.code);
+        const codes = defined(result.structured).map(e => e.code);
         expect(codes.some(c => c.startsWith("TS"))).toBe(true);
     });
 

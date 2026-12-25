@@ -17,6 +17,7 @@
 import { describe, it, expect } from "vitest";
 import { extractTypeIO } from "../src/utils/type-extractor.js";
 import { ASTParser } from "../src/parser.js";
+import { defined } from "./defined.js";
 
 // ─── Direct extractor sanity (regression check on arrow signatures) ───
 
@@ -85,8 +86,8 @@ describe("ASTParser modern-TS gate (Phase 5 C.4.A.9)", () => {
         // reported either as "func" (arrow_func capture) or as "var"
         // (var_decl capture). Both code paths now route through
         // extractTypeIO so the assertion is identical.
-        expect(arrow!.consumes ?? []).toContain("Args");
-        expect(arrow!.produces ?? []).toContain("App");
+        expect(defined(arrow).consumes ?? []).toContain("Args");
+        expect(defined(arrow).produces ?? []).toContain("App");
     });
 
     it("class declaration emits Type IO from its constructor / method signatures", async () => {
@@ -98,7 +99,7 @@ describe("ASTParser modern-TS gate (Phase 5 C.4.A.9)", () => {
         const cls = chunks.find(c => c.nodeType === "class" && c.symbolName === "UserService");
         expect(cls).toBeDefined();
         // The first (...) in the class body is the constructor signature.
-        const consumes = cls!.consumes ?? [];
+        const consumes = defined(cls).consumes ?? [];
         expect(consumes.includes("Repo") || consumes.includes("Logger")).toBe(true);
     });
 
@@ -108,7 +109,7 @@ describe("ASTParser modern-TS gate (Phase 5 C.4.A.9)", () => {
         );
         const iface = chunks.find(c => c.nodeType === "interface" && c.symbolName === "User");
         expect(iface).toBeDefined();
-        expect(iface!.produces).toEqual(["User"]);
+        expect(defined(iface).produces).toEqual(["User"]);
     });
 
     it("type alias emits produces=[symbol_name]", async () => {
@@ -117,7 +118,7 @@ describe("ASTParser modern-TS gate (Phase 5 C.4.A.9)", () => {
         );
         const ta = chunks.find(c => c.nodeType === "type" && c.symbolName === "ID");
         expect(ta).toBeDefined();
-        expect(ta!.produces).toEqual(["ID"]);
+        expect(defined(ta).produces).toEqual(["ID"]);
     });
 
     it("untyped arrow does not emit phantom edges (no-spam)", async () => {
@@ -128,7 +129,7 @@ describe("ASTParser modern-TS gate (Phase 5 C.4.A.9)", () => {
         expect(arrow).toBeDefined();
         // Type IO may be undefined OR empty arrays; the invariant is
         // no spurious entries.
-        expect((arrow!.consumes ?? []).length).toBe(0);
-        expect((arrow!.produces ?? []).length).toBe(0);
+        expect((defined(arrow).consumes ?? []).length).toBe(0);
+        expect((defined(arrow).produces ?? []).length).toBe(0);
     });
 });

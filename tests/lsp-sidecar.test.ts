@@ -5,6 +5,7 @@ import * as os from "os";
 import { fileURLToPath } from "url";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
 import type { Json } from "../src/utils/json.js";
+import { defined } from "./defined.js";
 
 // ─── Paths ──────────────────────────────────────────────────────────
 
@@ -263,7 +264,7 @@ describe("LspSidecarBase (mock LSP server)", () => {
         sidecar = new MockLspSidecar(tmpDir, "unfixable", { MOCK_LSP_PUSH: "1" });
         await sidecar.boot();
         const testFile = path.join(tmpDir, "test.py");
-        const pulls = () => sidecar!.sent.filter(m => m === "textDocument/diagnostic").length;
+        const pulls = () => defined(sidecar).sent.filter(m => m === "textDocument/diagnostic").length;
 
         expect(await sidecar.validateEdits([{ filePath: testFile, content: "x" }])).toHaveLength(1);
         expect(sidecar.hasPullDiagnostics()).toBe(false);

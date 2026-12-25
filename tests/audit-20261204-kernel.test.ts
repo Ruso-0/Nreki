@@ -11,18 +11,19 @@ import Parser from "web-tree-sitter";
 import { fileURLToPath } from "url";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { classifyAndGenerateShadow } from "../src/hologram/shadow-generator.js";
+import { defined } from "./defined.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const tmpDirs: string[] = [];
 afterEach(() => {
-    while (tmpDirs.length > 0) {
-        const d = tmpDirs.pop()!;
+    for (let d = tmpDirs.pop(); d; d = tmpDirs.pop()) {
         try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
     }
 });
 
-function writeTsconfig(root: string, compilerOptions: Record<string, unknown>, include: string[] = ["./**/*.ts"]): string {
+function writeTsconfig(root: string, compilerOptions: JsonObject, include: string[] = ["./**/*.ts"]): string {
     const file = path.join(root, "tsconfig.json");
     fs.writeFileSync(file, JSON.stringify({
         compilerOptions: {
@@ -35,7 +36,7 @@ function writeTsconfig(root: string, compilerOptions: Record<string, unknown>, i
     return file;
 }
 
-function makeProject(files: Record<string, string>, compilerOptions: Record<string, unknown>, include?: string[]): string {
+function makeProject(files: Record<string, string>, compilerOptions: JsonObject, include?: string[]): string {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-a1-"));
     tmpDirs.push(root);
     for (const [rel, content] of Object.entries(files)) {
@@ -114,12 +115,12 @@ describe("A1: an external tsconfig change is re-parsed, not only re-checked", ()
 
         await kernel.notifyExternalChange([writeTsconfig(dir, { strict: true })]);
 
-        const internals = kernel as unknown as { compilerOptions: ts.CompilerOptions; rootNames: Set<string> };
-        expect(internals.compilerOptions.strict).toBe(true);
-        expect(internals.compilerOptions.noEmit).toBe(false);
-        expect(internals.compilerOptions.declaration).toBe(true);
-        expect(internals.compilerOptions.emitDeclarationOnly).toBe(true);
-        expect([...internals.rootNames].every(f => /\.d\.[mc]?ts$/i.test(f))).toBe(true);
+        const options = kernel["compilerOptions"];
+        expect(options.strict).toBe(true);
+        expect(options.noEmit).toBe(false);
+        expect(options.declaration).toBe(true);
+        expect(options.emitDeclarationOnly).toBe(true);
+        expect([...kernel["rootNames"]].every(f => /\.d\.[mc]?ts$/i.test(f))).toBe(true);
 
         const r = await kernel.interceptAtomicBatch([{ targetFile: path.join(dir, "a.ts"), proposedContent: IMPLICIT_ANY }]);
         expect(r.safe).toBe(false);
@@ -129,25 +130,27 @@ describe("A1: an external tsconfig change is re-parsed, not only re-checked", ()
 
 // ─── M3 ─────────────────────────────────────────────────────────────
 
-type Patchable = Record<string, (sf?: ts.SourceFile, token?: ts.CancellationToken) => readonly ts.Diagnostic[]>;
+type Check = (sf?: ts.SourceFile, token?: ts.CancellationToken) => readonly ts.Diagnostic[];
+/** TypeScript publishes getSemanticDiagnostics(); its builder asks the program for this one, that its types leave out. */
+const hasBuilderCheck = (program: ts.Program): program is ts.Program & { getBindAndCheckDiagnostics: Check } =>
+    "getBindAndCheckDiagnostics" in program && typeof program.getBindAndCheckDiagnostics === "function";
 
 /** The project files whose semantic diagnostics the kernel computes while `run` runs. */
 async function filesChecked(kernel: NrekiKernel, run: () => Promise<void>): Promise<string[]> {
-    const backend = (kernel as unknown as {
-        tsBackend: { updateProgram(): void; builderProgram?: ts.EmitAndSemanticDiagnosticsBuilderProgram };
-    }).tsBackend;
+    const backend = kernel["tsBackend"];
     const checked = new Set<string>();
     const original = backend.updateProgram.bind(backend);
     backend.updateProgram = () => {
         original();
-        const program = backend.builderProgram!.getProgram() as unknown as Patchable;
-        for (const name of ["getSemanticDiagnostics", "getBindAndCheckDiagnostics"]) {
-            const fn = program[name].bind(program);
-            program[name] = (sf, token) => {
-                if (sf && !sf.isDeclarationFile) checked.add(path.basename(sf.fileName));
-                return fn(sf, token);
-            };
-        }
+        const program = defined(backend["builderProgram"]).getProgram();
+        const noted = (check: Check): Check => (sf, token) => {
+            if (sf && !sf.isDeclarationFile) checked.add(path.basename(sf.fileName));
+            return check(sf, token);
+        };
+        if (!hasBuilderCheck(program)) throw new Error("This TypeScript checks a file through another method");
+        program.getBindAndCheckDiagnostics = noted(program.getBindAndCheckDiagnostics.bind(program));
+        const semantic = program.getSemanticDiagnostics.bind(program);
+        program.getSemanticDiagnostics = (sf, token) => { if (sf && !sf.isDeclarationFile) checked.add(path.basename(sf.fileName)); return semantic(sf, token); };
     };
     try { await run(); } finally { backend.updateProgram = original; }
     return [...checked].sort();

@@ -10,9 +10,10 @@ import { TokenMonitor } from "../src/monitor.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import type { NativeEditRequest } from "../src/hooks/native-edit-ipc.js";
 import type { RouterDependencies } from "../src/router.js";
+import { defined } from "./defined.js";
 
 const cleanup: Array<() => void> = [];
-afterEach(() => { vi.restoreAllMocks(); while (cleanup.length) cleanup.pop()!(); });
+afterEach(() => { vi.restoreAllMocks(); for (let clean = cleanup.pop(); clean; clean = cleanup.pop()) clean(); });
 const edit = (old_string: string, new_string: string, replace_all?: boolean): NativeEditRequest => ({
     tool_name: "Edit", tool_input: { file_path: "a.ts", old_string, new_string, replace_all },
 });
@@ -80,7 +81,7 @@ describe("native preflight validation", () => {
     it("allows a valid edit without changing disk or leaving VFS writes", async () => {
         const { file, deps } = fixture();
         expect(await validateNativeEdit(edit("= 1", "= 2"), deps)).toEqual({ status: "allow" });
-        await deps.kernel!.commitToDisk();
+        await defined(deps.kernel).commitToDisk();
         expect(fs.readFileSync(file, "utf8")).toBe("export const count: number = 1;\n");
     });
     it("returns the compiler error and preserves disk on type rejection", async () => {
@@ -174,7 +175,7 @@ describe("native preflight validation", () => {
         fs.writeFileSync(path.join(root, "pkg/tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, composite: true }, include: ["*.ts"] }));
         fs.writeFileSync(path.join(root, "pkg/api.ts"), "export function value(): number { return 1; }");
         fs.writeFileSync(path.join(root, "pkg/caller.ts"), 'import { value } from "./api"; export const result: number = value();');
-        const preview = vi.spyOn(deps.kernel!, "previewAtomicBatch");
+        const preview = vi.spyOn(defined(deps.kernel), "previewAtomicBatch");
         const result = await validateNativeEdit({ tool_name: "Write", tool_input: { file_path: "pkg/api.ts", content: 'export function value(): string { return "bad"; }' } }, deps);
         expect(result.status).toBe("deny");
         expect(result.error).toContain("batch_edit");
@@ -225,10 +226,10 @@ describe("native preflight validation", () => {
         const { root, deps } = fixture();
         const file = path.join(root, "service.py");
         fs.writeFileSync(file, "def compute(a: int) -> int:\n    return a + 1\n");
-        vi.spyOn(deps.kernel!, "isBooted").mockReturnValue(true);
-        vi.spyOn(deps.kernel!, "getSemanticCoverage").mockReturnValue({ backend: "lsp", languageId: "python" });
+        vi.spyOn(defined(deps.kernel), "isBooted").mockReturnValue(true);
+        vi.spyOn(defined(deps.kernel), "getSemanticCoverage").mockReturnValue({ backend: "lsp", languageId: "python" });
         vi.spyOn(deps.engine, "findDependents").mockResolvedValue([]);
-        const preview = vi.spyOn(deps.kernel!, "previewAtomicBatch").mockResolvedValueOnce({
+        const preview = vi.spyOn(defined(deps.kernel), "previewAtomicBatch").mockResolvedValueOnce({
             safe: true,
             exitCode: 0,
             latencyMs: "0.00",
@@ -299,10 +300,10 @@ describe("native preflight validation", () => {
         const { root, deps } = fixture();
         const file = path.join(root, "api.py");
         fs.writeFileSync(file, "def amount():\n    return 1\n");
-        vi.spyOn(deps.kernel!, "isBooted").mockReturnValue(true);
-        vi.spyOn(deps.kernel!, "getSemanticCoverage").mockReturnValue({ backend: "lsp", languageId: "python" });
+        vi.spyOn(defined(deps.kernel), "isBooted").mockReturnValue(true);
+        vi.spyOn(defined(deps.kernel), "getSemanticCoverage").mockReturnValue({ backend: "lsp", languageId: "python" });
         const graph = vi.spyOn(deps.engine, "findDependents").mockResolvedValue(["caller.py"]);
-        const preview = vi.spyOn(deps.kernel!, "previewAtomicBatch").mockResolvedValue({
+        const preview = vi.spyOn(defined(deps.kernel), "previewAtomicBatch").mockResolvedValue({
             safe: true, exitCode: 0, latencyMs: "0.00", lspCoverage: [{ languageId: "python", checked: 1, skipped: 0 }],
         });
         const result = await validateNativeEdit({ tool_name: "Edit", tool_input: { file_path: "api.py", old_string: "return 1", new_string: "return 2" } }, deps);

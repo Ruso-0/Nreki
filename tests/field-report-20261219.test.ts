@@ -11,12 +11,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { auditWebPage, resolveAuditTarget } from "../src/web-audit.js";
 import { findAuditBrowser } from "../src/utils/audit-browser.js";
+import { listenLocally } from "../src/utils/port-of.js";
 
 let root: string;
 const servers: http.Server[] = [];
@@ -69,8 +69,7 @@ describe("the audit says which of the page's requests it blocked, and only those
             const hits: string[] = [];
             const other = http.createServer((req, res) => { hits.push(req.url ?? ""); res.end("x"); });
             servers.push(other);
-            await new Promise<void>(resolve => other.listen(0, "127.0.0.1", () => resolve()));
-            const port = (other.address() as AddressInfo).port;
+            const port = await listenLocally(other);
             writeFileSync(path.join(root, "page.html"), "<!doctype html><title>t</title><link rel=icon href=\"data:,\">" +
                 `<p>hello</p><img src="http://127.0.0.1:${port}/elsewhere.png">`);
             const report = await auditWebPage(root, { path: "page.html", viewports: [390] });

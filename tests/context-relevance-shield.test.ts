@@ -5,9 +5,9 @@ import path from "node:path";
 import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { handleRead } from "../src/handlers/code/read.js";
-import type { RouterDependencies } from "../src/router.js";
 import { SessionOutput } from "../src/session-output.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import { partsOf } from "./router-parts.js";
 
 describe("Context selection and dense reads", () => {
     let root: string, engine: NrekiEngine;
@@ -45,7 +45,7 @@ describe("Context selection and dense reads", () => {
                 score: i === 0 ? 100 : runnerUpScore / i };
         }));
         vi.spyOn(engine, "search").mockResolvedValue(hits);
-        const response = await handleContext({ action: "context", query, token_budget: 300 }, { engine } as RouterDependencies);
+        const response = await handleContext({ action: "context", query, token_budget: 300 }, partsOf(engine));
         return response.content[0].text;
     }
 
@@ -70,7 +70,7 @@ describe("Context selection and dense reads", () => {
         const remember = vi.spyOn(sessionOutput, "remember");
         const result = await handleContext({
             action: "context", query: "inspect `preview`", path: "dispatch.js", token_budget: 300,
-        }, { engine, sessionOutput } as RouterDependencies);
+        }, partsOf(engine, { sessionOutput }));
         const text = result.content[0].text;
         expect(text).toContain("function preview()");
         expect(text).toContain('compress focus:"preview"');
@@ -97,7 +97,7 @@ describe("Context selection and dense reads", () => {
         const sessionOutput = new SessionOutput();
         const receipt = vi.spyOn(sessionOutput, "remember");
         const usage = vi.spyOn(engine, "logUsage");
-        const result = await handleRead({ action: "read", path: "dense.js" }, { engine, sessionOutput } as RouterDependencies);
+        const result = await handleRead({ action: "read", path: "dense.js" }, partsOf(engine, { sessionOutput }));
         const text = result.content[0].text ?? "";
         const shown = estimateTokens(text);
         expect(text).toContain("AUTO-SHIELD");

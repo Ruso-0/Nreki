@@ -11,7 +11,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
-import net, { type AddressInfo } from "node:net";
+import net, {  } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,9 @@ import { auditWebPage } from "../src/web-audit.js";
 import { findAuditBrowser } from "../src/utils/audit-browser.js";
 import { auditEgressPolicy, startEgressProxy, vetDestination, type EgressLookup, type EgressPolicy } from "../src/utils/audit-egress.js";
 import { messageOf } from "../src/utils/errors.js";
+import { defined } from "./defined.js";
+import { onText } from "../src/utils/chunks.js";
+import { portOf } from "../src/utils/port-of.js";
 
 let root: string;
 const servers: http.Server[] = [];
@@ -39,7 +42,7 @@ async function serve(host: string, handler: http.RequestListener): Promise<numbe
         server.once("error", reject);
         server.listen(0, host, () => resolve());
     });
-    return (server.address() as AddressInfo).port;
+    return portOf(server);
 }
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
@@ -155,7 +158,7 @@ describe("F4: the egress policy, address by address", () => {
             req.on("connect", (res, socket) => resolve({ status: res.statusCode ?? 0, body: "", socket }));
             req.on("response", res => {
                 let body = "";
-                res.on("data", (c: Buffer) => { body += String(c); });
+                onText(res, text => { body += text; });
                 res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
             });
             req.on("error", reject);
@@ -172,13 +175,14 @@ describe("F4: the egress policy, address by address", () => {
             expect(page).toMatchObject({ status: 200, body: "site" });
             const tunnel = await viaProxy({ method: "CONNECT", path: `127.0.0.1:${sitePort}` });
             expect(tunnel.status).toBe(200);
+            const socket = defined(tunnel.socket);
             const reply = await new Promise<string>(resolve => {
                 let data = "";
-                tunnel.socket!.on("data", c => { data += c; if (data.includes("site")) resolve(data); });
-                tunnel.socket!.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${sitePort}\r\nConnection: close\r\n\r\n`);
+                onText(socket, text => { data += text; if (data.includes("site")) resolve(data); });
+                socket.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${sitePort}\r\nConnection: close\r\n\r\n`);
             });
             expect(reply).toMatch(/^HTTP\/1\.1 200/);
-            tunnel.socket!.destroy();
+            socket.destroy();
         } finally {
             await proxy.close();
         }

@@ -6,10 +6,10 @@ import { execFileSync } from "node:child_process";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
 import { contextForTerms } from "../src/handlers/context-terms.js";
-import type { RouterDependencies } from "../src/router.js";
 import { ExactChunks } from "../src/search/exact-chunks.js";
 import { FastGrepRAMCache } from "../src/search/fastgrep-cache.js";
 import { GrepBudget } from "../src/search/regex-texts.js";
+import { partsOf } from "./router-parts.js";
 
 describe("context exact prefilter agrees with SQLite", () => {
     let root: string, db: NrekiDB, cache: FastGrepRAMCache, a: string, b: string;
@@ -133,7 +133,7 @@ describe("context exact prefilter agrees with SQLite", () => {
         });
         vi.spyOn(engine, "passageIndex").mockResolvedValue({ total: db.chunkCount(), files: () => [file], byWords: () => [], holding });
         try {
-            await contextForTerms({ engine } as RouterDependencies, "needle", [], ["needle"], yes, () => null, "");
+            await contextForTerms(partsOf(engine), "needle", [], ["needle"], yes, () => null, "");
             expect(holding).toHaveBeenCalledOnce();
             expect(fallback).not.toHaveBeenCalled();
         } finally { engine.shutdown(); }

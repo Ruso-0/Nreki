@@ -16,7 +16,7 @@ import { AstSandbox } from "../src/ast-sandbox.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleBatchEdit, handleEdit } from "../src/handlers/code/edit.js";
 import { batchSemanticEdit, type BatchEditOp } from "../src/semantic-edit.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 const CACHE = [
     "import { join } from \"node:path\";",
@@ -241,7 +241,7 @@ describe("batch_edit handler", () => {
         fs.writeFileSync(file, CACHE);
         const engine = new NrekiEngine({ dbPath: path.join(project, ".nreki.db"), watchPaths: [project] });
         try {
-            const deps = { engine, sandbox } as RouterDependencies;
+            const deps = partsOf(engine, { sandbox });
             const missing = await handleBatchEdit({ action: "batch_edit", edits: [{ path: "cache.ts", new_code: "export function first(): number {\n    return 10;\n}" }] }, deps);
             expect(missing.isError).toBe(true);
             expect(missing.content[0].text).toContain("symbol");

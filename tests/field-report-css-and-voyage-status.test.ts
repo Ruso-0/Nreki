@@ -9,8 +9,8 @@ import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { handleStatus } from "../src/handlers/guard.js";
 import { TokenMonitor } from "../src/monitor.js";
-import type { RouterDependencies } from "../src/router.js";
 import { voyageRequest } from "./voyage-request.js";
+import { partsOf } from "./router-parts.js";
 
 function textOf(r: { content: Array<{ text?: string }> }): string {
     return r.content.map(c => c.text ?? "").join("\n");
@@ -123,7 +123,7 @@ describe("Field report fixes: fast_grep pipe alternation, CSS context coupling, 
         const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
         engines.push(engine);
         await engine.ensureIndexed();
-        const deps = { engine } as RouterDependencies;
+        const deps = partsOf(engine);
 
         // 1. Multi-selector alternation that used to return "No matches found"
         const multi = textOf(await handleFastGrep({
@@ -156,7 +156,7 @@ describe("Field report fixes: fast_grep pipe alternation, CSS context coupling, 
         const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
         engines.push(engine);
         await engine.ensureIndexed();
-        const deps = { engine } as RouterDependencies;
+        const deps = partsOf(engine);
 
         const text = textOf(await handleContext({
             action: "context",
@@ -175,7 +175,7 @@ describe("Field report fixes: fast_grep pipe alternation, CSS context coupling, 
         const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
         engines.push(engine);
         await engine.ensureIndexed();
-        const deps = { engine } as RouterDependencies;
+        const deps = partsOf(engine);
 
         const text = textOf(await handleContext({
             action: "context",
@@ -234,7 +234,7 @@ describe("Field report fixes: fast_grep pipe alternation, CSS context coupling, 
         let failQuery = false;
         let wrongDim = true;
         vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-            const body = voyageRequest(init?.body);
+            const body = voyageRequest(init);
             if (String(url).endsWith("/rerank")) {
                 return Response.json({ data: body.documents.map((_, index) => ({ index, relevance_score: 1 / (index + 1) })) });
             }
@@ -260,10 +260,9 @@ describe("Field report fixes: fast_grep pipe alternation, CSS context coupling, 
         const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
         engines.push(engine);
         await engine.syncSemanticIndex();
-        const deps = {
-            engine,
+        const deps = partsOf(engine, {
             monitor: new TokenMonitor(),
-        } as unknown as RouterDependencies;
+        });
 
         const searchOk = textOf(await handleSearch({ action: "search", query: "two column verification layout", limit: 3 }, deps));
         expect(searchOk).toContain(`[dense: ${model}]`);

@@ -4,6 +4,17 @@ import {
     findRegexMatchesInChunk, RegexExecutionTimeout, RegexMatchLimitExceeded,
     runRegexInWorker, runRegexOverBatches, type RegexMatch,
 } from "../src/utils/regex-worker.js";
+import { defined } from "./defined.js";
+
+/** What these tests see of a thread: which one a message went to, and that it ends. Node says `any` of what a message holds. */
+interface Thread {
+    postMessage(this: Thread, message: { texts: string[]; pattern?: { source: string; flags: string; multiline: boolean } }): void;
+    terminate(this: Thread): Promise<number>;
+    unref(this: Thread): void;
+    listenerCount(event: "message" | "messageerror"): number;
+}
+const threads: Thread = Worker.prototype;
+const watchMessages = () => vi.spyOn(threads, "postMessage");
 
 afterEach(() => {
     vi.useRealTimers();
@@ -12,8 +23,8 @@ afterEach(() => {
 
 describe("persistent regex worker", () => {
     it("reuses one unreferenced thread and resets pattern, flags, offsets and multiline mode", async () => {
-        const sent = vi.spyOn(Worker.prototype, "postMessage");
-        const parked = vi.spyOn(Worker.prototype, "unref");
+        const sent = watchMessages();
+        const parked = vi.spyOn(threads, "unref");
         const texts = ["", "😀\r\n\r\nfoo\r\nFoo", "foo\nbar\n", "ÁRBOL\r\nárbol", "foo\u2028x"];
         const queries = [
             ["^foo$", "im"], ["^$", ""], ["foo\\nbar", ""], ["^foo$", ""],
@@ -26,14 +37,14 @@ describe("persistent regex worker", () => {
         expect(sent).toHaveBeenCalledTimes(queries.length);
         expect(new Set(sent.mock.contexts).size).toBe(1);
         expect(parked.mock.contexts).toContain(sent.mock.contexts[0]);
-        const worker = sent.mock.contexts[0] as Worker;
+        const worker = sent.mock.contexts[0];
         expect(worker.listenerCount("message")).toBe(0);
         expect(worker.listenerCount("messageerror")).toBe(0);
     });
 
     it("keeps a scan exclusive while its next batch awaits another regex search", async () => {
-        const sent = vi.spyOn(Worker.prototype, "postMessage");
-        const stopped = vi.spyOn(Worker.prototype, "terminate");
+        const sent = watchMessages();
+        const stopped = vi.spyOn(threads, "terminate");
         const matches: RegexMatch[][] = [];
         let call = 0;
         await runRegexOverBatches("foo", "", async () => {
@@ -53,8 +64,8 @@ describe("persistent regex worker", () => {
 
     it("discards a timed-out worker, without canceling a concurrent scan or leaking a reply", async () => {
         await runRegexInWorker("warm", "", ["warm"]);
-        const sent = vi.spyOn(Worker.prototype, "postMessage");
-        const stopped = vi.spyOn(Worker.prototype, "terminate");
+        const sent = watchMessages();
+        const stopped = vi.spyOn(threads, "terminate");
         const slow = runRegexInWorker("(\\w+){2,40}!", "", ["a".repeat(90)], 100);
         const fast = runRegexInWorker("ok", "", ["ok"]);
         await Promise.all([
@@ -68,9 +79,9 @@ describe("persistent regex worker", () => {
     });
 
     it("replaces a dead idle thread once without pulling or reporting a batch twice", async () => {
-        const sent = vi.spyOn(Worker.prototype, "postMessage");
+        const sent = watchMessages();
         await runRegexInWorker("warm", "", ["warm"]);
-        sent.mockImplementationOnce(function (this: Worker) { void this.terminate(); });
+        sent.mockImplementationOnce(() => { void defined(sent.mock.contexts.at(-1)).terminate(); });
         const inputs = [[], ["FOO"], ["x foo"]];
         const outputs: RegexMatch[][] = [];
         let pulls = 0;
@@ -90,9 +101,8 @@ describe("persistent regex worker", () => {
 
     it("stops after one replacement even when the new worker dies too", async () => {
         await runRegexInWorker("warm", "", ["warm"]);
-        const sent = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function (this: Worker) {
-            void this.terminate();
-        });
+        const sent = watchMessages();
+        sent.mockImplementation(() => { void defined(sent.mock.contexts.at(-1)).terminate(); });
         await expect(runRegexInWorker("x", "", ["x"])).rejects.toThrow("Regex worker exited during batch");
         expect(sent).toHaveBeenCalledTimes(2);
         expect(sent.mock.contexts[1]).not.toBe(sent.mock.contexts[0]);
@@ -101,33 +111,32 @@ describe("persistent regex worker", () => {
     it("does not renew the first batch deadline when a parked thread dies", async () => {
         await runRegexInWorker("warm", "", ["warm"]);
         const now = vi.spyOn(Date, "now").mockReturnValue(1000);
-        const sent = vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(function (this: Worker) {
+        const sent = watchMessages();
+        sent.mockImplementationOnce(() => {
             now.mockReturnValue(1600);
-            void this.terminate();
+            void defined(sent.mock.contexts.at(-1)).terminate();
         });
         await expect(runRegexInWorker("x", "", ["x"], 500)).rejects.toBeInstanceOf(RegexExecutionTimeout);
         expect(sent).toHaveBeenCalledTimes(1);
     });
 
     it("recovers after compilation failure, a truncated result and unexpected thread exit", async () => {
-        const sent = vi.spyOn(Worker.prototype, "postMessage");
+        const sent = watchMessages();
         await runRegexInWorker("warm", "", ["warm"]);
         await expect(runRegexInWorker("[", "", ["bad"])).rejects.toThrow("Invalid regular expression");
         expect(sent).toHaveBeenCalledTimes(2);
         await runRegexInWorker("warm", "", ["warm"]);
         await expect(runRegexInWorker("x", "", ["x".repeat(10_001)])).rejects.toBeInstanceOf(RegexMatchLimitExceeded);
         expect(sent).toHaveBeenCalledTimes(4);
-        sent.mockImplementationOnce(function (this: Worker) {
-            void this.terminate();
-        });
+        sent.mockImplementationOnce(() => { void defined(sent.mock.contexts.at(-1)).terminate(); });
         await expect(runRegexInWorker("x", "", ["x"])).rejects.toThrow("Regex worker exited during batch");
         expect(await runRegexInWorker("y", "", ["xyz"])).toEqual([[{ at: 1, len: 1, value: "y" }]]);
     });
 
     it("retires an idle thread and starts another only when a JS batch needs it", async () => {
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-        const sent = vi.spyOn(Worker.prototype, "postMessage");
-        const stopped = vi.spyOn(Worker.prototype, "terminate");
+        const sent = watchMessages();
+        const stopped = vi.spyOn(threads, "terminate");
         await runRegexInWorker("ok", "", ["ok"]);
         vi.advanceTimersByTime(60_000);
         expect(stopped.mock.contexts).toContain(sent.mock.contexts[0]);

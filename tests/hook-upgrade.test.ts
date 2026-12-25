@@ -15,7 +15,7 @@ import { unsafeWriteTarget } from "../src/utils/path-jail.js";
 import { codeOf } from "../src/utils/errors.js";
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 function tmp(prefix: string): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

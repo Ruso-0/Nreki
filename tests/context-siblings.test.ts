@@ -5,9 +5,9 @@ import path from "node:path";
 import { NrekiEngine } from "../src/engine.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { handleContext } from "../src/handlers/context-pack.js";
-import type { RouterDependencies } from "../src/router.js";
 import { SessionOutput } from "../src/session-output.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import { partsOf } from "./router-parts.js";
 
 describe("context for related functions in a small module", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-context-siblings-"));
@@ -34,7 +34,7 @@ describe("context for related functions in a small module", () => {
         const enforcer = new CognitiveEnforcer(dir, "new-session");
         const focused = vi.spyOn(enforcer, "registerFocusedSymbols");
         const raw = vi.spyOn(enforcer, "registerRawRead");
-        const deps = { engine, sessionOutput, enforcer } as RouterDependencies;
+        const deps = partsOf(engine, { sessionOutput, enforcer });
         const response = await handleContext({ action: "context", path: "labels.ts", query, token_budget }, deps);
         const text = response.content[0].text;
         const receipt = /Read receipt: (\S+)/.exec(text)?.[1] ?? "";

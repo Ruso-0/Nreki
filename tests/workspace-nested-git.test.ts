@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { findNestedGitRoot, listImmediateNestedGitRepos } from "../src/utils/project-filter.js";
 import { codeOf } from "../src/utils/errors.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 let root: string;
 let fixture: string;
@@ -88,7 +89,7 @@ async function connect(pinned = false) {
         stderr: "ignore",
     });
     await server.connect(transport);
-    return async (name: string, args: Record<string, unknown>) => {
+    return async (name: string, args: JsonObject) => {
         const result = await server.callTool({ name, arguments: args });
         return { error: !!result.isError, text: JSON.stringify(result.content) };
     };

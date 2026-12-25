@@ -10,7 +10,6 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { createRequire } from "module";
 import { fileURLToPath } from "url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -24,11 +23,13 @@ import { focusExcerpts } from "../src/focus-excerpts.js";
 import { SessionOutput } from "../src/session-output.js";
 import { generateRepoMap, repoMapToText } from "../src/repo-map.js";
 import type { RouterDependencies } from "../src/router.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
+import { loadPackage } from "../src/utils/load-package.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
-const require = createRequire(import.meta.url);
-const { get_encoding } = require("tiktoken") as typeof import("tiktoken");
+const { get_encoding } = loadPackage("tiktoken");
 const enc = get_encoding("o200k_base");
 const tok = (s: string): number => enc.encode(s).length;
 const textOf = (r: { content: Array<{ text?: string }> }) => r.content.map(c => c.text ?? "").join("\n");
@@ -161,7 +162,7 @@ describe("results carry no decoration", () => {
         await engine.initialize();
         await engine.indexDirectory(dir);
         enforcer = new CognitiveEnforcer(dir);
-        deps = { engine, enforcer } as unknown as RouterDependencies;
+        deps = partsOf(engine, { enforcer });
     });
     afterAll(() => {
         engine.shutdown();
@@ -374,7 +375,7 @@ describe("results carry no decoration", () => {
         const fresh = new CognitiveEnforcer(dir);
         const batch = { edits: [{ path: "large-local/src/pricing.ts", symbol: "applyDiscount" }] };
         expect(fresh.evaluate("nreki_code", "batch_edit", batch).blocked).toBe(true); // 240-line file, never read
-        await handleContext({ action: "context", query: "fix applyDiscount" }, { ...deps, enforcer: fresh } as RouterDependencies);
+        await handleContext({ action: "context", query: "fix applyDiscount" }, { ...deps, enforcer: fresh });
         expect(fresh.evaluate("nreki_code", "batch_edit", batch).blocked).toBe(false);
     });
 
@@ -434,7 +435,7 @@ describe("results carry no decoration", () => {
         expect(enforcer.evaluate("nreki_code", "batch_edit", { edits: [{ path: file, symbol: "collectDates" }] }).blocked).toBe(true);
         const receipt = text.match(/Read receipt: (\S+)/)?.[1];
         expect(receipt).toBeTruthy();
-        const delta = sessionOutput.delta(receipt!, path.join(dir, file), source);
+        const delta = sessionOutput.delta(defined(receipt), path.join(dir, file), source);
         expect(delta).toContain("d.setDate(88);");
         expect(delta).not.toContain("const first = d.toISOString();");
         expect(delta).not.toContain("return [first, d.toISOString()];");
@@ -449,7 +450,7 @@ describe("results carry no decoration", () => {
         });
         await engine.indexDirectory(dir);
         const text = textOf(await handleContext({ action: "context", query: "inspect prettyDate and toISOString", path: "corpus" }, deps));
-        const occurrence = text.split("\n").find(s => s.startsWith("toISOString at:"))!;
+        const occurrence = defined(text.split("\n").find(s => s.startsWith("toISOString at:")));
         expect(occurrence).toContain("const date0 = d.toISOString();");
         expect(occurrence.match(/date-conversion\.ts/g)).toHaveLength(1);
         for (const n of [2, 3, 4, 5, 6]) expect(occurrence).toContain(`L${n}`);
@@ -542,7 +543,7 @@ describe("context: a task that names no code and lists several issues", () => {
         engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki.db"), watchPaths: [dir] });
         await engine.initialize();
         await engine.indexDirectory(dir);
-        deps = { engine } as unknown as RouterDependencies;
+        deps = partsOf(engine);
     });
     afterAll(() => {
         engine.shutdown();
@@ -573,7 +574,7 @@ describe("context: a task that names no code and lists several issues", () => {
     it("a whole small file counts as read: editing it right away is not a blind edit", async () => {
         fs.rmSync(path.join(dir, ".nreki", "enforcer-state.json"), { force: true });
         const fresh = new CognitiveEnforcer(dir);
-        await handleContext({ action: "context", query: LIBRARY_TASK }, { ...deps, enforcer: fresh } as RouterDependencies);
+        await handleContext({ action: "context", query: LIBRARY_TASK }, { ...deps, enforcer: fresh });
         expect(fresh.evaluate("nreki_code", "batch_edit", { edits: [{ path: "src/shop/coupons.ts", symbol: "applyCoupons" }] }).blocked).toBe(false);
     });
 });

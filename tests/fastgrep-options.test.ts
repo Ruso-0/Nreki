@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { NrekiEngine } from "../src/engine.js";
 import { handleFastGrep } from "../src/handlers/navigate.js";
-import type { NavigateParams, RouterDependencies } from "../src/router.js";
+import type { NavigateParams } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -35,7 +36,7 @@ async function project(cold = false) {
         vi.spyOn(engine, "hasFreshIndex").mockReturnValue(false);
     } else await engine.ensureIndexed();
     return async (params: Partial<NavigateParams>) => {
-        const response = await handleFastGrep({ action: "fast_grep", query: "MARKER", ...params }, { engine } as RouterDependencies);
+        const response = await handleFastGrep({ action: "fast_grep", query: "MARKER", ...params }, partsOf(engine));
         return response.content[0].text;
     };
 }

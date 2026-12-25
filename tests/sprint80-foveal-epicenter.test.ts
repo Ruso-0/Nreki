@@ -20,13 +20,14 @@
  *  of tier. This test pins what is REAL today.
  */
 
-import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import { ASTParser } from "../src/parser.js";
 import { tfcCompress } from "../src/compressor-foveal.js";
 import type { NrekiEngine } from "../src/engine.js";
+import { routerParts } from "./router-parts.js";
 
 let tmpDir: string;
 let parser: ASTParser;
@@ -42,17 +43,16 @@ afterAll(() => {
 });
 
 /**
- * Build a minimal NrekiEngine stub sufficient for tfcCompress with
+ * An engine that indexed nothing: sufficient for tfcCompress with
  * crossFileOpts.maxCrossFile = 0 (no Type Ledger walk).
  */
 function makeStubEngine(): NrekiEngine {
-    return {
-        getParser: () => parser,
-        getProjectRoot: () => tmpDir,
-        findDependents: async () => [],
-        resolveImportSignatures: () => [],
-        incrementAutoContext: () => {},
-    } as unknown as NrekiEngine;
+    const { engine } = routerParts(tmpDir);
+    vi.spyOn(engine, "getParser").mockReturnValue(parser);
+    vi.spyOn(engine, "findDependents").mockResolvedValue([]);
+    vi.spyOn(engine, "resolveImportSignatures").mockReturnValue([]);
+    vi.spyOn(engine, "incrementAutoContext").mockReturnValue(undefined);
+    return engine;
 }
 
 /** Construct a synthetic TS file ≥100 lines with two large functions. */

@@ -16,6 +16,7 @@ import { dialogTexts } from "../src/init/voyage-prompt.js";
 import { batchSemanticEdit, semanticEdit, type BatchEditOp } from "../src/semantic-edit.js";
 import { LEGACY_TEMPLATE_LINE_HASHES } from "../src/utils/legacy-template-lines.js";
 import { normalizeTemplateLine } from "../src/utils/nreki-block.js";
+import { defined } from "./defined.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 
@@ -27,8 +28,7 @@ function mkTmp(prefix: string): string {
 }
 
 afterEach(() => {
-    while (tmpDirs.length > 0) {
-        const d = tmpDirs.pop()!;
+    for (let d = tmpDirs.pop(); d; d = tmpDirs.pop()) {
         try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* best effort */ }
     }
 });
@@ -209,7 +209,7 @@ describe("branding: every surface shows the official NREKI symbol and a legible 
         const page = await ctrl.dispatch({ method: "GET", pathname: "/", queryToken: ctrl.token });
         const uri = /<img class="wordmark" src="data:image\/svg\+xml;base64,([^"]+)"/.exec(page.body)?.[1];
         expect(uri).toBeDefined();
-        const svg = Buffer.from(uri!, "base64").toString("utf8");
+        const svg = Buffer.from(defined(uri), "base64").toString("utf8");
         // The card is always dark: the dark palette applies without asking prefers-color-scheme.
         expect(svg).not.toContain("prefers-color-scheme");
         expect(svg).toBe(template("nreki-logo.svg").replace("@media (prefers-color-scheme: dark)", "@media all"));

@@ -15,10 +15,11 @@ import { writeLegacyImage } from "./legacy-image.js";
 import { handleOutline, handleSearch } from "../src/handlers/navigate.js";
 import { handleEngram } from "../src/handlers/guard.js";
 import { ASTParser } from "../src/parser.js";
-import type { RouterDependencies } from "../src/router.js";
 import {
     ENGRAM_MAX_CHARS, engramHash, placeEngrams, qualifiedNames, resolveEngramTarget, type EngramSymbol,
 } from "../src/utils/engram-identity.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
 
 const JOBS = [
     "export class Alpha {",
@@ -36,7 +37,7 @@ const JOBS = [
 ].join("\n");
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 async function project(files: Record<string, string>) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-engram-"));
@@ -47,18 +48,18 @@ async function project(files: Record<string, string>) {
     const engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki-test.db"), watchPaths: [dir] });
     await engine.initialize();
     cleanups.push(() => { engine.shutdown(); fs.rmSync(dir, { recursive: true, force: true }); });
-    const deps = { engine } as unknown as RouterDependencies;
+    const deps = partsOf(engine);
     const text = (r: { content: Array<{ text?: string }> }) => r.content[0]?.text ?? "";
     return {
         dir, engine,
         engram: async (p: string, symbol: string, insight: string) =>
-            text(await handleEngram({ action: "engram", path: p, symbol, text: insight } as never, deps)),
-        outline: async (p: string) => text(await handleOutline({ action: "outline", path: p, signatures: true } as never, deps)),
+            text(await handleEngram({ action: "engram", path: p, symbol, text: insight }, deps)),
+        outline: async (p: string) => text(await handleOutline({ action: "outline", path: p, signatures: true }, deps)),
     };
 }
 
 const sym = (qualified: string, body: string, startLine = 1): EngramSymbol =>
-    ({ qualified, bare: qualified.split(".").pop()!, body, startLine });
+    ({ qualified, bare: defined(qualified.split(".").pop()), body, startLine });
 
 describe("qualifiedNames", () => {
     it("qualifies methods by their class and Go methods by their receiver", async () => {
@@ -152,7 +153,7 @@ describe("engram handlers end to end", () => {
         if (process.platform !== "win32") ctx.skip("drive-letter case only exists on Windows");
         const p = await project({ "src/jobs.ts": JOBS });
         const abs = path.join(p.dir, "src", "jobs.ts");
-        const flipped = abs.replace(/^([A-Za-z]):/, (_m, d: string) => (d === d.toUpperCase() ? d.toLowerCase() : d.toUpperCase()) + ":");
+        const flipped = abs.replace(/^[A-Za-z](?=:)/, drive => (drive === drive.toUpperCase() ? drive.toLowerCase() : drive.toUpperCase()));
         await p.engram(flipped.toUpperCase(), "Alpha", "ASSERT Alpha is the public entry");
         expect(await p.outline("src/jobs.ts")).toContain("[Engram]: ASSERT Alpha is the public entry");
     });
@@ -161,8 +162,8 @@ describe("engram handlers end to end", () => {
         const p = await project({ "src/jobs.ts": JOBS });
         await p.engine.indexDirectory(p.dir);
         await p.engram("src/jobs.ts", "Beta.run", "Beta.run must stay idempotent");
-        const deps = { engine: p.engine } as unknown as RouterDependencies;
-        const res = await handleSearch({ action: "search", query: "run number" } as never, deps);
+        const deps = partsOf(p.engine);
+        const res = await handleSearch({ action: "search", query: "run number" }, deps);
         const blocks = (res.content[0]?.text ?? "").split(/\n(?=\d+\. )/);
         const beta = blocks.find(b => b.includes("jobs.ts:L8-L10"));
         const alpha = blocks.find(b => b.includes("jobs.ts:L2-L4"));
@@ -193,8 +194,8 @@ describe("engram handlers end to end", () => {
         expect(fs.readFileSync(file, "utf8")).toContain("return 43;"); // Beta.run's body really changed
         await p.engine.indexFile(file);
 
-        const deps = { engine: p.engine } as unknown as RouterDependencies;
-        const res = await handleSearch({ action: "search", query: "run number" } as never, deps);
+        const deps = partsOf(p.engine);
+        const res = await handleSearch({ action: "search", query: "run number" }, deps);
         const blocks = (res.content[0]?.text ?? "").split(/\n(?=\d+\. )/);
         expect(blocks.find(b => b.includes("twins.ts:L7-L9"))).toContain("[Engram]: ASSERT Beta.run must hold the ledger lock");
         expect(blocks.find(b => b.includes("twins.ts:L2-L4")) ?? "").not.toContain("[Engram]");

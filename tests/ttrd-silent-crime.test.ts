@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import { defined } from "./defined.js";
 
 describe("TTRD: silent type degradation", () => {
     let tmpDir: string;
@@ -59,9 +60,9 @@ describe("TTRD: silent type degradation", () => {
 
         // TTRD catches the degradation
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.length).toBe(1);
+        expect(defined(result.regressions).length).toBe(1);
 
-        const reg = result.regressions![0];
+        const reg = defined(result.regressions)[0];
         expect(reg.symbol).toBe("initService");
 
         // Use toContain, not toBe. TypeChecker string format changes between TS versions.

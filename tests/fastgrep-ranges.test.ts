@@ -4,7 +4,8 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { handleFastGrep } from "../src/handlers/navigate.js";
-import type { NavigateParams, RouterDependencies } from "../src/router.js";
+import type { NavigateParams } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 describe("fast_grep symbol_ranges", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "fg-range-"));
@@ -23,7 +24,7 @@ describe("fast_grep symbol_ranges", () => {
     });
 
     async function grep(extra: Partial<NavigateParams> = {}) {
-        return (await handleFastGrep({ action: "fast_grep", query: "needle", ...extra }, { engine } as RouterDependencies)).content[0].text;
+        return (await handleFastGrep({ action: "fast_grep", query: "needle", ...extra }, partsOf(engine))).content[0].text;
     }
 
     it.each([false, true])("keeps the match line and adds only the innermost named range (regex=%s)", async regex => {

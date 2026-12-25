@@ -17,6 +17,7 @@ import { ASTParser } from "../src/parser.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleRead, handleCompress } from "../src/handlers/code/read.js";
 import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 let compressor: AdvancedCompressor;
 beforeAll(async () => {
@@ -161,7 +162,7 @@ describe("read is verbatim by default; skeletons are labeled", () => {
         fs.writeFileSync(path.join(dir, "big.ts"), body);
         engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki-test.db"), watchPaths: [dir] });
         await engine.initialize();
-        deps = { engine } as unknown as RouterDependencies;
+        deps = partsOf(engine);
     });
     afterAll(() => {
         try { engine.shutdown(); } catch { /* best effort */ }

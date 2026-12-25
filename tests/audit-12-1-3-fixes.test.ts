@@ -10,10 +10,11 @@ import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { ChronosMemory } from "../src/chronos-memory.js";
 import { handleCode, handleNavigate, type RouterDependencies } from "../src/router.js";
+import { defined } from "./defined.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 function makeProject(files: Record<string, string>): { dir: string; deps: RouterDependencies } {
@@ -76,22 +77,22 @@ describe("CognitiveEnforcer zero-false-positive alignment with compress & contex
         const comp = await handleCode("compress", { action: "compress", path: "src/billing.ts", focus: "InvoiceTotal" }, deps);
         expect(comp.isError).toBeFalsy();
         expect(comp.content[0]?.text).toContain("calculateInvoiceTotal");
-        expect(deps.enforcer!.evaluate("nreki_code", "edit", {
+        expect(defined(deps.enforcer).evaluate("nreki_code", "edit", {
             path: "src/billing.ts", symbol: "calculateInvoiceTotal", mode: "replace",
         }).blocked).toBe(false);
 
         // Unseen symbols remain protected
-        expect(deps.enforcer!.evaluate("nreki_code", "edit", {
+        expect(defined(deps.enforcer).evaluate("nreki_code", "edit", {
             path: "src/billing.ts", symbol: "InviteCodes.redeem", mode: "replace",
         }).blocked).toBe(true);
 
         // Focused qualified read on RecoveryCodes.redeem unlocks ONLY RecoveryCodes.redeem, NOT InviteCodes.redeem (F-09)
         const compMethod = await handleCode("compress", { action: "compress", path: "src/billing.ts", focus: "RecoveryCodes.redeem" }, deps);
         expect(compMethod.isError).toBeFalsy();
-        expect(deps.enforcer!.evaluate("nreki_code", "edit", {
+        expect(defined(deps.enforcer).evaluate("nreki_code", "edit", {
             path: "src/billing.ts", symbol: "RecoveryCodes.redeem", mode: "replace",
         }).blocked).toBe(false);
-        expect(deps.enforcer!.evaluate("nreki_code", "edit", {
+        expect(defined(deps.enforcer).evaluate("nreki_code", "edit", {
             path: "src/billing.ts", symbol: "InviteCodes.redeem", mode: "replace",
         }).blocked).toBe(true);
     });
@@ -117,7 +118,7 @@ describe("CognitiveEnforcer zero-false-positive alignment with compress & contex
         expect(comp.content[0]?.text).toContain("whole file");
 
         // Since the entire file was returned verbatim, editing helperTail must NOT be blocked as blind
-        expect(deps.enforcer!.evaluate("nreki_code", "edit", {
+        expect(defined(deps.enforcer).evaluate("nreki_code", "edit", {
             path: "src/dominant.ts", symbol: "helperTail", mode: "replace",
         }).blocked).toBe(false);
     });
@@ -153,10 +154,10 @@ describe("CognitiveEnforcer zero-false-positive alignment with compress & contex
         const ctxClass = await handleNavigate("context", { action: "context", query: "inspect ShortContainer" }, deps);
         expect(ctxClass.isError).toBeFalsy();
         expect(ctxClass.content[0]?.text).toContain("short:");
-        expect(deps.enforcer!.evaluate("nreki_code", "edit", {
+        expect(defined(deps.enforcer).evaluate("nreki_code", "edit", {
             path: "src/ledger.ts", symbol: "ShortContainer.applyAdjustment", mode: "replace",
         }).blocked).toBe(false);
-        expect(deps.enforcer!.evaluate("nreki_code", "edit", {
+        expect(defined(deps.enforcer).evaluate("nreki_code", "edit", {
             path: "src/ledger.ts", symbol: "BetaLedger.reconcileAccount", mode: "replace",
         }).blocked).toBe(true);
 
@@ -166,10 +167,10 @@ describe("CognitiveEnforcer zero-false-positive alignment with compress & contex
         expect(ctxMethod.content[0]?.text).toContain("ALPHA_VOUCHER_SETTLEMENT");
         expect(ctxMethod.content[0]?.text).not.toContain("return `beta:${id}`");
 
-        expect(deps.enforcer!.evaluate("nreki_code", "edit", {
+        expect(defined(deps.enforcer).evaluate("nreki_code", "edit", {
             path: "src/ledger.ts", symbol: "AlphaLedger.reconcileAccount", mode: "replace",
         }).blocked).toBe(false);
-        expect(deps.enforcer!.evaluate("nreki_code", "edit", {
+        expect(defined(deps.enforcer).evaluate("nreki_code", "edit", {
             path: "src/ledger.ts", symbol: "BetaLedger.reconcileAccount", mode: "replace",
         }).blocked).toBe(true);
     });

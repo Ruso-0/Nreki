@@ -15,10 +15,13 @@ import { handleFilterOutput } from "../src/handlers/code/utils.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { handleDefinition, handleReferences } from "../src/handlers/navigate.js";
 import { wrapWithCircuitBreaker } from "../src/middleware/circuit-breaker.js";
-import type { RouterDependencies } from "../src/router.js";
 import { filterTerminalOutput } from "../src/terminal-filter.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
-import type { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
+import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
+import { partsOf, routerParts } from "./router-parts.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { toolText } from "./tool-text.js";
+import { ChronosMemory } from "../src/chronos-memory.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -41,7 +44,7 @@ async function indexed(files: Record<string, string>) {
     cleanups.push(() => engine.shutdown());
     await engine.initialize();
     await engine.indexDirectory(root);
-    return { root, engine, deps: { engine } as RouterDependencies };
+    return { root, engine, deps: partsOf(engine) };
 }
 const textOf = (r: { content: Array<{ text?: string }> }) => r.content.map(c => c.text ?? "").join("\n");
 
@@ -191,10 +194,9 @@ describe("context spends its budget on code not shown yet", () => {
             const body = ["export function loyaltyTotal(subtotal, taxRateOffset) {", ...Array.from({ length: lines - 3 }, (_, i) => i === lines >> 1
                 ? "  const voucherDiscount = subtotal * 0.85; // loyalty voucher for gold members"
                 : `  const runningTotalOfLine${i} = subtotal + (${i} * 19) + taxRateOffset;`), "  return subtotal;", "}"].join("\n");
-            const { deps } = await indexed({ "src/loyalty.js": body + "\n".repeat(90) + "// end\n" });
-            const read = vi.fn<CognitiveEnforcer["registerFocusedSymbols"]>();
-            const ask = async (query: string, token_budget?: number) => textOf(await handleContext({ action: "context", query, token_budget },
-                { ...deps, enforcer: { registerFocusedSymbols: read } } as unknown as RouterDependencies));
+            const { root, deps } = await indexed({ "src/loyalty.js": body + "\n".repeat(90) + "// end\n" });
+            const enforcer = new CognitiveEnforcer(root), read = vi.spyOn(enforcer, "registerFocusedSymbols");
+            const ask = async (query: string, token_budget?: number) => textOf(await handleContext({ action: "context", query, token_budget }, { ...deps, enforcer }));
             for (const query of ["loyalty voucher discount for gold members", "fix the gold voucher in loyaltyTotal"]) {
                 read.mockClear();
                 const part = await ask(query, budget);
@@ -223,8 +225,8 @@ describe("context spends its budget on code not shown yet", () => {
 describe("filter_output tells failures from prose", () => {
     const noise = (n: number, line: (i: number) => string) => Array.from({ length: n }, (_, i) => line(i));
     const breaker = () => {
-        const circuitBreaker = new CircuitBreaker();
-        const deps = { engine: { logUsage: () => undefined }, circuitBreaker } as unknown as RouterDependencies;
+        const deps = routerParts(os.tmpdir()), { circuitBreaker } = deps;
+        vi.spyOn(deps.engine, "logUsage").mockReturnValue(undefined);
         return (output: string) => wrapWithCircuitBreaker(circuitBreaker, "nreki_code", "filter_output",
             () => handleFilterOutput({ action: "filter_output", output }, deps));
     };
@@ -320,11 +322,12 @@ describe("filter_output tells failures from prose", () => {
 });
 
 it("a compressed read over the size limit keeps the notice of a fragile file", async () => {
-    const { deps } = await indexed({
+    const { root, deps } = await indexed({
         "big.ts": Array.from({ length: 900 }, (_, i) => `export function handler${i}(input: number): number {\n    const doubled = input * ${i};\n    return doubled + ${i};\n}`).join("\n"),
     });
-    const chronos = { getContextWarnings: () => "\n**[NREKI CHRONOS]** High friction file detected.\n" };
-    const text = textOf(await handleRead({ action: "read", path: "big.ts", compress: true }, { ...deps, chronos } as unknown as RouterDependencies));
+    const chronos = new ChronosMemory(root);
+    vi.spyOn(chronos, "getContextWarnings").mockReturnValue("\n**[NREKI CHRONOS]** High friction file detected.\n");
+    const text = textOf(await handleRead({ action: "read", path: "big.ts", compress: true }, { ...deps, chronos }));
     expect(text).toContain("AUTO-SHIELD");
     expect(text).toContain("High friction file detected");
 });
@@ -344,9 +347,9 @@ describe("which repository a call works in", () => {
             command: process.execPath, args: [path.resolve(__dirname, "../dist/index.js")], cwd: root, stderr: "ignore",
             env: { VITEST: "true", NREKI_SEMANTIC: "off", NREKI_NATIVE: "0", NREKI_TRUST_DIR: path.join(root, ".test-trust"), ...env },
         }));
-        return async (name: string, args: Record<string, unknown>) => {
+        return async (name: string, args: JsonObject) => {
             const result = await client.callTool({ name, arguments: args });
-            return { error: !!result.isError, text: textOf(result as { content: Array<{ text?: string }> }) };
+            return { error: !!result.isError, text: toolText(result) };
         };
     }
     const patch = (file: string, from: string) => ({ path: file, mode: "patch", search_text: `'${from}'`, replace_text: "'edited'" });

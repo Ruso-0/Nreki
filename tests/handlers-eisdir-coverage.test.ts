@@ -34,7 +34,7 @@ describe("v11.4.2 — set_plan EISDIR/missing guard", () => {
         const result = await handleGuard("set_plan", { action: "set_plan", text: "plans" }, deps);
 
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path is a directory/i);
         expect(text).toMatch(/Markdown plan file/i);
         expect(text).not.toMatch(/EISDIR/i);
@@ -44,7 +44,7 @@ describe("v11.4.2 — set_plan EISDIR/missing guard", () => {
         const result = await handleGuard("set_plan", { action: "set_plan", text: "ghost-plan.md" }, deps);
 
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path not found/i);
     });
 });
@@ -70,7 +70,7 @@ describe("v11.4.2 — engram EISDIR/missing guard", () => {
         );
 
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path is a directory/i);
         expect(text).toMatch(/source file path/i);
         expect(text).not.toMatch(/EISDIR/i);
@@ -94,7 +94,7 @@ describe("v11.4.2 — outline directory hint (was silent 'no symbols found' in v
         const result = await handleNavigate("outline", { action: "outline", path: "lib" }, deps);
 
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path is a directory/i);
         expect(text).toMatch(/single file/i);
         expect(text).toMatch(/search|fast_grep/i);
@@ -118,7 +118,7 @@ describe("v11.4.2 — read/compress still work (no regression on v11.4.0 fix)", 
         fs.mkdirSync(path.join(tmpDir, "src"));
         const result = await handleCode("read", { action: "read", path: "src" }, deps);
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path is a directory/i);
         expect(text).not.toMatch(/EISDIR/i);
     });
@@ -127,7 +127,7 @@ describe("v11.4.2 — read/compress still work (no regression on v11.4.0 fix)", 
         fs.mkdirSync(path.join(tmpDir, "src"));
         const result = await handleCode("compress", { action: "compress", path: "src" }, deps);
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path is a directory/i);
         expect(text).not.toMatch(/EISDIR/i);
     });

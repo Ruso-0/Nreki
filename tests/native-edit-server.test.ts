@@ -9,6 +9,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { nativeEditEndpoint } from "../src/hooks/native-edit-ipc.js";
 import { objectIn, readJson } from "./json-file.js";
+import { defined } from "./defined.js";
+import { onText } from "../src/utils/chunks.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const builtServer = path.join(repoRoot, "dist", "index.js");
@@ -22,8 +24,8 @@ function runNode(root: string, args: string[], input = "") {
             stdio: "pipe",
         });
         let stdout = "", stderr = "";
-        child.stdout.setEncoding("utf8").on("data", (chunk: string) => stdout += chunk);
-        child.stderr.setEncoding("utf8").on("data", (chunk: string) => stderr += chunk);
+        onText(child.stdout, text => { stdout += text; });
+        onText(child.stderr, text => { stderr += text; });
         child.once("error", reject);
         child.once("close", code => resolve({ code, stdout, stderr }));
         child.stdin.end(input);
@@ -72,7 +74,7 @@ describe("built MCP server native-edit integration", () => {
         const transport = new StdioClientTransport({ command: process.execPath, args: [builtServer], cwd: root, env: serverEnv, stderr: "pipe" });
         const client = new Client({ name: "native-edit-e2e", version: "1.0.0" });
         let serverStderr = "";
-        transport.stderr?.on("data", (chunk: Buffer) => serverStderr += String(chunk));
+        onText(transport.stderr, text => { serverStderr += text; });
         let serverPid: number | null = null;
         try {
             await client.connect(transport);
@@ -92,7 +94,7 @@ describe("built MCP server native-edit integration", () => {
             const metadata = objectIn(readJson(marker));
             expect(metadata.token).toMatch(/^[a-f0-9]{64}$/);
             expect(metadata.startedAt).toBeTruthy();
-            const endpoint = nativeEditEndpoint(root, pid!);
+            const endpoint = nativeEditEndpoint(root, defined(pid));
             expect(await endpointLive(endpoint)).toBe(true);
 
             const edit = (new_string: string) => runNode(root, [installedHook], JSON.stringify({

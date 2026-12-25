@@ -36,11 +36,11 @@ import { ensureGitExcludes, removeStaleTemps, trackedNrekiState } from "../src/u
 import { upgradeEnforcerHook } from "../src/init/hook-upgrade.js";
 import { runInit } from "../src/init/init-runner.js";
 import { CLAUDE_HOOK_TOOLS } from "../src/init/global-register.js";
-import type { RouterDependencies } from "../src/router.js";
-import { jsonAt } from "../src/utils/json.js";
+import { jsonAt, type JsonObject } from "../src/utils/json.js";
 import { isNrekiHookCommand } from "../src/init/global-register.js";
 import { listIn, readJson } from "./json-file.js";
 import { messageOf } from "../src/utils/errors.js";
+import { partsOf } from "./router-parts.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK_TEMPLATE = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
@@ -49,8 +49,8 @@ const isWin = process.platform === "win32";
 const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
 afterEach(() => {
-    while (engines.length > 0) { try { engines.pop()!.shutdown(); } catch { /* closed */ } }
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let engine = engines.pop(); engine; engine = engines.pop()) { try { engine.shutdown(); } catch { /* closed */ } }
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 function mkTmp(prefix: string): string {
@@ -72,7 +72,7 @@ function open(root: string): NrekiEngine {
     return engine;
 }
 
-const depsOf = (engine: NrekiEngine) => ({ engine } as unknown as RouterDependencies);
+const depsOf = (engine: NrekiEngine) => (partsOf(engine));
 const textOf = (res: { content: Array<{ text?: string }> }) => res.content.map(c => c.text ?? "").join("\n");
 
 /** The same folder spelled another way (on Windows: lower-case drive letter and names, as VS Code passes it). */
@@ -230,7 +230,7 @@ describe("3. status reports what NREKI measured", () => {
         const engine = open(root);
         await engine.ensureIndexed();
         const monitor = new TokenMonitor({ logPath: path.join(root, "no-such-usage.jsonl") });
-        const text = textOf(await handleStatus({ engine, monitor } as unknown as RouterDependencies));
+        const text = textOf(await handleStatus(partsOf(engine, { monitor })));
         expect(text).toContain("This session:");
         expect(text).toContain("not visible to NREKI");
         expect(text).not.toContain("Total Used:");
@@ -364,7 +364,7 @@ function liveProject(prefix: string): { root: string; big: string } {
     return { root, big };
 }
 
-function runHook(hookFile: string, root: string, payload: Record<string, unknown>, env: Record<string, string> = {}) {
+function runHook(hookFile: string, root: string, payload: JsonObject, env: Record<string, string> = {}) {
     const res = spawnSync(process.execPath, [hookFile], {
         input: JSON.stringify(payload),
         cwd: root,

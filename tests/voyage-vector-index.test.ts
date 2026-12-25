@@ -15,6 +15,7 @@ import { NrekiDB } from "../src/database.js";
 import { VectorIndex } from "../src/search/vector-index.js";
 import { resolveVoyageConfig } from "../src/search/voyage.js";
 import { voyageRequest, type VoyageRequest } from "./voyage-request.js";
+import { defined } from "./defined.js";
 
 const FILES: Record<string, string> = {
     "src/guard/limits.ts":
@@ -43,7 +44,7 @@ function conceptVector(text: string): number[] {
 function voyageMock(status = 200) {
     const calls: VoyageRequest[] = [];
     const fn = vi.fn(async (_url: string, init: { body: string }) => {
-        const body = voyageRequest(init.body);
+        const body = voyageRequest(init);
         calls.push(body);
         if (status !== 200) return { ok: false, status, headers: new Headers(), json: async () => ({}) };
         return {
@@ -57,7 +58,7 @@ function voyageMock(status = 200) {
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
 });
@@ -110,7 +111,7 @@ it("keeps a weak dense vote only for a strong lexical match to the compound symb
     await engine.indexDirectory(dir);
     await engine.syncSemanticIndex();
     const ids = await Promise.all([...head, ...tail].map(async name =>
-        (await engine.getChunksBySymbolExact(name, true))[0]!.id));
+        (await engine.getChunksBySymbolExact(name, true))[0].id));
     const dense = vi.spyOn(VectorIndex.prototype, "searchQuery");
     try {
         const search = async (tailScores: number[]) => {
@@ -120,7 +121,7 @@ it("keeps a weak dense vote only for a strong lexical match to the compound symb
         };
         const without = await search([0, 0, 0]);
         const withTail = await search([0.3, 0.2, 0.1]);
-        const score = (hits: typeof withTail, name: string) => hits.find(r => r.symbolName === name)!.score;
+        const score = (hits: typeof withTail, name: string) => defined(hits.find(r => r.symbolName === name)).score;
 
         // A lower path prior can sort a strong dense hit behind pruned source chunks.
         // Its established vote must survive both pruning and a new name-based vote.
@@ -168,11 +169,11 @@ describe("Voyage semantic index (opt-in)", () => {
         await engine.indexDirectory(dir);
         const coverage = await engine.syncSemanticIndex();
         expect(coverage).not.toBeNull();
-        expect(coverage!.embedded).toBe(coverage!.total);
-        expect(coverage!.total).toBeGreaterThanOrEqual(2);
+        expect(defined(coverage).embedded).toBe(defined(coverage).total);
+        expect(defined(coverage).total).toBeGreaterThanOrEqual(2);
 
         const sent = mock.docTexts();
-        expect(sent.length).toBe(coverage!.total);
+        expect(sent.length).toBe(defined(coverage).total);
         expect(sent.join("\n")).not.toContain("xyz-secret");
         expect(mock.calls.every(c => c.model === "voyage-code-4")).toBe(true);
 
@@ -237,7 +238,7 @@ describe("Voyage semantic index (opt-in)", () => {
 
         optIn();
         vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { body: string }) => {
-            const body = voyageRequest(init.body);
+            const body = voyageRequest(init);
             const vecFor = (text: string): number[] => {
                 if (body.input_type === "query") return [1, 0, 0, 0];
                 if (text.includes("suppression-guard.ts")) return [0.98, 0.20, 0, 0];
@@ -294,12 +295,12 @@ describe("Voyage semantic index (opt-in)", () => {
         const format = db.chunkScope(f => f.endsWith("counts.ts"));
         const best = await index.searchQuery(CONCEPT_QUERY, 1);
         expect(best).toHaveLength(1);
-        expect(guard(best![0].id)).toBe(true);
+        expect(guard(defined(best)[0].id)).toBe(true);
         const diagnostic = { fromCache: false };
         const scoped = await index.searchQuery(CONCEPT_QUERY, 1, diagnostic, format);
         expect(diagnostic.fromCache).toBe(true);
         expect(scoped).toHaveLength(1);
-        expect(format(scoped![0].id)).toBe(true);
+        expect(format(defined(scoped)[0].id)).toBe(true);
         expect(await index.searchQuery(CONCEPT_QUERY, 1, diagnostic, () => false)).toEqual([]);
     });
 
@@ -316,7 +317,7 @@ describe("Voyage semantic index (opt-in)", () => {
                 first = false;
                 return { ok: false, status: 429, headers: new Headers(), json: async () => ({}) };
             }
-            const body = voyageRequest(init.body);
+            const body = voyageRequest(init);
             return { ok: true, status: 200, headers: new Headers(), json: async () => ({ data: body.input.map((t, index) => ({ index, embedding: conceptVector(t) })) }) };
         }));
         const index = new VectorIndex(db, { apiKey: "k", model: "voyage-code-4" }, dir, { retryBaseMs: 1 });
@@ -348,7 +349,7 @@ describe("Voyage semantic index (opt-in)", () => {
         const accepted: number[] = [];
         let recent: Array<{ at: number; tokens: number }> = [];
         vi.stubGlobal("fetch", vi.fn(async (_u: string, init: { body: string }) => {
-            const body = voyageRequest(init.body);
+            const body = voyageRequest(init);
             const tokens = Math.ceil(body.input.reduce((n, t) => n + t.length, 0) / 3.5);
             const now = Date.now();
             recent = recent.filter(r => now - r.at < WINDOW);

@@ -30,6 +30,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { PolyBenchTask } from "../../scripts/eval-phase5/types.js";
+import { taskAnswer } from "../../scripts/eval-phase5/task-messages.js";
 import type { TaskBodyInput, TaskBodyOutput } from "../../scripts/eval-phase5/task-worker-body.js";
 
 const BOOTSTRAP_PATH = fileURLToPath(
@@ -80,7 +81,7 @@ async function runChildOnce(input: TaskBodyInput): Promise<{
         );
         child.once("message", msg => {
             clearTimeout(timer);
-            resolve(msg as TaskBodyOutput);
+            resolve(taskAnswer.parse(msg));
         });
         child.once("error", err => {
             clearTimeout(timer);

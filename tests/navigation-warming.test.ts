@@ -7,7 +7,8 @@ import { NrekiEngine } from "../src/engine.js";
 import { ASTParser } from "../src/parser.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
+import { gate } from "./gate.js";
 
 const RUST_LIB = "struct Resolver;\nimpl Resolver {\n    fn run(&self) {}\n}\nfn resolve_module() {}\n";
 const RUST_QUERIES = ["Resolver::run", "Resolver::resolve_module"];
@@ -15,15 +16,14 @@ const RUST_QUERIES = ["Resolver::run", "Resolver::resolve_module"];
 it("with a fresh index and a slow graph, a Rust lookup is the answer it gets with the graph built, plus what was left out", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-rust-warming-"));
     const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
-    const deps = { engine } as RouterDependencies;
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
+    const deps = partsOf(engine);
+    const door = gate();
     try {
         fs.writeFileSync(path.join(root, "lib.rs"), RUST_LIB);
         await engine.ensureIndexed();
         const built = await Promise.all(RUST_QUERIES.map(query => handleContext({ action: "context", query }, deps)));
         const lookup = engine.getDependencyGraph.bind(engine);
-        vi.spyOn(engine, "getDependencyGraph").mockImplementation(async () => { await gate; return lookup(); });
+        vi.spyOn(engine, "getDependencyGraph").mockImplementation(async () => { await door.opened; return lookup(); });
         const started = performance.now();
         const slow = await Promise.all(RUST_QUERIES.map(query => handleContext({ action: "context", query }, deps)));
         expect(performance.now() - started).toBeLessThan(2500);
@@ -32,7 +32,7 @@ it("with a fresh index and a slow graph, a Rust lookup is the answer it gets wit
             expect(answer.content[0].text).toBe(`${built[i].content[0].text}\n\n[Left out to stay within the time budget: dependency graph (still building).]`);
         }
     } finally {
-        release();
+        door.open();
         await new Promise<void>(resolve => setImmediate(resolve));
         engine.shutdown();
         fs.rmSync(root, { recursive: true, force: true });
@@ -42,14 +42,13 @@ it("with a fresh index and a slow graph, a Rust lookup is the answer it gets wit
 it("while the index warms, a Rust lookup returns the verified method and does not mistake a free function for a method", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-rust-warming-"));
     const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
-    const deps = { engine } as RouterDependencies;
-    let resume!: () => void;
-    const pause = new Promise<void>(resolve => { resume = resolve; });
+    const deps = partsOf(engine);
+    const pause = gate();
     const parse = ASTParser.prototype.parse;
     const parses = vi.spyOn(ASTParser.prototype, "parse").mockImplementation(async function (
         this: ASTParser, file, source, purpose = "symbols",
     ) {
-        if (purpose === "index") await pause; // the reconciliation never verifies lib.rs
+        if (purpose === "index") await pause.opened; // the reconciliation never verifies lib.rs
         return parse.call(this, file, source, purpose);
     });
     try {
@@ -62,7 +61,7 @@ it("while the index warms, a Rust lookup returns the verified method and does no
         expect(neg.content[0].text).toContain("absence not proven");
         expect(neg.content[0].text).not.toContain("lib.rs:L5");
     } finally {
-        resume();
+        pause.open();
         await engine.ensureIndexed().catch(() => {});
         engine.shutdown();
         parses.mockRestore();
@@ -73,16 +72,15 @@ it("while the index warms, a Rust lookup returns the verified method and does no
 it("answers concurrent cold lookups from this generation and shares the complete index and graph", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-warming-"));
     const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
-    const deps = { engine } as RouterDependencies;
+    const deps = partsOf(engine);
     const counts = { index: 0, symbols: 0 };
-    let resume!: () => void;
-    const pause = new Promise<void>(resolve => { resume = resolve; });
+    const pause = gate();
     const parse = ASTParser.prototype.parse;
     const parses = vi.spyOn(ASTParser.prototype, "parse").mockImplementation(async function (
         this: ASTParser, file, source, purpose = "symbols",
     ) {
         counts[purpose]++;
-        if (purpose === "index" && counts.index === 2) await pause;
+        if (purpose === "index" && counts.index === 2) await pause.opened;
         return parse.call(this, file, source, purpose);
     });
     const reconciliation = vi.spyOn(engine, "indexDirectory");
@@ -112,7 +110,7 @@ it("answers concurrent cold lookups from this generation and shares the complete
         expect(reconciliation).toHaveBeenCalledTimes(1);
         expect(engine.getLastNavigationMetrics()?.partial).toBe(true);
         expect(engine.getLastNavigationMetrics()?.timeToFirstMatchMs).toBeGreaterThanOrEqual(0);
-        resume();
+        pause.open();
         await engine.ensureIndexed();
         const answer = await handleContext(args, deps);
         expect(answer.content[0].text).toContain("alphaNeedle");
@@ -121,7 +119,7 @@ it("answers concurrent cold lookups from this generation and shares the complete
         expect(counts).toEqual({ index: 3, symbols: 0 });
         expect(engine.getIndexProgress().parseCount).toBe(3);
     } finally {
-        resume();
+        pause.open();
         await engine.ensureIndexed().catch(() => {});
         engine.shutdown();
         parses.mockRestore();
@@ -133,7 +131,7 @@ it("stays within the 2.5s budget and returns local evidence even while another p
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-lock-contention-"));
     const dbPath = path.join(root, ".nreki.db");
     const engine = new NrekiEngine({ watchPaths: [root], dbPath });
-    const deps = { engine } as RouterDependencies;
+    const deps = partsOf(engine);
     fs.writeFileSync(path.join(root, "solo.ts"), "export function contendedTarget() { return 77; }\n");
     // Another process in the middle of its save: SQLite's write lock on .nreki/index-lock.sqlite.
     fs.mkdirSync(path.join(root, ".nreki"));
@@ -161,7 +159,7 @@ it("stays within the 2.5s budget and returns local evidence even while another p
 it("serves live disk bytes in warm context even before Chokidar's debounce window fires", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-live-context-"));
     const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
-    const deps = { engine } as RouterDependencies;
+    const deps = partsOf(engine);
     const pad = Array.from({ length: 180 }, (_, i) => `export const pad_${i} = ${i};`).join("\n");
     const file = path.join(root, "large.ts");
     try {

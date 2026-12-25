@@ -14,6 +14,7 @@ import { AstSandbox } from "../src/ast-sandbox.js";
 import { saveBackup, getBackupPath, restoreBackupWithContent } from "../src/undo.js";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
 import { codeOf } from "../src/utils/errors.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isWin = process.platform === "win32";
@@ -26,8 +27,8 @@ function mkTmp(prefix: string): string {
     return d;
 }
 afterEach(() => {
-    while (tmpDirs.length > 0) {
-        try { fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true }); } catch { /* best effort */ }
+    for (let dir = tmpDirs.pop(); dir; dir = tmpDirs.pop()) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
 });
 
@@ -252,7 +253,7 @@ describe("INT-04: LSP works in paths with spaces and non-ASCII characters", () =
         expect(encoded).toContain("%20");
         expect(sidecar["uriKey"](encoded)).toBe(key);
         if (isWin) {
-            const drive = encoded.replace(/^file:\/\/\/([A-Za-z]):/, (_m, d: string) => `file:///${d.toLowerCase()}%3A`);
+            const drive = encoded.replace(/^file:\/\/\/[A-Za-z]:/, start => `${start.slice(0, -1).toLowerCase()}%3A`);
             expect(sidecar["uriKey"](drive)).toBe(key);
         }
         sidecar = undefined;
@@ -272,7 +273,7 @@ describe("SEC-04: Claude Code enforcer hook v3", () => {
         `}`,
     ].join("\n")).join("\n");
 
-    function runHook(projectDir: string, tool: string, input: Record<string, unknown>, env: Record<string, string> = {}) {
+    function runHook(projectDir: string, tool: string, input: JsonObject, env: Record<string, string> = {}) {
         const res = spawnSync(process.execPath, [hook], {
             input: JSON.stringify({ tool_name: tool, tool_input: input }),
             env: { ...process.env, NREKI_ENFORCE_EDITS: "", NREKI_READ_MAX_TOKENS: "", CLAUDE_PROJECT_DIR: projectDir, ...env },

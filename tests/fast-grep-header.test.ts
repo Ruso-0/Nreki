@@ -9,7 +9,7 @@ import path from "node:path";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { handleFastGrep } from "../src/handlers/navigate.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 let root: string;
 let engine: NrekiEngine;
@@ -34,7 +34,7 @@ afterAll(() => {
 });
 
 it("counts the symbols holding the listed lines, never more than the matches", async () => {
-    const reply = await handleFastGrep({ action: "fast_grep", query: "UNIQUE_HEADER_TOKEN" }, { engine } as RouterDependencies);
+    const reply = await handleFastGrep({ action: "fast_grep", query: "UNIQUE_HEADER_TOKEN" }, partsOf(engine));
     const text = reply.content[0].text;
     expect(text).toContain("Found 1 match(es) within 1 AST symbol(s).");
     expect(text).toContain("cache.ts :: ");

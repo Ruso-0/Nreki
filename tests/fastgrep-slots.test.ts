@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { NrekiDB, type FastGrepCacheRow } from "../src/database.js";
 import { FastGrepRAMCache } from "../src/search/fastgrep-cache.js";
+import { defined } from "./defined.js";
 
 it("invalidates one path without scanning unrelated slots after each append", () => {
     const cache = new FastGrepRAMCache();
@@ -8,7 +9,8 @@ it("invalidates one path without scanning unrelated slots after each append", ()
     let probes = 0;
     /** Counts every look at the rows of a column, from one on. */
     const countReads = (column: string[], from: number): void => column.slice(from).forEach((text, i) => {
-        Object.defineProperty(column, from + i, { get: (): string => { probes++; return text; }, set: (next: string) => { text = next; } });
+        const row = { get text(): string { probes++; return text; }, set text(next: string) { text = next; } };
+        Object.defineProperty(column, from + i, defined(Object.getOwnPropertyDescriptor(row, "text")));
     });
     countReads(cache.paths, 0);
     countReads(cache.rawCodes, 0);

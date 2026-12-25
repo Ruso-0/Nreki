@@ -12,6 +12,7 @@ import { registerGlobalAgent } from "../src/init/global-register.js";
 import { replaceNrekiBlockSafely } from "../src/utils/nreki-block.js";
 import { detectStaleInstructionFiles, formatStaleInstructionsBanner, hasDeprecatedNrekiRules } from "../src/utils/stale-instructions.js";
 import { LEGACY_CLAUDE_BLOCK, LEGACY_ROOT_SKILL } from "./legacy-nreki-blocks.js";
+import { NrekiDB } from "../src/database.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
@@ -35,8 +36,7 @@ const read = (dir: string, rel: string): string => fs.readFileSync(path.join(dir
 
 afterEach(() => {
     vi.restoreAllMocks();
-    while (tmpDirs.length > 0) {
-        const d = tmpDirs.pop()!;
+    for (let d = tmpDirs.pop(); d; d = tmpDirs.pop()) {
         try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* best effort */ }
     }
 });
@@ -68,8 +68,8 @@ describe("F5: credentials inside connection strings never leave the machine", ()
         const { VectorIndex } = await import("../src/search/vector-index.js");
         const { VoyageReranker } = await import("../src/search/reranker.js");
         const root = path.resolve(os.tmpdir(), "f5-fixture");
-        const index = new VectorIndex({} as never, { apiKey: "synthetic-placeholder", model: "voyage-code-4" }, root, { env: {} });
-        const doc = index.embedText({ path: path.join(root, "src", "config.ts"), raw_code: code, node_type: "lexical_declaration", context_comment: "" } as never);
+        const index = new VectorIndex(new NrekiDB(), { apiKey: "synthetic-placeholder", model: "voyage-code-4" }, root, { env: {} });
+        const doc = index.embedText({ id: 1, path: path.join(root, "src", "config.ts"), raw_code: code, node_type: "lexical_declaration", symbol_name: "config", context_comment: "" });
         expect(doc).toBeTruthy();
         expect(doc).not.toContain(pgPassword);
 

@@ -11,11 +11,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ensureHologramReady } from "../src/handlers/code/kernel-bridge.js";
 import { standaloneContractError } from "../src/kernel/backends/ts-compiler-wrapper.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 type Files = Record<string, string>;
 type Mode = "project" | "file" | "hologram";
 
-const tsconfig = (options: object = {}): string => JSON.stringify({
+const tsconfig = (options: JsonObject = {}): string => JSON.stringify({
     compilerOptions: {
         target: "ES2022", module: "Node16", moduleResolution: "Node16", strict: true, jsx: "preserve", noEmit: true, skipLibCheck: true,
         noUncheckedSideEffectImports: true, noImplicitOverride: true, noImplicitReturns: true, ...options,

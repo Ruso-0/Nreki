@@ -10,6 +10,8 @@ import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { KeywordIndex } from "../src/search/keyword-index.js";
 import { expandSpanishContextQuery } from "../src/utils/spanish-query.js";
 import { listenWithStaleSocketRecovery, startNativeEditServer } from "../src/hooks/native-edit-ipc.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { onText } from "../src/utils/chunks.js";
 
 const HOOK_PATH = fileURLToPath(new URL("../templates/hooks/nreki-enforcer.mjs", import.meta.url));
 const cleanup: Array<() => void> = [];
@@ -22,7 +24,7 @@ afterEach(() => {
     }
 });
 
-function runHook(root: string, payload: Record<string, unknown>, extraEnv: Record<string, string> = {}): Promise<{
+function runHook(root: string, payload: JsonObject, extraEnv: Record<string, string> = {}): Promise<{
     code: number | null;
     stdout: string;
     stderr: string;
@@ -35,8 +37,8 @@ function runHook(root: string, payload: Record<string, unknown>, extraEnv: Recor
         });
         let stdout = "";
         let stderr = "";
-        child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
-        child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+        onText(child.stdout, text => { stdout += text; });
+        onText(child.stderr, text => { stderr += text; });
         child.once("error", reject);
         child.once("close", code => resolve({ code, stdout, stderr }));
         child.stdin.end(JSON.stringify(payload));
@@ -76,8 +78,8 @@ describe("Audit 3878d87 regression suite", () => {
 
         // Modify all 6 TS files externally and enqueue them into indexingQueue before draining once
         for (let i = 0; i < files.length; i++) {
-            fs.writeFileSync(files[i]!, `export const v${i}: number = ${i + 100};\n`);
-            engine["indexingQueue"].add(files[i]!);
+            fs.writeFileSync(files[i], `export const v${i}: number = ${i + 100};\n`);
+            engine["indexingQueue"].add(files[i]);
         }
         await engine["processQueue"]();
 
@@ -85,7 +87,7 @@ describe("Audit 3878d87 regression suite", () => {
         expect(batchCalls[0]).toHaveLength(6);
         // Taken once, by the next edit (2026-12-17): on the change it held the server after every native Edit.
         expect(captureSpy).not.toHaveBeenCalled();
-        await kernel.interceptAtomicBatch([{ targetFile: files[0]!, proposedContent: "export const v0: number = 7;\n" }]);
+        await kernel.interceptAtomicBatch([{ targetFile: files[0], proposedContent: "export const v0: number = 7;\n" }]);
         await kernel.rollbackAll();
         expect(captureSpy).toHaveBeenCalledTimes(1);
 

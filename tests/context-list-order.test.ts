@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { buildContextList, orderContextList } from "../src/handlers/context-list.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import { defined } from "./defined.js";
 
 type Input = Parameters<typeof orderContextList>[0];
 const order = (input: Partial<Input>) => orderContextList({
@@ -18,7 +19,7 @@ it("counts before the 400-file cut, weighting and breaking ties by path", () => 
     const prior = (file: string) => file.endsWith("8") ? 1.35 : 1;
     const traits: Input["traits"] = new Map();
     const expected = [...scores.keys()].filter(f => f.startsWith("src/")).sort((a, b) =>
-        scores.get(b)! * prior(b) - scores.get(a)! * prior(a) || (a < b ? -1 : 1));
+        defined(scores.get(b)) * prior(b) - defined(scores.get(a)) * prior(a) || (a < b ? -1 : 1));
     // The second request reuses what the first learnt about each path.
     for (let request = 0; request < 2; request++) {
         const input = order({ issues: [scores], prior, traits });

@@ -11,4 +11,4 @@ const request = z.object({
 });
 export type VoyageRequest = z.infer<typeof request>;
 
-export const voyageRequest = (body: RequestInit["body"]): VoyageRequest => request.parse(JSON.parse(String(body)));
+export const voyageRequest = (init: RequestInit | undefined): VoyageRequest => request.parse(JSON.parse(String(init?.body)));

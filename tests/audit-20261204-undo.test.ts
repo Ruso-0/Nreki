@@ -17,9 +17,10 @@ import { AstSandbox } from "../src/ast-sandbox.js";
 import { semanticEdit, batchSemanticEdit } from "../src/semantic-edit.js";
 import { getBackupPath, restoreBackupWithContent, saveBackup, snapshotBackups } from "../src/undo.js";
 import type { RouterDependencies } from "../src/router.js";
+import { editingParts } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 let parser: ASTParser;
 let sandbox: AstSandbox;
@@ -51,22 +52,7 @@ const EDIT = { path: "src/calc.ts", symbol: "calc", new_code: "export function c
 function kernelDeps(dir: string): RouterDependencies {
     const kernel = new NrekiKernel();
     kernel.boot(dir, "project");
-    return {
-        engine: {
-            initialize: async () => {},
-            getProjectRoot: () => dir,
-            getParser: () => parser,
-            expectInternalEdit: () => {},
-            cancelInternalEdit: () => {},
-            invalidateCachedGraph: () => {},
-            logUsage: () => {},
-            findDependents: async () => [],
-            getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
-        },
-        sandbox,
-        kernel,
-        nrekiMode: "project",
-    } as unknown as RouterDependencies;
+    return editingParts(dir, { parser, sandbox }, {}, { kernel, nrekiMode: "project" });
 }
 
 const textOf = (r: { content: Array<{ text?: string }> }) => r.content.map(c => c.text ?? "").join("\n");

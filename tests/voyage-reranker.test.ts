@@ -8,6 +8,8 @@ import { VoyageReranker } from "../src/search/reranker.js";
 import { VectorIndex } from "../src/search/vector-index.js";
 import { resolveVoyageConfig } from "../src/search/voyage.js";
 import { voyageRequest } from "./voyage-request.js";
+import { defined } from "./defined.js";
+import { gate } from "./gate.js";
 
 const root = path.resolve(os.tmpdir(), "rerank-fixture");
 const candidates = ["src/view.tsx", ".env.local", "src/dialog.ts", "../escape.ts", "docs/guide.md"]
@@ -48,7 +50,7 @@ it("redacts before cutting, drops private/outside paths, maps IDs, coalesces and
     const [url, init] = fetch.mock.calls[0];
     expect(url).toBe("https://api.voyageai.com/v1/rerank");
     expect(init.signal).toBeInstanceOf(AbortSignal);
-    const body = voyageRequest(init.body);
+    const body = voyageRequest(init);
     expect(body.model).toBe("rerank-3");
     expect(body.documents).toHaveLength(3);
     expect(body.documents.every(d => d.length <= 1200)).toBe(true);
@@ -84,7 +86,7 @@ it("centers on translated HTTP terms and exact references after redaction, withi
     const symbol = "¿Dónde se usa res.clearCookie?";
     const noise = "¿Dónde se hace esto con los datos en el archivo?";
     for (const query of [localized, literal, symbol, noise]) await reranker.rank(query, pool, 1);
-    const requests = fetch.mock.calls.map(([, init]) => voyageRequest(init.body));
+    const requests = fetch.mock.calls.map(([, init]) => voyageRequest(init));
     expect(requests.map(({ query }) => query)).toEqual([localized, literal, symbol, noise]);
     for (const { documents } of requests) {
         expect(documents.every(doc => doc.length <= 1200 && !doc.includes(apiKey))).toBe(true);
@@ -115,15 +117,15 @@ it("honors both Retry-After and the RPM/TPM quota without queueing a retry", asy
 });
 
 it("keeps rerank diagnostics with each request, including callers sharing a failed HTTP response", async () => {
-    let finish!: (response: Response) => void;
-    const fetch = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
+    const answer = gate<Response>();
+    const fetch = vi.fn(() => answer.opened);
     vi.stubGlobal("fetch", fetch);
     const reranker = client();
     const first: { reason?: string } = {}, same: { reason?: string } = {}, busy: { reason?: string } = {};
     const pending = reranker.rank("request", candidates, 1, first);
     const shared = reranker.rank("request", candidates, 1, same);
     expect(await reranker.rank("other request", candidates, 1, busy)).toBeNull();
-    finish(new Response(null, { status: 503 }));
+    answer.open(new Response(null, { status: 503 }));
     expect(await Promise.all([pending, shared])).toEqual([null, null]);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(first.reason).toBe("HTTP 503");
@@ -213,7 +215,7 @@ it("promotes exact visible text, attribute and JSX expression over an equally fr
         const scored = db.searchKeywordOnly(q, 5);
         for (const row of scored) {
             const factor = row.id === ids[3] ? 1.30 : 1.65;
-            expect(row.rrf_score / neutral.get(row.id)!).toBeCloseTo(factor);
+            expect(row.rrf_score / defined(neutral.get(row.id))).toBeCloseTo(factor);
         }
         expect(scored[0].id).not.toBe(ids[3]);
         expect(db.searchKeywordOnly("expanded", 5)).toEqual(db.searchKeywordOnly("expanded", 5, ""));

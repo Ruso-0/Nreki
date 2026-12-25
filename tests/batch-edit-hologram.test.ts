@@ -5,8 +5,20 @@ import path from "path";
 import { handleBatchEdit } from "../src/handlers/code/edit.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
-import type { CodeParams, RouterDependencies } from "../src/router.js";
-import type { NrekiEdit, NrekiInterceptResult } from "../src/kernel/nreki-kernel.js";
+import type { CodeParams } from "../src/router.js";
+import { NrekiKernel, type NrekiInterceptResult } from "../src/kernel/nreki-kernel.js";
+import { editingParts } from "./router-parts.js";
+
+/** A kernel that compiles nothing and gives this answer to every batch. */
+function kernelThatSays(answer: NrekiInterceptResult) {
+    const kernel = new NrekiKernel();
+    vi.spyOn(kernel, "isBooted").mockReturnValue(true);
+    vi.spyOn(kernel, "commitToDisk").mockResolvedValue(undefined);
+    vi.spyOn(kernel, "getSemanticCoverage").mockReturnValue({ backend: "typescript" });
+    vi.spyOn(kernel, "getValidatedConfigName").mockReturnValue("tsconfig.json");
+    vi.spyOn(kernel, "findOtherConfigImpact").mockResolvedValue({ configs: [], importers: [], unsearched: [] });
+    return { kernel, interceptAtomicBatch: vi.spyOn(kernel, "interceptAtomicBatch").mockResolvedValue(answer) };
+}
 
 describe("batch_edit hologram path normalization", () => {
     let tmpDir: string;
@@ -33,32 +45,8 @@ describe("batch_edit hologram path normalization", () => {
             "}",
         ].join("\n"), "utf-8");
 
-        const findDependents = vi.fn(async () => ["src/caller.ts"]);
-        // Typed like the kernel method so mock.calls[0][1] (the dependents) type-checks.
-        const interceptAtomicBatch = vi.fn(
-            async (_edits: NrekiEdit[], _dependents?: string[]): Promise<NrekiInterceptResult> => ({ safe: true, exitCode: 0 }),
-        );
-        const deps = {
-            engine: {
-                initialize: async () => {},
-                getProjectRoot: () => tmpDir,
-                getParser: () => parser,
-                expectInternalEdit: () => {},
-                invalidateCachedGraph: () => {},
-                logUsage: () => {},
-                findDependents,
-            },
-            sandbox,
-            kernel: {
-                isBooted: () => true,
-                interceptAtomicBatch,
-                commitToDisk: vi.fn(async () => {}),
-                getSemanticCoverage: () => ({ backend: "typescript" }),
-                getValidatedConfigName: () => "tsconfig.json",
-                findOtherConfigImpact: async () => ({ configs: [], importers: [], unsearched: [] }),
-            },
-            nrekiMode: "hologram",
-        } as unknown as RouterDependencies;
+        const { kernel, interceptAtomicBatch } = kernelThatSays({ safe: true, exitCode: 0 });
+        const deps = editingParts(tmpDir, { parser, sandbox }, { "src/foo.ts": ["src/caller.ts"] }, { kernel, nrekiMode: "hologram" });
         const params: CodeParams = {
             action: "batch_edit",
             edits: [{
@@ -71,7 +59,7 @@ describe("batch_edit hologram path normalization", () => {
         const response = await handleBatchEdit(params, deps);
 
         expect(response.isError).not.toBe(true);
-        expect(findDependents).toHaveBeenCalledWith("src/foo.ts");
+        expect(deps.engine.findDependents).toHaveBeenCalledWith("src/foo.ts");
         expect(interceptAtomicBatch).toHaveBeenCalledTimes(1);
         expect(interceptAtomicBatch.mock.calls[0][1]).toEqual(["src/caller.ts"]);
         // GAR-01: the footer states the real scope instead of a blanket guarantee.
@@ -84,29 +72,8 @@ describe("batch_edit hologram path normalization", () => {
     // with ZERO dependents and commit; now it blocks like handleEdit does.
     it("blocks a hologram signature change with more than 50 importers outside the batch", async () => {
         const callers = Array.from({ length: 60 }, (_, i) => `src/caller${i}.ts`);
-        const interceptAtomicBatch = vi.fn(async () => ({ safe: true } as NrekiInterceptResult));
-        const deps = {
-            engine: {
-                initialize: async () => {},
-                getProjectRoot: () => tmpDir,
-                getParser: () => parser,
-                expectInternalEdit: () => {},
-                cancelInternalEdit: () => {},
-                invalidateCachedGraph: () => {},
-                logUsage: () => {},
-                findDependents: vi.fn(async () => callers),
-            },
-            sandbox,
-            kernel: {
-                isBooted: () => true,
-                interceptAtomicBatch,
-                commitToDisk: vi.fn(async () => {}),
-                getSemanticCoverage: () => ({ backend: "typescript" }),
-                getValidatedConfigName: () => "tsconfig.json",
-                findOtherConfigImpact: async () => ({ configs: [], importers: [], unsearched: [] }),
-            },
-            nrekiMode: "hologram",
-        } as unknown as RouterDependencies;
+        const { kernel, interceptAtomicBatch } = kernelThatSays({ safe: true, exitCode: 0 });
+        const deps = editingParts(tmpDir, { parser, sandbox }, { "src/foo.ts": callers }, { kernel, nrekiMode: "hologram" });
 
         const foo = path.join(tmpDir, "src", "foo.ts");
         const methods = [
@@ -144,31 +111,12 @@ describe("batch_edit hologram path normalization", () => {
     it("surfaces auto-heal notices and sidecar warnings", async () => {
         fs.writeFileSync(path.join(tmpDir, "src", "foo.ts"),
             "export function foo(a: string): string {\n    return a;\n}\n", "utf-8");
-        const deps = {
-            engine: {
-                initialize: async () => {},
-                getProjectRoot: () => tmpDir,
-                getParser: () => parser,
-                expectInternalEdit: () => {},
-                invalidateCachedGraph: () => {},
-                logUsage: () => {},
-                findDependents: vi.fn(async () => []),
-            },
-            sandbox,
-            kernel: {
-                isBooted: () => true,
-                interceptAtomicBatch: vi.fn(async () => ({
-                    safe: true, exitCode: 0,
-                    errorText: "[NREKI AUTO-HEAL: 3ms] WARNING: NREKI also auto-patched collateral files: src/util.ts.",
-                    warnings: ["[⚠️ NREKI WARNING: 'gopls' not found or crashed. Layer 2 Semantic Shield OFFLINE for go files.]"],
-                } as NrekiInterceptResult)),
-                commitToDisk: vi.fn(async () => {}),
-                getSemanticCoverage: () => ({ backend: "typescript" }),
-                getValidatedConfigName: () => "tsconfig.json",
-                findOtherConfigImpact: async () => ({ configs: [], importers: [], unsearched: [] }),
-            },
-            nrekiMode: "file",
-        } as unknown as RouterDependencies;
+        const { kernel } = kernelThatSays({
+            safe: true, exitCode: 0,
+            errorText: "[NREKI AUTO-HEAL: 3ms] WARNING: NREKI also auto-patched collateral files: src/util.ts.",
+            warnings: ["[⚠️ NREKI WARNING: 'gopls' not found or crashed. Layer 2 Semantic Shield OFFLINE for go files.]"],
+        });
+        const deps = editingParts(tmpDir, { parser, sandbox }, {}, { kernel, nrekiMode: "file" });
 
         const response = await handleBatchEdit({
             action: "batch_edit",

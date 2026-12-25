@@ -7,6 +7,7 @@ import { detectFileSignatureRegressions, detectSignatureRegression, extractRawSi
 import { ChronosMemory } from "../src/chronos-memory.js";
 import type { JsonObject } from "../src/utils/json.js";
 import { listIn, numberIn, objectIn, readJson } from "./json-file.js";
+import { defined } from "./defined.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -117,10 +118,10 @@ export const PI = 3.14;
 
         expect(result.safe).toBe(true);
         expect(result.postContracts).toBeDefined();
-        expect(result.postContracts!.size).toBeGreaterThan(0);
+        expect(defined(result.postContracts).size).toBeGreaterThan(0);
 
         // Find the file's contracts (key is posix absolute path)
-        const fileContracts = Array.from(result.postContracts!.values())[0];
+        const fileContracts = Array.from(defined(result.postContracts).values())[0];
         expect(fileContracts.get("add")).toContain("number");
         expect(fileContracts.get("PI")).toBeDefined();
     });
@@ -140,9 +141,9 @@ export const PI = 3.14;
 
         expect(result.safe).toBe(true);
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.length).toBe(1);
-        expect(result.regressions![0].symbol).toBe("compute");
-        expect(result.regressions![0].newType).toMatch(/any/);
+        expect(defined(result.regressions).length).toBe(1);
+        expect(defined(result.regressions)[0].symbol).toBe("compute");
+        expect(defined(result.regressions)[0].newType).toMatch(/any/);
     });
 
     it("detects regression: interface replaced with type alias to any", async () => {
@@ -160,9 +161,9 @@ export const PI = 3.14;
 
         expect(result.safe).toBe(true);
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.length).toBe(1);
-        expect(result.regressions![0].symbol).toBe("Config");
-        expect(result.regressions![0].newType).toMatch(/any/);
+        expect(defined(result.regressions).length).toBe(1);
+        expect(defined(result.regressions)[0].symbol).toBe("Config");
+        expect(defined(result.regressions)[0].newType).toMatch(/any/);
     });
 
     it("detects regression: Promise<string> -> Promise<any> (generic toxic)", async () => {
@@ -180,9 +181,9 @@ export const PI = 3.14;
 
         expect(result.safe).toBe(true);
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.length).toBe(1);
-        expect(result.regressions![0].symbol).toBe("fetchData");
-        expect(result.regressions![0].newType).toContain("any");
+        expect(defined(result.regressions).length).toBe(1);
+        expect(defined(result.regressions)[0].symbol).toBe("fetchData");
+        expect(defined(result.regressions)[0].newType).toContain("any");
     });
 
     it("no false positive: number changed to string (neither toxic)", async () => {
@@ -238,13 +239,13 @@ export const PI = 3.14;
         expect(result.postContracts).toBeDefined();
 
         // Find barrel.ts contracts
-        const barrelContracts = Array.from(result.postContracts!.values()).find(
+        const barrelContracts = Array.from(defined(result.postContracts).values()).find(
             m => m.has("version")
         );
         expect(barrelContracts).toBeDefined();
         // "secret" should NOT appear in barrel.ts contracts (it's a re-export)
-        expect(barrelContracts!.has("secret")).toBe(false);
-        expect(barrelContracts!.has("version")).toBe(true);
+        expect(defined(barrelContracts).has("secret")).toBe(false);
+        expect(defined(barrelContracts).has("version")).toBe(true);
     });
 
     it("type string hard limit: stays under 500 chars", async () => {
@@ -268,7 +269,7 @@ export const PI = 3.14;
         expect(result.safe).toBe(true);
         expect(result.postContracts).toBeDefined();
 
-        for (const [, fileContracts] of result.postContracts!) {
+        for (const [, fileContracts] of defined(result.postContracts)) {
             for (const [, typeStr] of fileContracts) {
                 expect(typeStr.length).toBeLessThanOrEqual(500);
             }
@@ -429,9 +430,9 @@ describe("TTRD: Kernel integration", () => {
 
         expect(result.safe).toBe(true);
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.length).toBe(1);
-        expect(result.regressions![0].symbol).toBe("getUser");
-        expect(result.regressions![0].newType).toContain("any");
+        expect(defined(result.regressions).length).toBe(1);
+        expect(defined(result.regressions)[0].symbol).toBe("getUser");
+        expect(defined(result.regressions)[0].newType).toContain("any");
     });
 
     it("pre/post in same transaction: first edit of session has valid baseline", async () => {
@@ -450,10 +451,10 @@ describe("TTRD: Kernel integration", () => {
 
         expect(result.safe).toBe(true);
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.length).toBe(1);
+        expect(defined(result.regressions).length).toBe(1);
         // Pre-contract was captured from boot state (string return)
-        expect(result.regressions![0].oldType).toContain("string");
-        expect(result.regressions![0].newType).toContain("any");
+        expect(defined(result.regressions)[0].oldType).toContain("string");
+        expect(defined(result.regressions)[0].newType).toContain("any");
     });
 
     it("healed path: edit needs auto-healing AND has type regression, both reported", async () => {
@@ -486,7 +487,7 @@ export function getData(): string { return "ok"; }
         expect(result.safe).toBe(true);
         // Should detect the regression regardless of whether healing occurred
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.some(r => r.symbol === "getStatus")).toBe(true);
+        expect(defined(result.regressions).some(r => r.symbol === "getStatus")).toBe(true);
     });
 
     it("batch edit: regressions penalize correct files, not all files in batch", async () => {
@@ -511,10 +512,10 @@ export function getData(): string { return "ok"; }
 
         expect(result.safe).toBe(true);
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.length).toBe(1);
+        expect(defined(result.regressions).length).toBe(1);
 
         // Regression should be attributed to bad.ts, not good.ts
-        const reg = result.regressions![0];
+        const reg = defined(result.regressions)[0];
         expect(reg.symbol).toBe("leaky");
         expect(reg.filePath).toContain("bad.ts");
     });
@@ -536,11 +537,11 @@ export function getData(): string { return "ok"; }
         await kernel.commitToDisk();
 
         expect(result1.regressions).toBeDefined();
-        expect(result1.regressions!.length).toBe(2);
+        expect(defined(result1.regressions).length).toBe(2);
 
         // Set up Chronos and record regressions
         const chronos = new ChronosMemory(dir);
-        for (const reg of result1.regressions!) {
+        for (const reg of defined(result1.regressions)) {
             chronos.recordRegressions(
                 path.resolve(dir, reg.filePath),
                 [{ symbol: reg.symbol, oldType: reg.oldType, newType: reg.newType }],
@@ -559,7 +560,7 @@ export function getData(): string { return "ok"; }
         expect(result2.postContracts).toBeDefined();
 
         // Assess payments
-        for (const [posixPath, contracts] of result2.postContracts!) {
+        for (const [posixPath, contracts] of defined(result2.postContracts)) {
             const paid = chronos.assessDebtPayments(posixPath, contracts);
             expect(paid.length).toBeGreaterThan(0);
         }
@@ -592,12 +593,12 @@ export function getData(): string { return "ok"; }
 
         // Record regressions (should increase score, NOT decrease via recordSuccess)
         const posixPath = kernel.resolvePosixPath("target.ts");
-        const hasRegression = result.regressions!.some(r => r.filePath === posixPath);
+        const hasRegression = defined(result.regressions).some(r => r.filePath === posixPath);
         expect(hasRegression).toBe(true);
 
         // Simulate router behavior: NO recordSuccess for files with regressions
         if (hasRegression) {
-            chronos.recordRegressions(path.join(dir, "target.ts"), result.regressions!);
+            chronos.recordRegressions(path.join(dir, "target.ts"), defined(result.regressions));
         } else {
             chronos.recordSuccess(path.join(dir, "target.ts"));
         }

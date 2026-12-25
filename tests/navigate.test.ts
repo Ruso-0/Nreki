@@ -23,6 +23,8 @@ import { handleOutline } from "../src/handlers/navigate.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import type { RouterDependencies } from "../src/router.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
 
 function createTempProject(files: Record<string, string>): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-outline-"));
@@ -55,7 +57,7 @@ async function bootEngine(dir: string): Promise<NrekiEngine> {
 
 function makeDeps(engine: NrekiEngine): RouterDependencies {
     // handleOutline only reads deps.engine — other fields are unused.
-    return { engine } as unknown as RouterDependencies;
+    return partsOf(engine);
 }
 
 function extractText(response: { content: Array<{ text?: string }> }): string {
@@ -155,7 +157,7 @@ describe("handleOutline — v10.7.0 Ghost Oracle + Immortal Engrams", () => {
         const first = extractText(await handleOutline(params, makeDeps(engine)));
         const next = /Next: offset:1 revision:"([0-9a-f]+)"/.exec(first);
         expect(next).toBeTruthy();
-        const continuation = { ...params, offset: 1, revision: next![1] };
+        const continuation = { ...params, offset: 1, revision: defined(next)[1] };
         const second = extractText(await handleOutline(continuation, makeDeps(engine)));
         expect(second).toContain("bbbb L2-L2");
         fs.writeFileSync(file, original.replace("aaaa", "zzzz"));
@@ -164,7 +166,7 @@ describe("handleOutline — v10.7.0 Ghost Oracle + Immortal Engrams", () => {
         expect(changed).toContain("discard previous pages");
         expect(changed).toContain("zzzz L1-L1");
         expect(changed).not.toContain("bbbb L2-L2");
-        expect(changed).not.toContain(next![1]);
+        expect(changed).not.toContain(defined(next)[1]);
     });
 
     it("keeps a normal file's complete listing ahead of optional bodies", async () => {

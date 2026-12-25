@@ -10,6 +10,7 @@ import { FlatKeywords } from "../src/search/keyword-flat.js";
 import { KeywordIndex } from "../src/search/keyword-index.js";
 import { signState } from "../src/utils/trust.js";
 import { numberIn, objectIn, textIn } from "./json-file.js";
+import { defined } from "./defined.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -128,7 +129,7 @@ it("keeps multiple passages, ties, deletes, reinsertions and bigram scores acros
     live.insert(1, "pagar", "one.ts", ["saldo máximo", "pay invoice", "repeat repeat"]);
     live.insert(2, "pagar", "two.ts", ["pay invoice"]);
     live.insert(3, "pagar", "three.ts", ["invoice pay"]);
-    let restored = KeywordIndex.restore(live.freeze()!);
+    let restored = KeywordIndex.restore(live.freeze());
     const check = () => {
         for (const query of ["pagar", "pay invoice", "repeat", "saldo máximo"]) {
             expect(restored.searchPassages(query, 50)).toEqual(live.searchPassages(query, 50));
@@ -141,7 +142,7 @@ it("keeps multiple passages, ties, deletes, reinsertions and bigram scores acros
         index.insert(4, "pagar", "four.ts", ["pay invoice", "saldo máximo"]);
     }
     check();
-    restored = KeywordIndex.restore(restored.freeze()!);
+    restored = KeywordIndex.restore(restored.freeze());
     check();
 });
 
@@ -221,7 +222,7 @@ it("cancels an in-flight save when the committed revision changes", async () => 
     const db = await open();
     await db.prepareKeywordIndex();
     const previous = fs.readFileSync(file);
-    const identity = db["keywordOwner"]()!;
+    const identity = defined(db["keywordOwner"]());
     let current = true;
     const steps = writeKeywords(file, { ...identity, rows: "test" }, db["kwIndex"].freeze(), () => current, () => false);
     expect(steps.next().done).toBe(false);

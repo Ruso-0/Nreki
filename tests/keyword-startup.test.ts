@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { KeywordIndex } from "../src/search/keyword-index.js";
+import { gate } from "./gate.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -65,9 +66,8 @@ it.each(["valid", "missing", "corrupt"])("applies offline edits after trying a %
 
 it("lets a foreground lookup reconcile while the speculative restore is paused", async () => {
     const { engine, db } = await reopen();
-    let release!: () => void;
-    const paused = new Promise<void>(resolve => { release = resolve; });
-    const prepare = vi.spyOn(db, "prepareKeywordIndex").mockReturnValueOnce(paused);
+    const paused = gate();
+    const prepare = vi.spyOn(db, "prepareKeywordIndex").mockReturnValueOnce(paused.opened);
     engine.ensureIndexedBackground(true);
     try {
         await vi.waitFor(() => expect(prepare).toHaveBeenCalledWith("restore"));
@@ -76,7 +76,7 @@ it("lets a foreground lookup reconcile while the speculative restore is paused",
         expect(rows).toHaveLength(1);
         expect(engine.hasFreshIndex()).toBe(true);
     } finally {
-        release();
+        paused.open();
         await engine["backgroundIndexPromise"];
     }
 });

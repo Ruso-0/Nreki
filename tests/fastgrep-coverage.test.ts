@@ -16,12 +16,14 @@ import { handleFastGrep, handlePrepareRefactor, handleReferences, handleSearch }
 import { estimateTokens } from "../src/utils/token-estimator.js";
 import type { NavigateParams, RouterDependencies } from "../src/router.js";
 import { codeOf } from "../src/utils/errors.js";
+import { partsOf } from "./router-parts.js";
+import { gate } from "./gate.js";
 
 const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
 afterEach(() => {
-    while (engines.length > 0) { try { engines.pop()!.shutdown(); } catch { /* closed */ } }
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let engine = engines.pop(); engine; engine = engines.pop()) { try { engine.shutdown(); } catch { /* closed */ } }
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 function project(files: Record<string, string>): string {
@@ -35,10 +37,10 @@ function project(files: Record<string, string>): string {
     return root;
 }
 
-function depsFor(root: string): RouterDependencies {
+function depsFor(root: string): RouterDependencies & { engine: NrekiEngine } {
     const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
     engines.push(engine);
-    return { engine } as unknown as RouterDependencies;
+    return partsOf(engine);
 }
 
 /** Indexed before the first query: a first query that indexes past the 2.35 s navigation
@@ -46,7 +48,7 @@ function depsFor(root: string): RouterDependencies {
 async function indexedDeps(files: Record<string, string>): Promise<{ deps: RouterDependencies; root: string; engine: NrekiEngine }> {
     const root = project(files);
     const deps = depsFor(root);
-    const engine = deps.engine as unknown as NrekiEngine;
+    const { engine } = deps;
     await engine.ensureIndexed();
     return { deps, root, engine };
 }
@@ -342,14 +344,13 @@ describe("literal fast_grep reads whole physical lines", () => {
         // note.ts is read (old text in hand) but its handle does not close until the file has
         // been edited and reindexed: the read ends after the edit.
         const open = fs.promises.open.bind(fs.promises);
-        let release!: () => void;
-        const gate = new Promise<void>(resolve => { release = resolve; });
+        const door = gate();
         let held = false;
         const spy = vi.spyOn(fs.promises, "open").mockImplementation(async (...args: Parameters<typeof fs.promises.open>) => {
             const handle = await open(...args);
             if (!held && path.resolve(String(args[0])) === path.resolve(file)) {
                 const close = handle.close.bind(handle);
-                handle.close = async () => { held = true; await gate; return close(); };
+                handle.close = async () => { held = true; await door.opened; return close(); };
             }
             return handle;
         });
@@ -358,7 +359,7 @@ describe("literal fast_grep reads whole physical lines", () => {
             await vi.waitFor(() => expect(held).toBe(true));
             fs.writeFileSync(file, "export const note = 1; // NEW_NOTE\n");
             await engine.indexFile(file);
-            release();
+            door.open();
             await pending;
         } finally {
             spy.mockRestore();

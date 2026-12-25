@@ -285,22 +285,22 @@ describe.skipIf(!hasAddon)("the addon gives the JavaScript answers", () => {
                 const engine = new NrekiEngine({ dbPath: path.join(root, `.nreki-${native}.db`), watchPaths: [root] });
                 try {
                     await engine.ensureIndexed();
-                    const out: unknown[] = [accel.nativeBackend()];
+                    const answers: Array<Awaited<ReturnType<typeof engine.fastGrep>>> = [];
                     for (const [query, limit] of [["export\\s+const\\s+\\w+", 500], ["^export", 3], ["const (eta|theta)", 50], ["beacon1\\d*", 5],
                     // Whole-text mode: the CRLF file goes to the worker, the batch's others stay native.
                     ["eps = 3;\\r?\\nexport const \\w+", 10], ["iota = \\d+; // \\S+", 10]] as const) {
-                        out.push(await engine.fastGrep(query, limit, { regex: true }));
+                        answers.push(await engine.fastGrep(query, limit, { regex: true }));
                     }
-                    return out;
+                    return { backend: accel.nativeBackend(), answers };
                 } finally {
                     engine.shutdown();
                 }
             };
             const withJs = await grep(false);
             const withNative = await grep(true);
-            expect(withJs[0]).toBe("js-fallback");
-            expect(withNative[0]).toBe("rust-napi");
-            expect(withNative.slice(1)).toEqual(withJs.slice(1));
+            expect(withJs.backend).toBe("js-fallback");
+            expect(withNative.backend).toBe("rust-napi");
+            expect(withNative.answers).toEqual(withJs.answers);
         } finally {
             fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         }

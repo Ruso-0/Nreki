@@ -5,9 +5,9 @@ import { it, expect, vi } from "vitest";
 import { ProjectFilter } from "../src/utils/project-filter.js";
 import { NrekiEngine } from "../src/engine.js";
 import { WindowsWatcher } from "../src/engine/windows-watcher.js";
-import { once } from "node:events";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import chokidar from "chokidar";
+import { defined } from "./defined.js";
 
 it.skipIf(process.platform !== "win32")("only suppresses notifications covered by the initial file stamp", async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "watch-order-")));
@@ -22,7 +22,7 @@ it.skipIf(process.platform !== "win32")("only suppresses notifications covered b
         await yieldToIO();
         const watcher = engine["watcher"];
         if (!(watcher instanceof WindowsWatcher)) throw Error("Expected Windows directory watcher");
-        const folder = watcher["folders"].get(root)!;
+        const folder = defined(watcher["folders"].get(root));
         expect(folder.entries.size).toBe(0);
         folder.handle.close();
         for (const name of names) folder.handle.emit("change", "change", name);
@@ -61,7 +61,7 @@ it.skipIf(process.platform !== "win32")("keeps edits, additions and deletions be
         await yieldToIO();
         const watcher = engine["watcher"];
         if (!(watcher instanceof WindowsWatcher)) throw Error("Expected Windows directory watcher");
-        const folder = watcher["folders"].get(root)!;
+        const folder = defined(watcher["folders"].get(root));
         expect(folder.entries.size).toBe(0);
         folder.handle.close();
         fs.writeFileSync(edited, "export const newName = 2;");
@@ -98,7 +98,7 @@ it.skipIf(process.platform !== "win32")("checks a directory once per burst witho
         await engine.startWatcher();
         const watcher = engine["watcher"];
         if (!(watcher instanceof WindowsWatcher)) throw Error("Expected Windows directory watcher");
-        const folder = watcher["folders"].get(dir)!;
+        const folder = defined(watcher["folders"].get(dir));
         folder.handle.close();
         const index = vi.spyOn(engine, "indexFile");
         const stat = vi.spyOn(fs, "lstatSync");
@@ -145,8 +145,8 @@ it("coalesces overflow signals and consumes named access notices covered by that
     fs.writeFileSync(file, "before");
     const watcher = new WindowsWatcher([root], () => false);
     try {
-        await once(watcher, "ready");
-        const folder = watcher["folders"].get(root)!;
+        await new Promise<void>(resolve => watcher.once("ready", () => resolve()));
+        const folder = defined(watcher["folders"].get(root));
         folder.handle.close();
         const before = folder.entries.get("a.ts");
         if (!before || before === "dir") throw Error("Missing file stamp");
@@ -185,8 +185,8 @@ it("reconciles a whole burst of writes, creates and renames after a missing file
     for (const [name, value] of mirror) fs.writeFileSync(name, value);
     const watcher = new WindowsWatcher([root], () => false);
     try {
-        await once(watcher, "ready");
-        const handle = watcher["folders"].get(root)!.handle;
+        await new Promise<void>(resolve => watcher.once("ready", () => resolve()));
+        const handle = defined(watcher["folders"].get(root)).handle;
         // No named notifications can rescue the test. Deliver only the kernel's
         // overflow signal through the very listener used in production.
         handle.close();
@@ -227,7 +227,7 @@ it.skipIf(process.platform !== "win32")("does not recheck every sibling on a las
         await engine.startWatcher();
         const filter = vi.spyOn(ProjectFilter.prototype, "allowsPath");
         let observed = false;
-        engine["watcher"]!.on("raw", (_event, name) => { if (name === "one.md") observed = true; });
+        defined(engine["watcher"]).on("raw", (_event, name) => { if (name === "one.md") observed = true; });
         // Set only the access time, even on hosts with automatic NTFS updates disabled.
         for (let i = 0; i < 6; i++) {
             await new Promise(resolve => setTimeout(resolve, 60));

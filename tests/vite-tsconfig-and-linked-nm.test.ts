@@ -12,8 +12,9 @@ import { handleContext } from "../src/handlers/context-pack.js";
 import { validateNativeEdit } from "../src/hooks/native-edit-validator.js";
 import { upgradeEnforcerHook } from "../src/init/hook-upgrade.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
-import type { RouterDependencies } from "../src/router.js";
 import { codeOf } from "../src/utils/errors.js";
+import { partsOf } from "./router-parts.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const HOOK_PATH = fileURLToPath(new URL("../templates/hooks/nreki-enforcer.mjs", import.meta.url));
 
@@ -121,7 +122,7 @@ describe("Vite split tsconfig references & linked node_modules Read hook", () =>
         const sandbox = new AstSandbox();
         await sandbox.initialize();
         const enforcer = new CognitiveEnforcer(dir);
-        const deps = { engine, kernel, sandbox, enforcer, nrekiMode: "file" } as unknown as RouterDependencies;
+        const deps = partsOf(engine, { kernel, sandbox, enforcer, nrekiMode: "file" });
 
         // App files under `src/` are covered by tsconfig.app.json; vite.config.ts (under tsconfig.node.json) stays outsideProgram!
         expect(kernel.getSemanticCoverage(path.join(dir, "src/components/CertificateCard.tsx")).outsideProgram).toBe(false);
@@ -231,7 +232,7 @@ describe("Vite split tsconfig references & linked node_modules Read hook", () =>
 
         const out = textOf(await handleContext(
             { action: "context", query: "Review `importBatchRow`." },
-            { engine } as unknown as RouterDependencies,
+            partsOf(engine),
         ));
         expect(out).toContain("REAL_ALIAS_HELPER");
         expect(out).not.toContain("WRONG_HOMONYM");
@@ -273,7 +274,7 @@ describe("Vite split tsconfig references & linked node_modules Read hook", () =>
             throw err;
         }
 
-        const runHook = (tool: string, input: Record<string, unknown>) =>
+        const runHook = (tool: string, input: JsonObject) =>
             spawnSync(process.execPath, [HOOK_PATH], {
                 input: JSON.stringify({ tool_name: tool, tool_input: input }),
                 env: { ...process.env, NREKI_ENFORCE_EDITS: "", NREKI_READ_MAX_TOKENS: "", CLAUDE_PROJECT_DIR: projectDir },

@@ -16,6 +16,7 @@ import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { TokenMonitor } from "../src/monitor.js";
 import type { RouterDependencies } from "../src/router.js";
 import { isFlowSource } from "../src/utils/syntax-second-opinion.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 let root: string;
 let engine: NrekiEngine | undefined;
@@ -57,7 +58,7 @@ const single = async (deps: RouterDependencies, edit: Patch) => {
 
 const FLOW = "// @flow\nimport type { Thing } from './thing';\n\nexport function first(a: number): number {\n  return a + 1;\n}\n\nexport function last(b: ?Thing): string {\n  return b ? b.name : '';\n}\n";
 const THING = "// @flow\nexport type Thing = {| +name: string |};\n";
-const config = (options: object) => JSON.stringify({ compilerOptions: options });
+const config = (options: JsonObject) => JSON.stringify({ compilerOptions: options });
 const PROJECTS: Array<[string, string, Record<string, string>]> = [
     ["a project without a TypeScript config", "src/", { "package.json": "{}" }],
     ["a jsconfig.json that checks no JS", "src/", { "package.json": "{}", "jsconfig.json": config({ checkJs: false }) }],

@@ -31,9 +31,12 @@ import { buildValidationBanner } from "../src/handlers/code/validation-banner.js
 import { goPackageHolds, pythonModuleHolds } from "../src/utils/import-origin.js";
 import type { RouterDependencies } from "../src/router.js";
 import { codeOf } from "../src/utils/errors.js";
+import { editingParts, partsOf } from "./router-parts.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { NrekiDB } from "../src/database.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!(); });
+afterEach(async () => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) await clean(); });
 
 let parser: ASTParser;
 let sandbox: AstSandbox;
@@ -60,7 +63,7 @@ function write(dir: string, files: Record<string, string>): string {
 
 const project = (files: Record<string, string>): string => write(tmp("nreki-audit-0d48-"), files);
 
-const TSCONFIG = (extra: Record<string, unknown> = {}, include = ["src/**/*.ts"]) => JSON.stringify({
+const TSCONFIG = (extra: JsonObject = {}, include = ["src/**/*.ts"]) => JSON.stringify({
     compilerOptions: { strict: true, noEmit: true, target: "ES2022", module: "ESNext", moduleResolution: "Bundler", skipLibCheck: true, ...extra },
     include,
 });
@@ -68,23 +71,8 @@ const TSCONFIG = (extra: Record<string, unknown> = {}, include = ["src/**/*.ts"]
 const textOf = (r: { content: Array<{ text?: string }> }) => r.content.map(c => c.text ?? "").join("\n");
 const REDUNDANT = "Re-running tsc is redundant";
 
-function mockDeps(dir: string, graph: Record<string, string[]>, extra: Partial<Record<string, unknown>> = {}): RouterDependencies {
-    return {
-        engine: {
-            initialize: async () => {},
-            getProjectRoot: () => dir,
-            getParser: () => parser,
-            expectInternalEdit: () => {},
-            cancelInternalEdit: () => {},
-            invalidateCachedGraph: () => {},
-            logUsage: () => {},
-            findDependents: async (rel: string) => graph[rel.replace(/\\/g, "/")] ?? [],
-            getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
-        },
-        sandbox,
-        ...extra,
-    } as unknown as RouterDependencies;
-}
+const mockDeps = (dir: string, graph: Record<string, string[]>, extra: Partial<RouterDependencies> = {}): RouterDependencies =>
+    editingParts(dir, { parser, sandbox }, graph, extra);
 
 async function indexed(files: Record<string, string>): Promise<{ dir: string; engine: NrekiEngine }> {
     const dir = project(files);
@@ -117,7 +105,7 @@ describe("1: the whole value of a secret name is blanked before it leaves for Vo
     for (const [name, code] of leaks) {
         it(`blanks ${name}, also in the text VectorIndex embeds`, () => {
             for (const part of [HEAD, TAIL]) expect(redactSecrets(code)).not.toContain(part);
-            const index = new VectorIndex({} as never, { apiKey: "synthetic-placeholder", model: "voyage-code-4" }, "/offline-repro", { env: {} });
+            const index = new VectorIndex(new NrekiDB(), { apiKey: "synthetic-placeholder", model: "voyage-code-4" }, "/offline-repro", { env: {} });
             const embedded = index.embedText({ id: 1, path: "/offline-repro/src/settings.ts", node_type: "variable", raw_code: code, symbol_name: "apiKey", context_comment: "" }) ?? "";
             expect(embedded).not.toContain(HEAD);
             expect(embedded).not.toContain(TAIL);
@@ -206,7 +194,7 @@ describe("3: an imported helper is shown only from the file that declares it", (
     const UNRELATED = "export function calculateFee(total: number): number {\n  return total * 999;\n}\n";
     const ask = async (engine: NrekiEngine) => textOf(await handleContext(
         { action: "context", query: "Fix `checkout`.", token_budget: 2000 },
-        { engine } as unknown as RouterDependencies,
+        partsOf(engine),
     ));
 
     it("through a barrel that re-exports an alias: the real function, not the homonym", async () => {
@@ -275,7 +263,7 @@ describe("3: an imported helper is shown only from the file that declares it", (
         const enforcer = new CognitiveEnforcer(dir);
         const chronos = new ChronosMemory(dir);
         const register = vi.spyOn(enforcer, "registerFocusedSymbols");
-        const text = textOf(await handleContext({ action: "context", query: "runReport()" }, { engine, enforcer, chronos } as RouterDependencies));
+        const text = textOf(await handleContext({ action: "context", query: "runReport()" }, partsOf(engine, { enforcer, chronos })));
         expect(text).toContain("what that code imports");
         expect(text).toContain("return 431");
         expect(register.mock.calls.some(([registered, names]) =>

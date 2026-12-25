@@ -7,13 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import os from "node:os";
 import path from "node:path";
 
-const hooks = vi.hoisted(() => ({
-    unlink: null as null | ((p: string) => void),
-    rename: null as null | ((from: string, to: string) => void),
-}));
+interface Hooks { unlink: ((p: string) => void) | null; rename: ((from: string, to: string) => void) | null }
+const hooks = vi.hoisted((): Hooks => ({ unlink: null, rename: null }));
 
-vi.mock("fs", async (importOriginal) => {
-    const actual = await importOriginal<typeof import("fs")>();
+vi.mock(import("fs"), async (importOriginal) => {
+    const actual = await importOriginal();
     const unlinkSync = (p: import("fs").PathLike): void => {
         hooks.unlink?.(String(p));
         actual.unlinkSync(p);
@@ -29,6 +27,7 @@ import fs from "fs";
 import crypto from "crypto";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { signState } from "../src/utils/trust.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const tmpDirs: string[] = [];
 function makeTsProject(files: Record<string, string>): string {
@@ -67,8 +66,7 @@ async function stageTwoFiles(): Promise<{ dir: string; kernel: NrekiKernel }> {
 afterEach(() => {
     hooks.unlink = null;
     hooks.rename = null;
-    while (tmpDirs.length > 0) {
-        const d = tmpDirs.pop()!;
+    for (let d = tmpDirs.pop(); d; d = tmpDirs.pop()) {
         try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* best effort */ }
     }
 });
@@ -138,7 +136,7 @@ describe("F1: the commit point is durable before any backup is discarded", () =>
 
 // ─── F2 ─────────────────────────────────────────────────────────────
 
-function plantWal(dir: string, body: Record<string, unknown>, sign: boolean): void {
+function plantWal(dir: string, body: JsonObject, sign: boolean): void {
     const tx = path.join(dir, ".nreki", "transactions");
     fs.mkdirSync(tx, { recursive: true });
     const text = sign ? JSON.stringify({ ...body, tag: signState("wal", JSON.stringify(body)) }) : JSON.stringify(body);

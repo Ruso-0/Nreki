@@ -12,10 +12,11 @@ import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
-import type { RouterDependencies } from "../src/router.js";
 import { SessionOutput } from "../src/session-output.js";
 import { GitIndex } from "../src/utils/git-tracked.js";
 import { DEFAULT_EXTENSIONS, ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
@@ -123,10 +124,10 @@ describe("files git tracks are read whatever .gitignore names", () => {
         write(root, { ".git": "gitdir: //attacker.example/share/repo\n", ".gitignore": "ignored/\n", "ignored/a.ts": code("a"), "src/c.ts": code("c") });
         const asked: string[] = [];
         const { lstatSync, statSync, readFileSync } = fs;
-        const note = (file: unknown) => { if (/attacker/.test(String(file))) asked.push(String(file)); };
-        vi.spyOn(fs, "lstatSync").mockImplementation(((...a: Parameters<typeof lstatSync>) => { note(a[0]); return lstatSync(...a); }) as typeof lstatSync);
-        vi.spyOn(fs, "statSync").mockImplementation(((...a: Parameters<typeof statSync>) => { note(a[0]); return statSync(...a); }) as typeof statSync);
-        vi.spyOn(fs, "readFileSync").mockImplementation(((...a: Parameters<typeof readFileSync>) => { note(a[0]); return readFileSync(...a); }) as typeof readFileSync);
+        const note = (file: fs.PathOrFileDescriptor) => { if (/attacker/.test(String(file))) asked.push(String(file)); };
+        vi.spyOn(fs, "lstatSync").mockImplementation((...a) => { note(a[0]); return lstatSync(...a); });
+        vi.spyOn(fs, "statSync").mockImplementation((...a) => { note(a[0]); return statSync(...a); });
+        vi.spyOn(fs, "readFileSync").mockImplementation((...a) => { note(a[0]); return readFileSync(...a); });
         try {
             expect(await walked(root)).toEqual(["src/c.ts"]);
             expect(asked).toEqual([]);
@@ -151,7 +152,7 @@ describe("files git tracks are read whatever .gitignore names", () => {
         const root = folder();
         write(root, { "app/a.ts": code("one"), "other/b.ts": code("two") });
         git(root, "init", "-q");
-        const changed = GitIndex.around(path.join(root, "app"))!.membershipCheck(() => name => name !== "ordinary.ts");
+        const changed = defined(GitIndex.around(path.join(root, "app"))).membershipCheck(() => name => name !== "ordinary.ts");
         write(root, { "app/ordinary.ts": code("ordinary") });
         git(root, "add", "app/ordinary.ts");
         expect(changed()).toBe(false);
@@ -195,7 +196,7 @@ describe("files git tracks are read whatever .gitignore names", () => {
         }, { timeout: 8000 });
         const result = await handleContext({
             action: "context", query: "which files are tracked", terms: ["trackedBefore", "trackedAfter"],
-        }, { engine, sessionOutput: new SessionOutput() } as RouterDependencies);
+        }, partsOf(engine, { sessionOutput: new SessionOutput() }));
         expect(result.content[0].text).toContain("src/b.gen.ts");
         expect(result.content[0].text).toContain("db/b.sql");
         expect(result.content[0].text).not.toMatch(/a\.gen\.ts|a\.sql/);
@@ -252,7 +253,7 @@ describe("files git tracks are read whatever .gitignore names", () => {
             const answer = await handleContext({
                 action: "context", query: "refund endpoint is not registered",
                 terms: ["app.post('/refund'", "refundHandler", "db/seed.sql"],
-            }, { engine, sessionOutput: new SessionOutput() } as RouterDependencies);
+            }, partsOf(engine, { sessionOutput: new SessionOutput() }));
             const text = answer.content[0].text;
             expect(text).toContain("app.post('/refund', refundHandler);");
             expect(text).toMatch(/more candidates, best first:[\s\S]*\ndb\/seed\.sql/);
@@ -279,7 +280,7 @@ describe("files git tracks are read whatever .gitignore names", () => {
         expect(await paths("staticFrameBind")).toEqual(["src/jsonata.js"]);
         expect(await paths("SEED_ONLY_TOKEN")).toEqual(["db/seed.sql"]);
         const answer = await handleContext({ action: "context", query: "the chain is evaluated twice", terms: ["staticFrameBind"] },
-            { engine, sessionOutput: new SessionOutput() } as RouterDependencies);
+            partsOf(engine, { sessionOutput: new SessionOutput() }));
         expect(answer.content[0].text).toContain("// src/jsonata.js:L1-L3");
     });
 });

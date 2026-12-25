@@ -13,6 +13,9 @@ import { pathToFileURL } from "url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { defined } from "./defined.js";
+import { onText } from "../src/utils/chunks.js";
+import { toolText } from "./tool-text.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const builtServer = path.join(repoRoot, "dist", "index.js");
@@ -50,14 +53,14 @@ async function startServer(launchDir: string, roots: string[], env: Record<strin
         stderr: "pipe",
     });
     let log = "";
-    transport.stderr?.on("data", (chunk: Buffer) => { log += chunk.toString("utf8"); });
+    onText(transport.stderr, text => { log += text; });
     let current = roots;
     const client = new Client({ name: "m5-test", version: "1.0.0" }, { capabilities: { roots: { listChanged: true } } });
     client.setRequestHandler(ListRootsRequestSchema, async () => ({
         roots: current.map(dir => ({ uri: pathToFileURL(dir).href, name: path.basename(dir) })),
     }));
     await client.connect(transport);
-    const pid = transport.pid!;
+    const pid = defined(transport.pid);
     return {
         client,
         pid,
@@ -75,7 +78,7 @@ async function startServer(launchDir: string, roots: string[], env: Record<strin
 
 async function read(client: Client, file: string, since?: string): Promise<{ text: string; receipt: string }> {
     const r = await client.callTool({ name: "nreki_code", arguments: { action: "read", path: file, ...(since ? { since } : {}) } });
-    const text = (r.content as Array<{ text: string }>).map(c => c.text).join("\n");
+    const text = toolText(r);
     expect(r.isError === true, text).toBe(false);
     return { text, receipt: /Read receipt: (\S+)/.exec(text)?.[1] ?? "" };
 }

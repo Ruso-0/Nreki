@@ -13,7 +13,7 @@ import type { RouterDependencies } from "../src/router.js";
 import * as shadowGenerator from "../src/hologram/shadow-generator.js";
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { vi.restoreAllMocks(); while (cleanups.length) cleanups.pop()!(); });
+afterEach(() => { vi.restoreAllMocks(); for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 function fixture(mode: "project" | "hologram" = "hologram") {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-hologram-preparation-"));

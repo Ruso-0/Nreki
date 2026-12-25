@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { ASTParser } from "../src/parser.js";
 import { extractTypeIO } from "../src/utils/type-extractor.js";
+import { defined } from "./defined.js";
 
 describe("parser type I/O extraction (sub-sprint 2.2)", () => {
     let parser: ASTParser;
@@ -20,7 +21,7 @@ describe("parser type I/O extraction (sub-sprint 2.2)", () => {
         const result = await parser.parse(file, code);
         const chunk = result.chunks.find((c) => c.symbolName === symbolName);
         expect(chunk, `chunk "${symbolName}" not found among [${result.chunks.map(c => c.symbolName).join(", ")}]`).toBeDefined();
-        return chunk!;
+        return defined(chunk);
     }
 
     it("(a) Result<T> unwraps to T (Result in expanded UNWRAP)", async () => {

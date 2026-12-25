@@ -2,28 +2,28 @@
  * Regressions for the follow-up audit that re-checked the v12.1.0 fixes
  * (I-01, I-02, T-01, T-02). Each test failed before its fix.
  */
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { NrekiEngine } from "../src/engine.js";
 import { NrekiDB } from "../src/database.js";
-import type { MemoryChange, MemoryWrite } from "../src/memory-store.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
-import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { handleRead } from "../src/handlers/code/read.js";
 import { handleSetPlan } from "../src/handlers/guard.js";
-import { applyContextHeartbeat, type RouterDependencies } from "../src/router.js";
+import { applyContextHeartbeat } from "../src/router.js";
 import { toPosix } from "../src/utils/to-posix.js";
+import { partsOf, routerParts } from "./router-parts.js";
+import { QuietSidecar } from "./quiet-sidecar.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mockServerPath = path.resolve(__dirname, "mock-lsp-server.ts");
 const tsxCli = path.resolve(__dirname, "..", "node_modules", "tsx", "dist", "cli.mjs");
 
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!(); });
+afterEach(async () => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) await clean(); });
 
 function tmp(prefix: string, files: Record<string, string> = {}): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -63,26 +63,20 @@ describe("I-01: no empty LSP overlay outlives a rollback", () => {
         fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noEmit: true }, include: ["./**/*.ts"] }));
         const consumer = toPosix(path.join(dir, "consumer.py"));
         const sent: Array<{ filePath: string; content: string | null }> = [];
-        const fake = {
-            languageId: "python", command: ["fake-pyright"], isDead: false,
-            isHealthy: () => true, boot: async () => {}, shutdown: async () => {},
-            hasOpenDocument: () => true,
-            companionFiles: () => [],
-            baselineErrors: async () => [], // consumer.py had no error before this edit
-            // The edit breaks consumer.py (open since an earlier edit) and the offered
-            // import never lowers the error count, so the heal is rolled back.
-            validateEdits: async (edits: Array<{ filePath: string; content: string | null }>) => {
-                sent.push(...edits);
-                return [{ file: consumer, line: 2, column: 12, code: "python-mock", message: "\"helper\" is not defined" }];
-            },
-            requestCodeActions: async () => [{
-                title: "Add import 'helper'",
-                edits: [{ filePath: consumer, range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: "from lib import helper\n" }],
-            }],
-        };
+        const sidecar = new QuietSidecar(dir); // consumer.py had no error before this edit
+        // The edit breaks consumer.py (open since an earlier edit) and the offered
+        // import never lowers the error count, so the heal is rolled back.
+        vi.spyOn<LspSidecarBase, "validateEdits">(sidecar, "validateEdits").mockImplementation(async edits => {
+            sent.push(...edits);
+            return [{ file: consumer, line: 2, column: 12, code: "python-mock", message: "\"helper\" is not defined" }];
+        });
+        vi.spyOn(sidecar, "requestCodeActions").mockResolvedValue([{
+            title: "Add import 'helper'",
+            edits: [{ filePath: consumer, range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: "from lib import helper\n" }],
+        }]);
         const kernel = new NrekiKernel();
         kernel.boot(dir, "project");
-        kernel.registerSidecar(".py", fake as never);
+        kernel.registerSidecar(".py", sidecar);
 
         const r = await kernel.interceptAtomicBatch([{ targetFile: path.join(dir, "svc.py"), proposedContent: "def f():\n    return 2\n" }]);
         expect(r.safe).toBe(false);
@@ -159,9 +153,9 @@ describe("T-01: verbatim reads count toward total_output", () => {
         const engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki-test.db"), watchPaths: [dir] });
         await engine.initialize();
         cleanups.push(() => engine.shutdown());
-        const deps = { engine } as unknown as RouterDependencies;
+        const deps = partsOf(engine);
         const outputAfter = async (file: string): Promise<number> => {
-            await handleRead({ action: "read", path: file } as never, deps);
+            await handleRead({ action: "read", path: file }, deps);
             engine.flushUsageSync();
             return engine.getUsageStats().total_output;
         };
@@ -177,24 +171,18 @@ describe("T-02: set_plan stores the drift the heartbeat compares against", () =>
     it("does not fire the heartbeat on the next safe call", async () => {
         const dir = tmp("nreki-t02-", { "PLAN.md": "- step 1\n" });
         const metadata: Record<string, string> = { nreki_scratchpad: "notes" };
-        const deps = {
-            engine: {
-                initialize: async () => {},
-                getProjectRoot: () => dir,
-                getMetadata: (k: string) => metadata[k] ?? null,
-                setMetadata: (k: string, v: string) => { metadata[k] = v; },
-                getMemoryNote: (k: string) => metadata[k] ?? null,
-                writeMemory: (change: MemoryChange): MemoryWrite => {
-                    if ("notes" in change) for (const [k, v] of change.notes) metadata[k] = v;
-                    return { state: "saved" };
-                },
-                // Handlers log the same count as input and as output.
-                getUsageStats: () => ({ total_input: 55_000, total_output: 55_000, total_saved: 0, tool_calls: 10 }),
-            },
-            circuitBreaker: new CircuitBreaker(),
-        } as unknown as RouterDependencies;
+        const deps = routerParts(dir), { engine } = deps;
+        vi.spyOn(engine, "getMetadata").mockImplementation(k => metadata[k] ?? null);
+        vi.spyOn(engine, "setMetadata").mockImplementation((k, v) => { metadata[k] = v; });
+        vi.spyOn(engine, "getMemoryNote").mockImplementation(k => metadata[k] ?? null);
+        vi.spyOn(engine, "writeMemory").mockImplementation(change => {
+            if ("notes" in change) for (const [k, v] of change.notes) metadata[k] = v;
+            return { state: "saved" };
+        });
+        // Handlers log the same count as input and as output.
+        vi.spyOn(engine, "getUsageStats").mockReturnValue({ total_input: 55_000, total_output: 55_000, total_saved: 0, tool_calls: 10 });
 
-        const set = await handleSetPlan({ action: "set_plan", text: "PLAN.md" } as never, deps);
+        const set = await handleSetPlan({ action: "set_plan", text: "PLAN.md" }, deps);
         expect(set.isError).not.toBe(true);
         const next = applyContextHeartbeat("read", { content: [{ type: "text", text: "result" }] }, deps);
         expect(next.content[0].text).toBe("result");

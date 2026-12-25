@@ -8,8 +8,9 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
-import net, { type AddressInfo } from "node:net";
+import net, {  } from "node:net";
 import { auditEgressPolicy, startEgressProxy, vetDestination, type EgressLookup, type EgressPolicy } from "../src/utils/audit-egress.js";
+import { listenLocally } from "../src/utils/port-of.js";
 
 const table = (entries: Record<string, string[]>): EgressLookup => async (host: string) => {
     const addresses = entries[host];
@@ -48,8 +49,7 @@ describe("B2: external fonts open the approved hosts only", () => {
     it("the proxy refuses an unapproved public host without counting it as a blocked private destination", async () => {
         const probe = http.createServer((_req, res) => res.end("probe"));
         servers.push(probe);
-        await new Promise<void>(resolve => probe.listen(0, "127.0.0.1", () => resolve()));
-        const probePort = (probe.address() as AddressInfo).port;
+        const probePort = await listenLocally(probe);
         const policy: EgressPolicy = { mode: "loopback", origin: { host: "127.0.0.1", port: 8080 }, allowPublic: true, publicHosts: approved };
         const proxy = await startEgressProxy(policy, dns);
         const connect = (target: string) => new Promise<number>((resolve, reject) => {

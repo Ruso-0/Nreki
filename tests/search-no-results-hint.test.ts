@@ -50,7 +50,7 @@ describe("v11.4.2 — search 'No results' fallback hint", () => {
             query: "nonexistent-symbol-xyz",
         }, deps);
 
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
 
         // Header retained
         expect(text).toMatch(/No semantic results found/i);
@@ -75,7 +75,7 @@ describe("v11.4.2 — search 'No results' fallback hint", () => {
             query: "anything",
         }, deps);
 
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Index pending/i);
         expect(text).toMatch(/fast_grep/);
         // v12.0.0 anti-regression: hybrid_search must NOT appear here either.

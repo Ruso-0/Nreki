@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { NrekiEngine } from "../src/engine.js";
 import * as fileFilter from "../src/utils/file-filter.js";
+import { defined } from "./defined.js";
 
 it("reuses only the same ordered partition and always filters live slots", () => {
     const root = path.resolve(os.tmpdir(), "literal-files");
@@ -14,16 +15,16 @@ it("reuses only the same ordered partition and always filters live slots", () =>
     try {
         [test, a, more, b].forEach(add);
         expect(order()).toEqual([a, b, test, more]);
-        const initial = engine["literalOrder"]!.files;
+        const initial = defined(engine["literalOrder"]).files;
         cache.tombstoneByPath(b);
         add(b);
         expect(order(index => index < 4)).toEqual([a, test, more]);
-        expect(engine["literalOrder"]!.files).toBe(initial);
+        expect(defined(engine["literalOrder"]).files).toBe(initial);
         expect(order()).toEqual([a, b, test, more]);
         cache.tombstoneByPath(more);
         add(more);
         expect(order()).toEqual([a, b, test, more]);
-        expect(engine["literalOrder"]!.files).toBe(initial);
+        expect(defined(engine["literalOrder"]).files).toBe(initial);
         cache.tombstoneByPath(a);
         add(a);
         expect(order()).toEqual([b, a, test, more]);
@@ -72,15 +73,15 @@ it("classifies only new paths across rotating edits and drops deleted paths and 
         add(c);
         expect(order()).toEqual([a, c, more, test]);
         expect(classify).toHaveBeenCalledExactlyOnceWith("c.ts");
-        expect(engine["literalOrder"]!.secondaryByFile.size).toBe(cache.slotsByFile().size);
-        expect(engine["literalOrder"]!.secondaryByFile.has(b)).toBe(false);
+        expect(defined(engine["literalOrder"]).secondaryByFile.size).toBe(cache.slotsByFile().size);
+        expect(defined(engine["literalOrder"]).secondaryByFile.has(b)).toBe(false);
 
         // more.ts is now at the project root and comes first in slot order.
         vi.spyOn(engine, "getProjectRoot").mockReturnValue(path.join(root, "tests"));
         expect(order()).toEqual([more, a, c, test]);
         cache.clear();
         expect(order()).toEqual([]);
-        expect(engine["literalOrder"]!.secondaryByFile.size).toBe(0);
+        expect(defined(engine["literalOrder"]).secondaryByFile.size).toBe(0);
     } finally {
         vi.restoreAllMocks();
         engine.shutdown();

@@ -9,10 +9,11 @@ import { fileURLToPath } from "url";
 import { nativeEditEndpoint, startNativeEditServer, type NativeEditRequest, type NativeEditResponse } from "../src/hooks/native-edit-ipc.js";
 import type { JsonObject } from "../src/utils/json.js";
 import { objectIn } from "./json-file.js";
+import { onText } from "../src/utils/chunks.js";
 
 const hook = fileURLToPath(new URL("../templates/hooks/nreki-enforcer.mjs", import.meta.url));
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 function project(): string {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-native-ipc-"));
@@ -22,7 +23,7 @@ function project(): string {
     return root;
 }
 
-function marker(root: string, token: string, extra: object = {}): void {
+function marker(root: string, token: string, extra: JsonObject = {}): void {
     fs.writeFileSync(path.join(root, ".nreki", "sessions", String(process.pid)), JSON.stringify({ token, ...extra }));
 }
 
@@ -33,12 +34,12 @@ async function running(root: string, validate: (request: NativeEditRequest) => P
     return server;
 }
 
-function invoke(root: string, tool_name = "Edit", tool_input: object = { file_path: "a.ts", old_string: "= 1", new_string: "= 2" }, env: NodeJS.ProcessEnv = {}) {
+function invoke(root: string, tool_name = "Edit", tool_input: JsonObject = { file_path: "a.ts", old_string: "= 1", new_string: "= 2" }, env: NodeJS.ProcessEnv = {}) {
     return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
         const child = spawn(process.execPath, [hook], { cwd: root, env: { ...process.env, CLAUDE_PROJECT_DIR: root, NREKI_ENFORCE_EDITS: "", ...env }, stdio: "pipe" });
         let stdout = "", stderr = "";
-        child.stdout.setEncoding("utf8").on("data", (chunk: string) => stdout += chunk);
-        child.stderr.setEncoding("utf8").on("data", (chunk: string) => stderr += chunk);
+        onText(child.stdout, text => { stdout += text; });
+        onText(child.stderr, text => { stderr += text; });
         child.once("error", reject);
         child.once("close", code => resolve({ code, stdout, stderr }));
         child.stdin.end(JSON.stringify({ tool_name, tool_input }));
@@ -49,9 +50,8 @@ function send(endpoint: string, payload: string): Promise<JsonObject> {
     return new Promise((resolve, reject) => {
         const socket = net.createConnection(endpoint);
         let response = "";
-        socket.setEncoding("utf8");
         socket.once("connect", () => socket.write(payload + "\n"));
-        socket.on("data", (chunk: string) => response += chunk);
+        onText(socket, text => { response += text; });
         socket.once("error", reject);
         socket.once("end", () => { socket.destroy(); resolve(objectIn(JSON.parse(response))); });
     });

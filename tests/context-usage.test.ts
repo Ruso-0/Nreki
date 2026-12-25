@@ -6,8 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
-import { handleNavigate, type RouterDependencies } from "../src/router.js";
+import { handleNavigate } from "../src/router.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import { partsOf } from "./router-parts.js";
 
 describe("context usage recorded across the reply boundary", () => {
     let root: string;
@@ -32,7 +33,7 @@ describe("context usage recorded across the reply boundary", () => {
         await engine.indexDirectory(root);
         const count = vi.spyOn(engine.fileTokens, "count");
         const terms = form === "original" ? ["reconcileLedger"] : undefined;
-        const deps = { engine, circuitBreaker: new CircuitBreaker() } as RouterDependencies;
+        const deps = partsOf(engine, { circuitBreaker: new CircuitBreaker() });
         const answer = await handleNavigate("context", { action: "context", query: "reconcileLedger()", terms }, deps);
         expect(answer.content[0].text).toContain("reconcileLedger");
         const output = estimateTokens(answer.content[0].text);

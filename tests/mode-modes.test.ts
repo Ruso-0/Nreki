@@ -4,6 +4,7 @@ import * as path from "path";
 import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { detectMode } from "../src/detect-mode.js";
+import { defined } from "./defined.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -298,7 +299,7 @@ describe("project mode", () => {
             `,
         }]);
         expect(result.safe).toBe(false);
-        expect(result.structured!.length).toBeGreaterThan(0);
+        expect(defined(result.structured).length).toBeGreaterThan(0);
     });
 
     it("12. elastic threshold scales with batch size", async () => {
@@ -351,7 +352,7 @@ describe("project mode: early exit and recovery", () => {
         }]);
 
         expect(result.safe).toBe(false);
-        expect(result.structured!.length).toBeGreaterThan(0);
+        expect(defined(result.structured).length).toBeGreaterThan(0);
     });
 
     it("11. early exit -> rollback -> second intercept works correctly", async () => {
@@ -476,10 +477,10 @@ describe("TTRD toxicity scoring", () => {
 
         // TTRD catches the degradation
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.length).toBe(1);
-        expect(result.regressions![0].symbol).toBe("initService");
-        expect(result.regressions![0].oldType).not.toContain("any");
-        expect(result.regressions![0].newType).toContain("any");
+        expect(defined(result.regressions).length).toBe(1);
+        expect(defined(result.regressions)[0].symbol).toBe("initService");
+        expect(defined(result.regressions)[0].oldType).not.toContain("any");
+        expect(defined(result.regressions)[0].newType).toContain("any");
     });
 
     it("16. Promise<any> -> any caught (structural collapse)", async () => {
@@ -504,8 +505,8 @@ describe("TTRD toxicity scoring", () => {
 
         expect(result.safe).toBe(true);
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.length).toBe(1);
-        expect(result.regressions![0].symbol).toBe("fetchData");
+        expect(defined(result.regressions).length).toBe(1);
+        expect(defined(result.regressions)[0].symbol).toBe("fetchData");
     });
 
     it("17. any -> unknown NOT flagged (upgrade, not regression)", async () => {

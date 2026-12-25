@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { redactSecrets } from "../src/utils/imports.js";
 import { isSensitivePath } from "../src/utils/path-jail.js";
 import { VectorIndex } from "../src/search/vector-index.js";
+import { NrekiDB } from "../src/database.js";
 
 const CANARY = "c4nary0k";
 const fill = (ch: string, n: number): string => ch.repeat(n);
@@ -71,7 +72,7 @@ describe("M4: redactSecrets", () => {
     it("the text VectorIndex embeds carries none of them", () => {
         const code = `export const SUPABASE_SERVICE_ROLE_KEY =\n  "srk-${CANARY}";\nexport const url = "https://hooks.` +
             `slack.com/services/T${fill("0", 8)}/B${fill("1", 8)}/${CANARY}${fill("w", 16)}";`;
-        const index = new VectorIndex({} as never, { apiKey: "synthetic-placeholder", model: "voyage-code-4" }, "/offline-repro", { env: {} });
+        const index = new VectorIndex(new NrekiDB(), { apiKey: "synthetic-placeholder", model: "voyage-code-4" }, "/offline-repro", { env: {} });
         const embedded = index.embedText({ id: 1, path: "/offline-repro/src/supabase.ts", node_type: "variable", raw_code: code, symbol_name: "SUPABASE_SERVICE_ROLE_KEY", context_comment: "" }) ?? "";
         expect(embedded).toContain("SUPABASE_SERVICE_ROLE_KEY");
         expect(embedded).not.toContain(CANARY);

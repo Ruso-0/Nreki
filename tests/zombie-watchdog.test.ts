@@ -3,6 +3,8 @@ import { spawn, type ChildProcess } from "child_process";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
+import { onText } from "../src/utils/chunks.js";
+import { defined } from "./defined.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,8 +73,8 @@ describe("Parent watchdog (zombie fix v10.19.0 — orphan detection)", () => {
                 () => reject(new Error("Did not receive NREKI PID in 3s")),
                 3000
             );
-            dummyProcess!.stdout!.on("data", (chunk: Buffer) => {
-                const match = chunk.toString().match(/NREKI_PID:(\d+)/);
+            onText(defined(dummyProcess).stdout, text => {
+                const match = text.match(/NREKI_PID:(\d+)/);
                 if (match) {
                     nrekiPid = parseInt(match[1], 10);
                     clearTimeout(timeout);
@@ -96,7 +98,7 @@ describe("Parent watchdog (zombie fix v10.19.0 — orphan detection)", () => {
         // Verificar NREKI muerto via kill(0)
         let nrekiAlive = true;
         try {
-            process.kill(nrekiPid!, 0);
+            process.kill(defined(nrekiPid), 0);
         } catch {
             nrekiAlive = false;
         }

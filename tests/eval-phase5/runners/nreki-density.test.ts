@@ -14,6 +14,7 @@ import {
     walkWorkspaceSources,
     type DensityEngine,
 } from "../../../scripts/eval-phase5/runners/nreki-density.js";
+import { defined } from "../../defined.js";
 
 let REPO: string;
 
@@ -39,11 +40,11 @@ function makeEngine(repoRoot: string, chunks: FakeChunk[]): DensityEngine {
         chunkById.set(c.id, c);
         for (const t of c.consumes) {
             if (!consumesIndex.has(t)) consumesIndex.set(t, []);
-            consumesIndex.get(t)!.push(c.id);
+            defined(consumesIndex.get(t)).push(c.id);
         }
         for (const t of c.produces) {
             if (!producesIndex.has(t)) producesIndex.set(t, []);
-            producesIndex.get(t)!.push(c.id);
+            defined(producesIndex.get(t)).push(c.id);
         }
     }
     const allTypes = new Set<string>([...consumesIndex.keys(), ...producesIndex.keys()]);

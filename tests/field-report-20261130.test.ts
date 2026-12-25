@@ -27,7 +27,7 @@ import { optBool, optNum } from "../src/utils/tool-args.js";
 import { codexForwardedEnv, projectNrekiVersions } from "../src/init/mcp-register.js";
 import { parseInitArgs, runInit } from "../src/init/init-runner.js";
 import { VERSION } from "../src/version.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
@@ -39,8 +39,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-    while (engines.length > 0) { try { engines.pop()!.shutdown(); } catch { /* closed */ } }
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let engine = engines.pop(); engine; engine = engines.pop()) { try { engine.shutdown(); } catch { /* closed */ } }
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
 });
@@ -140,7 +140,7 @@ describe("1. arguments missing from a tool schema arrive as text", () => {
     it("with ignore_case, fast_grep lists the capitalized lines too", async () => {
         const root = mkTmp("nreki-1130-case-");
         write(root, "a.html", page("A", ["<p>Empresa de seguridad privada.</p>", "<p>Seguridad privada certificada.</p>"]));
-        const deps = { engine: open(root) } as unknown as RouterDependencies;
+        const deps = partsOf(open(root));
         const exact = textOf(await handleFastGrep({ action: "fast_grep", query: "seguridad privada" }, deps));
         expect(exact).toContain("Empresa de seguridad privada");
         expect(exact).not.toContain("Seguridad privada certificada");
@@ -258,11 +258,10 @@ describe("4. report counts every compression path and labels what it counts", ()
         expect(result.tokensSaved).toBeGreaterThan(0);
         expect(engine.getSessionReport().totalTokensSaved).toBe(result.tokensSaved);
 
-        const deps = {
-            engine,
+        const deps = partsOf(engine, {
             monitor: new TokenMonitor({ logPath: path.join(root, "no-usage.jsonl") }),
             circuitBreaker: new CircuitBreaker(),
-        } as unknown as RouterDependencies;
+        });
         const text = textOf(await handleReport(deps));
         expect(text).toContain(`File compression — Tokens Saved: ${result.tokensSaved.toLocaleString()}`);
         expect(text).toContain("Edit calls (edit/batch_edit):");
@@ -286,7 +285,7 @@ describe("5. the first search after a reload", () => {
 
         const reopened = open(root);
         expect(reopened.hasFreshIndex()).toBe(false);
-        const text = textOf(await handleSearch({ action: "search", query: "rondaNocturna" }, { engine: reopened } as unknown as RouterDependencies));
+        const text = textOf(await handleSearch({ action: "search", query: "rondaNocturna" }, partsOf(reopened)));
         expect(text).not.toContain("Index pending");
         expect(text).toContain("rondaNocturna");
     });
@@ -303,7 +302,7 @@ describe("5. the first search after a reload", () => {
         await reopened.initialize();
         vi.spyOn(reopened, "ensureIndexed").mockRejectedValue(new Error("disk unavailable"));
         vi.spyOn(reopened, "ensureIndexedBackground").mockReturnValue(false);
-        const text = textOf(await handleSearch({ action: "search", query: "a" }, { engine: reopened } as unknown as RouterDependencies));
+        const text = textOf(await handleSearch({ action: "search", query: "a" }, partsOf(reopened)));
         expect(text).toContain("Index pending");
     });
 });
@@ -316,7 +315,7 @@ describe("6. page furniture copied into every page is shown once", () => {
         for (const name of ["index", "servicios", "contacto", "nosotros"]) {
             write(root, `${name}.html`, page(name, [`<p id="intro-${name}">Fotos en assets/img/${name}.jpg</p>`]));
         }
-        const text = textOf(await handleFastGrep({ action: "fast_grep", query: "assets/img/" }, { engine: open(root) } as unknown as RouterDependencies));
+        const text = textOf(await handleFastGrep({ action: "fast_grep", query: "assets/img/" }, partsOf(open(root))));
         expect(text).toContain("Found 12 match(es)");
         // The header wraps the logo in a link, so it is a different line from the footer's.
         expect(text.match(/\[4× same line\] <img src="assets\/img\/logo\.svg" alt="Force Peru"> — /g)?.length).toBe(1);
@@ -335,7 +334,7 @@ describe("6. page furniture copied into every page is shown once", () => {
         ];
         write(root, "src/home.ts", ["export function renderFooterLinks(): string {", ...shared, "}", ""].join("\n"));
         write(root, "src/contact.ts", ["export function renderFooterLinks(): string {", ...shared, "}", ""].join("\n"));
-        const text = textOf(await handleContext({ action: "context", query: "renderFooterLinks" }, { engine: open(root) } as unknown as RouterDependencies));
+        const text = textOf(await handleContext({ action: "context", query: "renderFooterLinks" }, partsOf(open(root))));
         expect(text.split("Limpieza industrial").length - 1).toBe(1);
         expect(text).toMatch(/\/\/ same code as src\/(home|contact)\.ts:L1-L4/);
     });
@@ -357,7 +356,7 @@ describe("7. status shows the server version and pins that differ", () => {
         });
         const engine = open(root);
         const monitor = new TokenMonitor({ logPath: path.join(root, "no-usage.jsonl") });
-        const text = textOf(await handleStatus({ engine, monitor } as unknown as RouterDependencies));
+        const text = textOf(await handleStatus(partsOf(engine, { monitor })));
         expect(text).toContain(`NREKI status (server v${VERSION})`);
         if (VERSION !== "13.0.0") {
             expect(text).toContain("⚠ NREKI versions differ");
@@ -371,7 +370,7 @@ describe("7. status shows the server version and pins that differ", () => {
         write(root, "src/a.ts", "export const a = 1;\n");
         write(root, ".mcp.json", JSON.stringify({ mcpServers: { nreki: { command: "npx", args: ["-y", `nreki@${VERSION}`] } } }));
         const monitor = new TokenMonitor({ logPath: path.join(root, "no-usage.jsonl") });
-        const text = textOf(await handleStatus({ engine: open(root), monitor } as unknown as RouterDependencies));
+        const text = textOf(await handleStatus(partsOf(open(root), { monitor })));
         expect(text).not.toContain("versions differ");
     });
 });
@@ -382,7 +381,7 @@ describe("8. set_plan says it wants a file path", () => {
     it("plan text gets an explanation, not a path error", async () => {
         const root = mkTmp("nreki-1130-plan-");
         write(root, "src/a.ts", "export const a = 1;\n");
-        const res = await handleSetPlan({ action: "set_plan", text: "1. Crear página\n2. Revisar CSS" }, { engine: open(root) } as unknown as RouterDependencies);
+        const res = await handleSetPlan({ action: "set_plan", text: "1. Crear página\n2. Revisar CSS" }, partsOf(open(root)));
         expect(res.isError).toBe(true);
         expect(textOf(res)).toContain("takes the path of a plan file inside the project, not the plan itself");
     });

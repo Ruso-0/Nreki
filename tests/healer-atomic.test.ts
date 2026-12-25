@@ -19,6 +19,7 @@ import type {
     LspHealingContext, LspCodeAction, LspDiagnostic,
     NrekiStructuredError, MicroUndoState,
 } from "../src/kernel/types.js";
+import { defined } from "./defined.js";
 
 interface StubFileState {
     content: string;
@@ -117,7 +118,7 @@ describe("attemptLspAutoHealing — atomic multi-TextEdit (Patch 5 / v10.5.9)", 
         expect(result.appliedFixes.length).toBe(1);
         expect(result.appliedFixes[0]).toContain("Add import");
         // Both edits landed: content has the import AND the Bar -> Baz substitution.
-        const finalContent = files.get("test.ts")!.content;
+        const finalContent = defined(files.get("test.ts")).content;
         expect(finalContent).toContain("import foo from 'foo';");
         expect(finalContent).toContain("foo.Baz()");
         expect(finalContent).not.toContain("foo.Bar()");
@@ -160,7 +161,7 @@ describe("attemptLspAutoHealing — atomic multi-TextEdit (Patch 5 / v10.5.9)", 
         expect(result.healed).toBe(false);
         expect(stub.rollbacks).toBeGreaterThanOrEqual(1);
         // Content restored — both edits were reverted atomically.
-        expect(files.get("test.ts")!.content).toBe(originalContent);
+        expect(defined(files.get("test.ts")).content).toBe(originalContent);
     });
 
     it("applies TextEdits on same file in descending-line order (no offset drift)", async () => {
@@ -209,7 +210,7 @@ describe("attemptLspAutoHealing — atomic multi-TextEdit (Patch 5 / v10.5.9)", 
             "BBB",
             "",
         ].join("\n");
-        expect(files.get("f.ts")!.content).toBe(expected);
+        expect(defined(files.get("f.ts")).content).toBe(expected);
     });
 
     it("handles a CodeAction spanning multiple files — savepoints for both", async () => {
@@ -243,10 +244,10 @@ describe("attemptLspAutoHealing — atomic multi-TextEdit (Patch 5 / v10.5.9)", 
         const result = await attemptLspAutoHealing(errors, new Set(), stub.ctx);
 
         expect(result.healed).toBe(true);
-        expect(files.get("a.ts")!.content).toBe("AA");
-        expect(files.get("b.ts")!.content).toBe("BB");
-        expect(files.get("a.ts")!.savepointCount).toBe(1);
-        expect(files.get("b.ts")!.savepointCount).toBe(1);
+        expect(defined(files.get("a.ts")).content).toBe("AA");
+        expect(defined(files.get("b.ts")).content).toBe("BB");
+        expect(defined(files.get("a.ts")).savepointCount).toBe(1);
+        expect(defined(files.get("b.ts")).savepointCount).toBe(1);
         expect(result.newlyTouchedFiles.has("a.ts")).toBe(true);
         expect(result.newlyTouchedFiles.has("b.ts")).toBe(true);
     });
@@ -274,7 +275,7 @@ describe("attemptLspAutoHealing — atomic multi-TextEdit (Patch 5 / v10.5.9)", 
         const result = await attemptLspAutoHealing(errors, new Set(), stub.ctx);
 
         expect(result.healed).toBe(false);
-        expect(files.get("x.ts")!.content).toBe("keep\n"); // untouched
+        expect(defined(files.get("x.ts")).content).toBe("keep\n"); // untouched
     });
 
     it("Anti-Sweep shield rejects suppression CodeActions (ignore/noqa)", async () => {
@@ -302,6 +303,6 @@ describe("attemptLspAutoHealing — atomic multi-TextEdit (Patch 5 / v10.5.9)", 
         // The only action was a suppression — filter rejects it,
         // healer returns not healed, file untouched.
         expect(result.healed).toBe(false);
-        expect(files.get("x.py")!.content).toBe("import os\n");
+        expect(defined(files.get("x.py")).content).toBe("import os\n");
     });
 });

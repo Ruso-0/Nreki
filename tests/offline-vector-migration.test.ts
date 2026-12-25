@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
 import { embeddingHash, embeddingInput } from "../src/search/embedding-input.js";
+import { defined } from "./defined.js";
 
 describe("offline inventory migration", () => {
     const roots: string[] = [];
@@ -53,7 +54,7 @@ describe("offline inventory migration", () => {
         engine.shutdown();
         const writer = new NrekiDB(dbPath, root);
         await writer.initialize();
-        const source = writer.getEmbeddingSources().find(c => c.path === added)!;
+        const source = defined(writer.getEmbeddingSources().find(c => c.path === added));
         const input = embeddingInput(root, source);
         if (!("text" in input)) throw new Error("missing peer file embedding");
         const laterHash = embeddingHash(input.text);

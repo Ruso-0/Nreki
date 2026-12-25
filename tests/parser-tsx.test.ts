@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
+import { defined } from "./defined.js";
 
 describe("TSX grammar", () => {
     let parser: ASTParser;
@@ -16,7 +17,7 @@ describe("TSX grammar", () => {
     async function expectValidTsx(code: string): Promise<void> {
         const language = sandbox.detectLanguage("component.tsx");
         expect(language).toBe("tsx");
-        const validation = await sandbox.validateCode(code, language!);
+        const validation = await sandbox.validateCode(code, defined(language));
         expect(validation.valid).toBe(true);
     }
 

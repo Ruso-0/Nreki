@@ -23,6 +23,8 @@ import { handleCode } from "../src/router.js";
 import { detectStaleInstructionFiles, formatStaleInstructionsBanner } from "../src/utils/stale-instructions.js";
 import { isAuditRequestAllowed, isExternalFontRequest } from "../src/web-audit.js";
 import { LEGACY_CLAUDE_BLOCK } from "./legacy-nreki-blocks.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { toolText } from "./tool-text.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const HOOK_TEMPLATE = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
@@ -44,8 +46,8 @@ afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     fs.rmSync(root, { recursive: true, force: true });
-    while (extraDirs.length > 0) {
-        fs.rmSync(extraDirs.pop()!, { recursive: true, force: true });
+    for (let dir = extraDirs.pop(); dir; dir = extraDirs.pop()) {
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 
@@ -488,12 +490,9 @@ describe("6. Multi-repo workspace guidance (/add-dir, silent roots refresh, NREK
 
         await client.connect(transport);
         try {
-            const callNav = async (args: Record<string, unknown>) => {
+            const callNav = async (args: JsonObject) => {
                 const r = await client.callTool({ name: "nreki_navigate", arguments: args });
-                return {
-                    isError: r.isError === true,
-                    text: (r.content as Array<{ text: string }>).map(c => c.text).join("\n"),
-                };
+                return { isError: r.isError === true, text: toolText(r) };
             };
 
             // 1. Before /add-dir: refused with actionable /add-dir + native fallback hint

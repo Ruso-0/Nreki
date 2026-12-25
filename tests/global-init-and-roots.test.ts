@@ -42,8 +42,9 @@ import { parseInitArgs, runInit } from "../src/init/init-runner.js";
 import { askViaBrowserSetupUi, createSetupUiController } from "../src/init/setup-ui.js";
 import { dialogTexts, initTerminalDefaults, isHumanInteractiveSession } from "../src/init/voyage-prompt.js";
 import { listIn, objectIn, readJson } from "./json-file.js";
-import { jsonAt } from "../src/utils/json.js";
+import { jsonAt, type JsonObject } from "../src/utils/json.js";
 import { codeOf } from "../src/utils/errors.js";
+import { toolText } from "./tool-text.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 
@@ -475,15 +476,12 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
         };
     }
 
-    async function navigate(client: Client, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+    async function navigate(client: Client, args: JsonObject): Promise<{ text: string; isError: boolean }> {
         const r = await client.callTool({ name: "nreki_navigate", arguments: args });
-        return {
-            text: (r.content as Array<{ text: string }>).map((c) => c.text).join("\n"),
-            isError: r.isError === true,
-        };
+        return { text: toolText(r), isError: r.isError === true };
     }
 
-    async function navigateUntil(client: Client, args: Record<string, unknown>, needle: string): Promise<string> {
+    async function navigateUntil(client: Client, args: JsonObject, needle: string): Promise<string> {
         let text = "";
         for (let i = 0; i < 40; i++) {
             text = (await navigate(client, args)).text;
@@ -574,10 +572,7 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
         };`);
         const byRoots = binding === "roots/list";
         const server = await startBuiltServer(launch, byRoots ? [projectA] : null, preload);
-        const status = async () => {
-            const r = await server.client.callTool({ name: "nreki_guard", arguments: { action: "status" } });
-            return (r.content as Array<{ text: string }>).map(c => c.text).join("\n");
-        };
+        const status = async () => toolText(await server.client.callTool({ name: "nreki_guard", arguments: { action: "status" } }));
         try {
             for (const [root, marker, old] of [[projectA, "alphaCondorBeacon", "betaJaguarBeacon"],
                 [projectB, "betaJaguarBeacon", "alphaCondorBeacon"]]) {

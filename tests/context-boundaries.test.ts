@@ -4,9 +4,10 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
-import type { RouterDependencies } from "../src/router.js";
 import { SessionOutput } from "../src/session-output.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
 
 describe("context respects declaration boundaries and request size", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-context-boundary-"));
@@ -30,7 +31,7 @@ describe("context respects declaration boundaries and request size", () => {
     async function answer(file: string, query: string, token_budget: number) {
         const sessionOutput = new SessionOutput();
         const response = await handleContext({ action: "context", path: file, query, token_budget },
-            { engine, sessionOutput, clientInfo: { name: "codex", version: "1" } } as RouterDependencies);
+            partsOf(engine, { sessionOutput, clientInfo: { name: "codex", version: "1" } }));
         return { text: response.content[0].text, sessionOutput };
     }
     it("shows two adjacent declarations on one line when both were explicitly requested", async () => {
@@ -48,10 +49,10 @@ describe("context respects declaration boundaries and request size", () => {
         expect(text).toContain("console.log(e.customField");
         const receipt = text.match(/Read receipt: (\S+)/)?.[1];
         expect(receipt).toBeDefined();
-        const delta = sessionOutput.delta(receipt!, path.join(root, "events.ts"), events);
+        const delta = sessionOutput.delta(defined(receipt), path.join(root, "events.ts"), events);
         expect(delta).toBeDefined();
         const lines = events.split("\n");
-        for (const [, start, end] of delta!.matchAll(/\[L(\d+)–L(\d+) unchanged/g)) {
+        for (const [, start, end] of defined(delta).matchAll(/\[L(\d+)–L(\d+) unchanged/g)) {
             expect(text).toContain(lines.slice(Number(start) - 1, Number(end)).join("\n"));
         }
     });

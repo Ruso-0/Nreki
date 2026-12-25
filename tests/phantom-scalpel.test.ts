@@ -23,20 +23,14 @@ import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import {
-    applySemanticSplice,
-    semanticEdit,
-    batchSemanticEdit,
-    detectSignatureChange,
-    type SpliceTarget,
-    type EditMode,
-} from "../src/semantic-edit.js";
+import { applySemanticSplice, semanticEdit, batchSemanticEdit, detectSignatureChange, type SpliceTarget } from "../src/semantic-edit.js";
 import { repoMapToText, type RepoMap, type RepoMapEntry } from "../src/repo-map.js";
 import { applyContextHeartbeat } from "../src/router.js";
 import type { RouterDependencies, McpToolResponse } from "../src/router.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
-import { routerParts } from "./router-parts.js";
+import { routerParts, partsOf } from "./router-parts.js";
+import { defined } from "./defined.js";
 
 // ─── Setup ──────────────────────────────────────────────────────────
 
@@ -189,14 +183,14 @@ describe("Phantom Scalpel: Patch Mode", () => {
 
         const result = await semanticEdit(
             filePath, "add", undefined, parser, sandbox,
-            tmpDir, "patch" as EditMode, false,
+            tmpDir, "patch", false,
             "a: number, b: number", "a: number, b: number, c: number",
         );
 
         expect(result.success).toBe(true);
         expect(result.newRawCode).toBeDefined();
         expect(result.oldRawCode).toBeDefined();
-        expect(detectSignatureChange(result.oldRawCode!, result.newRawCode!)).toBe(true);
+        expect(detectSignatureChange(defined(result.oldRawCode), defined(result.newRawCode))).toBe(true);
     });
 
     // ─── 8. patch-delete ───────────────────────────────────────────
@@ -237,15 +231,15 @@ describe("Phantom Scalpel: Patch Mode", () => {
         ].join("\n"));
 
         const result = await batchSemanticEdit([
-            { path: filePath, symbol: "alpha", mode: "patch" as EditMode, search_text: "return 1", replace_text: "return 10" },
-            { path: filePath, symbol: "beta", mode: "patch" as EditMode, search_text: "return 2", replace_text: "return 20" },
-            { path: filePath, symbol: "gamma", new_code: "export function gamma() {\n    return 300;\n}", mode: "replace" as EditMode },
+            { path: filePath, symbol: "alpha", mode: "patch", search_text: "return 1", replace_text: "return 10" },
+            { path: filePath, symbol: "beta", mode: "patch", search_text: "return 2", replace_text: "return 20" },
+            { path: filePath, symbol: "gamma", new_code: "export function gamma() {\n    return 300;\n}", mode: "replace" },
         ], parser, sandbox, tmpDir, false);
 
         expect(result.success).toBe(true);
         expect(result.editCount).toBe(3);
         expect(result.newRawCodes).toBeDefined();
-        expect(result.newRawCodes!.size).toBe(3);
+        expect(defined(result.newRawCodes).size).toBe(3);
 
         const diskContent = fs.readFileSync(filePath, "utf-8");
         expect(diskContent).toContain("return 10");
@@ -291,11 +285,11 @@ describe("Phantom Scalpel: Zero-Bounce I/O", () => {
         const engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki-test.db"), watchPaths: [dir] });
         await engine.initialize();
         try {
-            const deps = { engine } as unknown as RouterDependencies;
-            const shielded = (await handleRead({ action: "read", path: "large.ts" } as never, deps)).content[0].text ?? "";
+            const deps = partsOf(engine);
+            const shielded = (await handleRead({ action: "read", path: "large.ts" }, deps)).content[0].text ?? "";
             expect(shielded).toContain("AUTO-SHIELD");
 
-            const raw = (await handleRead({ action: "read", path: "large.ts", _nreki_bypass: "chronos_recovery" } as never, deps)).content[0].text ?? "";
+            const raw = (await handleRead({ action: "read", path: "large.ts", _nreki_bypass: "chronos_recovery" }, deps)).content[0].text ?? "";
             expect(raw).not.toContain("AUTO-SHIELD");
             expect(raw).toContain("export const variable_599");
         } finally {

@@ -3,7 +3,7 @@
  * matched the index row, so a same-length rewrite with its mtime set back (or one
  * inside a coarse clock tick) kept serving the old text.
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -58,7 +58,7 @@ function freezeStat(file: string, tick: fs.Stats): void {
         path.resolve(String(p)) === path.resolve(file) ? tick : realStat(p, options));
 }
 
-function readsOf(spy: { mock: { calls: unknown[][] } }, file: string): number {
+function readsOf(spy: MockInstance<typeof fs.readFileSync>, file: string): number {
     return spy.mock.calls.filter(([p]) => typeof p === "string" && path.resolve(p) === path.resolve(file)).length;
 }
 

@@ -5,7 +5,7 @@ import path from "path";
 import { NrekiEngine } from "../src/engine.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { handleContext } from "../src/handlers/context-pack.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -47,7 +47,7 @@ describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pru
         }));
         const search = vi.spyOn(engine, "search").mockResolvedValue(ranked);
         try {
-            const run = async (query: string) => textOf(await handleContext({ action: "context", query }, { engine } as RouterDependencies));
+            const run = async (query: string) => textOf(await handleContext({ action: "context", query }, partsOf(engine)));
             const behavior = await run("thermal channel calibration stalls");
             expect(behavior.indexOf("// fan.ts")).toBeLessThan(behavior.indexOf("// types.ts"));
             expect(behavior).not.toContain("thermalChannel20:");
@@ -69,7 +69,7 @@ describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pru
         await engine.initialize();
         await engine.indexDirectory(dir);
         const out = textOf(await handleContext({ action: "context", query: "pressure viscosity calibration", token_budget: 430 },
-            { engine } as RouterDependencies));
+            partsOf(engine)));
         expect(out).toContain("sum += pressure * 17;");
         expect(out).toContain("sum += viscosity * 13;");
         expect(out.match(/sum \+= 1;/g)?.length ?? 0).toBeLessThan(24);
@@ -113,7 +113,7 @@ describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pru
         cleanups.push(() => engine.shutdown());
         await engine.initialize();
         await engine.indexDirectory(dir);
-        const deps = { engine } as unknown as RouterDependencies;
+        const deps = partsOf(engine);
 
         const direct = textOf(await handleContext({ action: "context", query: "Revisa standaloneOracle." }, deps));
         expect(direct).toContain("DIRECT_ONLY_SENTINEL");
@@ -246,7 +246,7 @@ describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pru
         cleanups.push(() => engine.shutdown());
         await engine.initialize();
         await engine.indexDirectory(dir);
-        const deps = { engine } as unknown as RouterDependencies;
+        const deps = partsOf(engine);
 
         const out = textOf(await handleContext({
             action: "context",
@@ -332,7 +332,7 @@ describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pru
         const mediumOut = textOf(await handleContext({
             action: "context",
             query: "reconcile medium return refund unit share after discount", token_budget: 3000,
-        }, { engine, enforcer } as unknown as RouterDependencies));
+        }, partsOf(engine, { enforcer })));
 
         expect(mediumOut).toContain("src/returns/reconcile-return.ts (whole file");
         expect(mediumOut).toContain("guard_0");
@@ -346,7 +346,7 @@ describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pru
         const hugeOut = textOf(await handleContext({
             action: "context",
             query: "warehouse ledger batch running balance audit OpeningBalanceCents",
-        }, { engine, enforcer } as unknown as RouterDependencies));
+        }, partsOf(engine, { enforcer })));
 
         expect(hugeOut).toContain("validation/guard lines omitted");
         expect(hugeOut).toContain("let runningCents = OpeningBalanceCents;");
@@ -388,7 +388,7 @@ describe("Context Pack v3/v4 — forbidden-file closure, topological wrapper pru
         cleanups.push(() => engine.shutdown());
         await engine.initialize();
         await engine.indexDirectory(dir);
-        const deps = { engine } as unknown as RouterDependencies;
+        const deps = partsOf(engine);
 
         const out = textOf(await handleContext({
             action: "context",

@@ -15,10 +15,11 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { slimToolList } from "../src/utils/tool-list-slim.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const TEMPLATES = path.resolve(__dirname, "..", "templates");
 
-function tool(extra: Record<string, unknown> = {}): Record<string, unknown> {
+function tool(extra: JsonObject = {}): JsonObject {
     return {
         name: "nreki_code",
         description: "read, edit",

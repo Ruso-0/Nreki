@@ -25,23 +25,17 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
-import { CircuitBreaker } from "../src/circuit-breaker.js";
-import { TokenMonitor } from "../src/monitor.js";
 import { handleCode, handleGuard, handleNavigate, type RouterDependencies } from "../src/router.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
 import { findNestedGitRoot, ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
 import { withAuditBrowser } from "../src/utils/audit-browser.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { toolText } from "./tool-text.js";
+import { partsOf } from "./router-parts.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
 
-function makeDeps(engine: NrekiEngine): RouterDependencies {
-    return {
-        engine,
-        monitor: new TokenMonitor(),
-        circuitBreaker: new CircuitBreaker(),
-        sandbox: {} as RouterDependencies["sandbox"],
-    };
-}
+const makeDeps = (engine: NrekiEngine): RouterDependencies => partsOf(engine);
 
 describe("Sweegene 2026-12-16 field audit regressions (P1–P4)", () => {
     const tempDirs: string[] = [];
@@ -57,8 +51,7 @@ describe("Sweegene 2026-12-16 field audit regressions (P1–P4)", () => {
         while (engines.length > 0) {
             try { engines.pop()?.shutdown(); } catch { /* ignore */ }
         }
-        while (tempDirs.length > 0) {
-            const dir = tempDirs.pop()!;
+        for (let dir = tempDirs.pop(); dir; dir = tempDirs.pop()) {
             try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); } catch { /* ignore */ }
         }
     });
@@ -149,13 +142,12 @@ describe("Sweegene 2026-12-16 field audit regressions (P1–P4)", () => {
             stderr: "pipe",
         });
 
-        const call = async (tool: string, args: Record<string, unknown>) => {
+        const call = async (tool: string, args: JsonObject) => {
             const res = await client.callTool({ name: tool, arguments: args });
-            const text = (res.content as Array<{ text?: string }>).map(c => c.text ?? "").join("\n");
-            return { isError: Boolean(res.isError), text };
+            return { isError: Boolean(res.isError), text: toolText(res) };
         };
 
-        const grepUntil = async (args: Record<string, unknown>, needle: string): Promise<string> => {
+        const grepUntil = async (args: JsonObject, needle: string): Promise<string> => {
             let last = "";
             for (let i = 0; i < 25; i++) {
                 const r = await call("nreki_navigate", args);

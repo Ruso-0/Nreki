@@ -25,7 +25,7 @@
  *                                  IMPORT(name); fix: "Add import 'name'"
  */
 
-import { jsonAt, type Json, type JsonObject } from "../src/utils/json.js";
+import { type Json, jsonAt, type JsonObject } from "../src/utils/json.js";
 
 const scenario = process.env.MOCK_LSP_SCENARIO || "clean";
 // MOCK_LSP_PUSH=1: a push-only server. textDocument/diagnostic is refused
@@ -54,13 +54,13 @@ const files = new Map<string, string>();
 
 type Range = { start: { line: number; character: number }; end: { line: number; character: number } };
 
-interface Diagnostic {
+type Diagnostic = {
     range: Range;
     severity: number;
     code?: string;
     source?: string;
     message: string;
-}
+};
 
 function getDiagnostics(uri: string): Array<Diagnostic | Pick<Diagnostic, "severity">> {
     switch (scenario) {
@@ -154,11 +154,11 @@ function getDiagnostics(uri: string): Array<Diagnostic | Pick<Diagnostic, "sever
     }
 }
 
-interface CodeAction {
+type CodeAction = {
     title: string;
     kind: string;
     edit: { changes: Record<string, Array<{ range: Range; newText: string }>> };
-}
+};
 
 const START: Range = { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
 const oddCodeActions = (uri: string): JsonObject[] => [
@@ -241,17 +241,17 @@ function getCodeActions(uri: string, diagnostic: Json | undefined): CodeAction[]
 
 // ─── JSON-RPC 2.0 Framing ─────────────────────────────────────────
 
-function sendMessage(msg: object): void {
+function sendMessage(msg: JsonObject): void {
     const body = JSON.stringify(msg);
     const header = `Content-Length: ${Buffer.byteLength(body, "utf-8")}\r\n\r\n`;
     process.stdout.write(header + body);
 }
 
-function sendResponse(id: number, result: unknown): void {
+function sendResponse(id: number, result: Json): void {
     sendMessage({ jsonrpc: "2.0", id, result });
 }
 
-function sendConcatenated(messages: object[]): void {
+function sendConcatenated(messages: JsonObject[]): void {
     let combined = "";
     for (const msg of messages) {
         const body = JSON.stringify(msg);

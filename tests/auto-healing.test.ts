@@ -15,6 +15,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import { defined } from "./defined.js";
 
 function createTempProject(files: Record<string, string>): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-heal-"));
@@ -125,7 +126,7 @@ describe("NREKI L3.3 Auto-Healing", () => {
         } else {
             // A-20: If healing failed, verify clear error output (don't pass silently)
             expect(result.structured).toBeDefined();
-            expect(result.structured!.length).toBeGreaterThan(0);
+            expect(defined(result.structured).length).toBeGreaterThan(0);
         }
     });
 
@@ -148,7 +149,7 @@ describe("NREKI L3.3 Auto-Healing", () => {
         // The Strict Entropy Reduction Invariant must abort the heal.
         expect(result.safe).toBe(false);
         expect(result.structured).toBeDefined();
-        expect(result.structured!.length).toBeGreaterThan(0);
+        expect(defined(result.structured).length).toBeGreaterThan(0);
     });
 
     it("4. Business logic error (no CodeFix) → safe: false", async () => {

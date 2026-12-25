@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { detectMode, detectModeAsync } from "../src/detect-mode.js";
 import { DEFAULT_EXTENSIONS, ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
+import { defined } from "./defined.js";
 
 describe("shared project discovery", () => {
     let root: string;
@@ -137,7 +138,7 @@ describe("shared project discovery", () => {
             write("audit/test-results/skipped.json", "{}");
             write("src/after.js");
             // The index itself, whoever filled it: a query would reconcile it on its own.
-            const indexed = (file: string) => engine!.getChunkIdByPathAndSymbol(path.join(root, file), "present") !== null;
+            const indexed = (file: string) => defined(engine).getChunkIdByPathAndSymbol(path.join(root, file), "present") !== null;
             await vi.waitFor(() => expect(indexed("src/after.js")).toBe(true), { timeout: 10_000 });
             expect(indexed("ignored/a.js")).toBe(false);
             expect(watchIndex.mock.calls.some(([file]) => /a\.js$|skipped\.json$/.test(file))).toBe(false);

@@ -13,21 +13,9 @@ import os from "os";
 
 import { NrekiEngine } from "../src/engine.js";
 
-type EnginePrivate = {
-    cachedGraph: unknown;
-    expectedInternalHashes: Map<string, string>;
-    indexingQueue: Set<string>;
-    processQueue: () => Promise<void>;
-};
-
-function asPrivate(engine: NrekiEngine): EnginePrivate {
-    return engine as unknown as EnginePrivate;
-}
-
 async function runQueue(engine: NrekiEngine, filePath: string): Promise<void> {
-    const priv = asPrivate(engine);
-    priv.indexingQueue.add(filePath);
-    await priv.processQueue();
+    engine["indexingQueue"].add(filePath);
+    await engine["processQueue"]();
 }
 
 function writeFileAtomic(filePath: string, content: string): void {
@@ -81,8 +69,7 @@ describe("cache-tickets: cryptographic ticket API", () => {
     });
 
     it("Test 1: cache persists across internal edits without import changes", async () => {
-        const priv = asPrivate(engine);
-        const cacheBefore = priv.cachedGraph;
+        const cacheBefore = engine["cachedGraph"];
         expect(cacheBefore).not.toBeNull();
 
         const newBody = `export function alpha(x: number): number { return x + 100; }\n`;
@@ -90,49 +77,45 @@ describe("cache-tickets: cryptographic ticket API", () => {
         writeFileAtomic(files.a, newBody);
         await runQueue(engine, files.a);
 
-        expect(priv.cachedGraph).toBe(cacheBefore);
+        expect(engine["cachedGraph"]).toBe(cacheBefore);
     });
 
     it("Test 2: cache invalidated when external modification lacks ticket", async () => {
-        const priv = asPrivate(engine);
-        const cacheBefore = priv.cachedGraph;
+        const cacheBefore = engine["cachedGraph"];
         expect(cacheBefore).not.toBeNull();
 
         const withNewImport = `import { epsilon } from "./e.js";\nexport function alpha(x: number): number { return x + (epsilon.length); }\n`;
         writeFileAtomic(files.a, withNewImport);
         await runQueue(engine, files.a);
 
-        expect(priv.cachedGraph).toBeNull();
+        expect(engine["cachedGraph"]).toBeNull();
     });
 
     it("Test 3: cancelInternalEdit removes ticket (no leak)", () => {
-        const priv = asPrivate(engine);
-        const sizeBefore = priv.expectedInternalHashes.size;
+        const sizeBefore = engine["expectedInternalHashes"].size;
 
         engine.expectInternalEdit(files.a, "irrelevant content");
-        expect(priv.expectedInternalHashes.size).toBe(sizeBefore + 1);
+        expect(engine["expectedInternalHashes"].size).toBe(sizeBefore + 1);
 
         engine.cancelInternalEdit(files.a);
-        expect(priv.expectedInternalHashes.size).toBe(sizeBefore);
+        expect(engine["expectedInternalHashes"].size).toBe(sizeBefore);
     });
 
     it("Test 4: external writeFileSync without ticket invalidates cache", async () => {
-        const priv = asPrivate(engine);
-        const cacheBefore = priv.cachedGraph;
+        const cacheBefore = engine["cachedGraph"];
         expect(cacheBefore).not.toBeNull();
 
         writeFileAtomic(files.d, `export const delta = 999;\n// edited externally\n`);
         await runQueue(engine, files.d);
 
-        expect(priv.cachedGraph).toBeNull();
+        expect(engine["cachedGraph"]).toBeNull();
     });
 
     it("Test 5: OOM guard caps tickets at 100", () => {
-        const priv = asPrivate(engine);
         for (let i = 0; i < 150; i++) {
             engine.expectInternalEdit(path.join(tmpDir, `synthetic-${i}.ts`), `export const v${i} = ${i};\n`);
         }
-        expect(priv.expectedInternalHashes.size).toBeLessThanOrEqual(100);
+        expect(engine["expectedInternalHashes"].size).toBeLessThanOrEqual(100);
     });
 
     it("Test 6: indexFile runs for internal edits (SQLite/search stays fresh)", async () => {

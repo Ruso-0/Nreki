@@ -24,6 +24,7 @@ import { parseInitArgs, runInit } from "../src/init/init-runner.js";
 import type { JsonObject } from "../src/utils/json.js";
 import { objectIn, readJson as readJsonFile } from "./json-file.js";
 import { codeOf } from "../src/utils/errors.js";
+import { toolText } from "./tool-text.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
@@ -69,7 +70,7 @@ const write = (rel: string, text: string): void => {
     fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
     fs.writeFileSync(path.join(project, rel), text);
 };
-const base = { version: "12.3.0", platform: "linux" as NodeJS.Platform };
+const base: { version: string; platform: NodeJS.Platform } = { version: "12.3.0", platform: "linux" };
 
 /** Wait until a process is gone, so its folder can be removed (Windows locks a process's cwd). */
 async function waitForExit(pid: number | null | undefined, timeoutMs = 15_000): Promise<void> {
@@ -142,7 +143,7 @@ describe("NREKI_PROJECT_ROOT", () => {
             let text = "";
             for (let i = 0; i < 40; i++) {
                 const r = await client.callTool({ name: "nreki_navigate", arguments: { action: "fast_grep", query: "zebraQuokkaMarker" } });
-                text = (r.content as Array<{ text: string }>).map((c) => c.text).join("\n");
+                text = toolText(r);
                 if (text.includes("zebra.ts")) break;
                 await new Promise((ok) => setTimeout(ok, 500));
             }

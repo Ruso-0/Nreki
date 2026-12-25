@@ -6,6 +6,7 @@ import * as path from "node:path";
 import * as ts from "typescript";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { configOf, createProjectHost, readProjectConfig, selects } from "../src/kernel/project-config.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const folders: string[] = [];
 /** The kernels of `saysOf`, by mode and folder, until a file is written: each one reads the libraries of TypeScript. */
@@ -166,7 +167,7 @@ describe("a file that is not of the config of the project", () => {
         });
 
     // Not to know `one` would hide the mistakes with all that comes from it. A file that the project does not have is only checked in file mode.
-    it.each<[string, object, string[]]>([
+    it.each<[string, JsonObject, string[]]>([
         ["says nothing", {}, ["TS2365"]], ["says nothing of types", { compilerOptions: { noEmit: true } }, ["TS2365"]],
         ["names it", { include: ["packages"] }, ["TS2365"]], ["names others", { include: ["src"] }, []],
     ])("sees what is wrong with what another file gets from a package of types, when the root %s", async (_what, rootConfig, inProject) => {

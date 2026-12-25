@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import {
     analyzePairedVoyage,
@@ -30,6 +30,7 @@ import { printConsoleSummary } from "../scripts/eval-phase5/report.js";
 import { readTaskResults } from "../scripts/eval-phase5/task-results.js";
 import type { AggregateReport } from "../scripts/eval-phase5/orchestrate.js";
 import type { RetrievalResult, RetrieverName } from "../scripts/eval-phase5/types-runners.js";
+import { defined } from "./defined.js";
 
 function cell(files: string[], fhr: number, clr: number, tokens: number, error?: string) {
     return {
@@ -113,8 +114,8 @@ describe("Phase 6.0 methodology scripts", () => {
         ];
 
         const summaries = computeRecallAtK(records);
-        const bm25 = summaries.find(s => s.retriever === "bm25")!;
-        const nreki = summaries.find(s => s.retriever === "nreki-mbf-on")!;
+        const bm25 = defined(summaries.find(s => s.retriever === "bm25"));
+        const nreki = defined(summaries.find(s => s.retriever === "nreki-mbf-on"));
         expect(summaries.some(s => s.retriever === "aider")).toBe(false);
         expect(bm25.r1).toBe(0);
         expect(bm25.r3).toBe(0.5);
@@ -192,10 +193,7 @@ describe("Phase 6.0 methodology scripts", () => {
             ],
         };
         let out = "";
-        const log = vi.spyOn(console, "log").mockImplementation((...line: string[]) => { out += `${line.join(" ")}\n`; });
-
-        printConsoleSummary(report);
-        log.mockRestore();
+        printConsoleSummary(report, line => { out += `${line}\n`; });
 
         expect(out).toContain("Information Retrieval (Aider excluded");
         expect(out).toContain("Mean disclosure (not headline)");
@@ -224,7 +222,7 @@ describe("Phase 6.0 methodology scripts", () => {
         ];
 
         const rows = aggregateRows(records);
-        const bm25 = rows.find(r => r.retriever === "bm25")!;
+        const bm25 = defined(rows.find(r => r.retriever === "bm25"));
         expect(bm25.tokenP50).toBe(20);
         expect(bm25.tokenP95).toBe(29);
         expect(bm25.tokenP99).toBe(29.8);

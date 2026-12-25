@@ -13,6 +13,7 @@ import { classifyAndGenerateShadow } from "../src/hologram/shadow-generator.js";
 import { signState } from "../src/utils/trust.js";
 import * as crypto from "crypto";
 import { codeOf } from "../src/utils/errors.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const toPosix = (p: string) => path.normalize(p).replace(/\\/g, "/");
@@ -32,7 +33,7 @@ function writeFiles(dir: string, files: Record<string, string>): void {
     }
 }
 
-function makeProject(files: Record<string, string>, compilerOptions: Record<string, unknown> = {}, dir?: string): string {
+function makeProject(files: Record<string, string>, compilerOptions: JsonObject = {}, dir?: string): string {
     const root = dir ?? mkTmp("nreki-audit-");
     fs.mkdirSync(root, { recursive: true });
     writeFiles(root, files);
@@ -60,8 +61,7 @@ function signedWal(root: string, pid: number | undefined, files: Array<{ target:
 }
 
 afterEach(() => {
-    while (tmpDirs.length > 0) {
-        const d = tmpDirs.pop()!;
+    for (let d = tmpDirs.pop(); d; d = tmpDirs.pop()) {
         try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
     }
 });

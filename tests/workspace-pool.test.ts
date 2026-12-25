@@ -81,7 +81,8 @@ describe("WorkspacePool", () => {
     });
 
     it("its idle timers never keep the process alive", () => {
-        const spy = vi.spyOn(globalThis, "setTimeout");
+        const clock: { setTimeout(run: () => void, ms?: number): NodeJS.Timeout } = globalThis;
+        const spy = vi.spyOn(clock, "setTimeout");
         const p = pool();
         p.park(ws("a"));
         expect(firstReturned(spy).hasRef()).toBe(false);

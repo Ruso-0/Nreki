@@ -27,11 +27,12 @@ import { batchSemanticEdit, semanticEdit } from "../src/semantic-edit.js";
 import { findNewAny } from "../src/utils/any-guard.js";
 import { validateNativeEdit } from "../src/hooks/native-edit-validator.js";
 import type { RouterDependencies } from "../src/router.js";
+import { editingParts } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
     vi.restoreAllMocks();
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 let parser: ASTParser;
@@ -74,22 +75,7 @@ const FAKELIB = {
 function kernelDeps(dir: string): RouterDependencies {
     const kernel = new NrekiKernel();
     kernel.boot(dir, "project");
-    return {
-        engine: {
-            initialize: async () => {},
-            getProjectRoot: () => dir,
-            getParser: () => parser,
-            expectInternalEdit: () => {},
-            cancelInternalEdit: () => {},
-            invalidateCachedGraph: () => {},
-            logUsage: () => {},
-            findDependents: async () => [],
-            getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
-        },
-        sandbox,
-        kernel,
-        nrekiMode: "project",
-    } as unknown as RouterDependencies;
+    return editingParts(dir, { parser, sandbox }, {}, { kernel, nrekiMode: "project" });
 }
 
 // ─── The guard ──────────────────────────────────────────────────────
@@ -278,7 +264,7 @@ describe("a contract weakened to a top type is refused, with no bypass", () => {
         ], parser, sandbox, dir);
         expect(batch.error).toContain("raw");
         expect(read(dir, "user.ts")).toBe(USER);
-        const deps = { engine: { getProjectRoot: () => dir }, sandbox, nrekiMode: "syntax" } as unknown as RouterDependencies;
+        const deps = editingParts(dir, { parser, sandbox }, {}, { nrekiMode: "syntax" });
         const write = (content: string) => validateNativeEdit({ tool_name: "Write", tool_input: { file_path: "new.ts", content } }, deps);
         const blocked = await write("export function load() { return JSON.parse('{}'); }");
         expect(blocked.status).toBe("deny");
@@ -575,10 +561,10 @@ describe("native edits follow the same rules", () => {
         const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
         const nativeSandbox = new AstSandbox();
         cleanups.push(() => { engine.shutdown(); nativeSandbox.shutdown(); });
-        const deps = {
+        const deps: RouterDependencies = {
             engine, sandbox: nativeSandbox, kernel: new NrekiKernel(), nrekiMode: "project",
             monitor: new TokenMonitor(), circuitBreaker: new CircuitBreaker(root),
-        } as unknown as RouterDependencies;
+        };
         return { deps };
     }
     const nativeEdit = (file: string, oldText: string, newText: string) => ({ tool_name: "Edit", tool_input: { file_path: file, old_string: oldText, new_string: newText } });
@@ -619,7 +605,7 @@ describe("native edits follow the same rules", () => {
             "a.js": "/** @param {string} x */\nexport function f(x) { return x; }\n",
             "a.ts": "/** @returns {string} */\nexport function f(): string { return 'a'; }\n",
         });
-        const deps = { engine: { getProjectRoot: () => root }, sandbox } as unknown as RouterDependencies;
+        const deps = editingParts(root, { parser, sandbox });
         const stub = await validateNativeEdit(nativeEdit("svc.pyi", "list[int]", "list[Any]"), deps);
         expect(stub.status).toBe("deny");
         expect(stub.error).toContain("explicit 'Any' is forbidden (svc.pyi:1:");

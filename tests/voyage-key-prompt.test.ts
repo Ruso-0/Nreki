@@ -22,6 +22,7 @@ import { applyAutoVoyageRuntimeDefaults, resolveVoyageConfig } from "../src/sear
 import { askViaTerminal, dialogTexts, promptForVoyage, type DialogTexts, type VoyageChoice } from "../src/init/voyage-prompt.js";
 import { parseInitArgs } from "../src/init/init-runner.js";
 import { objectIn, readJson, textIn } from "./json-file.js";
+import { onText } from "../src/utils/chunks.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
@@ -81,11 +82,11 @@ describe("saved Voyage key", () => {
 
     it("checkVoyageKey sends one tiny request and tells valid, invalid and unreachable apart", async () => {
         const seen: Array<{ url: string; auth: string; body: string }> = [];
-        const fake = (status: number | "throw") => (async (url: string, init: RequestInit) => {
-            seen.push({ url, auth: String((init.headers as Record<string, string>).Authorization), body: String(init.body) });
+        const fake = (status: number | "throw"): typeof fetch => async (url, init) => {
+            seen.push({ url: String(url), auth: new Headers(init?.headers).get("authorization") ?? "", body: String(init?.body) });
             if (status === "throw") throw new Error("getaddrinfo ENOTFOUND");
             return new Response("{}", { status });
-        }) as unknown as typeof fetch;
+        };
         expect(await checkVoyageKey(KEY, "voyage-code-4", fake(200))).toEqual({ status: "valid" });
         expect(await checkVoyageKey(KEY, "voyage-code-4", fake(401))).toEqual({ status: "invalid", httpStatus: 401 });
         expect(await checkVoyageKey(KEY, "voyage-code-4", fake(503))).toEqual({ status: "unreachable", reason: "HTTP 503" });
@@ -181,7 +182,7 @@ describe("the Voyage box", () => {
             const input = new PassThrough();
             const output = new PassThrough();
             let shown = "";
-            output.on("data", (typedBack: Buffer) => { shown += String(typedBack); });
+            onText(output, typedBack => { shown += typedBack; });
             const pending = askViaTerminal(dialogTexts(hasSavedKey, undefined, "en-US"), input, output);
             input.write(`${typed}\n`);
             return { choice: await pending, shown };

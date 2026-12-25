@@ -16,13 +16,13 @@ import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { createRequire } from "module";
 import { NrekiEngine } from "../src/engine.js";
 import { handleContext, extractTaskIdentifiers, splitTaskIssues, expandSpanishContextQuery } from "../src/handlers/context-pack.js";
 import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
+import { loadPackage } from "../src/utils/load-package.js";
 
-const require = createRequire(import.meta.url);
-const { get_encoding } = require("tiktoken") as typeof import("tiktoken");
+const { get_encoding } = loadPackage("tiktoken");
 const enc = get_encoding("o200k_base");
 const tok = (s: string): number => enc.encode(s).length;
 const textOf = (r: { content: Array<{ text?: string }> }) => r.content.map(c => c.text ?? "").join("\n");
@@ -63,7 +63,7 @@ describe("context: which code it picks", () => {
         engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki.db"), watchPaths: [dir] });
         await engine.initialize();
         await engine.indexDirectory(dir);
-        deps = { engine } as unknown as RouterDependencies;
+        deps = partsOf(engine);
     });
     afterAll(() => {
         engine.shutdown();

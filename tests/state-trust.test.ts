@@ -22,7 +22,7 @@ import { objectIn, readJson, textIn } from "./json-file.js";
 const originalTrustDir = process.env.NREKI_TRUST_DIR;
 const cleanups: Array<() => void> = [];
 afterEach(() => {
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
     process.env.NREKI_TRUST_DIR = originalTrustDir;
     resetTrustKeyCache();
 });

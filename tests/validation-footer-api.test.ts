@@ -23,9 +23,10 @@ import { buildValidationBanner } from "../src/handlers/code/validation-banner.js
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import type { RouterDependencies } from "../src/router.js";
+import { editingParts } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 let parser: ASTParser;
 let sandbox: AstSandbox;
@@ -51,23 +52,7 @@ function fileModeProject(files: Record<string, string>, graph: Record<string, st
     }
     const kernel = new NrekiKernel();
     kernel.boot(dir, "file");
-    const deps = {
-        engine: {
-            initialize: async () => {},
-            getProjectRoot: () => dir,
-            getParser: () => parser,
-            expectInternalEdit: () => {},
-            cancelInternalEdit: () => {},
-            invalidateCachedGraph: () => {},
-            logUsage: () => {},
-            findDependents: async (rel: string) => graph[rel.replace(/\\/g, "/")] ?? [],
-            getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
-        },
-        sandbox,
-        kernel,
-        nrekiMode: "file",
-    } as unknown as RouterDependencies;
-    return { dir, deps };
+    return { dir, deps: editingParts(dir, { parser, sandbox }, graph, { kernel, nrekiMode: "file" }) };
 }
 
 const textOf = (r: { content: Array<{ text?: string }> }) => r.content.map(c => c.text ?? "").join("\n");
