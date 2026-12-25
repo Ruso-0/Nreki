@@ -32,6 +32,9 @@ const scenario = process.env.MOCK_LSP_SCENARIO || "clean";
 // ("method not found") and the diagnostics of every open document are
 // published after each change.
 const pushMode = process.env.MOCK_LSP_PUSH === "1";
+// MOCK_LSP_NULL_LIST=1: an empty list goes out as null, as servers written in
+// Go do with a slice that nobody filled.
+const nullLists = process.env.MOCK_LSP_NULL_LIST === "1";
 // MOCK_LSP_UNADVERTISED_PULL=1: pulls are answered but `initialize` does not
 // advertise them and nothing is published (gopls without its setting and
 // pyright behave like this towards NREKI's handshake).
@@ -261,10 +264,11 @@ function sendConcatenated(messages: object[]): void {
 function publishAll(): void {
     if (!pushMode) return;
     for (const uri of files.keys()) {
+        const found = getDiagnostics(uri);
         sendMessage({
             jsonrpc: "2.0",
             method: "textDocument/publishDiagnostics",
-            params: { uri, diagnostics: getDiagnostics(uri) },
+            params: { uri, diagnostics: nullLists && found.length === 0 ? null : found },
         });
     }
 }

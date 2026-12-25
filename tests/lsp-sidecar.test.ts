@@ -272,4 +272,13 @@ describe("LspSidecarBase (mock LSP server)", () => {
         expect(await sidecar.validateEdits([{ filePath: testFile, content: "y" }])).toHaveLength(1);
         expect(pulls()).toBe(1); // not asked again
     });
+
+    it("forgets the errors of a file when the server publishes null for it", async () => {
+        tmpDir = createTempDir();
+        sidecar = new MockLspSidecar(tmpDir, "marker_errors", { MOCK_LSP_PUSH: "1", MOCK_LSP_NULL_LIST: "1" });
+        await sidecar.boot();
+        const testFile = path.join(tmpDir, "test.py");
+        expect(await sidecar.validateEdits([{ filePath: testFile, content: "ERR(a)" }])).toHaveLength(1);
+        expect(await sidecar.validateEdits([{ filePath: testFile, content: "a = 1" }])).toEqual([]);
+    });
 });

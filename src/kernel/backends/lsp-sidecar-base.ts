@@ -861,8 +861,9 @@ export abstract class LspSidecarBase {
                         // The LSP may send stale pushes after we've already received the
                         // authoritative pull response, overwriting fresh data with old data.
                         const uri = jsonAt(msg.params, "uri"), found = jsonAt(msg.params, "diagnostics");
-                        if (!this.supportsPullDiagnostics && typeof uri === "string" && Array.isArray(found)) {
-                            this.diagnostics.set(this.uriKey(uri), found.map(diagnosticIn));
+                        if (!this.supportsPullDiagnostics && typeof uri === "string") {
+                            // A server written in Go publishes null for a file without errors.
+                            this.diagnostics.set(this.uriKey(uri), Array.isArray(found) ? found.map(diagnosticIn) : []);
                             this.triggerSettle();
                         }
                     }
