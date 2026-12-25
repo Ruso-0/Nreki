@@ -68,7 +68,7 @@ const NODE_MEMBERS = new Map([
 ].map(([owner, names]): [string, Set<string>] => [owner, new Set(names.split(" "))]));
 
 /** The packages that the package.json of a folder declares. */
-export function packagesDeclaredIn(dir: string): string[] {
+function packagesDeclaredIn(dir: string): string[] {
     try {
         const manifest = JSON.parse(readSource(path.join(dir, "package.json")));
         if (!manifest || typeof manifest !== "object") return [];

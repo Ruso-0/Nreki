@@ -15,7 +15,7 @@ import type { ESLint } from "eslint";
 import path from "path";
 import * as ts from "typescript";
 import { logger } from "./utils/logger.js";
-import { packagesDeclaredIn } from "./kernel/missing-dependencies.js";
+import { readJson } from "./kernel/project-config.js";
 import type { NrekiStructuredError } from "./kernel/types.js";
 import { nrekiA11yPlugin } from "./eslint-alt-text.js";
 
@@ -42,6 +42,24 @@ function nearestJsxConfig(dir: string): string | undefined {
         if (parent === dir) return undefined;
         dir = parent;
     }
+}
+
+const fieldsOf = (node: ts.Expression | undefined): Array<[name: string, value: ts.Expression]> =>
+    node && ts.isObjectLiteralExpression(node) ? node.properties.filter(ts.isPropertyAssignment).flatMap(
+        ({ name, initializer }): Array<[string, ts.Expression]> => {
+            const label = ts.isComputedPropertyName(name) && ts.isStringLiteral(name.expression) ? name.expression : name;
+            return ts.isStringLiteralLike(label) || ts.isIdentifier(label) ? [[label.text, initializer]] : [];
+        }) : [];
+
+/**
+ * The packages that a package.json lists, as TypeScript reads JSON: neither a comment nor a merge still to be solved
+ * hides them. With characters too many around its object, TypeScript gives a list that holds it.
+ */
+function packagesListedIn(manifest: string): string[] {
+    const root = readJson(manifest);
+    const written = new Map(fieldsOf(root && ts.isArrayLiteralExpression(root) ? root.elements.find(ts.isObjectLiteralExpression) : root));
+    return ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
+        .flatMap(list => fieldsOf(written.get(list)).map(([name]) => name));
 }
 
 function usesReactJsx(content: string, file: string): boolean {
@@ -89,7 +107,7 @@ function usesReactJsx(content: string, file: string): boolean {
     if (otherImport) return false;
     const manifest = ts.findConfigFile(dir, ts.sys.fileExists, "package.json");
     if (!manifest) return true;
-    const packages = packagesDeclaredIn(path.dirname(manifest));
+    const packages = packagesListedIn(manifest);
     return packages.some(isReactModule) || !packages.some(name => name === "hono" || isOtherJsxModule(name));
 }
 

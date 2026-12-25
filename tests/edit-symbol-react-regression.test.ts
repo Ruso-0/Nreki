@@ -60,6 +60,18 @@ it("blocks a new hook violation across all three edit paths and accepts an unrel
     } finally { engine.shutdown(); }
 });
 
+it.each([
+    ["a comment", '{ "dependencies": { "hono": "4" } } // the server'],
+    ["a comma too many", '{ "dependencies": { "hono": "4", }, }'],
+    ["a merge still to be solved", '{\n<<<<<<< HEAD\n"version": "1",\n=======\n"version": "2",\n>>>>>>> other\n"devDependencies": { "hono": "4" }\n}'],
+    ["a brace too many", '{ "dependencies": { "hono": "4" } } }'],
+    ["a list that is there twice", '{ "dependencies": { "react": "19" }, "dependencies": { "hono": "4" } }'],
+])("does not take a Hono project for one of React when its package.json has %s", async (_, manifest) => {
+    fs.writeFileSync(path.join(dir, "package.json"), manifest);
+    const list = "export const List = (props) => <ul>{props.items.map(item => <li>{item}</li>)}</ul>;";
+    expect(await new ReactEslintSidecar().validate(list, path.join(dir, "List.tsx"))).toEqual([]);
+});
+
 it("selects the JSX runtime from the file and its package without starting ESLint for Solid, Vue or Hono", async () => {
     const lint = new ReactEslintSidecar();
     const init = vi.spyOn(lint, "initialize");
