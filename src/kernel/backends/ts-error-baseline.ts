@@ -457,6 +457,13 @@ export class TsErrorBaseline {
         });
     }
 
+    /** Whether a file besides `edited` changed, came or went since these errors were noted. */
+    public isOld(program: ts.Program, edited: ReadonlySet<string>): boolean {
+        const isOther = (file: ts.SourceFile): boolean => !edited.has(toPosix(file.fileName)), before = this.files.filter(isOther);
+        return before.length !== program.getSourceFiles().filter(isOther).length
+            || before.some(old => program.getSourceFile(old.fileName)?.text !== old.text);
+    }
+
     public get size(): number {
         return this.count;
     }

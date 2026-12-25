@@ -180,11 +180,21 @@ export function isAdditiveDeclarationChange(preDts: string, postDts: string): bo
 /** Member names of lib.dom's concrete element and event interfaces, by lib.dom's source file (programs share it). */
 const domMembersOf = new WeakMap<ts.SourceFile, ReadonlySet<string>>();
 
-/** A script's top-level declarations are global; `declare global` and `declare module "x"` reach files that never import this one. */
-function declaresGlobals(sf: ts.SourceFile): boolean {
-    if (!ts.isExternalModule(sf)) return true;
-    return sf.statements.some(s => ts.isModuleDeclaration(s)
-        && ((s.flags & ts.NodeFlags.GlobalAugmentation) !== 0 || ts.isStringLiteral(s.name)));
+/** What reaches files that never import this one: a script's top-level declarations, `declare global` and `declare module "x"`. */
+function reachOf(sf: ts.SourceFile): string[] {
+    const names = sf.statements.filter(ts.isModuleDeclaration)
+        .filter(s => (s.flags & ts.NodeFlags.GlobalAugmentation) !== 0 || ts.isStringLiteral(s.name)).map(s => s.name.text);
+    return ts.isExternalModule(sf) ? names : ["global", ...names];
+}
+const declaresGlobals = (sf: ts.SourceFile): boolean => reachOf(sf).length > 0;
+/** Whether some file no longer declares globals, or no longer adds to a module. */
+function losesReach(before: ts.Program, now: ts.Program): boolean {
+    return before.getSourceFiles().some(old => {
+        const current = now.getSourceFile(old.fileName);
+        if (current === old) return false;
+        const names = current ? reachOf(current) : [];
+        return reachOf(old).some(name => !names.includes(name));
+    });
 }
 /** ES module or CommonJS file: its names come from imports or require, not from other page scripts. */
 function isModuleSource(sf: ts.SourceFile): boolean {
@@ -413,6 +423,9 @@ export class TsCompilerWrapper {
 
     // ─── Compiler Lifecycle (moved from kernel) ───
     private builderProgram?: ts.EmitAndSemanticDiagnosticsBuilderProgram;
+    /** What the last session left on disk, until the first build goes on from it. It has no program. */
+    private savedBuilder?: ts.EmitAndSemanticDiagnosticsBuilderProgram;
+    private usesSavedErrors = false;
     private editCount = 0;
     private gcThreshold = 100;
     private isStateCorrupted = false;
@@ -793,6 +806,9 @@ export class TsCompilerWrapper {
      * and periodic GC (kill builder every N edits).
      *
      * Extracted from NrekiKernel.updateProgram().
+     *
+     * `from`: the build to go on from. After an edit that does not go in, it is the one before that edit, which remembers
+     * the errors of every file as they are again.
      */
     /** Ensure automatic `@types/*` loading matches whether a real TS file is in play under implicitJsMode. */
     public ensureImplicitTsTypes(hasTsRoot: boolean): boolean {
@@ -807,7 +823,8 @@ export class TsCompilerWrapper {
         return false;
     }
 
-    public updateProgram(): void {
+    public updateProgram(from = this.builderProgram): void {
+        this.builderProgram = from;
         if (this.implicitJsMode) {
             const hasTsRoot = Array.from(this.rootNames).some(f => /\.(?:d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(f));
             this.ensureImplicitTsTypes(hasTsRoot);
@@ -829,10 +846,18 @@ export class TsCompilerWrapper {
             this.builderProgram = undefined;
             this.editCount = 0;
         }
+        const before = this.builderProgram; // undefined after purge = fresh rebuild with cached files
+        this.usesSavedErrors = before ? this.usesSavedErrors : this.savedBuilder !== undefined;
         this.builderProgram = ts.createEmitAndSemanticDiagnosticsBuilderProgram(
-            Array.from(this.rootNames), this.compilerOptions, this.host,
-            this.builderProgram // undefined after purge = fresh rebuild with cached files
+            Array.from(this.rootNames), this.compilerOptions, this.host, before ?? this.savedBuilder,
         );
+        this.savedBuilder = undefined;
+        // TypeScript finds whom a change reaches by what the files import now. Whoever saw the globals or the additions
+        // that are gone would keep the errors it had, so nothing that it remembers is good.
+        const program = this.builderProgram.getProgram();
+        if (before && losesReach(before.getProgram(), program)) {
+            this.builderProgram = ts.createEmitAndSemanticDiagnosticsBuilderProgram(program, this.host);
+        }
         this.releaseUnusedSourceFiles();
     }
 
@@ -1746,9 +1771,31 @@ export class TsCompilerWrapper {
         return ts.sys.useCaseSensitiveFileNames ? config === posixPath : config.toLowerCase() === posixPath.toLowerCase();
     }
 
-    /** @internal Strangler Fig bridge: inject pre-loaded builderProgram from cache */
+    /** @internal Strangler Fig bridge */
     public _injectBuilderProgram(program: ts.EmitAndSemanticDiagnosticsBuilderProgram): void {
         this.builderProgram = program;
+    }
+
+    /** The first build goes on from what the last session saved. */
+    public startFrom(saved: ts.EmitAndSemanticDiagnosticsBuilderProgram): void {
+        this.savedBuilder = saved;
+    }
+
+    /** Whether some of the errors from before the edit are still the ones that another session saved. */
+    public get hasSavedErrors(): boolean {
+        return this.usesSavedErrors;
+    }
+
+    /** Whether a file of the program reads otherwise now. */
+    public isBehind(posixPath: string): boolean {
+        const known = this.tsProgram?.getSourceFile(posixPath);
+        return known !== undefined && known.text !== this.host.readFile(posixPath);
+    }
+
+    /** Whether something besides `edited` changed since the errors from before the edit were noted. */
+    public isBaselineOld(edited: ReadonlySet<string>): boolean {
+        const program = this.tsProgram;
+        return program !== undefined && this.baseline.isOld(program, edited);
     }
 
     // ─── Temporary Bridge Getters (Strangler Fig) ───

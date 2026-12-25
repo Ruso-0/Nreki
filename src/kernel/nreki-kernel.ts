@@ -163,6 +163,8 @@ export class NrekiKernel {
     public mode: "file" | "project" | "hologram" = "project";
     /** reviewAppliedEdits leaves the whole-project baseline to the next edit that needs it: 1.2 s on 390 files. */
     private projectBaselineStale = false;
+    /** The build from before the edits that wait for their commit. */
+    private buildBeforeEdits?: ts.EmitAndSemanticDiagnosticsBuilderProgram;
     /**
      * Inside reviewAppliedEdits: a declaration file's contracts are not compared. On a 2,700-line index.d.ts each side
      * took 5.8 s, and the agent waited 48 s for three checks (A/B of 2026-12-17); its new errors are still reported.
@@ -693,7 +695,7 @@ export class NrekiKernel {
                     this.tsBackend.compilerOptions, readBuildHost
                 ) as ts.EmitAndSemanticDiagnosticsBuilderProgram | undefined;
                 if (oldProgram) {
-                    this.tsBackend._injectBuilderProgram(oldProgram);
+                    this.tsBackend.startFrom(oldProgram);
                 }
             } catch {
                 // Corrupted cache, cold boot — backend starts fresh
@@ -819,10 +821,11 @@ export class NrekiKernel {
 
     /** Caller holds the mutex for the entire validation and its cleanup. */
     private async interceptAtomicBatchLocked(
-        edits: NrekiEdit[], dependents: string[], computeDiff: boolean, allowHealing = true,
+        edits: NrekiEdit[], dependents: string[], computeDiff: boolean, allowHealing = true, isSecondLook = false,
     ): Promise<NrekiInterceptResult> {
         await this.flushExternalChangesLocked();
-        if (this.mode === "project" && this.projectBaselineStale && this.mutatedFiles.size === 0) {
+        const isBehind = ({ targetFile }: NrekiEdit): boolean => this.tsBackend.isBehind(this.toPosix(path.resolve(this.projectRoot, targetFile)));
+        if (this.mode === "project" && this.mutatedFiles.size === 0 && (this.projectBaselineStale || edits.some(isBehind))) {
             this.tsBackend.updateProgram();
             this.tsBackend.captureBaseline(undefined, this.mode);
             this.projectBaselineStale = false;
@@ -831,8 +834,9 @@ export class NrekiKernel {
         // Corruption guard: if a previous timeout left the VFS in a partial state, rebuild
         // Moved inside mutex to prevent concurrent purgeCache() calls.
         if (this.tsBackend.isCorrupted) {
-            this.tsBackend.purgeCache();
             logger.warn("Rebuilding after timeout-corrupted state.");
+            this.tsBackend.purgeCache();
+            this.tsBackend.updateProgram();
         }
         const txId = crypto.randomBytes(4).toString("hex");
         setTxId(txId);
@@ -1165,6 +1169,34 @@ export class NrekiKernel {
             // A-01: Wrap Phase 1-4 so partial VFS mutations are rolled back on throw
             // Sidecar edits hoisted for catch-path compensatory rollback
             let sidecarEdits = new Map<LspSidecarBase, Array<{filePath: string; content: string | null}>>();
+            /** Takes the edit out of memory, and out of what the sidecars hold. */
+            const undo = async (): Promise<void> => {
+                for (const [posixPath, state] of rollbackState.entries()) {
+                    if (state.content !== undefined) this.vfs.set(posixPath, state.content);
+                    else this.vfs.delete(posixPath);
+                    if (state.time) this.vfsClock.set(posixPath, state.time);
+                    else this.vfsClock.delete(posixPath);
+                    if (state.wasInRoot) this.rootNames.add(posixPath);
+                    else this.rootNames.delete(posixPath);
+                }
+                // Without this, the LSP's internal VFS retains the rejected
+                // edit and future validations run against a phantom state.
+                await this.rollbackSidecars(sidecarEdits, rollbackState);
+                // Remove this transaction's files from mutatedFiles
+                // to prevent ghost deletion in the next commitToDisk().
+                for (const file of transactionMutated) {
+                    this.mutatedFiles.delete(file);
+                    this.diskExpectations.delete(file);
+                }
+                // B6: Restore logicalTime on rollback
+                this.logicalTime = savedLogicalTime;
+                // A-02: Restore vfsDirectories
+                this.vfsDirectories = savedDirectories;
+                // FIX: Clear hologram edit targets to prevent ghost unpruning
+                this.currentEditTargets.clear();
+            };
+            const buildBefore = this.tsBackend.tsBuilder;
+            if (this.mutatedFiles.size === 0) this.buildBeforeEdits = buildBefore;
             try {
 
             // PHASE 1: Inject entire batch into VFS
@@ -1173,9 +1205,26 @@ export class NrekiKernel {
             // PHASE 2: Rebuild incremental program
             this.tsBackend.updateProgram();
 
+            /** Notes again the errors from before the edit, and checks the edit with them. */
+            const lookAgain = async (): Promise<NrekiInterceptResult> => {
+                await undo();
+                const from = this.tsBackend.hasSavedErrors ? undefined : buildBefore;
+                this.tsBackend.purgeCache();
+                this.tsBackend.updateProgram(from);
+                this.tsBackend.captureBaseline(undefined, this.mode);
+                return this.interceptAtomicBatchLocked(edits, dependents, computeDiff, allowHealing, true);
+            };
+            const canLookAgain = this.mode === "project" && !isSecondLook;
+            // Something else changed and nobody said so: node_modules is not watched, and the watcher tells of a file a
+            // moment later. The errors that come with it are not of this edit.
+            if (canLookAgain && this.tsBackend.isBaselineOld(new Set([...rollbackState.keys(), ...this.mutatedFiles]))) return await lookAgain();
+
             // BUG 3 FIXED: Compute AI errors exactly ONCE.
             const originalFatalErrors = withoutEnvironmentErrors(
                 await this.tsBackend.getDiagnostics(filesToEvaluate, explicitlyEditedFiles, this.mode), this.projectRoot);
+            // What another session saved does not refuse an edit for the errors of other files.
+            if (canLookAgain && this.tsBackend.hasSavedErrors
+                && originalFatalErrors.some(e => !explicitlyEditedFiles.has(this.toPosix(path.resolve(this.projectRoot, e.file))))) return await lookAgain();
             const subconfigCheck = await this.tsBackend.validateEnclosingSubconfigs(edits);
             if (subconfigCheck.errors.length > 0) {
                 const seenDiag = new Set(
@@ -1309,40 +1358,13 @@ export class NrekiKernel {
                 const structured = originalFatalErrors; // Already NrekiStructuredError[]
 
                 // ACID rollback of the original edit
-                for (const [posixPath, state] of rollbackState.entries()) {
-                    if (state.content !== undefined) this.vfs.set(posixPath, state.content);
-                    else this.vfs.delete(posixPath);
-
-                    if (state.time) this.vfsClock.set(posixPath, state.time);
-                    else this.vfsClock.delete(posixPath);
-
-                    if (state.wasInRoot) this.rootNames.add(posixPath);
-                    else this.rootNames.delete(posixPath);
-                }
-                // Compensatory rollback: restore sidecar VFS to pre-transaction state
-                // Without this, the LSP's internal VFS retains the rejected
-                // edit and future validations run against a phantom state.
-                await this.rollbackSidecars(sidecarEdits, rollbackState);
-
-                // Remove this transaction's files from mutatedFiles
-                // to prevent ghost deletion in the next commitToDisk().
-                for (const file of transactionMutated) {
-                    this.mutatedFiles.delete(file);
-                    this.diskExpectations.delete(file);
-                }
-
-                // B6: Restore logicalTime on rollback
-                this.logicalTime = savedLogicalTime;
-                // A-02: Restore vfsDirectories
-                this.vfsDirectories = savedDirectories;
-                // FIX: Clear hologram edit targets to prevent ghost unpruning
-                this.currentEditTargets.clear();
+                await undo();
                 // P17 + P2 WARM-PATH: Advance clock instead of destroying program.
                 this.logicalTime += 1000;
                 for (const [posixPath] of rollbackState.entries()) {
                     this.vfsClock.set(posixPath, new Date(this.logicalTime));
                 }
-                this.tsBackend.updateProgram();
+                this.tsBackend.updateProgram(buildBefore);
                 // DR/LS synced via tsBackend
 
                 const latency = (performance.now() - t0).toFixed(2);
@@ -1398,28 +1420,7 @@ export class NrekiKernel {
 
             } catch (phaseError) {
                 // A-01: Rollback partial VFS mutations from Phase 1 on any throw
-                for (const [posixPath, state] of rollbackState.entries()) {
-                    if (state.content !== undefined) this.vfs.set(posixPath, state.content);
-                    else this.vfs.delete(posixPath);
-                    if (state.time) this.vfsClock.set(posixPath, state.time);
-                    else this.vfsClock.delete(posixPath);
-                    if (state.wasInRoot) this.rootNames.add(posixPath);
-                    else this.rootNames.delete(posixPath);
-                }
-                // Compensatory rollback on crash path: restore sidecar VFS
-                await this.rollbackSidecars(sidecarEdits, rollbackState);
-
-                // Remove this transaction's files from mutatedFiles (crash path)
-                for (const file of transactionMutated) {
-                    this.mutatedFiles.delete(file);
-                    this.diskExpectations.delete(file);
-                }
-
-                // A-02: Restore vfsDirectories
-                this.vfsDirectories = savedDirectories;
-                this.logicalTime = savedLogicalTime;
-                // FIX: Clear hologram edit targets to prevent ghost unpruning
-                this.currentEditTargets.clear();
+                await undo();
                 this.restoreHologramVeil(temporarilyUnveiled);
                 // FIX: Poison the compiler cache to force cold rebuild.
                 // Without this, the TypeScript BuilderProgram retains state
@@ -1541,6 +1542,7 @@ export class NrekiKernel {
                     this.prunedFiles.delete(p);
                 }
                 this.tsBackend.releaseMutatedDocuments(edited);
+                this.buildBeforeEdits = undefined; // the disk has the edits, as the last build does
                 await this.rollbackAllLocked(true);
                 await this.resyncSidecarsFromDisk(edited);
                 this.mode = mode;
@@ -2287,6 +2289,7 @@ export class NrekiKernel {
         }
         this.mutatedFiles.clear();
         this.diskExpectations.clear();
+        this.buildBeforeEdits = undefined;
 
         for (const { target, backup } of physicalUndoLog) {
             if (/\.pyi$/i.test(target) && (!backup || !fs.existsSync(target))) this.notifyStubPresence(target);
@@ -2369,7 +2372,8 @@ export class NrekiKernel {
             // WARM-PATH: Advance clock to invalidate cached files.
             // Only destroy builderProgram if it doesn't exist yet.
             this.logicalTime += 1000;
-            this.tsBackend.updateProgram();
+            this.tsBackend.updateProgram(this.buildBeforeEdits);
+            this.buildBeforeEdits = undefined;
                 // DR/LS synced via tsBackend
             // Release stale AST versions from DocumentRegistry
             this.tsBackend.releaseMutatedDocuments(this.mutatedFiles);

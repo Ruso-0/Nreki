@@ -5,6 +5,9 @@
  * verbatimModuleSyntax the list holds the edited file alone. Without them it leaves out who sees the change through a
  * file whose own .d.ts reads the same, and whoever was checked in an edit that was refused. NREKI wrote the edit and
  * said that it had checked the whole project.
+ *
+ * Once it looks at every file, an error that is not of the edit refuses all the edits that come after. So what it
+ * remembers of the other files has to be right: after a refused edit, and when something else changes unannounced.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -28,6 +31,12 @@ const ONE_MORE_FIELD = RESULT.replace("ok: boolean", "ok: boolean; must: number"
 const OPTIONAL_FIELD = RESULT.replace("ok: boolean", "ok: boolean; may?: number");
 const OTHER_TYPE = RESULT.replace("ok: boolean", "ok: string");
 
+function start(root: string): NrekiKernel {
+    const kernel = new NrekiKernel();
+    kernel.boot(root, "project");
+    return kernel;
+}
+
 function project(options: Readonly<Record<string, boolean>>, files = FILES): { root: string; kernel: NrekiKernel } {
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "nreki-other-files-")));
     dirs.push(root);
@@ -37,9 +46,7 @@ function project(options: Readonly<Record<string, boolean>>, files = FILES): { r
         fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
         fs.writeFileSync(path.join(root, name), text);
     }
-    const kernel = new NrekiKernel();
-    kernel.boot(root, "project");
-    return { root, kernel };
+    return { root, kernel: start(root) };
 }
 
 /** "file code" of each error, in order. */
@@ -139,5 +146,92 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
         expect(refused.structured?.filter(e => e.code === "TS2741").length).toBe(71);
         expect((await check(kernel, OPTIONAL_FIELD)).safe).toBe(true);
         expect((await check(kernel, ONE_MORE_FIELD)).safe).toBe(false);
+    });
+
+    /** Checks one file, null to delete it, and takes it back. */
+    const checkFile = async (kernel: NrekiKernel, targetFile: string, proposedContent: string | null): Promise<NrekiInterceptResult> => {
+        const result = await kernel.interceptAtomicBatch([{ targetFile, proposedContent }]);
+        await kernel.rollbackAll();
+        return result;
+    };
+    const ALONE = "export const alone = 1;\n";
+    /** `types.ts` gets a field from `adds.ts`, and `reads.ts` uses it, but only imports `passes.ts`. */
+    const ADDS = 'import "./types.js";\ndeclare module "./types.js" { interface Result { extra: string } }\n';
+    const ADDED = {
+        ...FILES, "src/adds.ts": ADDS, "src/alone.ts": ALONE, "src/builds.ts": "export const built = 1;\n",
+        "src/reads.ts": 'import { pass } from "./passes.js";\nexport const read: string = pass().extra;\n',
+    };
+
+    it.each([["is emptied", "export {};\n"], ["is deleted", null]])("sees who used what a file added to a module, once it %s", async (_what, text) => {
+        const { kernel } = project(options, ADDED);
+        for (let turn = 0; turn < 2; turn++) expect(errorsOf(await checkFile(kernel, "src/adds.ts", text))).toEqual(["src/reads.ts TS2339"]);
+        expect(errorsOf(await checkFile(kernel, "src/alone.ts", ALONE + ALONE.replace("alone", "other")))).toEqual([]);
+    });
+
+    it("sees who used the globals of a file, once it declares none", async () => {
+        const { kernel } = project(options, { ...FILES, "src/adds.ts": "export {};\ndeclare global { interface Array<T> { mine(): T } }\n", "src/uses.ts": "export const mine: number = [1].mine();\n" });
+        expect(errorsOf(await checkFile(kernel, "src/adds.ts", "export {};\n"))).toEqual(["src/uses.ts TS2339"]);
+    });
+
+    it("does not keep the errors of a refused edit that adds to a module", async () => {
+        const { kernel } = project(options, {
+            ...FILES, "src/alone.ts": ALONE, "src/builds.ts": "export const built = 1;\n",
+            "src/passes.ts": 'import type { Result } from "./types.js";\nexport declare function take(result: Result): void;\n',
+            "src/reads.ts": 'import { take } from "./passes.js";\ntake({ ok: true });\n',
+        });
+        expect(errorsOf(await checkFile(kernel, "src/adds.ts", ADDS))).toEqual(["src/reads.ts TS2345"]);
+        expect(errorsOf(await checkFile(kernel, "src/alone.ts", ALONE.replace("1", "2")))).toEqual([]);
+    });
+
+    it("does not keep the errors that a refused new file gave to the ones that waited for it", async () => {
+        const waits = { "src/passes.ts": 'export { late } from "./late.js";\n', "src/reads.ts": 'import { late } from "./passes.js";\nexport const read: number = late;\n', "src/alone.ts": ALONE };
+        const { kernel } = project(options, waits);
+        expect(errorsOf(await checkFile(kernel, "src/late.ts", 'export const late = "a";\n'))).toEqual(["src/reads.ts TS2322"]);
+        expect(errorsOf(await checkFile(kernel, "src/alone.ts", ALONE.replace("1", "2")))).toEqual([]);
+        expect(errorsOf(await checkFile(kernel, "src/late.ts", "export const late = 1;\n"))).toEqual([]);
+    });
+
+    /** The first time and the ones after it: before, only the first good edit was refused. */
+    const expectGoodAndBad = async (kernel: NrekiKernel): Promise<void> => {
+        for (let turn = 0; turn < 3; turn++) expect(errorsOf(await checkFile(kernel, "src/alone.ts", ALONE.replace("1", String(turn + 2))))).toEqual([]);
+        expect(errorsOf(await checkFile(kernel, "src/alone.ts", ALONE.replace("alone", "alone: string")))).toEqual(["src/alone.ts TS2322"]);
+    };
+
+    it("does not blame an edit for a package that changed, came or went in node_modules", async () => {
+        const uses = { "src/alone.ts": ALONE, "src/uses.ts": 'import type { Config } from "pkg";\nexport const config: Config = { name: "a" };\n' };
+        const manifest = '{"name":"pkg","version":"1.0.0","types":"index.d.ts"}';
+        const { root, kernel } = project(options, { ...uses, "node_modules/pkg/package.json": manifest, "node_modules/pkg/index.d.ts": "export interface Config { name: string }\n" });
+        const folder = path.join(root, "node_modules/pkg");
+        fs.writeFileSync(path.join(folder, "index.d.ts"), "export interface Config { name: string; must: 1 }\n");
+        await expectGoodAndBad(kernel);
+        fs.rmSync(folder, { recursive: true });
+        await expectGoodAndBad(kernel);
+        fs.mkdirSync(folder);
+        fs.writeFileSync(path.join(folder, "package.json"), manifest);
+        fs.writeFileSync(path.join(folder, "index.d.ts"), "export interface Config { name: number }\n");
+        await expectGoodAndBad(kernel);
+    });
+
+    it("does not blame an edit for a file that changed a moment ago", async () => {
+        const { root, kernel } = project(options, { ...FILES, "src/alone.ts": ALONE });
+        fs.writeFileSync(path.join(root, "src/types.ts"), OTHER_TYPE);
+        await expectGoodAndBad(kernel);
+        // The one it edits, too.
+        const broken = `${ALONE}export const broken: number = "a";\n`;
+        fs.writeFileSync(path.join(root, "src/alone.ts"), broken);
+        expect(errorsOf(await checkFile(kernel, "src/alone.ts", `${broken}export const more = 1;\n`))).toEqual([]);
+        expect(errorsOf(await checkFile(kernel, "src/alone.ts", `${broken}export const more: string = 1;\n`))).toEqual(["src/alone.ts TS2322"]);
+    });
+
+    it("does not trust the errors that another session saved to refuse an edit", async () => {
+        const { root, kernel } = project(options, ADDED);
+        await kernel.interceptAtomicBatch([{ targetFile: "src/alone.ts", proposedContent: ALONE.replace("1", "2") }]);
+        await kernel.commitToDisk();
+        expect(fs.existsSync(path.join(root, ".nreki/cache.tsbuildinfo"))).toBe(true);
+        // Between the two, `reads.ts` loses the field that it uses, and TypeScript does not find it out.
+        fs.rmSync(path.join(root, "src/adds.ts"));
+        const next = start(root);
+        const good = await next.interceptAtomicBatch([{ targetFile: "src/types.ts", proposedContent: OPTIONAL_FIELD }]);
+        expect(errorsOf(good)).toEqual([]);
     });
 });
