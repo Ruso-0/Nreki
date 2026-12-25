@@ -30,6 +30,7 @@ import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
 import { explicitAnyMessage, findNewAnys } from "../utils/any-guard.js";
 import { addedSuppressions, nativeEditContent } from "./native-edit-validator.js";
 import { errorText } from "../ast-sandbox.js";
+import type { Json, JsonObject } from "../utils/json.js";
 import { safePath } from "../utils/path-jail.js";
 import { logger } from "../utils/logger.js";
 import { sessionMemory } from "../session-memory.js";
@@ -51,7 +52,7 @@ const HOLDS_SAME = 3;
 /** Holds in one turn, however the errors change. */
 const HOLDS_TURN = 10;
 
-type HookOutput = Record<string, unknown>;
+type HookOutput = JsonObject;
 
 interface EditedSession {
     /** Previews only become edits after the host confirms the write. Cleared at the next batch or Stop. */
@@ -88,7 +89,7 @@ function sessionFor(deps: RouterDependencies, id: string): EditedSession {
     return session;
 }
 
-const text = (value: unknown): string => typeof value === "string" ? value : "";
+const text = (value: Json | undefined): string => typeof value === "string" ? value : "";
 
 /** Current text of a project file; null when it is gone or too large to check. */
 function currentText(file: string): string | null {
@@ -98,7 +99,7 @@ function currentText(file: string): string | null {
 }
 
 /** The host left the earlier text out (it does for a large file): take this one edit back from the current text. */
-function takenBack(current: string, args: Record<string, unknown>): string | undefined {
+function takenBack(current: string, args: JsonObject): string | undefined {
     const before = text(args.old), after = text(args.new);
     if (!after || before === after) return undefined;
     if (args.all === "true") return current.split(after).join(before);
@@ -106,7 +107,7 @@ function takenBack(current: string, args: Record<string, unknown>): string | und
     return at < 0 || current.indexOf(after, at + 1) >= 0 ? undefined : current.slice(0, at) + before + current.slice(at + after.length);
 }
 
-function rememberEdit(args: Record<string, unknown>, deps: RouterDependencies, session: EditedSession): void {
+function rememberEdit(args: JsonObject, deps: RouterDependencies, session: EditedSession): void {
     const root = deps.engine.getProjectRoot();
     const file = safePath(root, text(args.file));
     if (!deps.sandbox.detectLanguage(file)) return;
@@ -363,7 +364,7 @@ async function reviewAtStop(deps: RouterDependencies, session: EditedSession): P
  * All native edits are checked on their final content. MultiEdit applies changes sequentially.
  * If the host cannot supply the array, ask for an inspectable edit instead of passing it blindly.
  */
-async function refuseLazyEdit(args: Record<string, unknown>, deps: RouterDependencies): Promise<HookOutput> {
+async function refuseLazyEdit(args: JsonObject, deps: RouterDependencies): Promise<HookOutput> {
     const target = text(args.file);
     if (!target) return {};
     const root = deps.engine.getProjectRoot();
@@ -736,7 +737,7 @@ function scriptWritesSource(command: string): boolean {
 }
 
 /** Before a Bash or PowerShell command: refuse one that writes a source file, which Edit, Write and batch_edit check. */
-function refuseShellWrite(args: Record<string, unknown>): HookOutput {
+function refuseShellWrite(args: JsonObject): HookOutput {
     const command = text(args.command);
     // A quoted search for 'git apply' is data. The same is true of separators in a sed expression, spaces in a quoted
     // path and `r=>r.ts` in the code an interpreter runs, which the shell never reads. Script bodies are judged apart.
@@ -752,7 +753,7 @@ function refuseShellWrite(args: Record<string, unknown>): HookOutput {
 }
 
 /** One hook event. The answer is the JSON Claude Code reads from a hook; `{}`: nothing to say. Never throws. */
-export async function handleHostHook(args: Record<string, unknown>, deps: RouterDependencies): Promise<HookOutput> {
+export async function handleHostHook(args: JsonObject, deps: RouterDependencies): Promise<HookOutput> {
     const id = text(args.session) || "session";
     try {
         switch (args.event) {

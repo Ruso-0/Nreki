@@ -481,7 +481,7 @@ describe("experimental context list", () => {
         const terms = ["ERR-4099", "ERR-5987"];
         for (const token_budget of [300, 600, 8000]) {
             const text = await ask({ query, terms, token_budget });
-            expect(named(text)).toEqual(expect.arrayContaining([alert, other]));
+            for (const file of [alert, other]) expect(named(text)).toContain(file);
             expect(estimateTokens(text)).toBeLessThanOrEqual(token_budget);
             expect(text).not.toContain("longFakePassword");
         }
@@ -511,7 +511,7 @@ describe("experimental context list", () => {
             const text = await ask({ query: "Corregir el aviso de error del modulo", terms: [term] });
             const { names, omitted } = readContextList(text);
             expect(omitted).toBeGreaterThan(0);
-            expect(named(text)).toEqual(expect.arrayContaining([...files]));
+            for (const file of files) expect(named(text)).toContain(file);
             expect(names).toHaveLength(new Set(names).size);
         }
     });

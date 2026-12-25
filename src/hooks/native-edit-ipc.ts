@@ -4,10 +4,11 @@ import net from "net";
 import os from "os";
 import path from "path";
 import { z } from "zod";
+import type { JsonObject } from "../utils/json.js";
 
 export interface NativeEditRequest {
     tool_name: string;
-    tool_input: Record<string, unknown>;
+    tool_input: JsonObject;
 }
 
 export interface NativeEditResponse {
@@ -25,7 +26,7 @@ const MAX_BYTES = 4 * 1024 * 1024;
 const requestSchema = z.object({
     token: z.string().regex(/^[a-f0-9]{64}$/),
     tool_name: z.string().max(40),
-    tool_input: z.record(z.string(), z.unknown()),
+    tool_input: z.record(z.string(), z.json()),
 });
 
 /** Project-bound address; metadata cannot redirect the hook to arbitrary sockets. */

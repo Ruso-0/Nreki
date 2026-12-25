@@ -10,9 +10,12 @@
  * the client can call a tool the list does not show.
  */
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import { HOST_HOOK_TOOL } from "../hooks/host-hooks.js";
 
 type Fields = Record<string, unknown>;
+/** The tools of a tools/list answer, each with its fields in the order in which the SDK wrote them. */
+const TOOLS = z.array(z.looseObject({}));
 
 function isFields(value: unknown): value is Fields {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -25,8 +28,7 @@ function isDefaultExecution(value: unknown): boolean {
         && (value.taskSupport === undefined || value.taskSupport === "forbidden");
 }
 
-function slimTool(tool: unknown): unknown {
-    if (!isFields(tool)) return tool;
+function slimTool(tool: Fields): Fields {
     const out: Fields = {};
     for (const [key, value] of Object.entries(tool)) {
         if (key === "execution" && isDefaultExecution(value)) continue;
@@ -40,7 +42,8 @@ function slimTool(tool: unknown): unknown {
 /** The message unchanged unless it is a tools/list result; never mutates it. */
 export function slimToolList(message: JSONRPCMessage): JSONRPCMessage {
     if (!("result" in message) || !isFields(message.result)) return message;
-    const tools: unknown = message.result.tools;
-    if (!Array.isArray(tools)) return message;
-    return { ...message, result: { ...message.result, tools: tools.filter(tool => !isFields(tool) || tool.name !== HOST_HOOK_TOOL).map(slimTool) } };
+    if (!("tools" in message.result)) return message;
+    const listed = TOOLS.safeParse(message.result.tools);
+    if (!listed.success) return message;
+    return { ...message, result: { ...message.result, tools: listed.data.filter(tool => tool.name !== HOST_HOOK_TOOL).map(slimTool) } };
 }

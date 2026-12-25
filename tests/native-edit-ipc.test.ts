@@ -7,6 +7,8 @@ import path from "path";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { nativeEditEndpoint, startNativeEditServer, type NativeEditRequest, type NativeEditResponse } from "../src/hooks/native-edit-ipc.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { objectIn } from "./json-file.js";
 
 const hook = fileURLToPath(new URL("../templates/hooks/nreki-enforcer.mjs", import.meta.url));
 const cleanups: Array<() => void> = [];
@@ -35,23 +37,23 @@ function invoke(root: string, tool_name = "Edit", tool_input: object = { file_pa
     return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
         const child = spawn(process.execPath, [hook], { cwd: root, env: { ...process.env, CLAUDE_PROJECT_DIR: root, NREKI_ENFORCE_EDITS: "", ...env }, stdio: "pipe" });
         let stdout = "", stderr = "";
-        child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
-        child.stderr.setEncoding("utf8").on("data", chunk => stderr += chunk);
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => stdout += chunk);
+        child.stderr.setEncoding("utf8").on("data", (chunk: string) => stderr += chunk);
         child.once("error", reject);
         child.once("close", code => resolve({ code, stdout, stderr }));
         child.stdin.end(JSON.stringify({ tool_name, tool_input }));
     });
 }
 
-function send(endpoint: string, payload: string): Promise<NativeEditResponse> {
+function send(endpoint: string, payload: string): Promise<JsonObject> {
     return new Promise((resolve, reject) => {
         const socket = net.createConnection(endpoint);
         let response = "";
         socket.setEncoding("utf8");
         socket.once("connect", () => socket.write(payload + "\n"));
-        socket.on("data", chunk => response += chunk);
+        socket.on("data", (chunk: string) => response += chunk);
         socket.once("error", reject);
-        socket.once("end", () => { socket.destroy(); resolve(JSON.parse(response)); });
+        socket.once("end", () => { socket.destroy(); resolve(objectIn(JSON.parse(response))); });
     });
 }
 

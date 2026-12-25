@@ -51,7 +51,8 @@ import { hookDirFor, publishHookMarker } from "./hooks/hook-dir.js";
 import { SessionOutput } from "./session-output.js";
 import { NrekiKernel } from "./kernel/nreki-kernel.js";
 import { ChronosMemory } from "./chronos-memory.js";
-import { logger } from "./utils/logger.js";
+import { isJsonObject, type Json, type JsonObject } from "./utils/json.js";
+import { logFailure, logger } from "./utils/logger.js";
 import { isSensitivePath, unsafeWriteTarget, writeStateFile } from "./utils/path-jail.js";
 import { onDiskCase } from "./utils/path-case.js";
 import { ensureGitExcludes, removeStaleTemps } from "./utils/state-hygiene.js";
@@ -749,7 +750,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
 
 function queueWorkspace<T>(action: () => Promise<T>): Promise<T> {
     const next = switchChain.then(action);
-    switchChain = next.then(() => {}, (err) => logger.error(`Workspace setup failed: ${String(err)}`));
+    switchChain = logFailure(next, logger.error, "Workspace setup failed");
     return next;
 }
 
@@ -1037,13 +1038,13 @@ async function refreshClientRootsInline(): Promise<void> {
 
 /** Check every target before switching cwd, opening a database or granting read credits.
  * Relative paths stay relative to the active workspace unless project_root was explicit. */
-function checkWriteWorkspace(args: Record<string, unknown>, root: string): string | null {
+function checkWriteWorkspace(args: JsonObject, root: string): string | null {
     const action = args.action;
     if (action !== "batch_edit" && action !== "edit" && action !== "undo") return null;
     const files: string[] = [];
     if (action === "batch_edit" && Array.isArray(args.edits)) {
         for (const edit of args.edits) {
-            if (edit && typeof edit === "object" && "path" in edit && typeof edit.path === "string") files.push(edit.path);
+            if (isJsonObject(edit) && typeof edit.path === "string") files.push(edit.path);
         }
     } else if (typeof args.path === "string") files.push(args.path);
     const conflict = `${action} must target one workspace. Use one project_root per repository and paths relative to it.`;
@@ -1082,7 +1083,7 @@ function checkWriteWorkspace(args: Record<string, unknown>, root: string): strin
 }
 
 /** The dependencies of the workspace this call runs in, or why there is none. */
-async function resolveWorkspaceDeps(rawArgs: Record<string, unknown>): Promise<RouterDependencies | string> {
+async function resolveWorkspaceDeps(rawArgs: JsonObject): Promise<RouterDependencies | string> {
     const explicit = optStr(rawArgs.project_root)?.trim();
     if (pinnedByEnv && currentWorkspace) {
         const root = currentWorkspace.root;
@@ -1104,9 +1105,8 @@ async function resolveWorkspaceDeps(rawArgs: Record<string, unknown>): Promise<R
             if (d.kind === "ignore") return d.reason.replace(/^NREKI_PROJECT_ROOT\b/, "project_root");
             if (d.kind === "apply") requested = d.dir;
         } else {
-            const firstEditPath = Array.isArray(rawArgs.edits) && rawArgs.edits[0] && typeof rawArgs.edits[0] === "object"
-                ? optStr((rawArgs.edits[0] as Record<string, unknown>).path)
-                : undefined;
+            const firstEdit = Array.isArray(rawArgs.edits) ? rawArgs.edits.at(0) : undefined;
+            const firstEditPath = isJsonObject(firstEdit) ? optStr(firstEdit.path) : undefined;
             const targetPath = optStr(rawArgs.path) ?? firstEditPath;
             const relative = currentWorkspace && targetPath && path.isAbsolute(targetPath)
                 ? path.relative(currentWorkspace.root, targetPath) : "";
@@ -1195,24 +1195,24 @@ function toolUseIdOf(extra: { _meta?: Record<string, unknown> } | undefined): st
 }
 
 /** A relative `path` (or edits[].path) resolves in the active workspace, whichever it is now (A3). */
-function namesRelativePath(args: Record<string, unknown>): boolean {
-    const edits: unknown[] = Array.isArray(args.edits) ? args.edits : [];
-    const paths = [args.path, ...edits.map(e => (e && typeof e === "object" ? (e as Record<string, unknown>).path : undefined))];
+function namesRelativePath(args: JsonObject): boolean {
+    const edits = Array.isArray(args.edits) ? args.edits : [];
+    const paths = [args.path, ...edits.map(e => isJsonObject(e) ? e.path : undefined)];
     return paths.some(p => typeof p === "string" && p.trim() !== "" && !path.isAbsolute(p.trim()));
 }
 
 /** Rebase a shared root's alias, leaving all components below it for safePath. */
-function rebaseWorkspacePaths(args: Record<string, unknown>, root: string): void {
-    const fields: unknown[] = [args, ...(Array.isArray(args.edits) ? args.edits : [])];
+function rebaseWorkspacePaths(args: JsonObject, root: string): void {
+    const fields: Json[] = [args, ...(Array.isArray(args.edits) ? args.edits : [])];
     for (const field of fields) {
-        if (!field || typeof field !== "object" || !("path" in field) || typeof field.path !== "string") continue;
+        if (!isJsonObject(field) || typeof field.path !== "string") continue;
         const file = field.path;
         if (path.isAbsolute(file) && !isSensitivePath(file)) field.path = workspacePath(root, file) ?? file;
     }
 }
 
 async function withWorkspace(
-    args: Record<string, unknown>,
+    args: JsonObject,
     run: (deps: RouterDependencies) => Promise<McpToolResponse>,
     toolUseId?: string,
 ): Promise<McpToolResponse> {
@@ -1262,6 +1262,9 @@ async function withWorkspace(
     return response;
 }
 
+/** An argument that a tool takes without saying so. It arrives as JSON; the schema that the client sees leaves it open. */
+const UNLISTED_ARGUMENT = z.unknown().pipe(z.json().optional());
+
 server.registerTool(
     "nreki_navigate",
     {
@@ -1282,10 +1285,10 @@ server.registerTool(
             terms: z.array(z.string()).optional(),
             limit: z.number().optional(),
             project_root: z.string().optional(),
-        }).passthrough(),
+        }).catchall(UNLISTED_ARGUMENT),
     },
     (args, extra) => withWorkspace(args, async (activeDeps) => {
-        const a: Record<string, unknown> = args;
+        const a: JsonObject = args;
         const params: NavigateParams = {
             action: args.action, query: args.query, symbol: args.symbol, path: args.path, limit: args.limit,
             include_raw: optBool(a.include_raw), kind: optStr(a.kind), signatures: optBool(a.signatures),
@@ -1343,10 +1346,10 @@ server.registerTool(
             ).optional(),
             output: z.string().optional(),
             project_root: z.string().optional(),
-        }).passthrough(),
+        }).catchall(UNLISTED_ARGUMENT),
     },
     (args, extra) => withWorkspace(args, async (activeDeps) => {
-        const a: Record<string, unknown> = args;
+        const a: JsonObject = args;
         const params: CodeParams = {
             action: args.action, path: args.path, symbol: args.symbol, focus: args.focus, mode: args.mode,
             new_code: args.new_code, search_text: args.search_text, replace_text: args.replace_text,
@@ -1386,10 +1389,10 @@ server.registerTool(
             index: z.number().optional(),
             project_root: z.string().optional(),
             allow_remote: z.boolean().optional(),
-        }).passthrough(),
+        }).catchall(UNLISTED_ARGUMENT),
     },
     (args, extra) => withWorkspace(args, async (activeDeps) => {
-        const a: Record<string, unknown> = args;
+        const a: JsonObject = args;
         const { action, text, index, path: guardPath, symbol } = args;
         const viewports = Array.isArray(a.viewports)
             ? a.viewports.filter((n): n is number => typeof n === "number" && Number.isFinite(n))
@@ -1414,8 +1417,8 @@ server.registerTool(
 // ─── Claude Code's hooks (hooks/host-hooks.ts) ────────────────────────
 
 /** A hook never moves the session to another project: what happens outside the active one is not NREKI's to check. */
-async function runHostHook(args: Record<string, unknown>): Promise<McpToolResponse> {
-    let output: Record<string, unknown> = {};
+async function runHostHook(args: JsonObject): Promise<McpToolResponse> {
+    let output: JsonObject = {};
     try {
         const { pending } = await queueWorkspace(async () => {
             const active = currentWorkspace;
@@ -1432,7 +1435,7 @@ async function runHostHook(args: Record<string, unknown>): Promise<McpToolRespon
 
 server.registerTool(
     HOST_HOOK_TOOL,
-    { description: "Called by Claude Code's hooks, not by agents.", inputSchema: z.object({ event: z.string() }).passthrough() },
+    { description: "Called by Claude Code's hooks, not by agents.", inputSchema: z.object({ event: z.string() }).catchall(z.json().optional()) },
     args => runHostHook(args),
 );
 
@@ -1555,7 +1558,11 @@ process.on("uncaughtException", (err) => {
     logger.error(`Uncaught exception (suppressed to keep MCP alive): ${err.stack ?? err.message}`);
 });
 
-main().catch((err) => {
-    logger.error(`Fatal error: ${err.message}`);
-    process.exit(1);
-});
+void (async () => {
+    try {
+        await main();
+    } catch (error) {
+        logger.error(`Fatal error: ${error instanceof Error ? error.message : String(error)}`);
+        process.exit(1);
+    }
+})();

@@ -19,6 +19,7 @@
  */
 
 import path from "path";
+import type { Json } from "./utils/json.js";
 import { safePath } from "./utils/path-jail.js";
 import { getPinnedText } from "./pin-memory.js";
 
@@ -104,7 +105,7 @@ export interface NavigateParams {
     /** fast_grep: aggregate hits across the full index by matched value ("match"), file ("file"), or count only ("count"). */
     group_by?: string;
     /** context: strings the caller would grep for (an array, or one string separated by `|`). */
-    terms?: unknown;
+    terms?: Json;
 }
 
 /** Flat params for nreki_code (replaces path + options bag). */

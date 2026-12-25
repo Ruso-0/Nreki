@@ -488,7 +488,7 @@ describe("results carry no decoration", () => {
 
     it("identifier extraction: code-shaped words are strong, plain ones weak, generic ones dropped", () => {
         const ids = extractTaskIdentifiers("fix `run` and applyDiscount in large-local/src, keep the value; Invoice too, call parse() and render");
-        expect(ids.strong).toEqual(expect.arrayContaining(["run", "applyDiscount", "Invoice", "parse"]));
+        for (const name of ["run", "applyDiscount", "Invoice", "parse"]) expect(ids.strong).toContain(name);
         expect(ids.weak).toContain("render");
         expect(ids.weak).not.toContain("value");
         expect(ids.pathHints).toContain("large-local/src");

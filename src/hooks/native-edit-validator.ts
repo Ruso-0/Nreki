@@ -10,6 +10,7 @@ import { newReactViolations } from "../eslint-sidecar.js";
 import { standaloneContractError } from "../kernel/backends/ts-compiler-wrapper.js";
 import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
 import { errorText } from "../ast-sandbox.js";
+import { isJsonObject, type JsonObject } from "../utils/json.js";
 import type { NativeEditRequest, NativeEditResponse } from "./native-edit-ipc.js";
 
 const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
@@ -18,7 +19,7 @@ const ERRORS_SHOWN = 10;
 
 const deny = (error: string): NativeEditResponse => ({ status: "deny", error });
 
-function replaceExact(source: string, input: Record<string, unknown>): string {
+function replaceExact(source: string, input: JsonObject): string {
     const { old_string: oldText, new_string: newText, replace_all: all } = input;
     if (typeof oldText !== "string" || typeof newText !== "string" || oldText.length === 0
         || (all !== undefined && typeof all !== "boolean")) {
@@ -68,7 +69,7 @@ export function nativeEditContent(request: NativeEditRequest, original: string |
         }
         let content = original ?? "";
         for (const edit of input.edits) {
-            if (typeof edit !== "object" || edit === null || Array.isArray(edit)) throw new Error("NREKI: invalid MultiEdit entry.");
+            if (!isJsonObject(edit)) throw new Error("NREKI: invalid MultiEdit entry.");
             content = replaceExact(content, edit);
         }
         return content;
