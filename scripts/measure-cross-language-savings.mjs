@@ -21,12 +21,16 @@
 import { readFileSync, statSync, readdirSync } from "node:fs";
 import { extname, join, relative } from "node:path";
 import { ASTParser } from "../dist/parser.js";
+import { messageOf } from "../dist/utils/errors.js";
 
 const SUPPORTED = new Set([".java", ".kt", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".c", ".h"]);
 
+/** @param {string} target */
 function collectFiles(target) {
+    /** @type {string[]} */
     const acc = [];
-    const visit = (p) => {
+    const visit = (/** @type {string} */ p) => {
+        /** @type {import("node:fs").Stats} */
         let st;
         try { st = statSync(p); } catch { return; }
         if (st.isFile()) {
@@ -34,6 +38,7 @@ function collectFiles(target) {
             return;
         }
         if (st.isDirectory()) {
+            /** @type {string[]} */
             let entries;
             try { entries = readdirSync(p); } catch { return; }
             for (const e of entries) visit(join(p, e));
@@ -58,24 +63,30 @@ if (allFiles.length === 0) {
 const parser = new ASTParser();
 await parser.initialize();
 
+/** @typedef {{ filePath: string, ext: string, bytes: number, chunks: number, rawTokensApprox: number, compressedTokensApprox: number, savingPercent: number }} FileRow */
+/** @typedef {{ ext: string, files: number, bytes: number, chunks: number, rawTokens: number, compressedTokens: number }} Language */
+/** @type {(FileRow | { filePath: string, ext: string, error: string })[]} */
 const perFile = [];
+/** @type {Map<string, Language>} */
 const perLang = new Map();
 
 for (const filePath of allFiles) {
     const ext = extname(filePath).toLowerCase();
+    /** @type {string} */
     let code;
     try {
         code = readFileSync(filePath, "utf-8");
     } catch (e) {
-        perFile.push({ filePath, ext, error: `read: ${e.message}` });
+        perFile.push({ filePath, ext, error: `read: ${messageOf(e)}` });
         continue;
     }
 
+    /** @type {import("../src/parser.js").ParseResult} */
     let result;
     try {
         result = await parser.parse(filePath, code);
     } catch (e) {
-        perFile.push({ filePath, ext, error: `parse: ${e.message}` });
+        perFile.push({ filePath, ext, error: `parse: ${messageOf(e)}` });
         continue;
     }
 

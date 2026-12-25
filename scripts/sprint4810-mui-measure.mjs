@@ -14,6 +14,7 @@
 import { loadPolyBenchVerified, DEFAULT_CSV_PATH } from "./eval-phase5/polybench-loader.js";
 import { cloneTaskRepo } from "./eval-phase5/repo-cloner.js";
 import { NrekiEngine } from "../src/engine.js";
+import { messageOf } from "../src/utils/errors.js";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
@@ -25,9 +26,11 @@ const TARGETS = [
 const ENGINES_PER_TASK = 3;
 const WORKSPACE = ".eval-phase5-cache";
 
+/** @type {string[]} */
 const overflowWarnings = [];
 const origStdout = process.stdout.write.bind(process.stdout);
 const origStderr = process.stderr.write.bind(process.stderr);
+/** @param {(chunk: string | Uint8Array) => boolean} orig @returns {(chunk: string | Uint8Array) => boolean} */
 function spy(orig) {
     return (chunk) => {
         const t = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8");
@@ -38,7 +41,9 @@ function spy(orig) {
 process.stdout.write = spy(origStdout);
 process.stderr.write = spy(origStderr);
 
+/** @param {number} n */
 function mb(n) { return (n / 1024 / 1024).toFixed(1); }
+/** @param {string} label */
 function snap(label) {
     if (global.gc) global.gc();
     const m = process.memoryUsage();
@@ -48,6 +53,7 @@ function snap(label) {
 
 const all = await loadPolyBenchVerified(DEFAULT_CSV_PATH);
 const baseline = snap("baseline");
+/** @type {{ task: string, pre_rss: number, post_rss: number, delta_rss_mb: number, post_external_mb: number, chunks: number, wall_seconds: number }[]} */
 const perTask = [];
 
 for (let ti = 0; ti < TARGETS.length; ti++) {
@@ -76,7 +82,7 @@ for (let ti = 0; ti < TARGETS.length; ti++) {
             totalChunks += stats.indexed;
             console.log(`  engine ${ei + 1}/${ENGINES_PER_TASK}: indexed=${stats.indexed} hits=${hits.length}`);
         } catch (err) {
-            console.error(`  engine ${ei + 1}/${ENGINES_PER_TASK}: ERROR ${err.message}`);
+            console.error(`  engine ${ei + 1}/${ENGINES_PER_TASK}: ERROR ${messageOf(err)}`);
         } finally {
             try { engine.shutdown(); } catch {}
         }

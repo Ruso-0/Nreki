@@ -25,6 +25,7 @@ import { Worker } from "node:worker_threads";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { loadPolyBenchVerified, DEFAULT_CSV_PATH } from "./eval-phase5/polybench-loader.js";
+import { taskAnswer } from "./eval-phase5/task-messages.js";
 
 const TARGETS = [
     // 5 tasks Sprint 4.8.5 plateau cohort
@@ -41,16 +42,21 @@ const TARGETS = [
     "microsoft__vscode-153121",
 ];
 
+/** @type {import("./eval-phase5/task-worker-body.js").ReportRunnerName[]} */
 const RUNNERS_LIST = [
     "fast_grep", "ripgrep", "bm25", "nreki-mbf-off", "nreki-mbf-on",
 ];
+/** @typedef {import("./eval-phase5/task-worker-body.js").TaskBodyInput} TaskBodyInput */
+/** @typedef {import("./eval-phase5/task-worker-body.js").TaskBodyOutput} TaskBodyOutput */
 const WORKSPACE = ".eval-phase5-cache";
 const WORKER_BOOTSTRAP = new URL(
     "./eval-phase5/task-worker-bootstrap.mjs",
     import.meta.url,
 );
 
+/** @param {number} bytes */
 function mb(bytes) { return (bytes / 1024 / 1024).toFixed(1); }
+/** @param {string} label */
 function snap(label) {
     if (global.gc) global.gc();
     const m = process.memoryUsage();
@@ -58,6 +64,9 @@ function snap(label) {
     return m;
 }
 
+/** @typedef {{ output: TaskBodyOutput | undefined, exitCode: number, error: Error | undefined, wallMs: number }} WorkerRun */
+
+/** @param {TaskBodyInput} input @returns {Promise<WorkerRun>} */
 function runTaskInWorker(input) {
     return new Promise(resolve => {
         const startedAt = Date.now();
@@ -71,11 +80,19 @@ function runTaskInWorker(input) {
         worker.stdout?.on("data", () => {});
         worker.stderr?.on("data", () => {});
 
+        /** @type {TaskBodyOutput | undefined} */
         let captured;
+        /** @type {Error | undefined} */
         let workerError;
-        worker.once("message", msg => { captured = msg; });
-        worker.once("error", err => { workerError = err; });
-        worker.once("exit", code => {
+        /** @type {import("../src/utils/messages.js").Messages} */
+        const answers = worker;
+        answers.once("message", message => {
+            const answer = taskAnswer.safeParse(message);
+            if (answer.success) captured = answer.data;
+            else workerError = answer.error;
+        });
+        worker.once("error", (/** @type {Error} */ err) => { workerError = err; });
+        worker.once("exit", (/** @type {number} */ code) => {
             resolve({
                 output: captured,
                 exitCode: code,
@@ -88,6 +105,7 @@ function runTaskInWorker(input) {
 
 const all = await loadPolyBenchVerified(DEFAULT_CSV_PATH);
 const baseline = snap("baseline");
+/** @type {{ task: string, exitCode: number, wallMs: number, rssBefore: number, rssAfter: number, rssDelta: number, runnerCount: number, taskError: string | null }[]} */
 const perTask = [];
 let workerLeaks = 0;
 let workerCrashes = 0;

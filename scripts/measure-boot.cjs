@@ -4,9 +4,12 @@ const fs = require("fs");
 
 const binPath = path.resolve(__dirname, "..", "dist", "index.js");
 const RUNS = 5;
+/** @type {(number | null)[]} */
 const results = [];
 
+/** @param {number} runNum @returns {Promise<number>} */
 async function measureOne(runNum) {
+    const { onText } = await import("../dist/utils/chunks.js");
     return new Promise((resolve, reject) => {
         const start = process.hrtime.bigint();
         const child = spawn("node", [binPath], {
@@ -24,8 +27,8 @@ async function measureOne(runNum) {
 
         // El boot está completo cuando aparece "File watcher started"
         // (último log de boot según los outputs que vi en sesión).
-        child.stderr.on("data", (chunk) => {
-            const txt = chunk.toString();
+        /** @param {string} txt */
+        const look = txt => {
             if (txt.includes("File watcher started") && !bootDetected) {
                 bootDetected = true;
                 const elapsed = Number(process.hrtime.bigint() - start) / 1e6;
@@ -33,18 +36,10 @@ async function measureOne(runNum) {
                 child.kill("SIGKILL");
                 resolve(elapsed);
             }
-        });
+        };
+        onText(child.stderr, look);
         // También probar stdout por si los logs van ahí
-        child.stdout.on("data", (chunk) => {
-            const txt = chunk.toString();
-            if (txt.includes("File watcher started") && !bootDetected) {
-                bootDetected = true;
-                const elapsed = Number(process.hrtime.bigint() - start) / 1e6;
-                clearTimeout(timer);
-                child.kill("SIGKILL");
-                resolve(elapsed);
-            }
-        });
+        onText(child.stdout, look);
 
         child.on("error", (err) => {
             clearTimeout(timer);
@@ -61,10 +56,12 @@ async function measureOne(runNum) {
             results.push(ms);
             console.log(`Run ${i}: ${ms.toFixed(1)}ms`);
         } catch (err) {
-            console.log(`Run ${i}: FAILED — ${err.message}`);
+            console.log(`Run ${i}: FAILED — ${err instanceof Error ? err.message : String(err)}`);
             results.push(null);
         }
-        await new Promise(r => setTimeout(r, 500)); // gap entre runs
+        /** @type {Promise<void>} */
+        const gap = new Promise(r => setTimeout(r, 500));
+        await gap; // gap entre runs
     }
 
     const valid = results.filter(r => r !== null).sort((a, b) => a - b);

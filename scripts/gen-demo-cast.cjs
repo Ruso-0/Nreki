@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // v2 — captures the demo output then RE-TIMES it with cinematic pacing.
 // Output lines appear as if typed/streamed, with dramatic pauses before
-// key reveals (timings, scene headers, result panels).
+// key reveals (timings, scene headers, result panels). Build first (npm run build).
 const { spawn } = require("child_process");
 const fs = require("fs");
 
@@ -13,11 +13,13 @@ const PROMPT = "$ ";
 
 const outPath = process.argv[2] || "docs/demo.cast";
 
+/** @param {string} s */
 function linesOf(s) {
   // Keep trailing \n as its own marker so per-line timing is stable.
   return s.split(/(?<=\n)/);
 }
 
+/** @param {string} line */
 function pickDelay(line) {
   const plain = line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
   if (plain === "") return 90;
@@ -40,6 +42,7 @@ function pickDelay(line) {
 }
 
 async function main() {
+  /** @type {[number, "o", string][]} */
   const events = [];
   const header = {
     version: 2,
@@ -50,6 +53,7 @@ async function main() {
   };
 
   let t = 0;
+  /** @param {string} data */
   const emit = (data) => events.push([+t.toFixed(3), "o", data]);
 
   emit(PROMPT);
@@ -63,18 +67,22 @@ async function main() {
   t += 0.45;
 
   // Capture full output synchronously (we'll re-time after).
+  const { onText } = await import("../dist/utils/chunks.js");
+  /** @type {string[]} */
   const rawChunks = [];
-  await new Promise((resolve, reject) => {
+  /** @type {Promise<void>} */
+  const finished = new Promise((resolve, reject) => {
     const child = spawn("cmd", ["/c", COMMAND], {
       cwd: "D:/Nreki",
       env: { ...process.env, FORCE_COLOR: "1", NO_COLOR: undefined },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    child.stdout.on("data", (c) => rawChunks.push(c.toString()));
-    child.stderr.on("data", (c) => rawChunks.push(c.toString()));
+    onText(child.stdout, text => rawChunks.push(text));
+    onText(child.stderr, text => rawChunks.push(text));
     child.on("exit", (code) => code === 0 ? resolve() : reject(new Error(`exit ${code}`)));
     child.on("error", reject);
   });
+  await finished;
 
   const raw = rawChunks.join("");
   // Normalize CRLF
@@ -100,4 +108,4 @@ async function main() {
   console.error(`wrote ${outPath} · ${events.length} events · total ${t.toFixed(1)}s`);
 }
 
-main().catch((err) => { console.error(err); process.exit(1); });
+main().catch(err => { console.error(err); process.exit(1); });

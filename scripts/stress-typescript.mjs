@@ -6,6 +6,7 @@
  */
 
 import { NrekiKernel } from "../dist/kernel/nreki-kernel.js";
+import { messageOf } from "../dist/utils/errors.js";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -14,6 +15,24 @@ import { resolve } from "path";
 const PROJECT_ROOT = resolve(process.env.TEMP || process.env.TMP || "/tmp", "typescript-stress-test", "src", "compiler");
 const TARGET_FILE = "corePublic.ts";
 
+/**
+ * @typedef {object} Results
+ * @property {string | null} bootTime
+ * @property {number | null} filesTracked
+ * @property {number | null} baselineErrors
+ * @property {string | null} ramAtBoot
+ * @property {string | null} validEditLatency
+ * @property {boolean | null} validEditSafe
+ * @property {string | null} breakingEditLatency
+ * @property {boolean | null} breakingEditSafe
+ * @property {number | null} breakingEditErrors
+ * @property {string | null} ttrdLatency
+ * @property {string | null} ttrdRegressionsDetected
+ * @property {string | null} ttrdDetails
+ * @property {string | null} ramAtEnd
+ */
+
+/** @type {Results} */
 const results = {
     bootTime: null,
     filesTracked: null,
@@ -30,10 +49,12 @@ const results = {
     ramAtEnd: null,
 };
 
+/** @param {number} bytes */
 function mb(bytes) {
     return (bytes / 1024 / 1024).toFixed(1) + " MB";
 }
 
+/** @param {Results} r */
 function formatTable(r) {
     const lines = [
         "",
@@ -64,6 +85,7 @@ console.log("=== NREKI Kernel Stress Test: TypeScript Compiler ===\n");
 console.log(`Project: ${PROJECT_ROOT}`);
 console.log(`Target file: ${TARGET_FILE}\n`);
 
+/** @type {NrekiKernel} */
 let kernel;
 
 try {
@@ -93,9 +115,9 @@ try {
     console.log(`  RAM: ${results.ramAtBoot}`);
     console.log("");
 } catch (err) {
-    console.error(`[Step 2] BOOT FAILED: ${err.message}`);
-    console.error(err.stack);
-    results.bootTime = `FAILED: ${err.message.substring(0, 60)}`;
+    console.error(`[Step 2] BOOT FAILED: ${messageOf(err)}`);
+    console.error(err instanceof Error ? err.stack : undefined);
+    results.bootTime = `FAILED: ${messageOf(err).substring(0, 60)}`;
     results.ramAtBoot = mb(process.memoryUsage().heapUsed);
     console.log(formatTable(results));
     process.exit(1);
@@ -136,9 +158,9 @@ try {
     // Rollback so we start clean for next test
     await kernel.rollbackAll();
 } catch (err) {
-    console.error(`[Step 3] VALID EDIT FAILED: ${err.message}`);
-    console.error(err.stack);
-    results.validEditLatency = `FAILED: ${err.message.substring(0, 60)}`;
+    console.error(`[Step 3] VALID EDIT FAILED: ${messageOf(err)}`);
+    console.error(err instanceof Error ? err.stack : undefined);
+    results.validEditLatency = `FAILED: ${messageOf(err).substring(0, 60)}`;
     try { await kernel.rollbackAll(); } catch {}
 }
 
@@ -176,7 +198,7 @@ try {
     console.log(`  Safe: ${result.safe} (expected: false)`);
     console.log(`  Errors caught: ${results.breakingEditErrors}`);
     console.log(`  Latency: ${results.breakingEditLatency}`);
-    if (result.structured?.length > 0) {
+    if (result.structured && result.structured.length > 0) {
         for (const e of result.structured.slice(0, 5)) {
             console.log(`    → ${e.file}:${e.line} ${e.code} - ${e.message.substring(0, 80)}`);
         }
@@ -189,9 +211,9 @@ try {
     // Rollback
     await kernel.rollbackAll();
 } catch (err) {
-    console.error(`[Step 4] BREAKING EDIT FAILED: ${err.message}`);
-    console.error(err.stack);
-    results.breakingEditLatency = `FAILED: ${err.message.substring(0, 60)}`;
+    console.error(`[Step 4] BREAKING EDIT FAILED: ${messageOf(err)}`);
+    console.error(err instanceof Error ? err.stack : undefined);
+    results.breakingEditLatency = `FAILED: ${messageOf(err).substring(0, 60)}`;
     try { await kernel.rollbackAll(); } catch {}
 }
 
@@ -226,7 +248,7 @@ try {
         ? `YES (${result.regressions.length})`
         : "NO";
 
-    if (result.regressions?.length > 0) {
+    if (result.regressions && result.regressions.length > 0) {
         const r = result.regressions[0];
         results.ttrdDetails = `${r.symbol}: ${r.oldType.substring(0, 15)} -> ${r.newType}`;
     } else {
@@ -245,9 +267,9 @@ try {
 
     await kernel.rollbackAll();
 } catch (err) {
-    console.error(`[Step 5] TTRD TEST FAILED: ${err.message}`);
-    console.error(err.stack);
-    results.ttrdLatency = `FAILED: ${err.message.substring(0, 60)}`;
+    console.error(`[Step 5] TTRD TEST FAILED: ${messageOf(err)}`);
+    console.error(err instanceof Error ? err.stack : undefined);
+    results.ttrdLatency = `FAILED: ${messageOf(err).substring(0, 60)}`;
     try { await kernel.rollbackAll(); } catch {}
 }
 
@@ -255,6 +277,7 @@ try {
 
 const CROSSFILE_TARGET = "utilities.ts";
 
+/** @type {{ latency: string | null, safe: boolean | null, errorCount: number | null, affectedFiles: string[] | null, details: string | null }} */
 const crossFileResults = {
     latency: null,
     safe: null,
@@ -297,7 +320,7 @@ try {
     crossFileResults.errorCount = result.structured?.length ?? 0;
 
     // Collect affected files from structured errors
-    if (result.structured?.length > 0) {
+    if (result.structured && result.structured.length > 0) {
         const fileSet = new Set(result.structured.map(e => e.file));
         crossFileResults.affectedFiles = Array.from(fileSet);
     }
@@ -308,7 +331,7 @@ try {
     if (crossFileResults.affectedFiles) {
         console.log(`  Affected files: ${crossFileResults.affectedFiles.join(", ")}`);
     }
-    if (result.structured?.length > 0) {
+    if (result.structured && result.structured.length > 0) {
         for (const e of result.structured.slice(0, 10)) {
             console.log(`    → ${e.file}:${e.line} ${e.code} - ${e.message.substring(0, 100)}`);
         }
@@ -321,9 +344,9 @@ try {
     // Rollback
     await kernel.rollbackAll();
 } catch (err) {
-    console.error(`[Step 6] CROSS-FILE BREAKAGE FAILED: ${err.message}`);
-    console.error(err.stack);
-    crossFileResults.latency = `FAILED: ${err.message.substring(0, 60)}`;
+    console.error(`[Step 6] CROSS-FILE BREAKAGE FAILED: ${messageOf(err)}`);
+    console.error(err instanceof Error ? err.stack : undefined);
+    crossFileResults.latency = `FAILED: ${messageOf(err).substring(0, 60)}`;
     try { await kernel.rollbackAll(); } catch {}
 }
 
@@ -334,6 +357,7 @@ results.ramAtEnd = mb(process.memoryUsage().heapUsed);
 console.log("=== STRESS TEST COMPLETE ===");
 
 // Extended table with cross-file results
+/** @param {Results} r @param {typeof crossFileResults} xf */
 function formatFullTable(r, xf) {
     const lines = [
         "",

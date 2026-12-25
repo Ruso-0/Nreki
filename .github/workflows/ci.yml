@@ -32,6 +32,8 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck:tests
       - run: npm run build
+      # The JavaScript files take the types of their helpers from dist/.
+      - run: npm run typecheck:js
       - name: Verify accelerator backend
         env:
           EXPECTED_BACKEND: ${{ matrix.node == 24 && 'rust-napi' || 'js-fallback' }}

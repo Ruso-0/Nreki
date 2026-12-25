@@ -11,11 +11,13 @@ try {
         env: { ...process.env, NREKI_NATIVE: "0", NREKI_SEMANTIC: "off" },
     }));
     const tool = (await client.listTools()).tools.find(t => t.name === "nreki_navigate");
+    const fields = tool?.inputSchema.properties;
+    if (!tool || !fields) throw Error("The server does not list nreki_navigate");
     const count = () => encoder.encode_ordinary(JSON.stringify(tool)).length;
     const total = count();
+    /** @type {Record<string, number>} */
     const extra = {};
     for (const key of ["symbol_ranges", "consistency"]) {
-        const fields = tool.inputSchema.properties;
         if (!(key in fields)) continue;
         tool.inputSchema.properties = Object.fromEntries(Object.entries(fields).filter(([k]) => k !== key));
         extra[key] = total - count();

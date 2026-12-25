@@ -3,6 +3,7 @@
 
 const path = require('path');
 
+/** @param {string} focusInput @param {string} filePath */
 function normalizeFocus(focusInput, filePath) {
   const ext = path.extname(filePath).toLowerCase();
   const isCss = ext === ".css" || ext === ".html";

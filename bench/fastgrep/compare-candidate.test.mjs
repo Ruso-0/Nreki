@@ -6,12 +6,19 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+/** @typedef {import("./compare-candidate.mjs").Row} Row */
+/** @typedef {import("./compare-candidate.mjs").Launch & { samples: Record<string, Row[]> }} Report */
+
+/** @param {string} mode @param {string} access @returns {Report} */
 function report(mode, access) {
     const phases = access === "stale" ? ["cold"] : ["cold", "warm", "edit"];
     const repetitions = access === "stale" ? 3 : 15;
     const sample = { totalMs: 100, searchMs: 8, listMs: 1, readMs: 2, verifyMs: 3, tokenMs: 4,
         editBarrierMs: 5, editToResponseMs: 105, calls: 1, mentionCalls: 1, networkAttempts: 0 };
-    const firstRound = {}, samples = {};
+    /** @type {Record<string, Row>} */
+    const firstRound = {};
+    /** @type {Record<string, Row[]>} */
+    const samples = {};
     for (const kind of ["regex", "literal", "context"]) {
         firstRound[kind] = { ...sample, totalMs: mode === "base" ? 100 : 9000, readMs: 31 };
         for (const phase of phases) {
@@ -30,6 +37,7 @@ function report(mode, access) {
 }
 
 // Run the CLI on synthetic reports. No server or real fixture is needed.
+/** @param {import("node:test").TestContext} t @param {(row: Report, tag: string) => void} edit */
 function compare(t, edit, access = "fresh") {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "fg-compare-"));
     t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
@@ -47,7 +55,9 @@ function compare(t, edit, access = "fresh") {
 }
 
 test("rejects a rebuild, missing counter, or power loss even when queries succeeded", t => {
-    for (const modify of [r => { r.ready.parsed = 10; }, r => { r.io = null; }, r => { r.powerAfter = false; }]) {
+    /** @type {((r: Report) => void)[]} */
+    const faults = [r => { assert(r.ready); r.ready.parsed = 10; }, r => { r.io = null; }, r => { r.powerAfter = false; }];
+    for (const modify of faults) {
         const result = compare(t, modify);
         assert.equal(result.status, 1);
         assert.match(result.stderr, /sin verificar/);
@@ -66,7 +76,9 @@ test("pools stable observations, allows exactly +10% and reports both p95 and th
 
 test("fails on a stable p50 regression and retains legacy runs", t => {
     const r = compare(t, row => {
-        for (const key of ["schema", "access", "firstRound", "failures"]) delete row[key];
+        /** @type {("schema" | "access" | "firstRound" | "failures")[]} */
+        const later = ["schema", "access", "firstRound", "failures"];
+        for (const key of later) delete row[key];
         if (row.mode === "candidate") for (const x of row.samples.edit_context) x.totalMs = 111;
     });
     assert.equal(r.status, 1);
@@ -80,6 +92,7 @@ test("summarizes attempts including a failed launch and a failed stable query wi
         if (tag === "a") {
             delete row.ready;
             row.complete = false;
+            assert(row.failures);
             row.failures.push({ phase: "ready", reason: "timeout" });
         } else row.samples.edit_literal[0].unseen = true;
     });
@@ -96,17 +109,19 @@ test("a short stale block is diagnostic but still fails on a first-round error",
     assert.equal(slow.status, 0, slow.stderr);
     assert.match(slow.stdout, /Frío \| literal \| 6 /u);
     assert.match(slow.stdout, /Solo diagnóstico/u);
-    const bad = compare(t, row => { row.firstRound.regex.partial = true; }, "stale");
+    const bad = compare(t, row => { assert(row.firstRound); row.firstRound.regex.partial = true; }, "stale");
     assert.equal(bad.status, 1);
     assert.match(bad.stdout, /candidate \| 2\/2 \| 2\/2/u);
 });
 
 test("rejects mixed access conditions, mixed revisions and unverified network isolation", t => {
-    for (const edit of [
+    /** @type {((row: Report) => void)[]} */
+    const mixes = [
         row => { row.access = "stale"; },
         row => { row.revisionTested = "other"; },
         row => { row.samples.warm_context[0].networkAttempts = 1; },
-    ]) {
+    ];
+    for (const edit of mixes) {
         const r = compare(t, (row, tag) => { if (tag === "b" && row.mode === "candidate") edit(row); });
         assert.equal(r.status, 1);
         assert.doesNotMatch(r.stdout, /Celdas con p50/u);

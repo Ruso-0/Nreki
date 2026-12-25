@@ -7,6 +7,7 @@ import fs from "fs";
 import { NrekiKernel } from "../dist/kernel/nreki-kernel.js";
 import { ParserPool } from "../dist/parser-pool.js";
 import { scanProject } from "../dist/hologram/shadow-generator.js";
+import { messageOf } from "../dist/utils/errors.js";
 
 const VSCODE_SRC = path.join(
     process.env.LOCALAPPDATA || "",
@@ -99,6 +100,7 @@ async function main() {
 
         // Count errors by code
         console.log("\n--- Error code breakdown (top 10) ---");
+        /** @type {Map<number, number>} */
         const codeCounts = new Map();
         for (const sf of program.getSourceFiles()) {
             for (const diag of program.getSemanticDiagnostics(sf)) {
@@ -136,7 +138,7 @@ async function main() {
 }
 
 main().catch(err => {
-    console.error("FATAL:", err.message);
-    console.error(err.stack);
+    console.error("FATAL:", messageOf(err));
+    if (err instanceof Error) console.error(err.stack);
     process.exit(1);
 });

@@ -25,7 +25,11 @@ const library = process.platform === "win32" ? "nreki_core.dll"
 // Same name as addonFileName() in src/native/accelerator.ts.
 let abi = "";
 if (process.platform === "win32") abi = "-msvc";
-if (process.platform === "linux") abi = process.report?.getReport()?.header?.glibcVersionRuntime ? "-gnu" : "-musl";
+if (process.platform === "linux") {
+    /** @type {{ header?: { glibcVersionRuntime?: string } } | undefined} */
+    const report = process.report?.getReport();
+    abi = report?.header?.glibcVersionRuntime ? "-gnu" : "-musl";
+}
 const target = path.join(crate, `nreki-core.${process.platform}-${process.arch}${abi}.node`);
 fs.copyFileSync(path.join(crate, "target", "release", library), target);
 console.log(`Built ${path.relative(root, target)}`);

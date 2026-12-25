@@ -11,10 +11,11 @@ const local = path.resolve(".nreki/fgv2");
 mkdirSync(local, { recursive: true });
 const release = reserveMachine(local);
 const env = { ...process.env, GIT_INDEX_FILE: path.join(local, "study.index") };
-const git = (...args) => execFileSync("git", args, { env });
+const git = (/** @type {string[]} */ ...args) => execFileSync("git", args, { env });
 // Some parser assets are installed locally and gitignored. Without the same
 // grammars a cold reference silently creates top_level rows for entire files.
 if (!existsSync("wasm/tree-sitter-typescript.wasm")) throw Error("Install the TypeScript grammar first");
+/** @param {string} name @param {string} revision */
 function compile(name, revision) {
     checkPower();
     const dir = path.join(local, name);

@@ -2,9 +2,16 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import { builds } from "./candidate-builds.mjs";
 import { singleFile } from "./candidate-session.mjs";
 
+/** @typedef {import("../../src/utils/json.js").Json} Json */
+/** @typedef {{ root: string, files: string[], hash: string }} Fixture */
+const Seed = z.object({ indexed: z.number(), seedHash: z.string(), base: z.string(), startupMs: z.number() });
+/** @typedef {z.infer<typeof Seed>} SeedInfo */
+
+/** @param {string} root @param {string} rel */
 function child(root, rel) {
     const file = path.resolve(root, rel);
     assert(rel && !path.isAbsolute(rel) && !rel.startsWith("../") && rel !== ".." &&
@@ -12,6 +19,7 @@ function child(root, rel) {
     return file;
 }
 
+/** @param {Fixture} fixture */
 export function verifyFixture({ root, files, hash }) {
     const digest = createHash("sha256");
     for (const rel of files) {
@@ -24,6 +32,7 @@ export function verifyFixture({ root, files, hash }) {
 
 // Set both arms' ctimes with utimes. Keep mtime and change only the age of
 // last access. Nothing should read the corpus between this pass and launch.
+/** @param {Pick<Fixture, "root" | "files">} fixture @param {string} access */
 export function setAccess({ root, files }, access) {
     assert(["fresh", "stale"].includes(access));
     const t = performance.now();
@@ -38,6 +47,7 @@ export function setAccess({ root, files }, access) {
     return { access, targetMs, probeAtimeMs: probe.atimeMs, ms: performance.now() - t };
 }
 
+/** @param {string} root */
 export function quarantined(root) {
     const dir = path.join(root, ".nreki", "quarantine");
     return fs.existsSync(dir) && fs.readdirSync(dir).some(name => name.startsWith(".nreki.db."));
@@ -45,8 +55,10 @@ export function quarantined(root) {
 
 // Work only on the disposable tree checked by fixture(). Keep pre-existing
 // histories (including quarantine evidence) away from the next run.
+/** @param {string} local @param {string} root @param {boolean} initial */
 function archiveState(local, root, initial) {
     const names = initial ? [".nreki", ".nreki.db"] : [".nreki"];
+    /** @type {string | undefined} */
     let saved;
     for (const name of names) {
         const file = path.join(root, name);
@@ -58,8 +70,13 @@ function archiveState(local, root, initial) {
     }
 }
 
-const digest = file => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+const digest = (/** @type {string} */ file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 
+/**
+ * @param {string} local
+ * @param {Pick<Fixture, "root" | "hash">} f
+ * @param {() => Promise<{ indexed?: Json, startupMs: number }>} seedWithBase
+ */
 export async function installSeed(local, f, seedWithBase) {
     // SQLite paths are absolute. A signed snapshot belongs to one fixture
     // directory and one baseline revision, even for identical source bytes.
@@ -73,17 +90,18 @@ export async function installSeed(local, f, seedWithBase) {
         assert(!quarantined(f.root) && singleFile(manifest).size > 0);
         const { DatabaseSync } = await import("node:sqlite");
         const db = new DatabaseSync(manifest, { readOnly: true });
+        /** @type {import("node:sqlite").SQLOutputValue | undefined} */
         let indexed;
-        try { indexed = db.prepare("SELECT count(*) AS n FROM files").get().n; }
+        try { indexed = db.prepare("SELECT count(*) AS n FROM files").get()?.n; }
         finally { db.close(); }
-        assert(indexed > 0 && indexed === initial.indexed, "Incomplete seed");
+        assert(typeof indexed === "number" && indexed > 0 && indexed === initial.indexed, "Incomplete seed");
         fs.copyFileSync(manifest, seed, fs.constants.COPYFILE_EXCL);
         fs.writeFileSync(metadata, JSON.stringify({ indexed, seedHash: digest(seed),
             base: builds.base.revision, startupMs: initial.startupMs }) + "\n", { flag: "wx" });
     }
     singleFile(seed);
     singleFile(metadata);
-    const info = JSON.parse(fs.readFileSync(metadata, "utf8"));
+    const info = Seed.parse(JSON.parse(fs.readFileSync(metadata, "utf8")));
     assert(info.base === builds.base.revision && info.seedHash === digest(seed), "Seed changed");
     archiveState(local, f.root, false);
     if (fs.lstatSync(manifest, { throwIfNoEntry: false })) singleFile(manifest);

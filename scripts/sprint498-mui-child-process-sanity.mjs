@@ -23,6 +23,8 @@ import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as fs from "node:fs/promises";
 import { loadPolyBenchVerified, DEFAULT_CSV_PATH } from "./eval-phase5/polybench-loader.js";
+import { taskAnswer } from "./eval-phase5/task-messages.js";
+import { onText } from "../src/utils/chunks.js";
 
 const TARGETS = [
     "mui__material-ui-11451",  // 2,265 chunks (Sprint 4.8.10: +178 MB no-worker; 4.9.5: +144 MB worker_threads)
@@ -30,9 +32,12 @@ const TARGETS = [
     "mui__material-ui-42412",  // 21,303 chunks (4.8.10: +308 MB; 4.9.5: +304 MB)
 ];
 
+/** @type {import("./eval-phase5/task-worker-body.js").ReportRunnerName[]} */
 const RUNNERS_LIST = [
     "fast_grep", "ripgrep", "bm25", "nreki-mbf-off", "nreki-mbf-on",
 ];
+/** @typedef {import("./eval-phase5/task-worker-body.js").TaskBodyInput} TaskBodyInput */
+/** @typedef {import("./eval-phase5/task-worker-body.js").TaskBodyOutput} TaskBodyOutput */
 const WORKSPACE = ".eval-phase5-cache";
 const BOOTSTRAP_PATH = fileURLToPath(
     new URL("./eval-phase5/task-worker-bootstrap.mjs", import.meta.url),
@@ -41,9 +46,11 @@ const BOOTSTRAP_PATH = fileURLToPath(
 // Capture "max 65535" / "too many references" stderr/stdout writes
 // from the orchestrator process itself. Child stdout/stderr is also
 // piped through dedicated handlers below.
+/** @type {string[]} */
 const overflowWarnings = [];
 const originalStdoutWrite = process.stdout.write.bind(process.stdout);
 const originalStderrWrite = process.stderr.write.bind(process.stderr);
+/** @param {(chunk: string | Uint8Array) => boolean} orig @returns {(chunk: string | Uint8Array) => boolean} */
 function makeSpy(orig) {
     return chunk => {
         const text = typeof chunk === "string"
@@ -58,7 +65,9 @@ function makeSpy(orig) {
 process.stdout.write = makeSpy(originalStdoutWrite);
 process.stderr.write = makeSpy(originalStderrWrite);
 
+/** @param {number} bytes */
 function mb(bytes) { return (bytes / 1024 / 1024).toFixed(1); }
+/** @param {string} label */
 function snap(label) {
     if (global.gc) global.gc();
     const m = process.memoryUsage();
@@ -66,10 +75,14 @@ function snap(label) {
     return m;
 }
 
+/** @typedef {{ output: TaskBodyOutput | undefined, exitCode: number | null, signal: NodeJS.Signals | null, error: Error | undefined, wallMs: number }} ChildRun */
+
 /**
  * Fork the child, attach IPC listeners FIRST, send the input, then
  * await the result message and the child's exit. Same ordering as
  * orchestrate.ts's runTaskInChild and tests/eval-phase5/.
+ *
+ * @param {TaskBodyInput} input @returns {Promise<ChildRun>}
  */
 function runTaskInChild(input) {
     return new Promise(resolve => {
@@ -77,23 +90,27 @@ function runTaskInChild(input) {
         const child = fork(BOOTSTRAP_PATH, [], {
             stdio: ["ignore", "pipe", "pipe", "ipc"],
         });
-        child.stdout?.on("data", chunk => {
-            const text = chunk.toString("utf-8");
+        onText(child.stdout, text => {
             if (text.includes("too many references") || text.includes("max 65535")) {
                 overflowWarnings.push(`[child stdout] ${text.slice(0, 200)}`);
             }
         });
-        child.stderr?.on("data", chunk => {
-            const text = chunk.toString("utf-8");
+        onText(child.stderr, text => {
             if (text.includes("too many references") || text.includes("max 65535")) {
                 overflowWarnings.push(`[child stderr] ${text.slice(0, 200)}`);
             }
         });
 
+        /** @type {TaskBodyOutput | undefined} */
         let captured;
+        /** @type {Error | undefined} */
         let childError;
-        child.once("message", msg => { captured = msg; });
-        child.once("error", err => { childError = err; });
+        child.once("message", message => {
+            const answer = taskAnswer.safeParse(message);
+            if (answer.success) captured = answer.data;
+            else childError = answer.error;
+        });
+        child.once("error", (/** @type {Error} */ err) => { childError = err; });
         child.once("exit", (code, signal) => {
             resolve({
                 output: captured,
@@ -109,6 +126,7 @@ function runTaskInChild(input) {
 
 const all = await loadPolyBenchVerified(DEFAULT_CSV_PATH);
 const baseline = snap("baseline");
+/** @type {{ task: string, exitCode: number | null, signal: NodeJS.Signals | null, wallMs: number, rssBefore: number, rssAfter: number, rssDelta: number, externalBefore: number, externalAfter: number, externalDelta: number, chunksIndexed: number | string | null, runnerCount: number, taskError: string | null }[]} */
 const perTask = [];
 let childLeaks = 0;
 let childCrashes = 0;
@@ -132,6 +150,7 @@ for (let ti = 0; ti < TARGETS.length; ti++) {
     if (exitCode !== 0) childLeaks++;
     if (error) childCrashes++;
 
+    /** @type {number | string | null} */
     let chunksIndexed = null;
     const nrekiCell = output?.result?.runners?.["nreki-mbf-on"]
         ?? output?.result?.runners?.["nreki-mbf-off"];

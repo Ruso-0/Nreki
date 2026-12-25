@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { get_encoding } from "tiktoken";
 import ts from "typescript";
 
@@ -18,7 +19,7 @@ const repo = fileURLToPath(new URL("../", import.meta.url));
 const server = path.resolve(process.argv[2] ?? path.join(repo, "dist/index.js"));
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), "nreki-retrieval-"));
 const encoder = get_encoding("o200k_base");
-const tokens = text => encoder.encode_ordinary(text).length;
+const tokens = (/** @type {string} */ text) => encoder.encode_ordinary(text).length;
 const client = new Client({ name: "retrieval-benchmark", version: "1" });
 
 // One routine that dominates its file, and many independent short functions.
@@ -26,7 +27,7 @@ const branchName = "invoice_price";
 const guard = "if (region == 217)";
 const longFunction = [
     "int invoice_price(int cents, int region) {",
-    ...Array.from({ length: 256 }, (_, i) => [
+    ...Array.from({ length: 256 }, (/** @type {undefined} */ _, i) => [
         `    if (region == ${i}) {`,
         `        return cents + ${3 * i + 19};`,
         "    }",
@@ -35,7 +36,7 @@ const longFunction = [
     "}",
 ].join("\n");
 const target = "accrue_tax_0417";
-const names = Array.from({ length: 512 }, (_, i) =>
+const names = Array.from({ length: 512 }, (/** @type {undefined} */ _, i) =>
     i === 417 ? target : "adjust_" + String(i).padStart(4, "0"));
 const shortFunctions = names.map((name, i) => [
     `int ${name}(int amount) {`,
@@ -44,18 +45,19 @@ const shortFunctions = names.map((name, i) => [
 ].join("\n"));
 const smallBody = shortFunctions[417];
 const library = "generated-library.c";
-const libraryNames = Array.from({ length: 2100 }, (_, i) => "transform_" + String(i).padStart(4, "0"));
+const libraryNames = Array.from({ length: 2100 }, (/** @type {undefined} */ _, i) => "transform_" + String(i).padStart(4, "0"));
 const libraryBody = libraryNames.map((name, i) => [
     `unsigned ${name}(unsigned value) {`,
-    ...Array.from({ length: 16 }, (_, j) => `    value = value * ${j + 1}u + ${i + j}u;`),
+    ...Array.from({ length: 16 }, (/** @type {undefined} */ _, j) => `    value = value * ${j + 1}u + ${i + j}u;`),
     "    return value;", "}",
 ].join("\n")).join("\n\n");
 const bulkFile = "adjustments.c";
 const bigFile = "pricing.c";
 const tsFile = "safe-read.ts";
 const fixtureCommit = "a58bdfa";
-const gitText = args => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
-const fixtureText = file => gitText(["show", `${fixtureCommit}:src/utils/${file}`]).replaceAll("\r\n", "\n");
+const gitText = (/** @type {string[]} */ args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
+const fixtureText = (/** @type {string} */ file) => gitText(["show", `${fixtureCommit}:src/utils/${file}`]).replaceAll("\r\n", "\n");
+/** @type {Record<string, string>} */
 const source = {
     [library]: libraryBody,
     [bulkFile]: shortFunctions.join("\n\n") + "\n",
@@ -64,12 +66,16 @@ const source = {
 };
 const tsBody = /^async function openFileName\([\s\S]*?^\}/m.exec(source[tsFile])?.[0];
 assert.ok(tsBody, "Missing real TypeScript fixture");
+/** @typedef {{ task: string, calls: number, raw_file: number, native_target: number, mcp_text: number, call_json: number, result_json: number, replayed_tool_text: number }} Row */
+/** @typedef {(name: string, args: import("../src/utils/json.js").JsonObject) => Promise<string>} Call */
+/** @type {Row[]} */
 const rows = [];
 
 // Select by file order, then declaration order, without using a compression score.
 function sampleUtilities() {
     const files = gitText(["ls-tree", "-z", "--name-only", fixtureCommit + ":src/utils"])
         .split("\0").filter(name => name.endsWith(".ts")).sort();
+    /** @type {{ file: string, raw: string, name: string, body: string }[]} */
     const eligible = [];
     for (const file of files) {
         const raw = fixtureText(file);
@@ -78,24 +84,29 @@ function sampleUtilities() {
             && node.name && node.body && node.getText(tree).includes("\n"));
         if (!functions.length) continue;
         const fn = functions[Math.floor(functions.length / 2)];
+        if (!ts.isFunctionDeclaration(fn) || !fn.name) throw new Error("Not a named function in " + file);
         eligible.push({ file, raw, name: fn.name.text, body: fn.getText(tree) });
     }
     const size = Math.min(12, eligible.length);
-    return Array.from({ length: size }, (_, i) => eligible[Math.floor(i * eligible.length / size)]);
+    return Array.from({ length: size }, (/** @type {undefined} */ _, i) => eligible[Math.floor(i * eligible.length / size)]);
 }
 
+/** @param {string} file @param {...string} args */
 function nativeSearch(file, ...args) {
     return execFileSync("rg", ["--no-config", "--color", "never", "--no-heading", ...args, "--", file], {
         cwd: directory, encoding: "utf8", windowsHide: true,
     }).replaceAll("\r\n", "\n");
 }
 
+/** @param {string} task @param {string} file @param {string} nativeTarget @param {(call: Call) => Promise<void>} workflow */
 async function measure(task, file, nativeTarget, workflow) {
+    /** @type {string[]} */
     const texts = [];
     let requestTokens = 0;
     let resultJsonTokens = 0;
+    /** @type {Call} */
     const call = async (name, args) => {
-        const result = await client.callTool({ name, arguments: args });
+        const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: args }));
         assert.ok(!result.isError, JSON.stringify(result.content).slice(0, 500));
         const text = result.content.map(part => {
             assert.equal(part.type, "text");
@@ -128,7 +139,7 @@ try {
     const nav = "nreki_navigate", code = "nreki_code";
     const definitions = await client.listTools();
     console.log("Available tool definitions (serialized tokens, client-dependent delivery)", tokens(JSON.stringify(definitions.tools)));
-    const warm = await client.callTool({ name: nav, arguments: { action: "map" } });
+    const warm = CallToolResultSchema.parse(await client.callTool({ name: nav, arguments: { action: "map" } }));
     assert.ok(!warm.isError, "Could not initialize local index");
     const outline = { action: "outline", path: bulkFile };
     const focus = { action: "compress", path: bigFile, focus: branchName };
@@ -155,7 +166,9 @@ try {
         });
     await measure("Enumerate every C function name", bulkFile, allNames, async call => {
         let offset = 0;
+        /** @type {string | undefined} */
         let revision;
+        /** @type {Set<string>} */
         const found = new Set();
         for (;;) {
             const text = await call(nav, offset ? { ...outline, offset, revision } : outline);
@@ -192,12 +205,12 @@ try {
             assert.ok(text.includes("transform_0417"));
         });
     // A short negative answer is not a success when the target lies beyond the parser cap.
-    const tail = await client.callTool({ name: nav,
-        arguments: { action: "outline", path: library, query: libraryNames.at(-1) } });
+    const tail = CallToolResultSchema.parse(await client.callTool({ name: nav,
+        arguments: { action: "outline", path: library, query: libraryNames.at(-1) } }));
     assert.ok(!tail.isError);
-    const tailText = tail.content.map(part => part.text).join("\n");
+    const tailText = tail.content.map(part => part.type === "text" ? part.text : "").join("\n");
     console.log("Large C library coverage", { bytes: Buffer.byteLength(libraryBody), declarations: libraryNames.length,
-        lastNameReturned: tailText.includes(libraryNames.at(-1)), incompleteCoverageDisclosed: /total unknown/i.test(tailText) });
+        lastNameReturned: tailText.includes(libraryNames[libraryNames.length - 1]), incompleteCoverageDisclosed: /total unknown/i.test(tailText) });
     console.log("o200k_base tokens. raw_file is the full file. native_target is rg output or the exact source range. mcp_text includes every response header and receipt (random receipt IDs can vary by a few tokens).");
     console.log("call_json and result_json count serialized MCP tool arguments/name and full result separately. The latter already includes mcp_text.");
     console.log("replayed_tool_text models full tool-result replay once per later request, through final answer. Index warm-up, model prompts, schemas, caching and generated answers are outside these measurements.");
@@ -213,7 +226,7 @@ try {
     const real = rows.slice(start);
     console.log("Known whole-function lookups at", fixtureCommit, "on twelve evenly spaced eligible src/utils files, middle multiline named top-level function in each. Source equality checked, fallback reads counted.");
     console.table(real);
-    const sum = key => real.reduce((n, row) => n + row[key], 0);
+    const sum = (/** @type {Exclude<keyof Row, "task">} */ key) => real.reduce((n, row) => n + row[key], 0);
     const percentages = real.map(row => 100 * (1 - row.mcp_text / row.raw_file)).sort((a, b) => a - b);
     const mid = Math.floor(percentages.length / 2);
     console.log(JSON.stringify({

@@ -8,6 +8,7 @@ import test from "node:test";
 import { installSeed, quarantined, setAccess, verifyFixture } from "./candidate-fixture.mjs";
 import { isolatedEnv, reserveMachine } from "./candidate-session.mjs";
 
+/** @param {import("node:test").TestContext} t */
 function fixture(t) {
     const local = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fg-session-")));
     t.after(() => fs.rmSync(local, { recursive: true, force: true }));
@@ -69,5 +70,6 @@ test("two launches reuse only the baseline snapshot and preserve existing quaran
     assert.deepEqual(await installSeed(local, f, () => assert.fail("unexpected rebuild")), first);
     assert.deepEqual(fs.readFileSync(manifest), before);
     const archive = fs.readdirSync(local).find(s => s.startsWith("g5-previous-"));
+    assert(archive);
     assert.equal(fs.readFileSync(path.join(local, archive, ".nreki", "quarantine", ".nreki.db.old"), "utf8"), "old");
 });

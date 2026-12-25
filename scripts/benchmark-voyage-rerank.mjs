@@ -2,8 +2,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { NrekiEngine } from "../src/engine.ts";
-import { availableVoyageKey } from "../src/utils/voyage-key.ts";
+import { z } from "zod";
+import { NrekiEngine } from "../src/engine.js";
+import { availableVoyageKey } from "../src/utils/voyage-key.js";
 
 if (!process.argv.includes("--live")) throw new Error("Pass --live to send this synthetic corpus to Voyage.");
 if (!availableVoyageKey()) throw new Error("Configure a Voyage key for the live retrieval benchmark.");
@@ -37,28 +38,32 @@ const queries = [
 ];
 const endpoint = new Set(["https://api.voyageai.com/v1/embeddings", "https://api.voyageai.com/v1/rerank"]);
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-rr-synth-"));
+/** @type {{ kind: string, status: number | string, ms: number }[]} */
 const calls = [];
 const fetchImpl = globalThis.fetch;
-globalThis.fetch = async (url, init) => {
+globalThis.fetch = async (/** @type {Parameters<typeof fetch>[0]} */ url, /** @type {RequestInit | undefined} */ init) => {
     if (!endpoint.has(String(url))) throw new Error("Unexpected benchmark destination");
-    const kind = JSON.parse(init.body).input_type ?? "rerank";
+    if (typeof init?.body !== "string") throw new Error("Expected a JSON request body");
+    const kind = z.object({ input_type: z.string().optional() }).parse(JSON.parse(init.body)).input_type ?? "rerank";
     const start = performance.now();
     try {
         const res = await fetchImpl(url, init);
         calls.push({ kind, status: res.status, ms: Math.round(performance.now() - start) });
         return res;
     } catch (err) {
-        calls.push({ kind, status: err.name, ms: Math.round(performance.now() - start) });
+        calls.push({ kind, status: err instanceof Error ? err.name : String(err), ms: Math.round(performance.now() - start) });
         throw err;
     }
 };
 
+/** @param {number[]} samples */
 function percentiles(samples) {
     const sorted = [...samples].sort((a, b) => a - b);
-    const pick = q => Number(sorted[Math.ceil(sorted.length * q) - 1].toFixed(2));
+    const pick = (/** @type {number} */ q) => Number(sorted[Math.ceil(sorted.length * q) - 1].toFixed(2));
     return { p50: pick(0.5), p95: pick(0.95) };
 }
 
+/** @param {"bm25" | "dense" | "rerank"} mode */
 async function run(mode) {
     process.env.NREKI_SEMANTIC = mode === "bm25" ? "off" : "voyage";
     process.env.NREKI_VOYAGE_RERANK = mode === "rerank" ? "1" : "off";
@@ -73,7 +78,12 @@ async function run(mode) {
             if (!coverage?.total || coverage.embedded !== coverage.total) throw new Error("Incomplete dense index");
         }
         const firstQuery = calls.length;
-        const cold = [], ranks = [], warm = [];
+        /** @type {number[]} */
+        const cold = [];
+        /** @type {number[]} */
+        const ranks = [];
+        /** @type {number[]} */
+        const warm = [];
         for (const [query, target] of queries) {
             const start = performance.now();
             const hits = await engine.search(query, 10);
@@ -106,8 +116,11 @@ async function run(mode) {
 
 try {
     for (const [file, text] of Object.entries(snippets)) fs.writeFileSync(path.join(root, file), text);
+    /** @type {Awaited<ReturnType<typeof run>>[]} */
     const results = [];
-    for (const mode of ["bm25", "dense", "rerank"]) results.push(await run(mode));
+    /** @type {("bm25" | "dense" | "rerank")[]} */
+    const modes = ["bm25", "dense", "rerank"];
+    for (const mode of modes) results.push(await run(mode));
     console.log(JSON.stringify(results, null, 2));
 } finally {
     globalThis.fetch = fetchImpl;

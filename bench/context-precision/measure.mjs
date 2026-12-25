@@ -1,10 +1,26 @@
 // One interleaved comparison per calibration prompt. Reference paths stay out of this process.
+/// <reference lib="es2024.collection" />
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { z } from "zod";
+import { load } from "../built.mjs";
+
+// The rows are hashed as they were read, so they are checked in place instead of rebuilt.
+const Input = z.object({ id: z.string(), lang: z.string(), prompt: z.string(), terms: z.array(z.string()),
+    root: z.string(), dbPath: z.string() });
+/** @typedef {z.infer<typeof Input>} Input */
+/** @param {import("../../src/utils/json.js").Json} value @returns {value is Input[]} */
+const isInputs = value => z.array(Input).safeParse(value).success;
+const Manifest = z.array(z.tuple([z.string(), z.string(), z.string(), z.string()]));
+/** @typedef {typeof import("../../src/handlers/context-pack.js")} ContextPack */
+/** @typedef {import("../../src/engine.js").NrekiEngine} NrekiEngine */
+const own = new URL("../../dist/", import.meta.url);
+/** @type {{ process: NodeJS.Process, precisionTrace?: [ms: number, passages: number, boosts: number][] }} */
+const scope = globalThis;
 
 const phase = process.argv[3];
 assert(["pilot", "main"].includes(phase));
@@ -20,10 +36,11 @@ const check = () => {
     assert(process.env.NREKI_EXP_CONTEXT_LIST !== "1" && process.env.NREKI_EXP_TURN0 !== "1");
 };
 check();
-const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
-const digest = value => createHash("sha256").update(value).digest("hex");
+const read = (/** @type {string} */ file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const digest = (/** @type {string} */ value) => createHash("sha256").update(value).digest("hex");
 const rows = read(path.join(lab, phase + ".json"));
-const manifest = read(path.join(import.meta.dirname, "inputs.json")).filter(([, group]) => group === phase);
+assert(isInputs(rows), "Unexpected shape of " + phase + ".json");
+const manifest = Manifest.parse(read(path.join(import.meta.dirname, "inputs.json"))).filter(([, group]) => group === phase);
 assert.equal(rows.length, phase === "main" ? 92 : 8);
 assert.deepEqual(rows.map(r => [r.id, r.lang]), manifest.map(([id, , lang]) => [id, lang]));
 
@@ -32,7 +49,7 @@ assert.deepEqual(rows.map(r => [r.id, r.lang]), manifest.map(([id, , lang]) => [
 const base = pathToFileURL(path.resolve("D:/Nreki-context-crlf-secret/dist") + path.sep); // babf591
 const timing = new URL("../../dist/utils/navigation-timing.js", import.meta.url);
 const baseTiming = new URL("utils/navigation-timing.js", base);
-const source = url => fs.readFileSync(url, "utf8").replaceAll("\r\n", "\n");
+const source = (/** @type {URL} */ url) => fs.readFileSync(url, "utf8").replaceAll("\r\n", "\n");
 assert(source(timing) === source(baseTiming), "Navigation timing changed between builds");
 let redirects = 0;
 const hooks = registerHooks({
@@ -41,6 +58,7 @@ const hooks = registerHooks({
         const result = next(url, context);
         if (url !== new URL("../../dist/handlers/context-precision.js", import.meta.url).href) return result;
         const before = "importers(ranked, task, terms, bonuses);", after = "bridges(ranked, files, bonuses, cache);";
+        assert(result.source !== undefined, "No source for " + url);
         const js = result.source.toString();
         assert(js.includes(before) && js.includes(after));
         return { ...result, source: js.replace(before, "const since = performance.now(); " + before)
@@ -55,17 +73,19 @@ const hooks = registerHooks({
         return next(name, context);
     },
 });
+/** @type {ContextPack["handleContext"]} */
 let control;
-const { NrekiEngine } = await import("../../dist/engine.js");
-const { handleContext } = await import("../../dist/handlers/context-pack.js");
-const { SessionOutput } = await import("../../dist/session-output.js");
+const { NrekiEngine } = await load(own, "engine.js");
+const { handleContext } = await load(own, "handlers/context-pack.js");
+const { SessionOutput } = await load(own, "session-output.js");
 try {
-    control = (await import(new URL("handlers/context-pack.js", base))).handleContext;
+    control = (await load(base, "handlers/context-pack.js")).handleContext;
     assert(redirects > 0);
 } finally {
     hooks.deregister();
 }
 
+/** @param {NrekiEngine} engine @param {Pick<Input, "id" | "prompt" | "terms">} row @param {string} arm */
 async function ask(engine, row, arm) {
     if (arm === "B") process.env.NREKI_EXP_CONTEXT_PRECISION = "1";
     else delete process.env.NREKI_EXP_CONTEXT_PRECISION;
@@ -74,10 +94,11 @@ async function ask(engine, row, arm) {
         const sessionOutput = new SessionOutput();
         // Match F0's receipt control before rendering, not by rewriting returned text.
         assert(Object.hasOwn(sessionOutput, "prefix"));
-        sessionOutput.prefix = digest(row.id).slice(0, 10);
+        sessionOutput["prefix"] = digest(row.id).slice(0, 10);
         const params = { action: "context", query: row.prompt, terms: [...row.terms] };
-        globalThis.precisionTrace = [];
+        scope.precisionTrace = [];
         const start = performance.now();
+        /** @type {Awaited<ReturnType<ContextPack["handleContext"]>>} */
         let answer;
         try {
             answer = await handler(params, { engine, sessionOutput });
@@ -86,11 +107,11 @@ async function ask(engine, row, arm) {
         }
         const ms = performance.now() - start;
         assert(answer.content.length === 1 && typeof answer.content[0].text === "string");
-        const relations = globalThis.precisionTrace;
+        const relations = scope.precisionTrace;
         assert(arm === "B" || !relations.length);
         return { ms, error: !!answer.isError, text: answer.content[0].text, stages: engine.getLastNavigationMetrics(), relations };
     } finally {
-        delete globalThis.precisionTrace;
+        delete scope.precisionTrace;
         delete process.env.NREKI_EXP_CONTEXT_PRECISION;
     }
 }
@@ -126,6 +147,8 @@ try {
             for (const [i, row] of group.entries()) {
                 check();
                 const order = ["ABC", "BCA", "CAB"][count % 3];
+                /** @type {{ id: string, lang: string, input: string, order: string, prepareMs?: number,
+                 *   [arm: string]: string | number | Awaited<ReturnType<typeof ask>> | undefined }} */
                 const record = { id: row.id, lang: row.lang, input: digest(JSON.stringify(row)), order };
                 if (i === 0) record.prepareMs = prepareMs;
                 for (const arm of order) record[arm] = await ask(engine, row, arm);
