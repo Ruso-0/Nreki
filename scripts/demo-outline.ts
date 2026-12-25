@@ -145,7 +145,7 @@ function runSpectralBenchmark(): void {
         ? tsconfigPath
         : path.join(ZOD_REPO, "tsconfig.json");
 
-    const configFile = ts.readJsonConfigFile(effectiveTsconfig, ts.sys.readFile);
+    const configFile = ts.parseJsonText(effectiveTsconfig, ts.sys.readFile(effectiveTsconfig) ?? "{}");
     const parsedConfig = ts.parseJsonSourceFileConfigFileContent(
         configFile, ts.sys, path.dirname(effectiveTsconfig),
     );
