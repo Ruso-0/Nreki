@@ -34,6 +34,10 @@ export interface CrossFileChunk {
     startLine?: number;
 }
 
+/** What it asks of the engine. */
+export type CrossFileEngine = Pick<NrekiEngine,
+    "getChunkIdByPathAndSymbol" | "getSymbolIOByChunkId" | "getChunksByConsumedType" | "getChunksByProducedType" | "getChunksByIds" | "searchKeywords">;
+
 export interface CrossFileFovea {
     path: string;
     symbolName: string;
@@ -47,70 +51,6 @@ interface CollectedCrossFile {
     seedType: string;
     source: CrossFileSource;
     score: number;
-}
-
-interface BM25FallbackHit {
-    chunkId: number;
-    score: number;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null;
-}
-
-function numberField(row: Record<string, unknown>, keys: string[]): number | null {
-    for (const key of keys) {
-        const value = row[key];
-        if (typeof value === "number" && Number.isFinite(value)) return value;
-    }
-    return null;
-}
-
-function stringField(row: Record<string, unknown>, keys: string[]): string | null {
-    for (const key of keys) {
-        const value = row[key];
-        if (typeof value === "string") return value;
-    }
-    return null;
-}
-
-function toFallbackHit(row: unknown, engine: NrekiEngine): BM25FallbackHit | null {
-    if (!isRecord(row)) return null;
-
-    let chunkId = numberField(row, ["chunkId", "id", "rowid"]);
-    if (chunkId === null) {
-        const path = stringField(row, ["path"]);
-        const symbol = stringField(row, ["symbolName", "symbol_name"]);
-        if (path !== null && symbol !== null) {
-            chunkId = engine.getChunkIdByPathAndSymbol(path, symbol);
-        }
-    }
-    if (chunkId === null) return null;
-
-    const score = numberField(row, ["score", "rrf_score"]) ?? 0;
-    return { chunkId, score };
-}
-
-function runBM25Fallback(engine: NrekiEngine, symbolName: string): BM25FallbackHit[] {
-    const unsafeEngine = engine as unknown as {
-        db?: { searchKeywordOnly?: (query: string, limit: number) => unknown };
-        search?: (query: string, limit: number) => unknown;
-    };
-
-    const dbSearch = unsafeEngine.db?.searchKeywordOnly;
-    const raw = typeof dbSearch === "function"
-        ? dbSearch.call(unsafeEngine.db, symbolName, 3)
-        : (
-            typeof unsafeEngine.search === "function" &&
-            unsafeEngine.search.constructor.name !== "AsyncFunction"
-                ? unsafeEngine.search.call(engine, symbolName, 3)
-                : []
-        );
-
-    if (!Array.isArray(raw)) return [];
-    return raw
-        .map(row => toFallbackHit(row, engine))
-        .filter((hit): hit is BM25FallbackHit => hit !== null);
 }
 
 function sourcePriority(source: CrossFileSource): number {
@@ -131,7 +71,7 @@ function sourcePriority(source: CrossFileSource): number {
  */
 export function extractTypeLedgerParafovea(
     foveas: CrossFileFovea[],
-    engine: NrekiEngine,
+    engine: CrossFileEngine,
     maxCrossFile: number = 10,
 ): CrossFileChunk[] {
     if (foveas.length === 0 || maxCrossFile === 0) return [];
@@ -146,15 +86,14 @@ export function extractTypeLedgerParafovea(
         const foveaChunkId = engine.getChunkIdByPathAndSymbol(fovea.path, fovea.symbolName);
         if (foveaChunkId === null) {
             try {
-                const fallbackResults = runBM25Fallback(engine, fovea.symbolName);
-                for (const fb of fallbackResults) {
-                    if (collected.some(c => c.chunkId === fb.chunkId)) continue;
+                for (const hit of engine.searchKeywords(fovea.symbolName, 3)) {
+                    if (collected.some(c => c.chunkId === hit.id)) continue;
                     collected.push({
-                        chunkId: fb.chunkId,
+                        chunkId: hit.id,
                         relation: "downstream",
                         seedType: fovea.symbolName,
                         source: "bm25-fallback",
-                        score: fb.score * 0.5,
+                        score: hit.rrf_score * 0.5,
                     });
                 }
             } catch {
@@ -275,7 +214,7 @@ export function extractTypeLedgerParafovea(
  */
 export function countTotalCrossFileBeforeTruncation(
     foveas: CrossFileFovea[],
-    engine: NrekiEngine,
+    engine: CrossFileEngine,
 ): number {
     if (foveas.length === 0) return 0;
     const foveaPaths = new Set(foveas.map(f => f.path));

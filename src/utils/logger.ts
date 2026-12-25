@@ -46,3 +46,12 @@ export const logger = {
         if (process.env.NREKI_DEBUG) emit("DEBUG", msg);
     },
 };
+
+/** Ends when `work` does. If it fails, `log` is told why: for work that nobody else waits for. */
+export async function logFailure<T>(work: Promise<T>, log: (msg: string) => void, what: string): Promise<void> {
+    try {
+        await work;
+    } catch (error) {
+        log(`${what}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+}

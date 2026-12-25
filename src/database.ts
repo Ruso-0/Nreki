@@ -246,20 +246,24 @@ export class NrekiDB {
     /** Async initialization - must be called before any DB operation. */
     async initialize(): Promise<void> {
         if (this._ready) return;
-        if (!this.initPromise) {
-            this.initPromise = this._init().catch(error => {
-                this.initPromise = null;
-                this._ready = false;
-                this.closed = true;
-                this.releaseCachedStatements();
-                this.db?.close();
-                this.memoryStore?.close();
-                this.memoryStore = null;
-                throw error;
-            });
-        }
+        this.initPromise ??= this.initOrClose();
         await this.initPromise;
         this.closed = false;
+    }
+
+    private async initOrClose(): Promise<void> {
+        try {
+            await this._init();
+        } catch (error) {
+            this.initPromise = null;
+            this._ready = false;
+            this.closed = true;
+            this.releaseCachedStatements();
+            this.db?.close();
+            this.memoryStore?.close();
+            this.memoryStore = null;
+            throw error;
+        }
     }
 
     private async _init(): Promise<void> {

@@ -36,7 +36,7 @@ import {
     BRIDGE_GUARD_MAX_FILES, generateDependencyGraph, refreshDependencyGraph, getOrGenerateRepoMap, withSpectralTopology,
     type RepoMap, type DependencyGraph,
 } from "./repo-map.js";
-import { logger } from "./utils/logger.js";
+import { logFailure, logger } from "./utils/logger.js";
 import { FastGrepRAMCache } from "./search/fastgrep-cache.js";
 import { ExactChunks } from "./search/exact-chunks.js";
 import { ProjectTextFiles } from "./search/text-files.js";
@@ -597,7 +597,7 @@ export class NrekiEngine {
     ensureIndexedBackground(prewarm = false): boolean {
         if (this.backgroundIndexPromise || this.indexReconciled) return false;
         const session = this.indexSession;
-        this.backgroundIndexPromise = (async () => {
+        this.backgroundIndexPromise = logFailure((async () => {
             // Warm the saved rows before applying offline edits as deltas.
             // A foreground lookup can still start ensureIndexed immediately,
             // independently of this speculative restore and its yields.
@@ -620,10 +620,7 @@ export class NrekiEngine {
                 }
                 logger.info("Background keyword preparation finished.");
             }
-        })()
-            .catch((err) => {
-                logger.error(`Background indexing failed: ${(err as Error).message}`);
-            })
+        })(), logger.error, "Background indexing failed")
             .finally(() => {
                 if (session === this.indexSession) this.backgroundIndexPromise = null;
             });
@@ -850,6 +847,11 @@ export class NrekiEngine {
 
     getSymbolIOByChunkId(chunkId: number): { consumes: string[]; produces: string[] } {
         return this.db.getSymbolIOByChunkId(chunkId);
+    }
+
+    /** The best matches of a query by its words, best first. */
+    searchKeywords(query: string, limit: number) {
+        return this.db.searchKeywordOnly(query, limit);
     }
 
     getChunksByIds(ids: number[]) {
@@ -1593,7 +1595,7 @@ export class NrekiEngine {
             this.indexReconciled = false;
             this.resetGraph();
             this.stopWatcher();
-            void this.startWatcher().catch(err => logger.warn(`Watcher refresh failed: ${err.message}`));
+            void logFailure(this.startWatcher(), logger.warn, "Watcher refresh failed");
             // A concurrent reconciliation may have discovered files under the old policy.
             // Run a new pass after it, including newly admitted subtrees.
             const pending = this.backgroundIndexPromise ?? this.reconciliationPromise ?? Promise.resolve();
@@ -1938,7 +1940,7 @@ export class NrekiEngine {
         this.saveTimeout = setTimeout(() => {
             this.saveTimeout = null;
             if (!this.closed) {
-                void this.db.saveAsync().catch(err => logger.warn(`Deferred DB save failed: ${(err as Error).message}`));
+                void logFailure(this.db.saveAsync(), logger.warn, "Deferred DB save failed");
             }
         }, 1_000);
     }

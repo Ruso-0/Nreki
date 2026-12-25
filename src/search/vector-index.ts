@@ -13,7 +13,7 @@ import { EMBEDDING_BODY_CHARS, embeddingHash, embeddingInput } from "./embedding
 import { VoyageReranker } from "./reranker.js";
 import type { EmbeddingSource, NrekiDB } from "../database.js";
 import { redactSecrets } from "../utils/imports.js";
-import { logger } from "../utils/logger.js";
+import { logFailure, logger } from "../utils/logger.js";
 import { quantize, voyageEmbed, voyageLogOnce, type VoyageConfig, type RateLimits } from "./voyage.js";
 import { nativeTopK } from "../native/accelerator.js";
 
@@ -158,8 +158,7 @@ export class VectorIndex {
             this.syncAgain = true;
             return this.syncing;
         }
-        this.syncing = this.runSync()
-            .catch(err => logger.warn(`[NREKI] Voyage indexing error: ${(err as Error).message}`))
+        this.syncing = logFailure(this.runSync(), logger.warn, "[NREKI] Voyage indexing error")
             .finally(() => { this.syncing = null; });
         return this.syncing;
     }

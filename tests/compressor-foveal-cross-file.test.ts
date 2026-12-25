@@ -25,11 +25,12 @@ import {
     renderTruncationAdvisory,
     computeCrossFileBytes,
     type CrossFileChunk,
+    type CrossFileEngine,
 } from "../src/compressor-foveal-cross-file.js";
 
 // Minimal engine adapter satisfying the structural surface used by
 // extractTypeLedgerParafovea + rankByInDegree.
-function mkEngineAdapter(db: NrekiDB) {
+function mkEngineAdapter(db: NrekiDB): CrossFileEngine {
     return {
         getChunkIdByPathAndSymbol: (p: string, s: string) =>
             db.getChunkIdByPathAndSymbol(p, s),
@@ -41,7 +42,9 @@ function mkEngineAdapter(db: NrekiDB) {
             db.getChunksByProducedType(t),
         getChunksByIds: (ids: number[]) =>
             db.getChunksByIds(ids),
-    } as any;
+        searchKeywords: (query: string, limit: number) =>
+            db.searchKeywordOnly(query, limit),
+    };
 }
 
 describe("Phase 4: extractTypeLedgerParafovea", () => {
