@@ -15,10 +15,14 @@ Outputs:
 
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypedDict
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "eval-phase6"))
+
+from recorded_runs import Classified, Task, read_tasks
 
 # Re-use classifier internals but override the threshold per pass.
 # Module file is sprint67-classify.py (kebab-case); load via importlib.
@@ -27,8 +31,12 @@ _spec = _ilu.spec_from_file_location(
     "sprint67_classify",
     ROOT / "scripts" / "eval-phase6" / "sprint67-classify.py",
 )
+if _spec is None or _spec.loader is None:
+    raise ImportError("sprint67-classify.py cannot be loaded")
 cls = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(cls)
+# A module loaded by its path says nothing of its types: this is the one that it declares.
+classify_task: Callable[[Task], Classified] = cls.classify_task
 
 OUT_JSON = ROOT / "scripts" / "eval-phase6" / "sprint67-sensitivity.json"
 OUT_MD = ROOT / "scripts" / "eval-phase6" / "sprint67-sensitivity.md"
@@ -37,24 +45,27 @@ THRESHOLDS = [0.15, 0.20, 0.25, 0.30]
 RESULTS = ROOT / "results-c4b-full.json"
 
 
-def classify_at_threshold(threshold: float, tasks: list) -> dict:
+class AtThreshold(TypedDict):
+    threshold: float
+    A: int
+    B: int
+    C: int
+    A_instance_ids: list[str]
+
+
+def classify_at_threshold(threshold: float, tasks: list[Task]) -> list[Classified]:
     """Re-classify with a non-pre-registered threshold (post-hoc only)."""
-    saved = cls.JACCARD_THRESHOLD
-    cls.JACCARD_THRESHOLD = threshold  # mutate the module constant for this pass
+    saved: float = cls.JACCARD_THRESHOLD
+    setattr(cls, "JACCARD_THRESHOLD", threshold)  # mutate the module constant for this pass
     try:
-        out = []
-        for t in tasks:
-            out.append(cls.classify_task(t))
+        return [classify_task(t) for t in tasks]
     finally:
-        cls.JACCARD_THRESHOLD = saved
-    return out
+        setattr(cls, "JACCARD_THRESHOLD", saved)
 
 
-def main():
-    with open(RESULTS, encoding="utf-8") as f:
-        full = json.load(f)
-    tasks = full["per_task"]
-    sensitivity = {}
+def main() -> None:
+    tasks = read_tasks(RESULTS)
+    sensitivity: dict[str, AtThreshold] = {}
     for thr in THRESHOLDS:
         results = classify_at_threshold(thr, tasks)
         a = sum(1 for r in results if r["bucket"] == "A")

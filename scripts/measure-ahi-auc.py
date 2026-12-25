@@ -12,16 +12,56 @@ Output: rigorous_eval_ahi.json with roc_auc, pr_auc, bootstrap CI,
         confusion matrix at optimal threshold, per-label support counts.
 """
 
+from __future__ import annotations
+
 import json
+import math
 import re
 import sys
 from pathlib import Path
+from typing import Protocol, TypeAlias
+
 import numpy as np
-from sklearn.metrics import (
-    roc_auc_score, average_precision_score,
-    precision_recall_curve, roc_curve,
-    confusion_matrix
-)
+import sklearn.metrics
+from numpy.typing import ArrayLike, NDArray
+
+Json: TypeAlias = "dict[str, Json] | list[Json] | str | int | float | bool | None"
+Floats: TypeAlias = NDArray[np.float64]
+Labels: TypeAlias = NDArray[np.int64]
+
+
+class Metrics(Protocol):
+    """What is used of sklearn.metrics. It publishes no types: the functions below turn each answer into numbers."""
+
+    def roc_auc_score(self, y_true: Labels, y_score: Floats) -> ArrayLike: ...
+    def average_precision_score(self, y_true: Labels, y_score: Floats) -> ArrayLike: ...
+    def roc_curve(self, y_true: Labels, y_score: Floats) -> tuple[ArrayLike, ArrayLike, ArrayLike]: ...
+    def confusion_matrix(self, y_true: Labels, y_pred: Labels) -> ArrayLike: ...
+
+
+metrics: Metrics = sklearn.metrics
+
+
+def floats(value: ArrayLike) -> Floats:
+    return np.asarray(value, np.float64)
+
+
+def roc_auc_score(labels: Labels, scores: Floats) -> float:
+    return floats(metrics.roc_auc_score(labels, scores)).item()
+
+
+def average_precision_score(labels: Labels, scores: Floats) -> float:
+    return floats(metrics.average_precision_score(labels, scores)).item()
+
+
+def roc_curve(labels: Labels, scores: Floats) -> tuple[Floats, Floats, Floats]:
+    fpr, tpr, thresholds = metrics.roc_curve(labels, scores)
+    return floats(fpr), floats(tpr), floats(thresholds)
+
+
+def confusion_matrix(labels: Labels, predicted: Labels) -> Labels:
+    return np.asarray(metrics.confusion_matrix(labels, predicted), np.int64)
+
 
 DATASET = Path(r"C:\Users\jhers\Downloads\Nreki\django_stgt_dataset.jsonl")
 OUTPUT = Path(r"D:\Nreki\scripts\rigorous_eval_ahi.json")
@@ -43,8 +83,8 @@ BREAKING_PATTERNS = [
 BREAKING_RE = re.compile("|".join(BREAKING_PATTERNS), re.IGNORECASE)
 
 print(f"Loading dataset from {DATASET}...", flush=True)
-features = []
-labels = []
+features: list[float] = []
+labels: list[int] = []
 total = 0
 parse_errors = 0
 missing_features = 0
@@ -53,23 +93,24 @@ with open(DATASET, "r", encoding="utf-8") as f:
     for line in f:
         total += 1
         try:
-            obj = json.loads(line)
+            obj: Json = json.loads(line)
         except json.JSONDecodeError:
             parse_errors += 1
             continue
-        gap = obj.get("features", {}).get("normalized_gap")
-        if gap is None or not np.isfinite(gap):
+        measured = obj.get("features") if isinstance(obj, dict) else None
+        gap = measured.get("normalized_gap") if isinstance(measured, dict) else None
+        if not isinstance(gap, (int, float)) or not math.isfinite(gap):
             missing_features += 1
             continue
-        msg = obj.get("commit_msg", "") or ""
-        is_breaking = 1 if BREAKING_RE.search(msg) else 0
+        msg = obj.get("commit_msg") if isinstance(obj, dict) else None
+        is_breaking = 1 if isinstance(msg, str) and BREAKING_RE.search(msg) else 0
         features.append(float(gap))
         labels.append(is_breaking)
         if total % 5000 == 0:
             print(f"  {total} lines processed...", flush=True)
 
-X = np.array(features)
-y = np.array(labels)
+X: Floats = np.array(features, np.float64)
+y: Labels = np.array(labels, np.int64)
 print(f"\nLoaded: {len(X)} usable commits / {total} total")
 print(f"  Parse errors: {parse_errors}")
 print(f"  Missing features: {missing_features}")

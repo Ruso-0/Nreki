@@ -12,19 +12,28 @@ Output:
     - Recommended thresholds to replace TENTATIVE values in src/audit.ts.
 """
 
+from __future__ import annotations
+
 import json
 import math
 import sys
 from pathlib import Path
+from typing import Protocol, TypeAlias, runtime_checkable
+
+Json: TypeAlias = "dict[str, Json] | list[Json] | str | int | float | bool | None"
+
+
+@runtime_checkable
+class Reconfigurable(Protocol):
+    def reconfigure(self, *, encoding: str) -> None: ...
+
 
 # Windows cp1252 cannot encode some chars; force utf-8 stdout.
-try:
+if isinstance(sys.stdout, Reconfigurable):
     sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
 
 
-def von_neumann_entropy_normalized(eigenvalues):
+def von_neumann_entropy_normalized(eigenvalues: list[float]) -> float | None:
     """
     Mirrors src/spectral/vonNeumann.ts:vonNeumannEntropyNormalized exactly.
     - Thermal firewall: filter e > 1e-12.
@@ -50,7 +59,7 @@ def von_neumann_entropy_normalized(eigenvalues):
     return entropy / max_entropy
 
 
-def ascii_histogram(values, title, bins=None):
+def ascii_histogram(values: list[float], title: str, bins: list[float] | None = None) -> None:
     """Prints ASCII histogram with custom bin edges."""
     if not values:
         print(f"  {title}: (no data)")
@@ -83,10 +92,8 @@ def ascii_histogram(values, title, bins=None):
         print(f"    [{bins[i]:7.3f} - {bins[i+1]:7.3f})  {bar:<40} {counts[i]:5d} ({pct:5.1f}%)")
 
 
-def percentile(sorted_values, p):
-    """Returns percentile p (0-100) from sorted list. No numpy dependency."""
-    if not sorted_values:
-        return None
+def percentile(sorted_values: list[float], p: float) -> float:
+    """Returns percentile p (0-100) from sorted list, that has some value. No numpy dependency."""
     k = (len(sorted_values) - 1) * (p / 100)
     f = math.floor(k)
     c = math.ceil(k)
@@ -95,7 +102,7 @@ def percentile(sorted_values, p):
     return sorted_values[f] * (c - k) + sorted_values[c] * (k - f)
 
 
-def main():
+def main() -> None:
     if len(sys.argv) < 2:
         print("Usage: python calibrate-thresholds.py <path_to_jsonl>")
         sys.exit(1)
@@ -109,8 +116,8 @@ def main():
     print(f"Size: {jsonl_path.stat().st_size / (1024**3):.2f} GB")
     print()
 
-    normalized_gaps = []
-    entropies = []
+    normalized_gaps: list[float] = []
+    entropies: list[float] = []
     total_records = 0
     skipped_no_features = 0
     skipped_no_eigenvalues = 0
@@ -122,18 +129,18 @@ def main():
             total_records += 1
 
             try:
-                record = json.loads(line)
+                record: Json = json.loads(line)
             except json.JSONDecodeError:
                 continue
 
-            features = record.get("features")
-            if not features:
+            features = record.get("features") if isinstance(record, dict) else None
+            if not isinstance(features, dict) or not features:
                 skipped_no_features += 1
                 continue
 
             # normalized_gap (pre-computed by miner)
             n_gap = features.get("normalized_gap")
-            if n_gap is not None and isinstance(n_gap, (int, float)) and math.isfinite(n_gap):
+            if isinstance(n_gap, (int, float)) and math.isfinite(n_gap):
                 normalized_gaps.append(n_gap)
             else:
                 skipped_no_gap += 1
@@ -144,7 +151,10 @@ def main():
                 skipped_no_eigenvalues += 1
                 continue
 
-            vn_norm = von_neumann_entropy_normalized(eigs)
+            values: list[float] = [e for e in eigs if isinstance(e, (int, float))]
+            if len(values) != len(eigs):
+                raise ValueError(f"line {line_num}: an eigenvalue is not a number")
+            vn_norm = von_neumann_entropy_normalized(values)
             if vn_norm is None:
                 skipped_entropy_fail += 1
                 continue
@@ -174,7 +184,7 @@ def main():
         print()
 
         # Custom bins matching current TENTATIVE thresholds
-        bins = [0, 0.1, 0.3, 0.5, 1.0, 2.0, 5.0, 10.0, max(sorted_gaps[-1], 10.001)]
+        bins: list[float] = [0, 0.1, 0.3, 0.5, 1.0, 2.0, 5.0, 10.0, max(sorted_gaps[-1], 10.001)]
         ascii_histogram(normalized_gaps, "Distribution", bins=bins)
 
         p20 = percentile(sorted_gaps, 20)
