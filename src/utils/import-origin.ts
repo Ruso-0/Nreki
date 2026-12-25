@@ -92,11 +92,23 @@ export function jsImportBindings(file: string, text: string, query = new ImportQ
     return query.bindings(file, text);
 }
 
-const optionsCache = new Map<string, { stamp: string; options: ts.CompilerOptions }>();
+/** `looked`: the files that the options come from, or could, and when each was written. */
+const optionsCache = new Map<string, { looked: ReadonlyMap<string, number>; options: ts.CompilerOptions }>();
+
+/** 0 when it is not there. */
+const writtenAt = (file: string): number => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
 
 /** The project's compiler options (tsconfig.json/tsconfig.app.json or jsconfig.json at the root), for module resolution only. */
 function compilerOptions(root: string): ts.CompilerOptions {
-    const config = ["tsconfig.json", "jsconfig.json"].map(n => path.join(root, n)).find(p => fs.existsSync(p));
+    const cached = optionsCache.get(root);
+    if (cached && [...cached.looked].every(([file, time]) => writtenAt(file) === time)) return cached.options;
+    const looked = new Map<string, number>();
+    const isThere = (file: string): boolean => {
+        const time = writtenAt(file);
+        looked.set(file, time);
+        return time > 0;
+    };
+    const config = ["tsconfig.json", "jsconfig.json"].map(n => path.join(root, n)).find(isThere);
     const host: ts.ParseConfigHost = { ...ts.sys, readDirectory: () => [] };
     let effective = config;
     if (config) {
@@ -114,7 +126,7 @@ function compilerOptions(root: string): ts.CompilerOptions {
             const candidates: Array<{ file: string; tier: number }> = [];
             for (const ref of readProjectConfig(config, rootDir, host).projectReferences ?? []) {
                 const refFile = path.resolve(ts.resolveProjectReferencePath(ref));
-                if (normDir(path.dirname(refFile)) !== rootKey || !fs.existsSync(refFile)) continue;
+                if (normDir(path.dirname(refFile)) !== rootKey || !isThere(refFile)) continue;
                 const base = path.basename(refFile);
                 if (isAux(base) || jsonMistake(refFile)) continue;
                 candidates.push({ file: refFile, tier: isApp(base) ? 2 : 1 });
@@ -123,17 +135,9 @@ function compilerOptions(root: string): ts.CompilerOptions {
             effective = candidates.at(0)?.file ?? config;
         }
     }
-    let stamp = "";
-    try {
-        const m1 = config ? fs.statSync(config).mtimeMs : 0;
-        const m2 = effective && effective !== config ? fs.statSync(effective).mtimeMs : 0;
-        stamp = config ? `${config}:${m1}->${effective}:${m2}` : "";
-    } catch { /* gone meanwhile */ }
-    const cached = optionsCache.get(root);
-    if (cached && cached.stamp === stamp) return cached.options;
     const read = effective ? readProjectConfig(effective, path.dirname(effective), host) : undefined;
     const options: ts.CompilerOptions = { allowJs: true, ...(read && !read.error ? read.options : {}) };
-    optionsCache.set(root, { stamp, options });
+    optionsCache.set(root, { looked, options });
     return options;
 }
 

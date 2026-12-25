@@ -80,6 +80,23 @@ it("resolves paths afresh when the source file is unchanged and isolates returne
     expect(jsImportBindings(file("public.ts"), text)[0].source).toBe("./items");
 });
 
+it("goes by the configs that there are now, also the one that the root sends to", () => {
+    const app = (folder: string): string => JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler", paths: { "#shop": [folder] } } });
+    const writeAt = (name: string, body: string, second: number): void => { write(name, body); fs.utimesSync(file(name), second, second); };
+    write("one.ts", "export const fee = 1;");
+    write("two.ts", "export const fee = 2;");
+    const found = (): string | undefined => jsDeclarationSite(root, file("use.ts"), "#shop", "fee", new ImportQuery())?.file;
+    expect(found()).toBeUndefined();
+    writeAt("tsconfig.json", '{"files":[],"references":[{"path":"./tsconfig.app.json"}]}', 1);
+    expect(found()).toBeUndefined();
+    writeAt("tsconfig.app.json", app("./one.ts"), 1);
+    expect(found()).toBe(file("one.ts"));
+    writeAt("tsconfig.app.json", app("./two.ts"), 2);
+    expect(found()).toBe(file("two.ts"));
+    fs.rmSync(file("tsconfig.app.json"));
+    expect(found()).toBeUndefined();
+});
+
 it("evicts by estimated bytes in least-recently-used order and skips an oversized summary", () => {
     const tables = ImportQuery["tables"];
     const body = (size: number) => 'import item from "' + "x".repeat(size) + '";';
