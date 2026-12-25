@@ -212,6 +212,7 @@ import { MissingTypes, isErrorType } from "./ts-missing-types.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
 import { logger } from "../../utils/logger.js";
+import { createProjectHost, defaultLibrary, readProjectConfig } from "../project-config.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
 
 /** Compare exports before a syntax-only write using the same contract rules as the project kernel. */
@@ -260,7 +261,7 @@ export async function standaloneContractError(
     const parsed = new Map<string, ts.SourceFile>();
     const buildProgram = (texts: ReadonlyMap<string, string | null>) => {
         const overlay = new Map([...texts].map(([file, text]) => [toPosixUtil(file), text]));
-        const host = ts.createIncrementalCompilerHost(options, {
+        const host = createProjectHost(options, {
             ...ts.sys,
             getCurrentDirectory: () => projectRoot,
             readFile(file) {
@@ -443,9 +444,7 @@ export class TsCompilerWrapper {
     private parseEffectiveConfig(configPath: string): { effectiveConfig: string; configDir: string; parsed: ts.ParsedCommandLine } {
         let effectiveConfig = configPath;
         const configDir = path.resolve(path.dirname(configPath));
-        let parsed = ts.parseJsonConfigFileContent(
-            ts.readConfigFile(configPath, ts.sys.readFile).config, ts.sys, configDir, undefined, configPath,
-        );
+        let { parsed } = readProjectConfig(configPath, configDir);
         if (parsed.fileNames.length === 0 && (parsed.projectReferences?.length ?? 0) > 0) {
             const normDir = (d: string): string => {
                 const p = this.toPosix(path.resolve(d));
@@ -462,9 +461,8 @@ export class TsCompilerWrapper {
                 if (normDir(path.dirname(refFile)) !== rootDirKey || !ts.sys.fileExists(refFile)) continue;
                 const base = path.basename(refFile);
                 if (isAuxConfig(base)) continue;
-                const refRaw = ts.readConfigFile(refFile, ts.sys.readFile);
-                if (refRaw.error) continue;
-                const refParsed = ts.parseJsonConfigFileContent(refRaw.config, ts.sys, configDir, undefined, refFile);
+                const { parsed: refParsed, error } = readProjectConfig(refFile, configDir);
+                if (error) continue;
                 candidates.push({ file: refFile, parsed: refParsed, tier: isPrimaryApp(base) ? 2 : 1 });
             }
             candidates.sort((a, b) => b.tier - a.tier || b.parsed.fileNames.length - a.parsed.fileNames.length);
@@ -551,9 +549,7 @@ export class TsCompilerWrapper {
         if (!this.configFile || !this.configBase) return false;
         if (ts.sys.fileExists(posixPath)) {
             try {
-                const parsed = ts.parseJsonConfigFileContent(
-                    ts.readConfigFile(this.configFile, ts.sys.readFile).config, ts.sys, this.configBase, undefined, this.configFile,
-                );
+                const { parsed } = readProjectConfig(this.configFile, this.configBase);
                 this.configuredFileNames = new Set(
                     parsed.fileNames.map((f) => this.toPosix(path.resolve(this.configBase!, f))),
                 );
@@ -605,9 +601,8 @@ export class TsCompilerWrapper {
                     return [candidatePosix];
                 },
             };
-            const raw = ts.readConfigFile(this.configFile, ts.sys.readFile);
-            if (raw.error) return false;
-            const parsed = ts.parseJsonConfigFileContent(raw.config, virtualHost, configBase, undefined, this.configFile);
+            const { parsed, error } = readProjectConfig(this.configFile, configBase, virtualHost);
+            if (error) return false;
             return parsed.fileNames.some(f => normKey(this.toPosix(path.resolve(configBase, f))) === candidateKey);
         } catch {
             return false;
@@ -632,7 +627,7 @@ export class TsCompilerWrapper {
         this.vfsAdapter = vfsAdapter;
 
         // Create base host from TS, pinned to projectRoot (never process.cwd(), which M5 switches).
-        this.host = ts.createIncrementalCompilerHost(this.compilerOptions, {
+        this.host = createProjectHost(this.compilerOptions, {
             ...ts.sys,
             getCurrentDirectory: () => projectRoot,
         });
@@ -688,7 +683,7 @@ export class TsCompilerWrapper {
             getScriptVersion: (fileName: string) => vfsAdapter.getScriptVersion(fileName),
             getScriptSnapshot: (fileName: string) => vfsAdapter.getScriptSnapshot(fileName),
             getCurrentDirectory: () => projectRoot,
-            getDefaultLibFileName: (options: ts.CompilerOptions) => ts.getDefaultLibFilePath(options),
+            getDefaultLibFileName: defaultLibrary,
             fileExists: this.host.fileExists,
             readFile: this.host.readFile,
             directoryExists: this.host.directoryExists,
@@ -784,7 +779,7 @@ export class TsCompilerWrapper {
             getScriptVersion: (fileName: string) => this.vfsAdapter!.getScriptVersion(fileName),
             getScriptSnapshot: (fileName: string) => this.vfsAdapter!.getScriptSnapshot(fileName),
             getCurrentDirectory: () => this.projectRoot,
-            getDefaultLibFileName: (options: ts.CompilerOptions) => ts.getDefaultLibFilePath(options),
+            getDefaultLibFileName: defaultLibrary,
             fileExists: this.host.fileExists,
             readFile: this.host.readFile,
             directoryExists: this.host.directoryExists,
@@ -1712,7 +1707,7 @@ export class TsCompilerWrapper {
             }
         }
         this.compilerOptions = options;
-        this.host = ts.createIncrementalCompilerHost(options, {
+        this.host = createProjectHost(options, {
             ...ts.sys,
             getCurrentDirectory: () => configDir,
             readFile: file => {

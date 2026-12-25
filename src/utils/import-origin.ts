@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import fs from "fs";
 import path from "path";
 import * as ts from "typescript";
+import { readProjectConfig } from "../kernel/project-config.js";
 
 /** One name a file imports. */
 export interface ImportBinding {
@@ -143,7 +144,7 @@ function compilerOptions(root: string): ts.CompilerOptions {
     if (cached && cached.stamp === stamp) return cached.options;
     let options: ts.CompilerOptions = {};
     if (effective && rawConfig !== undefined) {
-        options = ts.parseJsonConfigFileContent(rawConfig, host, path.dirname(effective), undefined, effective).options;
+        options = readProjectConfig(effective, path.dirname(effective), host).parsed.options;
     }
     options = { allowJs: true, ...options };
     optionsCache.set(root, { stamp, options });

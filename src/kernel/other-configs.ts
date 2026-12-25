@@ -21,6 +21,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as ts from "typescript";
+import { readProjectConfig } from "./project-config.js";
 
 export interface OtherConfigImpact {
     /** Project-relative POSIX paths of configs to compile too: importers outside the main program, or the edited files under stricter options. */
@@ -197,12 +198,11 @@ export class OtherConfigScanner {
         try { mtimeMs = fs.statSync(file).mtimeMs; } catch { return null; }
         const known = this.parsed.get(file);
         if (known && known.mtimeMs === mtimeMs) return known;
-        const raw = ts.readConfigFile(file, ts.sys.readFile);
+        const { parsed, error } = readProjectConfig(file, path.dirname(file));
         let entry: ParsedConfig;
-        if (raw.error) {
+        if (error) {
             entry = { mtimeMs, options: {}, fileKeys: new Map(), cache: ts.createModuleResolutionCache(this.projectRoot, f => f), error: true };
         } else {
-            const parsed = ts.parseJsonConfigFileContent(raw.config, ts.sys, path.dirname(file), undefined, file);
             const fileKeys = new Map<string, string>();
             for (const f of parsed.fileNames) fileKeys.set(this.key(f), path.resolve(f));
             entry = {
