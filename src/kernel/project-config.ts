@@ -369,10 +369,18 @@ export function inNewPackages(files: ReadonlySet<string>, root: string): string[
     return [...files].filter(file => isNew(path.posix.dirname(file)));
 }
 
+/** The configs that one sends to with `references`. */
+function referencesOf(config: string): string[] {
+    const written = jsonProperty(readJson(config), "references");
+    if (!written || !ts.isArrayLiteralExpression(written)) return [];
+    return written.elements.map(one => jsonProperty(one, "path")).filter(at => at !== undefined && ts.isStringLiteral(at))
+        .map(at => ts.resolveProjectReferencePath({ path: toPosix(path.resolve(path.dirname(config), at.text)) }));
+}
+
 /**
  * The nearest config that selects a file, up to the root of the project: the one that an editor goes by when it is a
  * `tsconfig.json`. The rest of a folder (`tsconfig.spec.json`) count when they name their files, which the base of others
- * does not. The one of ESLint is not to check types with.
+ * does not. The one of ESLint is not to check types with. A `tsconfig.json` can send to others, in any folder.
  */
 export function configOf(file: string, root: string): string | undefined {
     const top = path.resolve(root);
@@ -383,6 +391,8 @@ export function configOf(file: string, root: string): string | undefined {
             const config = path.join(folder, name);
             if (ts.sys.fileExists(config) && (!others.includes(name) || namesFiles(config)) && selects(config, folder, file)) return config;
         }
+        const referenced = referencesOf(path.join(folder, "tsconfig.json")).find(config => selects(config, path.dirname(config), file));
+        if (referenced !== undefined) return referenced;
         if (path.relative(top, folder) === "" || path.dirname(folder) === folder) return undefined;
     }
 }

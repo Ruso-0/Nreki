@@ -246,6 +246,7 @@ interface ContractWalk {
 }
 
 import { detectFileSignatureRegressions } from "../ttrd.js";
+import { isInsidePath } from "../../utils/project-filter.js";
 import { dependenciesMissing, withoutEnvironmentErrors } from "../missing-dependencies.js";
 import { TsErrorBaseline, errorText, withoutSuggestion } from "./ts-error-baseline.js";
 import { countHidden, noteFile } from "./ts-hidden-changes.js";
@@ -274,8 +275,8 @@ export async function standaloneContractError(
         }
     }
     const describeContractChange = (r: TypeRegression): string => `${r.symbol}: ${r.oldType} -> ${r.newType}`;
-    const files = new Set([...proposed.keys()].filter(file => /\.(?:d\.[cm]?ts|[cm]?ts|tsx)$/i.test(file)).map(toPosixUtil));
-    if (!files.size) return null;
+    const typed = [...proposed.keys()].filter(file => /\.(?:d\.[cm]?ts|[cm]?ts|tsx)$/i.test(file)).map(toPosixUtil);
+    if (!typed.length) return null;
     const backend = new TsCompilerWrapper();
     backend.projectRoot = toPosixUtil(path.resolve(projectRoot));
     backend.initConfig(projectRoot);
@@ -291,6 +292,8 @@ export async function standaloneContractError(
     if (sub.regressions.length > 0) {
         return "NREKI: edit weakens exported type safety for " + sub.regressions.map(describeContractChange).join("\n");
     }
+    const files = new Set(typed.filter(file => !sub.judged.has(toPosixUtil(path.resolve(projectRoot, file)))));
+    if (!files.size) return null;
     const dtsFiles = [...files].filter(file => /\.d\.[cm]?ts$/i.test(file));
     const roots = [...new Set([...backend.rootNames, ...files])];
     // A standalone TS file can use installed ambient types even without a tsconfig;
@@ -407,6 +410,13 @@ type ReadHost = Pick<ts.System, "readFile" | "fileExists" | "directoryExists">;
 /** The edited files as they were: `null` when there was none, `undefined` for what the disk has. */
 type TextsBefore = ReadonlyMap<string, string | null | undefined>;
 
+/** What the packages below a root say of an edit. `judged`: the files that the program of the root has nothing to say of. */
+export interface PackageCheck {
+    errors: NrekiStructuredError[];
+    regressions: TypeRegression[];
+    judged: ReadonlySet<string>;
+}
+
 /** A config that is asked about some files. `governs`: whether it is the one of them. */
 interface Judge {
     file: string;
@@ -458,8 +468,8 @@ export class TsCompilerWrapper {
     private hasAllTypes = false;
     /** Reuse the active package's parsed sources and diagnostics. Switching packages releases it. */
     private activeSubconfig?: { path: string; backend: TsCompilerWrapper };
-    /** The same for the last config that was asked about a file that is not of this one. `asked`: with this edit already. */
-    private lastJudge?: { judge: Judge; backend: TsCompilerWrapper; asked?: { old: ts.Program; now: ts.Program } };
+    /** The same for the last configs that were asked about files that are not of this one. `asked`: with this edit already. */
+    private judges: { judge: Judge; backend: TsCompilerWrapper; asked?: { old: ts.Program; now: ts.Program } }[] = [];
     public implicitJsMode = false;
     public projectRoot = "";
     private dtsBaseline = new TsErrorBaseline("");
@@ -507,10 +517,10 @@ export class TsCompilerWrapper {
      * Called by kernel.boot() and kernel.rollbackAll().
      * The kernel copies references after this call.
      */
-    private parseEffectiveConfig(configPath: string): { effectiveConfig: string; configDir: string; parsed: ProjectConfig } {
+    private parseEffectiveConfig(configPath: string, governs = true): { effectiveConfig: string; configDir: string; parsed: ProjectConfig } {
         let effectiveConfig = configPath;
         const configDir = path.resolve(path.dirname(configPath));
-        let parsed = readProjectConfig(configPath, configDir);
+        let parsed = readProjectConfig(configPath, configDir, ts.sys, governs);
         if (parsed.fileNames.length === 0 && (parsed.projectReferences?.length ?? 0) > 0) {
             const normDir = (d: string): string => {
                 const p = this.toPosix(path.resolve(d));
@@ -527,7 +537,7 @@ export class TsCompilerWrapper {
                 if (normDir(path.dirname(refFile)) !== rootDirKey || !ts.sys.fileExists(refFile)) continue;
                 const base = path.basename(refFile);
                 if (isAuxConfig(base)) continue;
-                const refParsed = readProjectConfig(refFile, configDir);
+                const refParsed = readProjectConfig(refFile, configDir, ts.sys, governs);
                 if (refParsed.error) continue;
                 candidates.push({ file: refFile, parsed: refParsed, tier: isPrimaryApp(base) ? 2 : 1 });
             }
@@ -864,7 +874,8 @@ export class TsCompilerWrapper {
      */
     public updateProgram(from = this.builderProgram, findsAgain = false): void {
         const goesBack = from !== this.builderProgram;
-        if (this.lastJudge) this.lastJudge.asked = undefined;
+        // Between edits, two of them: the one of the edited file, and the one of who imports it.
+        this.judges = this.judges.slice(0, 2).map(known => ({ ...known, asked: undefined }));
         this.builderProgram = from;
         if (this.implicitJsMode) {
             const hasTsRoot = Array.from(this.rootNames).some(f => /\.(?:d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(f));
@@ -1660,7 +1671,10 @@ export class TsCompilerWrapper {
      */
     private judgesFor(file: string, isBroken: boolean): Judge[] {
         const { configFile, configBase } = this;
-        if (!configFile || !configBase) return [];
+        if (!configFile || !configBase) {
+            const judge = this.judgeBelow(file);
+            return judge ? [judge] : [];
+        }
         const project: Judge = { file: configFile, base: configBase, governs: true }, isNamed = isNamedBy(configFile, file);
         if (isNamed && !this.hasAllTypes) return [];
         const own = configOf(file, this.projectRoot);
@@ -1669,6 +1683,25 @@ export class TsCompilerWrapper {
         if (path.relative(path.resolve(configFile), own) === "") return this.hasAllTypes ? [project] : [];
         const nearest: Judge = { file: own, base: path.dirname(own), governs: true };
         return isNamed && isBroken ? [project, nearest] : [nearest];
+    }
+
+    /**
+     * The config that a file goes by when the project has none at its root, or when the file is of a separate Git checkout
+     * (for instance an unindexed worktree), which never goes by one above it: the nearest that selects it, or the nearest.
+     */
+    private judgeBelow(file: string): Judge | undefined {
+        const root = path.resolve(this.projectRoot);
+        let nearest: string | undefined, top = this.implicitJsMode ? root : undefined;
+        for (let dir = path.dirname(path.resolve(file)); path.relative(root, dir) !== "" && isInsidePath(root, dir); dir = path.dirname(dir)) {
+            nearest ??= ["tsconfig.json", "jsconfig.json"].map(name => path.join(dir, name)).find(ts.sys.fileExists);
+            const marker = path.join(dir, ".git");
+            if (ts.sys.fileExists(marker) || ts.sys.directoryExists(marker)) {
+                top = dir;
+                break;
+            }
+        }
+        const own = top && configOf(file, top), config = own ?? (top && nearest);
+        return config ? { file: config, base: path.dirname(config), governs: own !== undefined } : undefined;
     }
 
     /** Whether a file uses a global name, or a module, that only an installed package declares for everybody: `process`, "node:fs". */
@@ -1689,20 +1722,28 @@ export class TsCompilerWrapper {
     /**
      * The errors of an edit in the files of `evaluated`, those of each file as its own tsconfig gives them. This program has
      * the options of the project's, which are not for the files of others: with TypeScript 6 or 7, a package of a monorepo
-     * that asks for the types of Node had `process` refused because the config of the root does not.
+     * that asks for the types of Node had `process` refused because the config of the root does not. `isRefused`: whether
+     * the edit has an error already. Then only the configs of the edited files are asked, which takes a program for each.
      */
-    public errorsAsEachConfigSays(errors: NrekiStructuredError[], evaluated: ReadonlySet<string>, before: TextsBefore): NrekiStructuredError[] {
+    public errorsAsEachConfigSays(
+        errors: NrekiStructuredError[], evaluated: ReadonlySet<string>, edited: ReadonlySet<string>, before: TextsBefore, isRefused: boolean,
+    ): NrekiStructuredError[] {
         const nameOf = (e: NrekiStructuredError): string => this.toPosix(path.resolve(this.projectRoot, e.file));
-        const { judges, judged } = this.judgesOf(new Set(errors.map(nameOf)), evaluated);
+        const { judges, judged } = this.judgesOf(new Set(errors.map(nameOf)), evaluated, edited);
         const out = errors.filter(e => !judged.has(nameOf(e)));
         for (const { judge, files } of judges) {
+            if ((isRefused || out.length > 0) && ![...files].some(name => edited.has(name))) {
+                out.push(...errors.filter(e => files.has(nameOf(e)) && !out.includes(e)));
+                continue;
+            }
             const { backend, old, now } = this.programsUnder(judge, files, before), baseline = new TsErrorBaseline(this.projectRoot, old);
             const errorsIn = (program: ts.Program): ts.Diagnostic[][] => program.getSourceFiles()
                 .filter(sf => files.has(this.toPosix(sf.fileName)))
                 .map(sf => [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)].filter(countsForEdit));
             for (const diag of errorsIn(old).flat()) baseline.add(diag);
             const added = errorsIn(now).flatMap(baseline.compare(now));
-            out.push(...new MissingTypes(now, backend.host, this.projectRoot, baseline).without(added).map(d => this.toStructured(d))
+            const left = new MissingTypes(now, backend.host, this.projectRoot, baseline).without(added).map(d => this.toStructured(d));
+            out.push(...withoutEnvironmentErrors(left, this.projectRoot)
                 .filter(e => !out.some(one => one.file === e.file && one.line === e.line && one.column === e.column && one.code === e.code)));
         }
         return out;
@@ -1710,7 +1751,7 @@ export class TsCompilerWrapper {
 
     /** The same with the exported types that it weakens in some files: `process.env` is `any` for a config without the types of Node. */
     public async regressionsAsEachConfigSays(regressions: TypeRegression[], edited: ReadonlySet<string>, before: TextsBefore): Promise<TypeRegression[]> {
-        const { judges, judged } = this.judgesOf(new Set(regressions.map(r => r.filePath)), edited);
+        const { judges, judged } = this.judgesOf(new Set(regressions.map(r => r.filePath)), edited, edited);
         const out = regressions.filter(r => !judged.has(r.filePath));
         for (const { judge, files } of judges) {
             const { backend, old, now } = this.programsUnder(judge, files, before);
@@ -1723,21 +1764,29 @@ export class TsCompilerWrapper {
     /**
      * The configs to ask about the files that have a new error here (`broken`), and about others that can have one that this
      * program does not see, each with its files. In a file with an error, one can hide others. It can be of another config,
-     * too, or use types that the one of the project does not ask for.
+     * too, or use types that the one of the project does not ask for. The ones of the edited files go first.
+     * Those of who imports them from other packages are not asked while there is no error: it would take a program for each.
      */
-    private judgesOf(broken: ReadonlySet<string>, others: ReadonlySet<string>): { judges: { judge: Judge; files: Set<string> }[]; judged: ReadonlySet<string> } {
+    private judgesOf(
+        broken: ReadonlySet<string>, others: ReadonlySet<string>, edited: ReadonlySet<string>,
+    ): { judges: { judge: Judge; files: Set<string> }[]; judged: ReadonlySet<string> } {
         const judges: { judge: Judge; files: Set<string> }[] = [], judged = new Set<string>(), build = this.builderProgram;
         if (!build) return { judges, judged };
-        const program = build.getProgram();
-        for (const name of new Set([...broken, ...this.config?.assumesNew ? others : inNewPackages(others, this.projectRoot)])) {
+        const program = build.getProgram(), placeOf = (name: string): number => edited.has(name) ? 0 : broken.has(name) ? 1 : 2;
+        /** Without asking its config, that takes a while. The files of one in `.nuxt` are outside its folder. */
+        const canBeOf = ({ judge: { base }, files }: { judge: Judge; files: ReadonlySet<string> }, name: string): boolean =>
+            isInsidePath(base, name) || ![...files].some(file => isInsidePath(base, file));
+        const names = [...new Set([...broken, ...this.config?.assumesNew ? others : inNewPackages(others, this.projectRoot)])];
+        for (const name of names.sort((one, other) => placeOf(one) - placeOf(other))) {
             const source = program.getSourceFile(name);
-            if (!source) continue;
+            if (!source || placeOf(name) === 2 && !judges.some(one => canBeOf(one, name))) continue;
             const asked = this.judgesFor(name, broken.has(name));
             const isOfOther = ({ file, governs }: Judge): boolean => governs && (file !== this.configFile || this.usesInstalledGlobals(source, program));
             if (!broken.has(name) && build.getSemanticDiagnostics(source).length === 0 && !asked.some(isOfOther)) continue;
             for (const judge of asked) {
-                judged.add(name);
                 const known = judges.find(one => isSameJudge(one.judge, judge));
+                if (!known && placeOf(name) === 2) continue;
+                judged.add(name);
                 if (known) known.files.add(name); else judges.push({ judge, files: new Set([name]) });
             }
         }
@@ -1746,20 +1795,19 @@ export class TsCompilerWrapper {
 
     /** The program from before an edit and the one with it, under another config, to ask about some files. */
     private programsUnder(judge: Judge, files: ReadonlySet<string>, before: TextsBefore): { backend: TsCompilerWrapper; old: ts.Program; now: ts.Program } {
-        const known = this.lastJudge && isSameJudge(this.lastJudge.judge, judge) ? this.lastJudge : undefined;
+        const known = this.judges.find(one => isSameJudge(one.judge, judge));
         if (known?.asked) return { backend: known.backend, ...known.asked };
         const { file, base, governs } = judge, config = readProjectConfig(file, base, ts.sys, governs);
         const options: ts.CompilerOptions = {
             ...config.options, noEmit: true, incremental: false,
             ...([...files].some(name => /\.d\.[cm]?ts$/i.test(name)) ? { skipLibCheck: false, skipDefaultLibCheck: true } : {}),
         };
-        const { backend } = known ?? { backend: new TsCompilerWrapper() };
-        backend.projectRoot = this.projectRoot;
+        const { backend } = known ?? { backend: this.backendOf() };
         // All of them, for what they declare for the others. Of a big config, those that only declare: the rest come in by their imports.
         const selected = config.fileNames.map(name => this.toPosix(path.resolve(base, name)));
         const roots = [...new Set([
             ...selected.length > 1000 ? selected.filter(name => /\.d\.[cm]?ts$/i.test(name)) : selected,
-            ...files, ...[...before.keys()].filter(name => selects(file, base, name)),
+            ...files, ...[...before.keys()].filter(name => !ts.sys.fileExists(name) && selects(file, base, name)),
         ])];
         const read: ReadHost = {
             readFile: name => this.host.readFile(name), fileExists: name => this.host.fileExists(name),
@@ -1783,8 +1831,16 @@ export class TsCompilerWrapper {
         const now = backend.programUnder(base, options, roots, read, areSame ? old : undefined);
         backend.builderProgram = backend.buildOf(now);
         backend.releaseUnusedSourceFiles();
-        this.lastJudge = { judge, backend, asked: { old, now } };
+        // They are asked for the errors of an edit, and again for the types that it weakens.
+        this.judges = [{ judge, backend, asked: { old, now } }, ...this.judges.filter(one => one !== known)].slice(0, 8);
         return { backend, old, now };
+    }
+
+    /** One for the programs of another config. */
+    private backendOf(): TsCompilerWrapper {
+        const backend = new TsCompilerWrapper();
+        backend.projectRoot = this.projectRoot;
+        return backend;
     }
 
     /** A program with the options of another config, that reads the files through `read` and parses again only what changed. */
@@ -1797,52 +1853,27 @@ export class TsCompilerWrapper {
     }
 
     /**
-     * Check the nearest subproject when no root config exists, or when a file
-     * belongs to a separate Git checkout (for instance an unindexed worktree).
-     * Never inherit a subproject above that checkout for this extra check.
+     * Check the package of each edited file when no root config exists, or when it belongs to a separate Git checkout.
+     * Without a config at the root, this program goes by nobody's rules: those files are judged here.
      */
     public async validateEnclosingSubconfigs(
         edits: ReadonlyArray<{ targetFile: string; proposedContent: string | null; baseContent?: string | null }>,
-    ): Promise<{ errors: NrekiStructuredError[]; regressions: TypeRegression[] }> {
-        if (edits.length === 0) return { errors: [], regressions: [] };
+    ): Promise<PackageCheck> {
+        const errors: NrekiStructuredError[] = [], regressions: TypeRegression[] = [], judged = new Set<string>();
+        if (edits.length === 0) return { errors, regressions, judged };
         const norm = (p: string): string => {
             const posix = this.toPosix(path.resolve(p));
             return ts.sys.useCaseSensitiveFileNames ? posix : posix.toLowerCase();
         };
-        const rootAbs = path.resolve(this.projectRoot);
-        const rootKey = norm(rootAbs);
-
-        const findSubconfig = (absTarget: string): string | null => {
-            let dir = path.dirname(absTarget);
-            let nearest: string | null = null;
-            while (norm(dir) !== rootKey && norm(dir).startsWith(rootKey + "/")) {
-                if (!nearest) {
-                    const tsFile = path.join(dir, "tsconfig.json");
-                    const jsFile = path.join(dir, "jsconfig.json");
-                    if (ts.sys.fileExists(tsFile)) nearest = tsFile;
-                    else if (ts.sys.fileExists(jsFile)) nearest = jsFile;
-                    if (nearest && this.implicitJsMode) return nearest;
-                }
-                const marker = path.join(dir, ".git");
-                if (ts.sys.fileExists(marker) || ts.sys.directoryExists(marker)) return nearest;
-                const parent = path.dirname(dir);
-                if (parent === dir) break;
-                dir = parent;
-            }
-            return null;
-        };
-
-        const byConfig = new Map<string, Set<string>>();
+        const groups: { judge: Judge; targetSet: Set<string> }[] = [];
         for (const edit of edits) {
             const abs = path.resolve(this.projectRoot, edit.targetFile);
             if (!/\.(?:d\.[cm]?ts|[cm]?[jt]sx?)$/i.test(abs)) continue;
-            const cfg = findSubconfig(abs);
-            if (!cfg) continue;
-            let group = byConfig.get(cfg);
-            if (!group) { group = new Set(); byConfig.set(cfg, group); }
-            group.add(this.toPosix(abs));
+            const judge = this.judgeBelow(abs);
+            if (!judge) continue;
+            const known = groups.find(one => isSameJudge(one.judge, judge));
+            if (known) known.targetSet.add(this.toPosix(abs)); else groups.push({ judge, targetSet: new Set([this.toPosix(abs)]) });
         }
-        if (byConfig.size === 0) return { errors: [], regressions: [] };
 
         const beforeOverlay = new Map<string, string | null>();
         const afterOverlay = new Map<string, string | null>();
@@ -1853,14 +1884,12 @@ export class TsCompilerWrapper {
             afterOverlay.set(norm(abs), edit.proposedContent);
         }
 
-        const errors: NrekiStructuredError[] = [];
-        const regressions: TypeRegression[] = [];
-
-        for (const [cfgPath, targetSet] of byConfig) {
-            const { configDir, parsed } = this.parseEffectiveConfig(cfgPath);
-            if (![...targetSet].some(f => /\.(?:d\.[cm]?ts|[cm]?tsx?)$/i.test(f)) && !(parsed.options.allowJs && parsed.options.checkJs)) {
-                continue;
-            }
+        for (const { judge: { file: cfgPath, base: configDir, governs }, targetSet } of groups) {
+            const parsed = governs ? readProjectConfig(cfgPath, configDir) : this.parseEffectiveConfig(cfgPath, false).parsed;
+            // A file that no config selects can use any types that are installed.
+            if (!governs) parsed.options.types = undefined;
+            const isChecked = (file: string): boolean => /\.[cm]?tsx?$/i.test(file) || !!(parsed.options.allowJs && parsed.options.checkJs);
+            if (![...targetSet].some(isChecked)) continue;
             const hasEditedDts = [...targetSet].some(f => /\.d\.[cm]?ts$/i.test(f));
             const options: ts.CompilerOptions = {
                 ...parsed.options,
@@ -1869,9 +1898,9 @@ export class TsCompilerWrapper {
                 ...(hasEditedDts && parsed.options.skipLibCheck ? { skipLibCheck: false, skipDefaultLibCheck: true } : {}),
             };
             const configured = parsed.fileNames.map(f => this.toPosix(path.resolve(configDir, f)));
+            for (const file of this.implicitJsMode ? [...governs ? configured : [], ...targetSet] : []) if (isChecked(file)) judged.add(file);
             if (this.activeSubconfig?.path !== cfgPath) {
-                this.activeSubconfig = { path: cfgPath, backend: new TsCompilerWrapper() };
-                this.activeSubconfig.backend.projectRoot = this.projectRoot;
+                this.activeSubconfig = { path: cfgPath, backend: this.backendOf() };
             }
             const subWrapper = this.activeSubconfig.backend;
             const roots = [...new Set([...configured, ...targetSet])];
@@ -1904,7 +1933,7 @@ export class TsCompilerWrapper {
             regressions.push(...subWrapper.computeTypeRegressions(preContracts, postContracts));
         }
 
-        return { errors, regressions };
+        return { errors, regressions, judged };
     }
 
     /** Re-resolve imports from the current disk/overlay, while retaining unchanged ASTs and semantic diagnostics. */
