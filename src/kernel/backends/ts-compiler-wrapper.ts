@@ -1839,39 +1839,54 @@ export class TsCompilerWrapper {
 
         // Shield 3: PROJECT mode cascade
         if (currentMode === "project") {
+            const builder = this.builderProgram;
             let cascadeCount = 0;
-            let nextAffected: ts.AffectedFileResult<readonly ts.Diagnostic[]>;
-
-            while ((nextAffected = this.builderProgram!.getSemanticDiagnosticsOfNextAffectedFile())) {
+            /** Takes the errors that the edit added to one file. Only once per file: an old error accounts for a single new one. */
+            const judge = (diags: readonly ts.Diagnostic[]): void => {
                 // Only errors the edit added: the first pass after boot visits
                 // every file, and 71 errors already in the project used to trip
                 // this limit on a valid edit (then "auto-healed" with no fix).
-                for (const diag of newDiagnostics(nextAffected.result.filter(d => this.keepSemanticDiagnostic(d)))) {
+                for (const diag of newDiagnostics(diags.filter(d => this.keepSemanticDiagnostic(d)))) {
                     fatalErrors.push(diag);
                     if (diag.file && !editedFiles.has(this.toPosix(diag.file.fileName))) cascadeCount++;
                 }
-                if (cascadeCount > errorThreshold) {
-                    this.isStateCorrupted = true;
-                    // Include first 5 cascade errors so the LLM can diagnose the root cause
-                    const cascadeSample = fatalErrors
-                        .filter(d => d.file && !editedFiles.has(this.toPosix(d.file.fileName)))
-                        .slice(0, 5)
-                        .map(d => this.toStructured(d));
-                    const sampleText = cascadeSample.length > 0
-                        ? `\nSample: ${cascadeSample.map(e => `${e.file}:${e.line} ${e.code} ${e.message.slice(0, 80)}`).join(" | ")}`
-                        : "";
-                    fatalErrors.push({
-                        file: undefined,
-                        start: undefined,
-                        length: undefined,
-                        category: ts.DiagnosticCategory.Error,
-                        code: 9999,
-                        messageText:
-                            `Cascade exceeded threshold (${errorThreshold}). ` +
-                            `${cascadeCount} errors in non-edited files. Edit rejected.${sampleText}`,
-                    });
-                    break;
+            };
+            const judged = new Set<ts.SourceFile | ts.Program>();
+            let nextAffected: ts.AffectedFileResult<readonly ts.Diagnostic[]>;
+            while (cascadeCount <= errorThreshold && (nextAffected = builder.getSemanticDiagnosticsOfNextAffectedFile())) {
+                judged.add(nextAffected.affected);
+                judge(nextAffected.result);
+            }
+            // The affected files are not all the files that the edit can break. TypeScript forgets what it knew of the others
+            // without naming them, and tsc then asks for every file: with isolatedModules or verbatimModuleSyntax it only
+            // names the edited one, and in any project it leaves out who sees the change through a file whose own .d.ts
+            // reads the same, or a file it checked in an edit that was refused. Where nothing changed it answers from memory.
+            if (!judged.has(program)) {
+                for (const sf of program.getSourceFiles()) {
+                    if (cascadeCount > errorThreshold) break;
+                    if (!judged.has(sf)) judge(builder.getSemanticDiagnostics(sf));
                 }
+            }
+            if (cascadeCount > errorThreshold) {
+                this.isStateCorrupted = true;
+                // Include first 5 cascade errors so the LLM can diagnose the root cause
+                const cascadeSample = fatalErrors
+                    .filter(d => d.file && !editedFiles.has(this.toPosix(d.file.fileName)))
+                    .slice(0, 5)
+                    .map(d => this.toStructured(d));
+                const sampleText = cascadeSample.length > 0
+                    ? `\nSample: ${cascadeSample.map(e => `${e.file}:${e.line} ${e.code} ${e.message.slice(0, 80)}`).join(" | ")}`
+                    : "";
+                fatalErrors.push({
+                    file: undefined,
+                    start: undefined,
+                    length: undefined,
+                    category: ts.DiagnosticCategory.Error,
+                    code: 9999,
+                    messageText:
+                        `Cascade exceeded threshold (${errorThreshold}). ` +
+                        `${cascadeCount} errors in non-edited files. Edit rejected.${sampleText}`,
+                });
             }
         }
 
