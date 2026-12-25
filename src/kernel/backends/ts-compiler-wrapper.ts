@@ -440,6 +440,7 @@ export class TsCompilerWrapper {
     private configuredFileNames = new Set<string>();
     private configFile: string | undefined;
     private configBase: string | undefined;
+    private config?: ProjectConfig;
     /** Reuse the active package's parsed sources and diagnostics. Switching packages releases it. */
     private activeSubconfig?: { path: string; backend: TsCompilerWrapper };
     public implicitJsMode = false;
@@ -536,6 +537,7 @@ export class TsCompilerWrapper {
             // Implicit high-confidence JS semantic mode (when JS files are edited without
             // tsconfig.json/jsconfig.json) + polyglot VFS host for Python/Go-only projects.
             this.implicitJsMode = true;
+            this.config = undefined;
             this.configFile = undefined;
             this.configBase = projectRoot;
             this.configuredFileNames = new Set<string>();
@@ -565,6 +567,7 @@ export class TsCompilerWrapper {
         this.implicitJsMode = false;
 
         const { effectiveConfig, configDir, parsed } = this.parseEffectiveConfig(configPath);
+        this.config = parsed;
         this.compilerOptions = parsed.options;
         this.rootNames = new Set(
             parsed.fileNames.map((f) => this.toPosix(path.resolve(configDir, f)))
@@ -657,6 +660,11 @@ export class TsCompilerWrapper {
         } catch {
             return false;
         }
+    }
+
+    /** The config of the project, if it has to be read again. */
+    public changedConfig(): string | undefined {
+        return this.configFile && this.config?.isOld() ? this.toPosix(path.resolve(this.configFile)) : undefined;
     }
 
     /**

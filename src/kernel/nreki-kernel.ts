@@ -2665,7 +2665,11 @@ export class NrekiKernel {
     }
 
     private async flushExternalChangesLocked(): Promise<void> {
-        if (this.mutatedFiles.size > 0 || this.pendingExternalChanges.size === 0) return;
+        if (this.mutatedFiles.size > 0) return;
+        // Nobody tells of what is in node_modules: the config that this one extends, or another TypeScript.
+        const config = this.tsBackend.changedConfig();
+        if (config) this.pendingExternalChanges.add(config);
+        if (this.pendingExternalChanges.size === 0) return;
         const changed = [...this.pendingExternalChanges];
         // Watcher batches coalesce add/change events. A stub now present on disk
         // may be new even when its implementation and importers were already open.

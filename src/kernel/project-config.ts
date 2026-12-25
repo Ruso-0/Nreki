@@ -21,6 +21,8 @@ export interface ProjectConfig {
     errors: ts.Diagnostic[];
     /** The file cannot be read, or there is a mistake in its JSON. */
     error: ts.Diagnostic | undefined;
+    /** Whether it would read otherwise now: it changed, one that it extends did, or the project's TypeScript did. */
+    isOld: () => boolean;
 }
 
 interface Version {
@@ -32,7 +34,7 @@ interface Version {
 
 /** The version that a package.json asks for. */
 interface AskedVersion extends Version {
-    /** Or a later one: `>=6`, `^6 || ^7`. */
+    /** Or a later one: `>=6`, `^6 || ^7`, `6 - 7`. */
     orLater: boolean;
 }
 
@@ -64,21 +66,20 @@ export function jsonMistake(file: string, read = (name: string) => ts.sys.readFi
 function versionIn(node: ts.Expression | undefined): AskedVersion | undefined {
     if (!node || !ts.isStringLiteral(node)) return undefined;
     const range = node.text.replace(/^npm:.*@/, ""), found = /^[\^~>=v\s]*(\d+)(?:\.(\d+))?/.exec(range);
-    return found ? { text: node.text, major: Number(found[1]), minor: Number(found[2] ?? 0), orLater: /^\s*>|\|\|/.test(range) } : undefined;
+    return found ? { text: node.text, major: Number(found[1]), minor: Number(found[2] ?? 0), orLater: /^\s*>|\|\||\s-\s/.test(range) } : undefined;
 }
 
-/** TypeScript 7 keeps its libraries in the package of the platform, beside its own. */
+/** TypeScript 7 keeps its libraries in the package of the platform, that it looks for as Node does: from its folder up. */
 function libraryFolder(installed: string): string | undefined {
     let real = installed;
     try { real = fs.realpathSync(installed); } catch { /* the path as it is */ }
-    const folders = [path.join(real, "lib")];
-    for (const scope of [path.join(real, "node_modules", "@typescript"), path.join(path.dirname(real), "@typescript")]) {
-        if (!ts.sys.directoryExists(scope)) continue;
-        for (const name of ts.sys.getDirectories(scope)) {
-            if (name.startsWith("typescript-")) folders.push(path.join(scope, name, "lib"));
-        }
+    const hasLibraries = (folder: string): boolean => ts.sys.fileExists(path.join(folder, "lib.es5.d.ts"));
+    if (hasLibraries(path.join(real, "lib"))) return path.join(real, "lib");
+    for (let folder = real; ; folder = path.dirname(folder)) {
+        const scope = path.join(folder, "node_modules", "@typescript"), names = ts.sys.directoryExists(scope) ? ts.sys.getDirectories(scope) : [];
+        const found = names.filter(name => name.startsWith("typescript-")).map(name => path.join(scope, name, "lib")).find(hasLibraries);
+        if (found || path.dirname(folder) === folder) return found;
     }
-    return folders.find(folder => ts.sys.fileExists(path.join(folder, "lib.es5.d.ts")));
 }
 
 /** The TypeScript that a project uses: the one installed, or else the one its package.json asks for. */
@@ -106,6 +107,14 @@ function projectTypeScript(start: string): ProjectTypeScript | undefined {
 }
 
 const isKnownTarget = (name: string): boolean => ts.convertCompilerOptionsFromJson({ target: name }, "").errors.length === 0;
+
+/** The names of libraries, and whether TypeScript 5 has one for them. */
+const knownLibraries = new Map<string, boolean>();
+function isKnownLibrary(name: string): boolean {
+    let known = knownLibraries.get(name);
+    if (known === undefined) knownLibraries.set(name, known = ts.convertCompilerOptionsFromJson({ lib: [name] }, "").errors.length === 0);
+    return known;
+}
 
 /**
  * TypeScript 5 drops a `target` or a `lib` that it does not know. The names travel in two options of text that change no
@@ -149,8 +158,9 @@ function libraryFile(folder: string, name: string): string | undefined {
 }
 
 const expanded = new Map<string, string[]>();
-/** The library files of projects of TypeScript 6 or 7. */
+/** The library files of projects of TypeScript 6 or 7, and the folders of the TypeScript that they have installed. */
 const projectLibraries = new Set<string>();
+const projectFolders = new Set<string>();
 
 /** Some libraries and the ones they bring in, by path: TypeScript 5 does not find the new ones by their name. */
 function withInnerLibraries(folder: string, version: Version, roots: readonly string[]): string[] {
@@ -178,8 +188,19 @@ function targetLibrary(folder: string, target: string): string | undefined {
     return /^\w+$/.test(target) && ts.sys.fileExists(file) ? file : undefined;
 }
 
+/** With `libReplacement`, a package of the project takes the place of a library: `@typescript/lib-dom` for lib.dom.d.ts. */
+function replaceLibrary(file: string, base: string): string {
+    const [, name, ...parts] = path.posix.basename(file, ".d.ts").split("."), at = path.join(base, "tsconfig.json");
+    const packaged = `@typescript/lib-${name}${parts.length > 0 ? `/${parts.join("-")}` : ""}`;
+    const found = ts.resolveModuleName(packaged, at, { moduleResolution: ts.ModuleResolutionKind.Node10 }, ts.sys).resolvedModule;
+    if (!found) return file;
+    projectLibraries.add(found.resolvedFileName);
+    return found.resolvedFileName;
+}
+
 function projectLibraryFiles(version: ProjectTypeScript, target: string, names: string | undefined): string[] {
     const folder = version.libraries ?? path.dirname(ts.sys.getExecutingFilePath());
+    if (version.libraries) projectFolders.add(toPosix(folder));
     if (names === undefined) {
         // With a target that it does not know, TypeScript goes on with its default one.
         const file = targetLibrary(folder, target) ?? targetLibrary(folder, defaultTarget(version)) ?? targetLibrary(folder, "esnext");
@@ -209,7 +230,7 @@ function defaultModule(target: ts.ScriptTarget): ts.ModuleKind {
 }
 
 /** The options as TypeScript 6 or 7 understands them, for TypeScript 5. */
-function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScript): void {
+function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScript, base: string): void {
     const target = options.charset, names = options.mapRoot;
     delete options.charset;
     delete options.mapRoot;
@@ -218,7 +239,6 @@ function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScrip
     options.esModuleInterop ??= true;
     options.allowSyntheticDefaultImports ??= true;
     options.noUncheckedSideEffectImports ??= true;
-    options.libReplacement ??= false;
     // For a target that TypeScript 5 does not know, `esnext` takes its place and this one keeps what it means for `module`.
     options.module ??= options.target !== undefined && target && isKnownTarget(target) ? defaultModule(options.target) : ts.ModuleKind.ES2022;
     options.target ??= ts.ScriptTarget.ESNext;
@@ -235,7 +255,11 @@ function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScrip
 
     // Its libraries name others that TypeScript 5 does not know, which it would report in them.
     options.skipDefaultLibCheck ??= true;
-    if (!options.noLib) options.lib = projectLibraryFiles(version, target || defaultTarget(version), names);
+    if (!options.noLib) {
+        const files = projectLibraryFiles(version, target || defaultTarget(version), names);
+        options.lib = options.libReplacement ? files.map(file => replaceLibrary(file, base)) : files;
+    }
+    options.libReplacement = false; // done here: TypeScript 5 does not find them by a path
 }
 
 /** "Unknown compiler option", with a similar name and without one. */
@@ -243,15 +267,25 @@ const UNKNOWN_OPTION = new Set([5023, 5025]);
 
 /** The options and the files of a tsconfig, with what its project's TypeScript understands. */
 export function readProjectConfig(file: string, base: string, host: ts.ParseConfigHost = ts.sys): ProjectConfig {
-    const version = projectTypeScript(path.dirname(file)), isNew = version !== undefined && version.major >= 6;
-    const read = (name: string): string | undefined => isNew ? keepNames(ts.sys.readFile(name)) : ts.sys.readFile(name), text = read(file);
+    const folder = path.dirname(file), version = projectTypeScript(folder), isNew = version !== undefined && version.major >= 6;
+    const texts = new Map<string, string | undefined>();
+    const read = (name: string): string | undefined => {
+        const text = host.readFile(name);
+        texts.set(name, text);
+        return isNew ? keepNames(text) : text;
+    };
+    const text = read(file);
     const { options, fileNames, projectReferences, errors } = ts.parseJsonSourceFileConfigFileContent(
-        ts.parseJsonText(toPosix(file), text ?? "{}"), { ...host, readFile: isNew ? read : host.readFile }, base, undefined, file,
+        ts.parseJsonText(toPosix(file), text ?? "{}"), { ...host, readFile: read }, base, undefined, file,
     );
-    // A copy: TypeScript hides the text of the file in the options, and with it reports their errors in another way.
-    const config: ProjectConfig = { options: { ...options }, fileNames, projectReferences, errors, error: jsonMistake(file, () => text) };
+    const config: ProjectConfig = {
+        // A copy: TypeScript hides the text of the file in the options, and with it reports their errors in another way.
+        options: { ...options }, fileNames, projectReferences, errors, error: jsonMistake(file, () => text),
+        isOld: () => [...texts].some(([name, was]) => host.readFile(name) !== was)
+            || JSON.stringify(projectTypeScript(folder)) !== JSON.stringify(version),
+    };
     if (isNew) {
-        writeOutDefaults(config.options, version);
+        writeOutDefaults(config.options, version, base);
         config.errors = errors.filter(e => !UNKNOWN_OPTION.has(e.code)); // it can be an option that came after TypeScript 5
     }
     return config;
@@ -259,20 +293,58 @@ export function readProjectConfig(file: string, base: string, host: ts.ParseConf
 
 /** The library file that goes with some options. The others are looked for in its folder, which can be the project's. */
 export function defaultLibrary(options: ts.CompilerOptions): string {
-    const first = options.lib?.at(0);
-    return first !== undefined && path.isAbsolute(first) ? path.posix.join(path.posix.dirname(first), "lib.d.ts") : ts.getDefaultLibFilePath(options);
+    const own = options.lib?.find(file => path.isAbsolute(file) && /^lib\..+\.d\.ts$/.test(path.posix.basename(file)));
+    return own === undefined ? ts.getDefaultLibFilePath(options) : path.posix.join(path.posix.dirname(own), "lib.d.ts");
 }
 
-/** As TypeScript's own host, with the libraries that go with the options of each program. */
+/**
+ * As TypeScript's own host, with the libraries that go with the options of each program. A file can ask for one too: the
+ * types of Node do, for `esnext.float16`. TypeScript 5 does not know the names that versions 6 and 7 brought, nor that
+ * some of its own are in another file there. Without the file, the types that use it are `any` and let any mistake in.
+ */
 export function createProjectHost(options: ts.CompilerOptions, system: ts.System): ts.CompilerHost {
     const host = ts.createIncrementalCompilerHost(options, system), parse = host.getSourceFile.bind(host);
-    host.getDefaultLibFileName = defaultLibrary;
-    // Without it TypeScript asks for the file above each time. This one stays as it was when the config changes.
+    // Those of the program that is being made: this host stays when the config changes.
+    let folder = "", listed: ReadonlySet<string> = new Set();
+    host.getDefaultLibFileName = now => {
+        const file = defaultLibrary(now);
+        folder = path.posix.dirname(file);
+        listed = new Set(now.lib);
+        return file;
+    };
+    // Without it TypeScript asks for the file above each time.
     host.getDefaultLibLocation = undefined;
-    host.getSourceFile = (name, ...how) => {
-        const file = parse(name, ...how);
+
+    const pointers = new Map<string, ts.SourceFile>();
+    /** In the place where TypeScript 5 has a library, a file that sends to where it is. */
+    const pointTo = (name: string, how: ts.ScriptTarget | ts.CreateSourceFileOptions): ts.SourceFile | undefined => {
+        const at = libraryFile(folder, path.posix.basename(name).slice("lib.".length, -".d.ts".length));
+        if (at === undefined) return undefined;
+        const text = listed.has(at) ? "" : `/// <reference path=${JSON.stringify(at)} />`, known = pointers.get(name);
+        if (known?.text === text) return known;
+        const file = Object.assign(ts.createSourceFile(name, text, how), { version: text }); // TypeScript asks for one
+        pointers.set(name, file);
+        return file;
+    };
+    /** The names that TypeScript 5 does not have, by the path of their file. */
+    const nameByPath = (file: ts.SourceFile): void => {
+        const found = new Map<ts.FileReference, string>();
+        for (const asked of file.libReferenceDirectives) {
+            const name = asked.fileName.toLowerCase(), at = isKnownLibrary(name) ? undefined : libraryFile(folder, name);
+            if (at !== undefined) found.set(asked, at);
+        }
+        if (found.size === 0) return;
+        file.libReferenceDirectives = file.libReferenceDirectives.filter(asked => !found.has(asked));
+        file.referencedFiles = [...file.referencedFiles, ...[...found].filter(([, at]) => !listed.has(at)).map(([asked, at]) => ({ ...asked, fileName: at }))];
+    };
+    host.getSourceFile = (name, how, ...rest) => {
+        const isOfProject = projectFolders.has(folder), isListed = listed.has(name);
+        if (isOfProject && !isListed && path.posix.dirname(name) === folder && !ts.sys.fileExists(name)) return pointTo(name, how);
+        const file = parse(name, how, ...rest);
         // Versions 6 and 7 no longer mark their libraries, and TypeScript 5 would check them like files of the project.
-        if (file && projectLibraries.has(name)) file.hasNoDefaultLib = true;
+        // Not one that a file asks for by its path: with the mark, TypeScript would leave out the ones of the options.
+        if (file && isListed && projectLibraries.has(name)) file.hasNoDefaultLib = true;
+        else if (file && isOfProject) nameByPath(file);
         return file;
     };
     return host;

@@ -51,7 +51,7 @@ function start(root: string, mode: "file" | "project" = "file"): NrekiKernel {
 }
 
 async function accepts(root: string, text: string, kernel = start(root)): Promise<{ safe: boolean; codes: string[] }> {
-    const answer = await kernel.interceptAtomicBatch([{ targetFile: path.join(root, "src", "a.ts"), proposedContent: text }]);
+    const answer = await kernel.interceptAtomicBatch([{ targetFile: path.join(root, "src/a.ts"), proposedContent: text }]);
     await kernel.rollbackAll();
     return { safe: answer.safe, codes: (answer.structured ?? []).map(e => e.code) };
 }
@@ -171,6 +171,7 @@ describe("the libraries of a project of TypeScript 6 or 7", () => {
     it("are not checked like files of the project", () => {
         const root = project({ "tsconfig.json": config({ target: "es2026" }) });
         install(root, "7.1.2");
+        write(root, { "node_modules/typescript/lib/lib.es2026.collection.d.ts": "interface Map<K, V> { getOrInsert(key: K, value: V): Nothing; }\n" });
         const found = options(root), program = ts.createProgram([path.join(root, "src/a.ts")], found, createProjectHost(found, ts.sys));
         expect(program.getSemanticDiagnostics()).toEqual([]);
         expect(program.getSourceFiles().filter(file => program.isSourceFileDefaultLibrary(file)).length).toBe(found.lib?.length);
@@ -204,6 +205,70 @@ describe("the libraries of a project of TypeScript 6 or 7", () => {
         await setTarget("es2026");
         expect((await accepts(root, NEW_METHOD, kernel)).codes).toEqual([]);
     });
+
+    it("are the ones that a file asks for, also when they moved or TypeScript 5 has none with that name", async () => {
+        const lib = "node_modules/typescript/lib", asks = (name: string): string => `/// <reference lib="${name}" />\n${NEW_METHOD}`;
+        const root = project({ "tsconfig.json": config({ lib: ["es2024"], types: ["one"] }), "node_modules/@types/one/package.json": '{"name":"@types/one","version":"1.0.0"}' });
+        install(root, "7.1.2");
+        fs.rmSync(path.join(root, lib, "lib.esnext.collection.d.ts"));
+        write(root, { [`${lib}/lib.esnext.d.ts`]: '/// <reference lib="es2026" />\n', "node_modules/@types/one/index.d.ts": "declare const one: 1;\n" });
+        expect((await accepts(root, NEW_METHOD)).codes).toEqual(["TS2339"]);
+        for (const name of ["esnext.collection", "es2026.collection", "es2026", "esnext", "ESNext"]) {
+            expect([name, (await accepts(root, asks(name))).codes]).toEqual([name, []]);
+            expect([name, (await accepts(root, asks(name).replace("n: number", "n: string"))).codes]).toEqual([name, ["TS2322"]]);
+        }
+        expect((await accepts(root, asks("es2026.nothing"))).codes).toEqual(["TS2726", "TS2339"]);
+        // One that the config brings in too, and then not.
+        for (const lib of ["es2026", "es2024"]) {
+            write(root, { "tsconfig.json": config({ lib: [lib], types: ["one"] }) });
+            expect([lib, (await accepts(root, asks("es2026.collection") + MAP.replace("const m", "const other").replace("m.size", "other.size"))).codes]).toEqual([lib, []]);
+        }
+        // Asked for by a package of types, as those of Node do.
+        write(root, { "node_modules/@types/one/index.d.ts": '/// <reference lib="esnext.collection" />\ndeclare const one: Map<string, 1>;\n' });
+        expect((await accepts(root, "export const n: number = one.getOrInsert(\"a\", 1);\n")).codes).toEqual([]);
+        expect((await accepts(root, "export const n: string = one.getOrInsert(\"a\", 1);\n")).codes).toEqual(["TS2322"]);
+    }, 60_000);
+
+    it("can be of a package of the project with libReplacement", async () => {
+        const root = path.join(project({}), "app.v1"); // pnpm has the version in the name of the folder
+        write(root, {
+            "package.json": SEVEN, "tsconfig.json": config({ lib: ["es2024", "dom"], libReplacement: true }), "src/a.ts": "export const a = 1;\n",
+            "node_modules/@typescript/lib-dom/index.d.ts": "declare const page: { mine: 1 };\n",
+            "node_modules/@typescript/lib-dom/package.json": '{"name":"@typescript/lib-dom","version":"1.0.0"}',
+        });
+        install(root, "7.1.2");
+        expect((await accepts(root, "export const p: number = page.mine;\nexport const m = new Map<string, number>();\n")).codes).toEqual([]);
+        expect((await accepts(root, "export const p = document.title;\n")).codes).toEqual(["TS2584"]);
+        expect(options(root).libReplacement).toBe(false); // it is done: TypeScript 5 would look for them again
+        write(root, { "tsconfig.json": config({ lib: ["dom", "es2024"], libReplacement: true }) });
+        expect((await accepts(root, `/// <reference lib="es2026.collection" />\n${NEW_METHOD}export const p: number = page.mine;\n`)).codes).toEqual([]);
+        write(root, { "tsconfig.json": config({ lib: ["es2024", "dom"] }) });
+        expect((await accepts(root, "export const p = page.mine;\nexport const t = document.title;\n")).codes).toEqual(["TS2304"]);
+    }, 60_000);
+
+    it("are found when the package of the platform is further up", () => {
+        const root = project({ "packages/a/tsconfig.json": config({ target: "es2026" }) });
+        install(root, "7.1.2", "node_modules/@typescript/typescript-win32-x64/lib");
+        fs.renameSync(path.join(root, "node_modules/typescript"), path.join(root, "moved"));
+        write(root, { "packages/a/node_modules/typescript/package.json": fs.readFileSync(path.join(root, "moved/package.json"), "utf8") });
+        expect(names(options(path.join(root, "packages/a")))).toContain("lib.es2026.collection.d.ts");
+    });
+
+    it("are looked for again when the project installs another TypeScript, though nobody says so", async () => {
+        const root = project({ "package.json": SEVEN, "tsconfig.json": config({}), "node_modules/other/index.d.ts": "export {};\n" });
+        install(root, "5.9.3");
+        const kernel = start(root), LOOSE = "export {};\nfunction f(x) { return x; }\n";
+        const uninstall = (): void => fs.rmSync(path.join(root, "node_modules/typescript"), { recursive: true });
+        expect((await accepts(root, LOOSE, kernel)).codes).toEqual([]);
+        install(root, "7.1.2");
+        expect((await accepts(root, LOOSE, kernel)).codes).toEqual(["TS7006"]);
+        expect((await accepts(root, NEW_METHOD, kernel)).codes).toEqual([]);
+        uninstall(); // npm ci
+        expect((await accepts(root, MAP, kernel)).codes).toEqual([]);
+        install(root, "7.1.2", "node_modules/@typescript/typescript-win32-x64/lib");
+        expect((await accepts(root, NEW_METHOD, kernel)).codes).toEqual([]);
+        expect((await accepts(root, NEW_METHOD.replace("n: number", "n: string"), kernel)).codes).toEqual(["TS2322"]);
+    }, 60_000);
 
     it("are all there after an install that NREKI saw halfway", () => {
         const root = project({ "tsconfig.json": config({ target: "es2025" }) }), core = "node_modules/typescript/lib/lib.es2015.core.d.ts";
@@ -279,11 +344,14 @@ describe("which TypeScript the project uses", () => {
     });
 
     it.each([
-        ["^7.1.2", "5.9.3", true], ["^5.9.3", "7.1.2", undefined], ["^7.1.2", "7.0.2", true], [">=5", "7.1.2", true], ["^5 || ^6", "6.0.3", true], ["npm:typescript@^7.1.2", "5.9.3", true],
-    ])("asks for %s with a %s further up", (range, above, strict) => {
+        ["^7.1.2", "5.9.3", true, false], ["^5.9.3", "7.1.2", undefined, false], ["^7.1.2", "7.0.2", true, true], [">=5", "7.1.2", true, true], ["^5 || ^6", "6.0.3", true, true],
+        ["npm:typescript@^7.1.2", "5.9.3", true, false], ["6 - 7", "7.1.2", true, true], ["~6.0", "7.1.2", true, false],
+    ])("asks for %s with a %s further up", (range, above, strict, isUsed) => {
         const outside = project({ "inside/package.json": JSON.stringify({ devDependencies: { typescript: range } }), "inside/tsconfig.json": config({}) });
         install(outside, above);
-        expect(options(path.join(outside, "inside")).strict).toBe(strict);
+        const found = options(path.join(outside, "inside"));
+        expect(found.strict).toBe(strict);
+        expect(found.lib?.some(file => file.includes(path.basename(outside))) ?? false).toBe(isUsed);
     });
 
     it("the one it works with counts when nothing else says it", () => {
