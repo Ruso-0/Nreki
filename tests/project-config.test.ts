@@ -205,6 +205,16 @@ describe("the libraries of a project of TypeScript 6 or 7", () => {
         expect((await accepts(root, NEW_METHOD, kernel)).codes).toEqual([]);
     });
 
+    it("are all there after an install that NREKI saw halfway", () => {
+        const root = project({ "tsconfig.json": config({ target: "es2025" }) }), core = "node_modules/typescript/lib/lib.es2015.core.d.ts";
+        install(root, "6.0.3");
+        const text = fs.readFileSync(path.join(root, core), "utf8");
+        fs.rmSync(path.join(root, core));
+        expect(names(options(root))).not.toContain("lib.es2015.core.d.ts");
+        write(root, { [core]: text });
+        expect(names(options(root))).toContain("lib.es2015.core.d.ts");
+    });
+
     it("are read again when only the last part of its version changes", () => {
         const root = project({ "tsconfig.json": config({ lib: ["es2026"] }) });
         install(root, "7.2.0-dev.1");

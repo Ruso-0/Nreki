@@ -154,7 +154,8 @@ const projectLibraries = new Set<string>();
 
 /** Some libraries and the ones they bring in, by path: TypeScript 5 does not find the new ones by their name. */
 function withInnerLibraries(folder: string, version: Version, roots: readonly string[]): string[] {
-    const id = [folder, version.text, ...roots].join("\0"), known = expanded.get(id);
+    // With the time of the folder: an install can be still writing it.
+    const id = [folder, ts.sys.getModifiedTime?.(folder)?.getTime(), version.text, ...roots].join("\0"), known = expanded.get(id);
     if (known) return known;
     const files = new Set<string>();
     const add = (file: string | undefined): void => {
