@@ -45,7 +45,7 @@ const VAGUE_NAME = /(?<!(?:pub(?:lic)?|publishable|site|host|authorized|recv)[_-
 const NAME_CHAR = /[\w.-]/;
 
 /** The names of secrets in `text`, with where each starts and ends. */
-function* secretNames(text: string): Generator<{ name: string; start: number; end: number }> {
+function* secretNames(text: string): Generator<{ name: string; start: number; end: number }, void, void> {
     let done = 0;
     for (const m of text.matchAll(HINT)) {
         if (m.index < done) continue;
@@ -218,7 +218,7 @@ function valueAt(text: string, at: number, bare: boolean): { from: number; to: n
 // ─── Search ─────────────────────────────────────────────────────────
 
 /** The lines from `at` on that are indented deeper than `indent`: where the words of each start, and the words. */
-function* linesBelow(text: string, at: number, indent: number): Generator<{ from: number; words: string }> {
+function* linesBelow(text: string, at: number, indent: number): Generator<{ from: number; words: string }, void, void> {
     while (at < text.length) {
         let end = text.indexOf("\n", at);
         if (end === -1) end = text.length;

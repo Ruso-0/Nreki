@@ -245,7 +245,7 @@ export class VectorIndex {
         return out;
     }
 
-    private *batches<T extends { text: string }>(items: T[]): Generator<T[]> {
+    private *batches<T extends { text: string }>(items: T[]): Generator<T[], void, void> {
         let batch: T[] = [];
         let tokens = 0;
         for (const item of items) {

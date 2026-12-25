@@ -11,10 +11,10 @@ const cTokenStart = new RegExp([
 type CToken = { text: string; index: number };
 
 /** Skip comments and literals atomically, including large initializers, without a regex backtracking stack. */
-function* cTokens(source: string): Generator<CToken> {
+function* cTokens(source: string): Generator<CToken, void, void> {
     const lexer = new RegExp(cTokenStart);
     const numberTail = /[\p{ID_Continue}.'$]*/uy;
-    let token;
+    let token: RegExpExecArray | null;
     while ((token = lexer.exec(source)) !== null) {
         const prefix = token[0];
         const groups = token.groups!;

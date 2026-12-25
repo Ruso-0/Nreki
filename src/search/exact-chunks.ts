@@ -17,7 +17,7 @@ export class ExactChunks {
     private bytes = 0;
     private generation = -1;
     private version = -1;
-    private pending?: Generator<void>;
+    private pending?: Generator<void, void, void>;
 
     constructor(private readonly cache: FastGrepRAMCache, private readonly budget: GrepBudget) {
         budget.dropFolded = () => this.clear();
@@ -68,7 +68,7 @@ export class ExactChunks {
         return this.folded;
     }
 
-    private *populate(db: NrekiDB): Generator<void> {
+    private *populate(db: NrekiDB): Generator<void, void, void> {
         const cache = this.cache;
         if (!cache.size || cache.size - cache.tombstoneCount !== db.chunkCount()) return;
         let bytes = 64 + 64 * cache.size;

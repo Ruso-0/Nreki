@@ -291,7 +291,7 @@ export class ProjectFilter {
 export async function* walkProjectFiles(root: string, filter: ProjectFilter, options: {
     accept?: (file: string) => boolean;
     deadline?: number;
-} = {}): AsyncGenerator<string> {
+} = {}): AsyncGenerator<string, void, void> {
     const deadline = options.deadline ?? Infinity;
     const rank = (entry: fs.Dirent) => {
         if (!entry.isDirectory()) return 1;
@@ -299,7 +299,7 @@ export async function* walkProjectFiles(root: string, filter: ProjectFilter, opt
         return PRODUCTION_DIRS.has(name) ? 0 : SECONDARY_DIRS.has(name) ? 2 : 1;
     };
     let inspected = 0;
-    async function* visit(dir: string): AsyncGenerator<string> {
+    async function* visit(dir: string): AsyncGenerator<string, void, void> {
         if (Date.now() >= deadline) return;
         let entries: fs.Dirent[];
         try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); }

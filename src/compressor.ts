@@ -21,7 +21,7 @@
  */
 
 import type Parser from "web-tree-sitter";
-import { ASTParser } from "./parser.js";
+import { ASTParser, type ParseResult } from "./parser.js";
 import { compressHtml } from "./utils/html-outline.js";
 import { estimateTokens } from "./utils/token-estimator.js";
 
@@ -275,7 +275,7 @@ async function structuralCompress(
     if (lang === "unknown") return text;
 
     // Parse the ORIGINAL content to get accurate AST positions
-    let parseResult;
+    let parseResult: ParseResult;
     try {
         parseResult = await parser.parse(filePath, originalContent);
     } catch {

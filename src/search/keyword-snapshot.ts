@@ -54,7 +54,7 @@ function stillNamed(root: string, file: string, opened: fs.BigIntStats): boolean
  *  [native Float64 and Uint32 columns][length-prefixed dictionaries].
  *  Authenticate the same allocation the numeric views will use. An untrusted
  *  length in the file must never determine the initial allocation. */
-export function* readKeywords(file: string, identity: KeywordIdentity): Generator<void, FrozenKeywords | null> {
+export function* readKeywords(file: string, identity: KeywordIdentity): Generator<void, FrozenKeywords | null, void> {
     const root = path.dirname(path.dirname(file));
     try {
         if (unsafeWriteTarget(root, file)) return null;
@@ -90,7 +90,7 @@ export function* readKeywords(file: string, identity: KeywordIdentity): Generato
     }
 }
 
-function* decode(data: Buffer, identity: KeywordIdentity): Generator<void, FrozenKeywords | null> {
+function* decode(data: Buffer, identity: KeywordIdentity): Generator<void, FrozenKeywords | null, void> {
     const n = data.readUInt32LE(TAG_BYTES);
     if (n > HEADER_LIMIT || HEADER_START + n > data.length) return null;
     const h: Header = JSON.parse(data.toString("utf8", HEADER_START, HEADER_START + n));
@@ -117,7 +117,7 @@ function* decode(data: Buffer, identity: KeywordIdentity): Generator<void, Froze
     const reverseOffsets = column(h.docs + 1), reverseWords = column(h.wordDocs);
 
     let until = performance.now() + SLICE_MS;
-    function* strings(count: number, encoding: BufferEncoding): Generator<void, string[]> {
+    function* strings(count: number, encoding: BufferEncoding): Generator<void, string[], void> {
         if (4 * count > data.length - at) throw new Error("Truncated dictionary");
         const values = new Array<string>(count);
         for (let i = 0; i < count; i++) {
@@ -141,7 +141,7 @@ function* decode(data: Buffer, identity: KeywordIdentity): Generator<void, Froze
         pairs, pairOffsets, pairDocs, reverseOffsets, reverseWords };
 }
 
-function* blocks(identity: KeywordIdentity, index: FrozenKeywords): Generator<Buffer> {
+function* blocks(identity: KeywordIdentity, index: FrozenKeywords): Generator<Buffer, void, void> {
     const { rowCount, docs, lengths, fileIds, files, words, wordOffsets, wordDocs, tf, df,
         pairs, pairOffsets, pairDocs, reverseOffsets, reverseWords } = index;
     const header: Header = {
@@ -188,7 +188,7 @@ function* blocks(identity: KeywordIdentity, index: FrozenKeywords): Generator<Bu
 /** A cancelled generator must be closed with return() (also done by for-of
  * on break). Never unlink a temp created by a different writer. */
 export function* writeKeywords(file: string, identity: KeywordIdentity, index: FrozenKeywords,
-    current: () => boolean, commit: (publish: () => void) => boolean): Generator<void, boolean | "oversized"> {
+    current: () => boolean, commit: (publish: () => void) => boolean): Generator<void, boolean | "oversized", void> {
     const root = path.dirname(path.dirname(file));
     const temp = `${file}.${crypto.randomBytes(12).toString("hex")}.tmp`;
     let fd: number | undefined, opened: fs.BigIntStats | undefined;

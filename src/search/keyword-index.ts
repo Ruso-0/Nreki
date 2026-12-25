@@ -88,7 +88,7 @@ export class KeywordIndex {
         return this.rowCount > 0 && this.rowCount <= maxRows && this.docCount <= 524_288 && this.totalTerms <= 32_000_000;
     }
 
-    pack(): Generator<void, FrozenKeywords> {
+    pack(): Generator<void, FrozenKeywords, void> {
         return packKeywords({
             base: this.base, live: this.live, frequency: term => this.frequency(term),
             rowCount: this.rowCount, docCount: this.docCount,

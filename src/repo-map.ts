@@ -220,7 +220,7 @@ export function extractExports(content: string, ext: string): string[] {
     if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].includes(ext)) {
         // export function/class/interface/type/enum/const name
         const declRe = /export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var)\s+(\w+)/g;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = declRe.exec(content)) !== null) {
             exports.add(m[1]);
         }
@@ -254,7 +254,7 @@ export function extractExports(content: string, ext: string): string[] {
     } else if (ext === ".py" || ext === ".pyi") {
         // Python: top-level def/class, `type Name = ...`, and typed module declarations (`Name: TypeAlias = ...`, `X: Final[int]`)
         const pyRe = /^(?:(?:async\s+)?(?:def|class)|type)\s+([A-Za-z]\w*)|^([A-Za-z]\w*)\s*:/gm;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = pyRe.exec(content)) !== null) {
             const sym = m[1] ?? m[2];
             if (sym && !sym.startsWith("_")) exports.add(sym);
@@ -262,7 +262,7 @@ export function extractExports(content: string, ext: string): string[] {
     } else if (ext === ".go") {
         // Go: capitalized names are exported
         const goRe = /^(?:func|type)\s+(?:\([^)]*\)\s+)?([A-Z]\w*)/gm;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = goRe.exec(content)) !== null) {
             exports.add(m[1]);
         }
@@ -278,7 +278,7 @@ export function extractImports(content: string, ext: string): string[] {
 
     if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].includes(ext)) {
         const fromRe = /from\s+["']([^"']+)["']/g;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = fromRe.exec(content)) !== null) {
             imports.add(m[1]);
         }
@@ -292,7 +292,7 @@ export function extractImports(content: string, ext: string): string[] {
         while ((m = sideRe.exec(content)) !== null) imports.add(m[1]);
     } else if (ext === ".py" || ext === ".pyi") {
         const pyFromRe = /^from\s+(\S+)\s+import/gm;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = pyFromRe.exec(content)) !== null) {
             imports.add(m[1]);
         }
@@ -305,7 +305,7 @@ export function extractImports(content: string, ext: string): string[] {
         if (importBlocks) {
             const goRe = /"([^"]+)"/g;
             for (const block of importBlocks) {
-                let m;
+                let m: RegExpExecArray | null;
                 while ((m = goRe.exec(block)) !== null) {
                     imports.add(m[1]);
                 }
@@ -414,7 +414,7 @@ export function computePageRank(
 
 function* pageRankSteps(
     files: string[], importedBy: Map<string, Set<string>>,
-): Generator<void, Map<string, number>> {
+): Generator<void, Map<string, number>, void> {
     const N = files.length;
     let pr = new Map<string, number>();
     if (N === 0) return pr;

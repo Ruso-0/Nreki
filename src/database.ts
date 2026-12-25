@@ -175,7 +175,7 @@ export class NrekiDB {
     private oversizedGeneration: string | null = null;
     private keywordTimer?: NodeJS.Timeout;
     private keywordTurn?: NodeJS.Immediate;
-    private keywordWriter?: Generator<void>;
+    private keywordWriter?: Generator<void, void, void>;
     private keywordBuild: Promise<void> | null = null;
     /** Absolute project root; path boosts are computed relative to it. */
     private projectRoot: string | null;
@@ -797,7 +797,7 @@ export class NrekiDB {
 
     /** One length-framed stream, including NULL vs empty and bytes following a NUL.
      * Do not retain SQL statements across yields: a concurrent export finalizes them. */
-    private *keywordIdentity(): Generator<void, KeywordIdentity | null> {
+    private *keywordIdentity(): Generator<void, KeywordIdentity | null, void> {
         const identity = this.keywordOwner();
         if (!identity) return null;
         const count = this.chunkCount();
@@ -850,7 +850,7 @@ export class NrekiDB {
         return { ...identity, rows: hash.update(buf.subarray(0, at)).digest("hex") };
     }
 
-    private *restoreKeywords(): Generator<void, boolean> {
+    private *restoreKeywords(): Generator<void, boolean, void> {
         if (!this.projectRoot || this.dbPath === ":memory:" || this.closed) return false;
         const generation = this.chunkGeneration;
         const stale = () => this.closed || this.kwIndexLoaded || generation !== this.chunkGeneration;
@@ -935,7 +935,7 @@ export class NrekiDB {
         try { this.kwIndex.deleteBulk(ids); } catch { this.forgetKeywords(); }
     }
 
-    private *saveKeywords(): Generator<void> {
+    private *saveKeywords(): Generator<void, void, void> {
         const index = this.kwIndex, revision = this.chunkGeneration;
         const current = () => !this.closed && !this.closing && this.noSaveReason === null && this.peerSchema === null &&
             revision === this.chunkGeneration && this.savedChunkGeneration === revision && this.kwIndex === index;
@@ -975,7 +975,7 @@ export class NrekiDB {
         }
     }
 
-    private *keywordPages(mode: KeywordPreparation = "lookup"): Generator<void> {
+    private *keywordPages(mode: KeywordPreparation = "lookup"): Generator<void, void, void> {
         const generation = this.chunkGeneration;
         // The background scan already tried the snapshot before checking files.
         // Avoid a second pass over the same rows on a miss.
@@ -2245,7 +2245,7 @@ export class NrekiDB {
      * Collect NUL slots so SQLite searches the full value even when a binding
      * exposes only the prefix. The JS matcher still sees the same body as SQL.
      */
-    *matchesChunkSlots(cache: FastGrepRAMCache, nulIds: number[]): Generator<void, boolean> {
+    *matchesChunkSlots(cache: FastGrepRAMCache, nulIds: number[]): Generator<void, boolean, void> {
         this.verifiedSlots = undefined;
         const { chunkIds: ids, rawCodes: texts, version } = cache;
         const generation = this.chunkGeneration;
