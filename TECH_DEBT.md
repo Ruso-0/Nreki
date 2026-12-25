@@ -22,22 +22,18 @@ remediar.
 
 ---
 
-## Testing / Mocks (Deferred for post-v10.19.0 Corpus)
+## Testing / Mocks (RESOLVED 2026-12-25)
 
 - **Files**: `tests/router.test.ts`, `tests/backward-compat.test.ts`
-- **Issue**: `mockEngine` utiliza escape de tipos (`as any`) para evitar
+- **Issue**: `mockEngine` utilizaba un escape de tipos (`as any`) para evitar
   implementar la interface completa de `NrekiEngine` (~30 métodos públicos).
-- **Cause**: limitación de inferencia de tipos en `vi.fn()` de Vitest cuando
-  se mockean interfaces complejas.
-- **Risk**: si `NrekiEngine` evoluciona, los mocks no detectan el desfase
+- **Risk**: si `NrekiEngine` evolucionaba, los mocks no detectaban el desfase
   en compile-time.
-- **Remediation**: extraer factory type-safe (ej. `tests/helpers/mock-engine.ts`)
-  con cobertura completa de la interface, importando tipos auxiliares
-  (`RepoMap`, `DependencyGraph`, `ChunkRecord`, `FastGrepHit`, `SessionReport`,
-  `IndexStats`, `ParseResult`).
+- **Remediation**: las pruebas usan `tests/router-parts.ts`: un `NrekiEngine`
+  de verdad que no abre ningún índice, con las respuestas que cada prueba
+  decide puestas con `vi.spyOn`. Si un método cambia de nombre o de respuesta,
+  las pruebas dejan de compilar.
 - **Registered**: sprint v10.18.1
-- **Planned remediation**: sprint dedicado post-v10.19.0 (Corpus Baseline)
-- **Estimated effort**: 5-6 commits
 
 ---
 
