@@ -68,8 +68,9 @@ describe("compiler host: parsed files are kept across program builds", () => {
         expect((await edit("other.ts", "export const o = 2;\n")).safe).toBe(true); // dep.ts is cached now
 
         fs.writeFileSync(path.join(dir, "dep.ts"), "export const x: string = \"s\";\n"); // IDE save, git checkout...
-        const asNumber = await edit("app.ts", "import { x } from \"./dep\";\nexport const a: number = x + 1;\n");
-        expect(asNumber.safe).toBe(false); // x is a string now
+        // With an error of its own: the one that app.ts has now, a string in a number, came with that change.
+        const asNumber = await edit("app.ts", "import { x } from \"./dep\";\nexport const a: string = x.toFixed();\n");
+        expect(asNumber.structured?.map(e => e.code)).toEqual(["TS2551"]); // x is a string now
         const asString = await edit("app.ts", "import { x } from \"./dep\";\nexport const a: string = x.toUpperCase();\n");
         expect(asString.errorText ?? "").toBe("");
         expect(asString.safe).toBe(true);
