@@ -426,7 +426,8 @@ export class CodeBefore {
         }
     }
 
-    private nodeBefore(node: ts.Node, sf: ts.SourceFile): ts.Node | undefined {
+    /** What a declaration of the edited code was, if it is not a new one. */
+    public nodeBefore(node: ts.Node, sf: ts.SourceFile): ts.Node | undefined {
         const old = this.files.get(sf.fileName);
         if (old === sf) return node;
         if (old && !this.was.has(sf)) this.pair(namesIn(old), namesIn(sf)); // parsed again, with the same text

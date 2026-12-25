@@ -206,17 +206,13 @@ interface ContractWalk {
 }
 
 import { detectFileSignatureRegressions } from "../ttrd.js";
-import { asksForPackage, dependenciesMissing } from "../missing-dependencies.js";
+import { dependenciesMissing, withoutEnvironmentErrors } from "../missing-dependencies.js";
 import { TsErrorBaseline, errorText, withoutSuggestion } from "./ts-error-baseline.js";
+import { MissingTypes, isErrorType } from "./ts-missing-types.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
 import { logger } from "../../utils/logger.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
-
-/** An unresolved symbol has the Any flag too, but isn't the type of JSON.parse or an explicit any. */
-function isErrorType(value: ts.Type): boolean {
-    return !!(value.flags & ts.TypeFlags.Any) && "intrinsicName" in value && value.intrinsicName === "error";
-}
 
 /** Compare exports before a syntax-only write using the same contract rules as the project kernel. */
 export async function standaloneContractError(
@@ -244,9 +240,9 @@ export async function standaloneContractError(
         proposedContent,
         baseContent: original.get(targetFile) ?? null,
     }));
-    const sub = await backend.validateEnclosingSubconfigs(subEdits);
-    if (sub.errors.length > 0) {
-        return `NREKI: ${sub.errors.map(e => `${e.file}:${e.line}:${e.column} ${e.code} - ${e.message}`).join("; ")}`;
+    const sub = await backend.validateEnclosingSubconfigs(subEdits), errors = withoutEnvironmentErrors(sub.errors, projectRoot);
+    if (errors.length > 0) {
+        return `NREKI: ${errors.map(e => `${e.file}:${e.line}:${e.column} ${e.code} - ${e.message}`).join("; ")}`;
     }
     if (sub.regressions.length > 0) {
         return "NREKI: edit weakens exported type safety for " + sub.regressions.map(describeContractChange).join("\n");
@@ -889,34 +885,6 @@ export class TsCompilerWrapper {
     }
 
     // ─── Diagnostic Methods (moved from kernel) ───
-
-    /** The installation can deprive a callback of its contextual type. It cannot
-     * justify dropping unrelated untyped parameters, even in the same file. */
-    private lostCallbackContext(diag: ts.Diagnostic, program: ts.Program): boolean {
-        if ((diag.code !== 7006 && diag.code !== 7031) || !diag.file || diag.start === undefined) return false;
-        const pos = diag.start;
-        const checker = program.getTypeChecker();
-        let node: ts.Node | undefined = diag.file;
-        let unresolved = false;
-        while (node) {
-            // A local declaration starts its own context. A callback inside that
-            // declaration can in turn get its parameter types from a missing API.
-            if (ts.isFunctionDeclaration(node) || ts.isVariableDeclaration(node)) unresolved = false;
-            const source = ts.isCallExpression(node) || ts.isNewExpression(node) ? node.expression
-                : ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) ? node.type : undefined;
-            if (source && isErrorType(checker.getTypeAtLocation(source))) unresolved = true;
-            node = ts.forEachChild(node, child => child.pos <= pos && pos < child.end ? child : undefined);
-        }
-        return unresolved && dependenciesMissing(diag.file.fileName, this.projectRoot);
-    }
-
-    /** The installation causes it, not the edit. An unknown name that asks for a
-     * package reads as a typo once the file has a similar one (`Buffer`, next to a `buffer`). */
-    private missesPackages(diag: ts.Diagnostic, program: ts.Program): boolean {
-        const { code } = withoutSuggestion(diag);
-        if (diag.file && code !== diag.code && asksForPackage(code)) return dependenciesMissing(diag.file.fileName, this.projectRoot);
-        return this.lostCallbackContext(diag, program);
-    }
 
     private toStructured(diag: ts.Diagnostic): NrekiStructuredError {
         const pos = diag.file && diag.start != null
@@ -1712,14 +1680,13 @@ export class TsCompilerWrapper {
 
             const postBuilder = snapshot(afterOverlay);
             const postProg = postBuilder.getProgram();
-            const added = before.compare(postProg);
+            const added = before.compare(postProg), left: ts.Diagnostic[] = [];
             for (const sf of postProg.getSourceFiles()) {
                 if (postProg.isSourceFileDefaultLibrary(sf) || NODE_MODULES_PATH.test(sf.fileName)) continue;
                 if (sf.isDeclarationFile && !targetKeys.has(norm(sf.fileName)) && parsed.options.skipLibCheck) continue;
-                for (const d of added([...postProg.getSyntacticDiagnostics(sf), ...postBuilder.getSemanticDiagnostics(sf)].filter(countsForEdit))) {
-                    if (!this.missesPackages(d, postProg)) errors.push(this.toStructured(d));
-                }
+                left.push(...added([...postProg.getSyntacticDiagnostics(sf), ...postBuilder.getSemanticDiagnostics(sf)].filter(countsForEdit)));
             }
+            errors.push(...new MissingTypes(postProg, subWrapper.host, this.projectRoot, before).without(left).map(d => this.toStructured(d)));
 
             const postContracts = await subWrapper.extractCanonicalTypes(targetSet);
             regressions.push(...subWrapper.computeTypeRegressions(preContracts, postContracts));
@@ -1917,7 +1884,7 @@ export class TsCompilerWrapper {
         // Store raw diagnostics for attemptAutoHealing bridge (until Act 5)
         this.lastRawDiagnostics = fatalErrors;
 
-        return fatalErrors.filter(d => !this.missesPackages(d, program)).map(d => this.toStructured(d));
+        return new MissingTypes(program, this.host, this.projectRoot, this.baseline).without(fatalErrors).map(d => this.toStructured(d));
     }
 
     // Safe fix whitelist: only 100% structural fixes that don't mutate business logic.

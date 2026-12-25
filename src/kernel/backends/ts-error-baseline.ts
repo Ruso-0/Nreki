@@ -406,6 +406,7 @@ export class TsErrorBaseline {
     private readonly byFile = new Map<string, SeenError[]>();
     private readonly files: readonly ts.SourceFile[];
     private readonly folders: RegExp;
+    private texts?: ReadonlySet<string>;
     private count = 0;
 
     /** `program`: the one these errors come from. Only its files are kept, not its checker. */
@@ -418,7 +419,42 @@ export class TsErrorBaseline {
     public add(diag: ts.Diagnostic): void {
         const seen = this.seen(diag), others = this.byFile.get(seen.file);
         if (others) others.push(seen); else this.byFile.set(seen.file, [seen]);
+        this.texts = undefined;
         this.count++;
+    }
+
+    /** Whether the project had an error that says the same, in any place. */
+    public has(diag: ts.Diagnostic): boolean {
+        this.texts ??= new Set([...this.byFile.values()].flat().map(e => e.text));
+        return this.texts.has(this.seen(diag).text);
+    }
+
+    /** What each thing of the edited `program` was. */
+    public codeBefore(program: ts.Program): CodeBefore {
+        return new CodeBefore(this.files, program);
+    }
+
+    /**
+     * The files as they were. The new ones of the edit are there too: with the same files TypeScript has far less to do again.
+     * It is made when somebody asks for it: to keep it would take the memory of two projects.
+     */
+    public programBefore(program: ts.Program, host: ts.CompilerHost): ts.Program {
+        const files = new Map(this.files.map(file => [file.fileName, file])), folders = new Map<string, boolean>();
+        const goneFiles = [...files.keys()].filter(name => !program.getSourceFile(name));
+        return ts.createProgram({
+            rootNames: [...program.getRootFileNames(), ...goneFiles], options: program.getCompilerOptions(), oldProgram: program,
+            host: {
+                ...host,
+                fileExists: name => files.has(name) || host.fileExists(name),
+                getSourceFile: (name, ...how) => files.get(name) ?? program.getSourceFile(name) ?? host.getSourceFile(name, ...how),
+                // TypeScript asks for the same `node_modules` folders with each package that is not there.
+                directoryExists: name => {
+                    let known = folders.get(name);
+                    if (known === undefined) folders.set(name, known = host.directoryExists?.(name) ?? true);
+                    return known;
+                },
+            },
+        });
     }
 
     public get size(): number {
@@ -429,7 +465,7 @@ export class TsErrorBaseline {
     public compare(program: ts.Program): (diags: readonly ts.Diagnostic[]) => ts.Diagnostic[] {
         const accounts = new Accounts();
         let code: CodeBefore | undefined;
-        const codeBefore = (): CodeBefore => code ??= new CodeBefore(this.files, program);
+        const codeBefore = (): CodeBefore => code ??= this.codeBefore(program);
         return diags => {
             const now = diags.map(d => this.seen(d));
             const old = [...new Set(now.map(e => e.file))].flatMap(file => this.byFile.get(file) ?? []);
