@@ -50,6 +50,7 @@ const SAFE_ENV_KEYS = [
 
 import type { LspCodeAction, LspDiagnostic, LspRange, LspTextEdit } from "../types.js";
 import { asError, messageOf } from "../../utils/errors.js";
+import { type Chunks, onText } from "../../utils/chunks.js";
 
 interface RpcRequest {
     jsonrpc: "2.0";
@@ -311,24 +312,21 @@ export abstract class LspSidecarBase {
                 });
 
                 // Capture stderr for debugging
-                if (this.proc.stderr) {
-                    this.proc.stderr.on("data", (chunk: Buffer) => {
-                        const msg = chunk.toString("utf-8").trim();
-                        if (msg) logger.debug(`[${this.languageId}] ${msg}`);
-                    });
-                }
+                onText(this.proc.stderr, text => {
+                    const msg = text.trim();
+                    if (msg) logger.debug(`[${this.languageId}] ${msg}`);
+                });
 
                 // JSON-RPC frame parser
-                if (this.proc.stdout) {
-                    this.proc.stdout.on("data", (chunk: Buffer) => this.handleData(chunk));
-                }
+                const answers: Chunks | null = this.proc.stdout;
+                answers?.on("data", chunk => this.handleData(typeof chunk === "string" ? Buffer.from(chunk) : chunk));
 
                 // Clean exit: no redundant kill, prevent Windows ESRCH crash
                 this.proc.on("exit", () => {
                     this.cleanupState(`[NREKI] ${this.command[0]} process exited unexpectedly`);
                 });
 
-                this.handshake().then(resolve, reject);
+                this.handshake().then(resolve, error => reject(asError(error)));
             } catch (e) {
                 const errMsg = messageOf(e);
                 this.cleanupState(`[NREKI] Synchronous boot failure for ${this.command[0]}: ${errMsg}`);
@@ -580,8 +578,8 @@ export abstract class LspSidecarBase {
             .sort((a, b) => (this.lastUse.get(a) ?? 0) - (this.lastUse.get(b) ?? 0))
             .slice(0, excess);
         for (const key of idle) {
-            const opened = this.openedFiles.get(key)!;
-            this.notifyLsp("textDocument/didClose", { textDocument: { uri: opened.uri } });
+            const opened = this.openedFiles.get(key);
+            if (opened) this.notifyLsp("textDocument/didClose", { textDocument: { uri: opened.uri } });
             this.forgetDocument(key);
         }
     }

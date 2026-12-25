@@ -8,7 +8,8 @@ export class AsyncMutex {
             let settled = false;
             let timer: NodeJS.Timeout;
             const release = () => {
-                if (this.queue.length > 0) this.queue.shift()!();
+                const next = this.queue.shift();
+                if (next) next();
                 else this.locked = false;
             };
             const doResolve = () => {

@@ -69,10 +69,10 @@ const MAX_IMPORT_ENTRIES = 100_000;
 const ENTRY_MAX_AGE_MS = 5 * 60_000;
 
 /** Checks that only add errors when on: a config with one on where the main one has it off is stricter. */
-const STRICT_FAMILY = [
+const STRICT_FAMILY: readonly string[] = [
     "noImplicitAny", "noImplicitThis", "strictNullChecks", "strictFunctionTypes", "strictBindCallApply",
     "strictPropertyInitialization", "strictBuiltinIteratorReturn", "alwaysStrict", "useUnknownInCatchVariables",
-] as const;
+];
 const EXTRA_CHECKS = [
     "exactOptionalPropertyTypes", "noUncheckedIndexedAccess", "noImplicitReturns", "noImplicitOverride",
     "noPropertyAccessFromIndexSignature", "noFallthroughCasesInSwitch", "noUnusedLocals", "noUnusedParameters",
@@ -88,7 +88,7 @@ const SAME_VALUE_OPTIONS = [
 
 /** True when `other` can report an error `main` does not for the same file. */
 export function checksDifferently(main: ts.CompilerOptions, other: ts.CompilerOptions): boolean {
-    const on = (o: ts.CompilerOptions, k: string): boolean => (o[k] ?? (STRICT_FAMILY.includes(k as never) ? o.strict : undefined)) === true;
+    const on = (o: ts.CompilerOptions, k: string): boolean => (o[k] ?? (STRICT_FAMILY.includes(k) ? o.strict : undefined)) === true;
     for (const k of [...STRICT_FAMILY, ...EXTRA_CHECKS]) if (on(other, k) && !on(main, k)) return true;
     // Unreachable code / unused labels are errors only when explicitly false.
     for (const k of ["allowUnreachableCode", "allowUnusedLabels"]) if (other[k] === false && main[k] !== false) return true;
@@ -170,8 +170,10 @@ export class OtherConfigScanner {
         const queue: Array<{ dir: string; depth: number }> = [{ dir: this.projectRoot, depth: 0 }];
         let tooDeep: string | null = null;
         let visited = 0;
-        while (queue.length > 0 && visited < maxDirs) {
-            const { dir, depth } = queue.shift()!;
+        while (visited < maxDirs) {
+            const next = queue.shift();
+            if (!next) break;
+            const { dir, depth } = next;
             visited++;
             let entries: fs.Dirent[];
             try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
@@ -260,8 +262,8 @@ export class OtherConfigScanner {
 
     /** The main config's options and resolution cache, as the other configs have theirs. */
     private mainEntry(mainConfig: string, mainOptions: ts.CompilerOptions): { cacheId: string; entry: ParsedConfig } {
-        const known = this.mainResolution;
-        if (!known || known.file !== mainConfig || known.options !== mainOptions) {
+        let main = this.mainResolution;
+        if (!main || main.file !== mainConfig || main.options !== mainOptions) {
             this.mainGeneration++;
             const entry: ParsedConfig = {
                 mtimeMs: 0,
@@ -270,9 +272,9 @@ export class OtherConfigScanner {
                 cache: ts.createModuleResolutionCache(path.dirname(mainConfig), f => (ts.sys.useCaseSensitiveFileNames ? f : f.toLowerCase()), mainOptions),
                 error: false,
             };
-            this.mainResolution = { file: mainConfig, options: mainOptions, entry };
+            this.mainResolution = main = { file: mainConfig, options: mainOptions, entry };
         }
-        return { cacheId: `main:${this.mainGeneration}:${mainConfig}`, entry: this.mainResolution!.entry };
+        return { cacheId: `main:${this.mainGeneration}:${mainConfig}`, entry: main.entry };
     }
 
     /**
@@ -320,8 +322,8 @@ export class OtherConfigScanner {
         }
         const keys = new Set(targetKeys);
         const pending = [...targetKeys];
-        while (pending.length > 0) {
-            for (const importer of importedBy.get(pending.pop()!) ?? []) {
+        for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+            for (const importer of importedBy.get(file) ?? []) {
                 if (keys.has(importer)) continue;
                 keys.add(importer);
                 pending.push(importer);

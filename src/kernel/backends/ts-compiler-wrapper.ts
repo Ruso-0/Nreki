@@ -258,6 +258,8 @@ import {
 } from "../project-config.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
 import { messageOf } from "../../utils/errors.js";
+import { present } from "../../utils/present.js";
+import { nameOf } from "../../utils/ts-nodes.js";
 
 /** Compare exports before a syntax-only write using the same contract rules as the project kernel. */
 export async function standaloneContractError(
@@ -438,6 +440,13 @@ const importFixModule = (description: string): string => {
     return (m ? m[1] : description).replace(/^node:/, "");
 };
 
+/** TypeScript looks for it, and its type of the host does not have it. */
+type CompilerHostWithMtime = ts.CompilerHost & { getModifiedTime?: (fileName: string) => Date };
+
+/** Which kind of type it is, by its flags, as TypeScript tells them apart. */
+const isObjectType = (type: ts.Type): type is ts.ObjectType => (type.flags & ts.TypeFlags.Object) !== 0;
+const isReference = (type: ts.Type): type is ts.TypeReference => isObjectType(type) && (type.objectFlags & ts.ObjectFlags.Reference) !== 0;
+
 export class TsCompilerWrapper {
     readonly name = "TypeScript-Strada";
 
@@ -447,9 +456,10 @@ export class TsCompilerWrapper {
     };
 
     // ─── Compiler State (owned by backend, referenced by kernel) ───
-    public compilerOptions!: ts.CompilerOptions;
-    public rootNames!: Set<string>;
-    public tsBuildInfoPath!: string;
+    /** These three are empty until initConfig() reads the project's config. */
+    public compilerOptions: ts.CompilerOptions = {};
+    public rootNames = new Set<string>();
+    public tsBuildInfoPath = "";
     /** Files the tsconfig itself selects (include/files minus exclude), for honest coverage claims. */
     private configuredFileNames = new Set<string>();
     private configFile: string | undefined;
@@ -466,12 +476,22 @@ export class TsCompilerWrapper {
     private dtsBaseline = new TsErrorBaseline("");
 
     // ─── Compiler Infrastructure (owned by backend, referenced by kernel) ───
-    public host!: ts.CompilerHost;
-    public originalReadFile!: (fileName: string) => string | undefined;
-    public originalFileExists!: (fileName: string) => boolean;
-    public documentRegistry!: ts.DocumentRegistry;
-    /** It keeps its own count of the documents of the registry: nobody else may release one. */
-    public languageService!: ts.LanguageService;
+    private compilerHost?: ts.CompilerHost;
+    /** What createCompilerInfra() makes, or programUnder() for a backend that only judges an edit. */
+    public get host(): ts.CompilerHost {
+        return present(this.compilerHost, "The compiler is used before it has a host");
+    }
+    /** A backend that only judges an edit has none. It keeps its own count of the documents: nobody else may release one. */
+    private language?: ts.LanguageService;
+
+    // Disk fallbacks for the kernel's VFS closures. Straight from ts.sys, NOT
+    // from the host: createIncrementalCompilerHost is built for ONE
+    // compilation and caches every fileExists() answer and the text of every
+    // .json file for its whole life. In this long-lived server a module
+    // created after a failed import stayed "missing" (TS2307 until restart)
+    // and a JSON module stayed at its first content after being edited.
+    public readonly originalReadFile = (fileName: string): string | undefined => ts.sys.readFile(fileName);
+    public readonly originalFileExists = (fileName: string): boolean => ts.sys.fileExists(fileName);
 
     // ─── Stored from createCompilerInfra for recovery paths ───
     private vfsAdapter?: VfsAdapter;
@@ -513,7 +533,8 @@ export class TsCompilerWrapper {
         let effectiveConfig = configPath;
         const configDir = path.resolve(path.dirname(configPath));
         let parsed = readProjectConfig(configPath, configDir);
-        if (parsed.fileNames.length === 0 && (parsed.projectReferences?.length ?? 0) > 0) {
+        const references = parsed.projectReferences ?? [];
+        if (parsed.fileNames.length === 0 && references.length > 0) {
             const normDir = (d: string): string => {
                 const p = this.toPosix(path.resolve(d));
                 return ts.sys.useCaseSensitiveFileNames ? p : p.toLowerCase();
@@ -524,7 +545,7 @@ export class TsCompilerWrapper {
             const isPrimaryApp = (name: string): boolean =>
                 /\.(?:app|web|client|src|browser|dom)\./i.test(name);
             const candidates: Array<{ file: string; parsed: ProjectConfig; tier: number }> = [];
-            for (const ref of parsed.projectReferences!) {
+            for (const ref of references) {
                 const refFile = path.resolve(ts.resolveProjectReferencePath(ref));
                 if (normDir(path.dirname(refFile)) !== rootDirKey || !ts.sys.fileExists(refFile)) continue;
                 const base = path.basename(refFile);
@@ -623,12 +644,13 @@ export class TsCompilerWrapper {
                 if (normKey(f) === targetKey) return true;
             }
         }
-        if (!this.configFile || !this.configBase) return false;
+        const { configFile, configBase } = this;
+        if (!configFile || !configBase) return false;
         if (ts.sys.fileExists(posixPath)) {
             try {
-                const parsed = readProjectConfig(this.configFile, this.configBase);
+                const parsed = readProjectConfig(configFile, configBase);
                 this.configuredFileNames = new Set(
-                    parsed.fileNames.map((f) => this.toPosix(path.resolve(this.configBase!, f))),
+                    parsed.fileNames.map((f) => this.toPosix(path.resolve(configBase, f))),
                 );
             } catch { return false; }
             if (this.configuredFileNames.has(posixPath)) return true;
@@ -640,7 +662,7 @@ export class TsCompilerWrapper {
             return false;
         }
         if (!treatAsExisting) return false;
-        try { return selects(this.configFile, this.configBase, posixPath); } catch { return false; }
+        try { return selects(configFile, configBase, posixPath); } catch { return false; }
     }
 
     /** The config of the project, if it has to be read again. */
@@ -666,69 +688,52 @@ export class TsCompilerWrapper {
         this.vfsAdapter = vfsAdapter;
 
         // Create base host from TS, pinned to projectRoot (never process.cwd(), which M5 switches).
-        this.host = createProjectHost(this.compilerOptions, {
+        const host: CompilerHostWithMtime = createProjectHost(this.compilerOptions, {
             ...ts.sys,
             getCurrentDirectory: () => projectRoot,
         });
-
-        // Disk fallbacks for the kernel's VFS closures. Straight from ts.sys, NOT
-        // from the host: createIncrementalCompilerHost is built for ONE
-        // compilation and caches every fileExists() answer and the text of every
-        // .json file for its whole life. In this long-lived server a module
-        // created after a failed import stayed "missing" (TS2307 until restart)
-        // and a JSON module stayed at its first content after being edited.
-        this.originalReadFile = (fileName: string) => ts.sys.readFile(fileName);
-        this.originalFileExists = (fileName: string) => ts.sys.fileExists(fileName);
+        this.compilerHost = host;
 
         // Override with VfsAdapter (kernel's eyes)
-        this.host.readFile = (fileName: string): string | undefined => {
+        host.readFile = (fileName: string): string | undefined => {
             // .tsbuildinfo bypasses VFS — it's infrastructure
             if (fileName.endsWith(".tsbuildinfo")) {
-                return this.originalReadFile.call(this.host, fileName);
+                return this.originalReadFile(fileName);
             }
             return vfsAdapter.readFile(fileName);
         };
 
-        this.host.fileExists = (fileName: string): boolean => {
+        host.fileExists = (fileName: string): boolean => {
             return vfsAdapter.fileExists(fileName);
         };
 
-        // Patch 7 (v10.6.1): ts.CompilerHost doesn't declare getModifiedTime
-        // (it's on ts.ModuleResolutionHost). Type-explicit cast via local alias
-        // replaces `as any`.
-        type CompilerHostWithMtime = ts.CompilerHost & {
-            getModifiedTime?: (fileName: string) => Date;
-        };
-        (this.host as CompilerHostWithMtime).getModifiedTime = (fileName: string): Date => {
+        host.getModifiedTime = (fileName: string): Date => {
             return vfsAdapter.getModifiedTime(fileName);
         };
 
-        this.host.directoryExists = (dirName: string): boolean => {
+        host.directoryExists = (dirName: string): boolean => {
             return vfsAdapter.directoryExists(dirName);
         };
 
-        countHidden(this.host);
+        countHidden(host);
         this.installSourceFileCache();
 
-        // DocumentRegistry
-        this.documentRegistry = ts.createDocumentRegistry(
+        const documents = ts.createDocumentRegistry(
             ts.sys.useCaseSensitiveFileNames,
             projectRoot,
         );
-
-        // LanguageService
-        this.languageService = ts.createLanguageService({
+        this.language = ts.createLanguageService({
             getCompilationSettings: () => this.compilerOptions,
             getScriptFileNames: () => Array.from(this.rootNames),
             getScriptVersion: (fileName: string) => vfsAdapter.getScriptVersion(fileName),
             getScriptSnapshot: (fileName: string) => vfsAdapter.getScriptSnapshot(fileName),
             getCurrentDirectory: () => projectRoot,
             getDefaultLibFileName: defaultLibrary,
-            fileExists: this.host.fileExists,
-            readFile: this.host.readFile,
-            directoryExists: this.host.directoryExists,
+            fileExists: host.fileExists,
+            readFile: host.readFile,
+            directoryExists: host.directoryExists,
             readDirectory: ts.sys.readDirectory,
-        }, this.documentRegistry);
+        }, documents);
     }
 
     /**
@@ -810,14 +815,12 @@ export class TsCompilerWrapper {
      * Extracted from NrekiKernel.createLSHost().
      */
     public createLSHost(): ts.LanguageServiceHost {
-        if (!this.vfsAdapter) {
-            throw new Error("[NREKI] Cannot create LSHost: VfsAdapter not initialized. Call createCompilerInfra first.");
-        }
+        const files = present(this.vfsAdapter, "Cannot create LSHost: VfsAdapter not initialized. Call createCompilerInfra first.");
         return {
             getCompilationSettings: () => this.compilerOptions,
             getScriptFileNames: () => Array.from(this.rootNames),
-            getScriptVersion: (fileName: string) => this.vfsAdapter!.getScriptVersion(fileName),
-            getScriptSnapshot: (fileName: string) => this.vfsAdapter!.getScriptSnapshot(fileName),
+            getScriptVersion: (fileName: string) => files.getScriptVersion(fileName),
+            getScriptSnapshot: (fileName: string) => files.getScriptSnapshot(fileName),
             getCurrentDirectory: () => this.projectRoot,
             getDefaultLibFileName: defaultLibrary,
             fileExists: this.host.fileExists,
@@ -876,11 +879,11 @@ export class TsCompilerWrapper {
             logger.warn("Purging builder and LanguageService after early exit. Warm rebuild ~2-5s.");
             this.builderProgram = undefined;
 
-            this.documentRegistry = ts.createDocumentRegistry(
+            const documents = ts.createDocumentRegistry(
                 ts.sys.useCaseSensitiveFileNames,
                 this.projectRoot
             );
-            this.languageService = ts.createLanguageService(this.createLSHost(), this.documentRegistry);
+            this.language = ts.createLanguageService(this.createLSHost(), documents);
             // A full rebuild trusts nothing parsed before the corruption.
             this.sourceFiles.clear();
 
@@ -1196,10 +1199,7 @@ export class TsCompilerWrapper {
             for (const info of checker.getIndexInfosOfType(type)) {
                 if (!this.declaredByLibrary(info.declaration)) walk(info.type);
             }
-            if ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) {
-                const ref = type as ts.TypeReference;
-                walkArguments(checker.getTypeArguments(ref), this.libraryDefaults(ref.target.symbol, checker));
-            }
+            if (isReference(type)) walkArguments(checker.getTypeArguments(type), this.libraryDefaults(type.target.symbol, checker));
         }
 
         if (type.isUnion()) {
@@ -1271,9 +1271,8 @@ export class TsCompilerWrapper {
      * can deliberately serve as markers.
      */
     private isEmptyObjectType(type: ts.Type, checker: ts.TypeChecker): boolean {
-        if (!(type.flags & ts.TypeFlags.Object)) return false;
-        const objectType = type as ts.ObjectType;
-        const declared = objectType.objectFlags & ts.ObjectFlags.Reference ? (type as ts.TypeReference).target : objectType;
+        if (!isObjectType(type)) return false;
+        const declared = isReference(type) ? type.target : type;
         // A library can publish an empty marker interface. A mapped type such as
         // Pick<User, never> is instantiated with the edit's own arguments.
         if (!type.aliasTypeArguments?.length && this.declaredByLibrary((type.aliasSymbol ?? declared.symbol)?.declarations?.[0])) return false;
@@ -1482,14 +1481,14 @@ export class TsCompilerWrapper {
         const program = this.builderProgram.getProgram();
         // Program.emit's 6th parameter, forceDtsEmit (public as LanguageService.getEmitOutput's
         // 3rd): emits the .d.ts in memory even under noEmit or without `declaration`.
-        const emit = program.emit.bind(program) as (
+        const emit: (
             targetSourceFile: ts.SourceFile,
             writeFile: ts.WriteFileCallback,
             cancellationToken: ts.CancellationToken | undefined,
             emitOnlyDtsFiles: boolean,
             customTransformers: ts.CustomTransformers | undefined,
             forceDtsEmit: boolean,
-        ) => ts.EmitResult;
+        ) => ts.EmitResult = program.emit.bind(program);
 
         let declarations: string | null = withDeclarations ? "" : null;
         let globalScope = false;
@@ -1761,8 +1760,8 @@ export class TsCompilerWrapper {
     /** A program with the options of another config, that reads the files through `read` and parses again only what changed. */
     private programUnder(folder: string, options: ts.CompilerOptions, roots: readonly string[], read: ReadHost, old?: ts.Program): ts.Program {
         this.compilerOptions = options;
-        this.host = createProjectHost(options, { ...ts.sys, getCurrentDirectory: () => folder, ...read });
-        countHidden(this.host);
+        this.compilerHost = createProjectHost(options, { ...ts.sys, getCurrentDirectory: () => folder, ...read });
+        countHidden(this.compilerHost);
         this.installSourceFileCache();
         return ts.createProgram(roots.filter(read.fileExists), options, this.host, old);
     }
@@ -1977,8 +1976,8 @@ export class TsCompilerWrapper {
         return this.builderProgram?.getProgram();
     }
 
-    get tsLanguageService(): ts.LanguageService {
-        return this.languageService;
+    get tsLanguageService(): ts.LanguageService | undefined {
+        return this.language;
     }
 
     get isCorrupted(): boolean {
@@ -2127,7 +2126,7 @@ export class TsCompilerWrapper {
     ]);
 
     async getAutoFixes(filePath: string, error: NrekiStructuredError): Promise<BackendFix[]> {
-        if (!this.languageService) return [];
+        if (!this.language) return [];
 
         // Find the matching raw diagnostic (need byte offsets for TS API)
         const errorCode = Number(error.code.replace("TS", ""));
@@ -2152,7 +2151,7 @@ export class TsCompilerWrapper {
 
         let tsFixes: readonly ts.CodeFixAction[];
         try {
-            tsFixes = this.languageService.getCodeFixesAtPosition(
+            tsFixes = this.language.getCodeFixesAtPosition(
                 posixPath, rawDiag.start, rawDiag.start + rawDiag.length,
                 [errorCode], formatOptions, preferences
             );
@@ -2247,8 +2246,8 @@ export class TsCompilerWrapper {
         const full = ts.TypeFormatFlags.NoTruncation;
         const decl = symbol.valueDeclaration ?? symbol.declarations?.[0];
         if (!decl) return null;
-        const typeParams = (d: ts.Declaration | undefined): string => {
-            const tps = (d as ts.DeclarationWithTypeParameterChildren | undefined)?.typeParameters;
+        const typeParams = (d: ts.Declaration & { readonly typeParameters?: ts.NodeArray<ts.TypeParameterDeclaration> } | undefined): string => {
+            const tps = d?.typeParameters;
             return tps && tps.length > 0 ? `<${tps.map(p => p.getText()).join(", ")}>` : "";
         };
         const typeDecl = (kind: ts.SyntaxKind): ts.Declaration | undefined =>
@@ -2322,7 +2321,7 @@ export class TsCompilerWrapper {
     private isHiddenMember(member: ts.Symbol): boolean {
         const d = member.valueDeclaration ?? member.declarations?.[0];
         if (!d) return false;
-        if (ts.isPrivateIdentifier((d as ts.NamedDeclaration).name ?? d)) return true;
+        if (ts.isPrivateIdentifier(nameOf(d) ?? d)) return true;
         return (ts.getCombinedModifierFlags(d) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0;
     }
 

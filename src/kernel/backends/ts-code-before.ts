@@ -8,6 +8,7 @@
  */
 import * as crypto from "crypto";
 import * as ts from "typescript";
+import { nameOf } from "../../utils/ts-nodes.js";
 
 export const sha256 = (text: string): string => crypto.createHash("sha256").update(text).digest("hex");
 
@@ -22,7 +23,7 @@ export function groupBy<T, K>(items: Iterable<T, void, void>, keyOf: (item: T) =
 
 /** The name written in a declaration, or null. */
 function writtenName(node: ts.Node): string | null {
-    const name = (node as ts.NamedDeclaration).name;
+    const name = nameOf(node);
     return name && (ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) ? name.text : null;
 }
 
@@ -197,7 +198,7 @@ function givenName(node: ts.Node, ancestors: readonly ts.Node[], sf: ts.SourceFi
 function namesIn(sf: ts.SourceFile): Named {
     const all: Named = { name: "", node: sf, file: sf, module: "", holds: [] };
     const ancestors: ts.Node[] = [];
-    const rest = [{ node: sf as ts.Node, holder: all, module: "", depth: 0 }];
+    const rest: Array<{ node: ts.Node; holder: Named; module: string; depth: number }> = [{ node: sf, holder: all, module: "", depth: 0 }];
     for (let next = rest.pop(); next; next = rest.pop()) {
         const { node, depth } = next;
         let { holder, module } = next;
@@ -231,7 +232,7 @@ function unitAt(sf: ts.SourceFile, pos: number): { unit: ts.Node; holder: ts.Nod
 }
 
 function wordsBesidesName({ node, file }: Named): string[] {
-    const own = ts.isStringLiteralLike(node) ? node : (node as ts.NamedDeclaration).name;
+    const own = ts.isStringLiteralLike(node) ? node : nameOf(node);
     return readCode(node, file, (name, outside) => name === own && !outside ? "" : asWritten(name), true).flatMap(({ text }) => wordsIn(text));
 }
 
@@ -455,7 +456,7 @@ export class CodeBefore {
             const isItsOwn = property ? !property.declarations && !isMapped : (type.flags & ts.TypeFlags.Any) !== 0;
             return ts.isArrayBindingPattern(parent.parent) || isItsOwn ? [parent] : inTypes(type);
         }
-        if ((parent as ts.NamedDeclaration).name !== name || ts.isPropertyAccessExpression(parent) || ts.isMetaProperty(parent)) {
+        if (nameOf(parent) !== name || ts.isPropertyAccessExpression(parent) || ts.isMetaProperty(parent)) {
             return checker.getSymbolAtLocation(name)?.declarations ?? [];
         }
         if (ts.isShorthandPropertyAssignment(parent) && !outside) return checker.getShorthandAssignmentValueSymbol(parent)?.declarations ?? [];
