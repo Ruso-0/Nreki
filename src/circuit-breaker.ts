@@ -7,7 +7,7 @@
  * This module monitors tool call patterns and trips a circuit breaker
  * when it detects:
  *   Pattern 1: Same error hash 3+ times in last 10 calls
- *   Pattern 2: 5 refused edits of one file in last 15 calls, or the same change made there 3 times
+ *   Pattern 2: 5 refused edits of one file in last 15 calls (one that goes in is progress)
  *   Pattern 3: Alternating write→test→fail cycle 3+ times
  *   Pattern 4: Per-file failure threshold (3+ errors on same file, even across different actions)
  */
@@ -240,6 +240,11 @@ export class CircuitBreaker {
             else counts.delete(filePath);
         }
 
+        // Only a failure completes a loop. A call that went well would trip in silence, and the next
+        // one would be refused for it without being looked at.
+        const last = history.at(-1);
+        if (!last?.errorHash) return { tripped: false, reason: "", level: 0 };
+
         // Pattern 1: Same error hash appears 3+ times in last 10 calls
         const recentErrors = history.slice(-SAME_ERROR_WINDOW);
         const errorCounts = new Map<string, { count: number; file: string | null }>();
@@ -262,22 +267,13 @@ export class CircuitBreaker {
             }
         }
 
-        // Pattern 2: an edit that gets nowhere. One that goes in is progress, however many came before
-        // it, unless the same change was already made there: something keeps taking it out.
-        const last = history.at(-1);
-        if (last?.filePath && this.isMutation(last.toolName)) {
-            const edits = history.slice(-EDITS_WINDOW).filter(r => r.filePath === last.filePath && this.isMutation(r.toolName));
-            const refused = edits.filter(r => r.errorHash !== null).length;
-            if (last.errorHash && refused >= REFUSED_EDITS_THRESHOLD) {
+        // Pattern 2: edits of one file refused again and again, with other calls in between
+        if (last.filePath && this.isMutation(last.toolName)) {
+            const refused = history.slice(-EDITS_WINDOW)
+                .filter(r => r.errorHash && r.filePath === last.filePath && this.isMutation(r.toolName)).length;
+            if (refused >= REFUSED_EDITS_THRESHOLD) {
                 return this.trip(
                     `${refused} edits of ${last.filePath} were refused in the last ${EDITS_WINDOW} calls. ` +
-                    `Stop and ask the human for guidance.`
-                );
-            }
-            const made = edits.filter(r => r.errorHash === null && r.change === last.change).length;
-            if (!last.errorHash && last.change && made >= SAME_CHANGE_THRESHOLD) {
-                return this.trip(
-                    `The same change was made ${made} times in ${last.filePath} in the last ${EDITS_WINDOW} calls. ` +
                     `Stop and ask the human for guidance.`
                 );
             }
@@ -303,6 +299,22 @@ export class CircuitBreaker {
         }
 
         return { tripped: false, reason: "", level: 0 };
+    }
+
+    /**
+     * What to tell an edit that just went in when the same change keeps going in; "" if it does not.
+     * It is only told: the edit is good, and so may be the next one.
+     */
+    repeatedChange(): string {
+        const recent = this.state.history.slice(-EDITS_WINDOW);
+        const last = recent.at(-1);
+        if (!last?.change) return "";
+        const times = recent.filter(r => r.change === last.change && r.filePath === last.filePath && !r.errorHash).length;
+        if (times < SAME_CHANGE_THRESHOLD) return "";
+        return `The same change has gone in ${times} times in the last ${EDITS_WINDOW} calls. ` +
+            "If that is on purpose, such as breaking the code to see a test fail, go on. " +
+            "If not, find out what keeps taking it out (another edit, `undo`, a formatter, another agent) " +
+            "before you make it again, and ask the human if you are going back and forth between two versions.";
     }
 
     /**

@@ -3,7 +3,7 @@
  *
  * Wraps all router tool handlers with automatic loop detection.
  * Records every tool call result and trips the breaker when it detects
- * destructive patterns (repeated errors, edits that get nowhere, doom loops).
+ * destructive patterns (repeated errors, edits refused again and again, doom loops).
  *
  * v3.1.0: 3-level escalation system ("Break & Build"):
  *   Level 1 - Rewrite: stop patching, rewrite the symbol from scratch
@@ -55,6 +55,12 @@ const READ_ONLY_ACTIONS = new Set<string>([
     "pin", "unpin", "reset", "set_plan", "memorize", "engram",
 ]);
 
+/**
+ * The editing actions set isError on every refusal, so their text is not searched either: the
+ * answer of an edit that went in can quote a failure that is not its own (a note about tests that
+ * failed, an old error of the file), and the third one was returned as an error.
+ */
+const EDITING_ACTIONS = new Set<string>(["edit", "batch_edit", "undo"]);
 
 // ─── Level-Specific Payloads ─────────────────────────────────────────
 
@@ -203,7 +209,7 @@ export function wrapWithCircuitBreaker(
     filePath?: string,
     symbolName?: string,
     chronos?: { recordTrip: (file: string, reason: string) => void },
-    /** What an edit asks for, as text: the same change made again and again is a loop too. */
+    /** What an edit asks for, as text, to tell it when the same change keeps going in. */
     change?: string,
 ): Promise<McpToolResponse> {
     const toolAction = `${toolName}:${action}`;
@@ -271,26 +277,28 @@ export function wrapWithCircuitBreaker(
         // heuristic match.
         const isReadOnly = READ_ONLY_ACTIONS.has(action);
         const hasError = response.isError === true ||
-            (!isReadOnly && containsError(responseText));
+            (!isReadOnly && !EDITING_ACTIONS.has(action) && containsError(responseText));
 
-        // Tripped by a call that ran at the same time: that one carries the warning.
-        const warned = cb.getState().tripped;
-        const loopCheck = cb.recordToolCall(
-            toolAction, hasError ? responseText : "", filePath, symbolName, hasError, change,
-        );
-        if (loopCheck.tripped && (hasError || !warned)) {
-            if (chronos && filePath) chronos.recordTrip(filePath, loopCheck.reason);
-            if (loopCheck.level < 3) cb.softReset();
-            const breaker = generateBreakerResponse(
-                loopCheck.level, symbolName ?? null, filePath ?? null, loopCheck.reason,
+        if (hasError) {
+            const loopCheck = cb.recordToolCall(
+                toolAction, responseText, filePath, symbolName, true,
             );
-            const redirect = breaker.content.map(c => c.text ?? "").join("\n");
-            // This edit is in the file, so its answer stays and the warning goes with it. Kept for
-            // later, the warning took the place of the next edit, which nobody had looked at.
-            if (!hasError) return { ...response, content: [{ type: "text" as const, text: `${fullText}\n\n${redirect}` }] };
-            // Keep the error that tripped it: it was replaced by the redirect,
-            // and the agent lost the compiler's message it needed to change course.
-            return { content: [{ type: "text" as const, text: `${closeCodeBlock(responseText)}\n\n${redirect}` }], isError: true };
+
+            if (loopCheck.tripped) {
+                if (chronos && filePath) chronos.recordTrip(filePath, loopCheck.reason);
+                if (loopCheck.level < 3) cb.softReset();
+                const breaker = generateBreakerResponse(
+                    loopCheck.level, symbolName ?? null, filePath ?? null, loopCheck.reason,
+                );
+                // Keep the error that tripped it: it was replaced by the redirect,
+                // and the agent lost the compiler's message it needed to change course.
+                const redirect = breaker.content.map(c => c.text ?? "").join("\n");
+                return { content: [{ type: "text" as const, text: `${closeCodeBlock(responseText)}\n\n${redirect}` }], isError: true };
+            }
+        } else {
+            cb.recordToolCall(toolAction, "", filePath, symbolName, false, change);
+            const repeated = cb.repeatedChange();
+            if (repeated) return { ...response, content: [{ type: "text" as const, text: `${fullText}\n[Repeated change] ${repeated}` }] };
         }
 
         return response;

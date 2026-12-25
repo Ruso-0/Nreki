@@ -96,7 +96,7 @@ The codebase follows a strict **Directed Acyclic Graph** — no circular imports
 | `semantic-edit.ts` | AST-targeted byte-index splicing, ACID batch edits | ~728 |
 | `compressor.ts` | Code compression: AST-exact noise removal (comments, docstrings, logging) → AST skeleton (token filter retired in 12.1.0) | ~900 |
 | `repo-map.ts` | Deterministic repo map with PageRank tiering for prompt caching | ~709 |
-| `circuit-breaker.ts` | Loop detection: error hash, edits that get nowhere, write-test-fail patterns | ~450 |
+| `circuit-breaker.ts` | Loop detection: error hash, refused edits, write-test-fail patterns | ~460 |
 | `chronos-memory.ts` | Technical debt tracking, file fragility (CFI scores), regression ledger | ~331 |
 | `monitor.ts` | Token budget tracking, burn rate prediction, budget alerts | ~360 |
 | `terminal-filter.ts` | ANSI stripping, output deduplication, noise reduction | ~312 |
@@ -254,7 +254,7 @@ Defense-in-depth with 5 independent layers:
 ### 4. Circuit Breaker (`circuit-breaker.ts`)
 Detects 4 failure patterns:
 1. **Error Hash:** Same error repeated 3+ times
-2. **Edits That Get Nowhere:** 5 refused edits of one file in the last 15 calls, or the same change made there 3 times. Other edits that go in are progress and never count
+2. **Refused Edits:** 5 refused edits of one file in the last 15 calls. An edit that goes in never counts; when the same change goes in for the third time, its answer says so
 3. **Write-Test-Fail:** Edit → test → fail → edit cycle
 4. **Per-File Failure:** Single file accumulating failures
 

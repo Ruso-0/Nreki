@@ -4,7 +4,7 @@
  * Covers:
  * - Same error 3x → trips
  * - Different errors → does NOT trip
- * - Edits of one file that get nowhere (refused 5x, same change 3x) → trips; edits that go in → do NOT
+ * - Edits of one file refused 5x → trips; edits that go in → do NOT, and the same change 3x is told
  * - Write→test→fail pattern 3x → trips
  * - Reset clears state
  * - Stats returns correct counts
@@ -134,14 +134,13 @@ describe("CircuitBreaker", () => {
         });
     });
 
-    // ── Pattern 2: Edits of one file that get nowhere ──
+    // ── Pattern 2: Edits of one file refused again and again ──
 
-    describe("Pattern 2: edits of one file that get nowhere", () => {
+    describe("Pattern 2: edits of one file refused again and again", () => {
         const FILE = "src/utils.ts";
         const edit = (change: string, file = FILE) => cb.recordToolCall("nreki_code:edit", "", file, "format", false, change);
         const refused = (error: string, file = FILE) => cb.recordToolCall("nreki_code:batch_edit", error, file, "format", true, "try");
         const read = (file = FILE) => cb.recordToolCall("nreki_code:read", "", file);
-        const undo = () => cb.recordToolCall("nreki_code:undo", "", FILE);
 
         it("lets in twenty edits in a row that each change something new", () => {
             for (let i = 0; i < 20; i++) expect(edit(`change ${i}`).tripped).toBe(false);
@@ -165,34 +164,6 @@ describe("CircuitBreaker", () => {
             for (const name of ["a", "b", "c", "d"]) {
                 expect(refused(`Cannot find name '${name}'`).tripped).toBe(false);
                 expect(edit(`change ${name}`).tripped).toBe(false);
-            }
-        });
-
-        it("trips the third time that the same change is made", () => {
-            for (const change of ["new", "old", "new", "old"]) expect(edit(change).tripped).toBe(false);
-            const third = edit("new");
-            expect(third.tripped).toBe(true);
-            expect(third.reason).toMatch(/^The same change was made 3 times in .*src\/utils\.ts in the last 15 calls/);
-        });
-
-        it("trips the same when each time it is taken out with undo", () => {
-            for (let i = 0; i < 2; i++) {
-                expect(edit("attempt").tripped).toBe(false);
-                expect(undo().tripped).toBe(false);
-            }
-            expect(edit("attempt").tripped).toBe(true);
-        });
-
-        it("counts a change as made only when it went in", () => {
-            refused("Cannot find name 'a'");
-            refused("Cannot find name 'b'");
-            expect(edit("try").tripped).toBe(false);
-        });
-
-        it.each(["by hand", "with undo"])("lets a test be checked by breaking the code and putting it back %s", how => {
-            for (let i = 0; i < 7; i++) {
-                expect(edit(`break guard ${i}`).tripped).toBe(false);
-                expect((how === "with undo" ? undo() : edit(`put guard ${i} back`)).tripped).toBe(false);
             }
         });
 
@@ -222,10 +193,80 @@ describe("CircuitBreaker", () => {
                 read();
             }
         });
+    });
 
-        it("does not mix up edits whose change is not known", () => {
-            for (let i = 0; i < 20; i++) expect(cb.recordToolCall("nreki_code:edit", "", FILE).tripped).toBe(false);
+    // ── The same change, again and again ──
+
+    describe("a change that goes in again and again", () => {
+        const FILE = "src/utils.ts";
+        const edit = (change: string, file = FILE) => cb.recordToolCall("nreki_code:edit", "", file, "format", false, change).tripped;
+        const other = () => cb.recordToolCall("nreki_code:read", "", "src/other.ts");
+
+        it("is told from the third time on, and never trips", () => {
+            for (const change of ["new", "old", "new", "old"]) {
+                expect(edit(change)).toBe(false);
+                expect(cb.repeatedChange()).toBe("");
+            }
+            for (const [i, times] of [3, 3, 4, 4, 5, 5].entries()) {
+                expect(edit(i % 2 ? "old" : "new")).toBe(false);
+                expect(cb.repeatedChange()).toContain(`gone in ${times} times in the last 15 calls`);
+            }
+            expect(cb.getState()).toMatchObject({ tripped: false, escalationLevel: 0 });
+            expect(cb.getStats()).toMatchObject({ loopsDetected: 0, estimatedTokensSaved: 0 });
         });
+
+        it("is told the same when undo takes it out each time", () => {
+            for (let i = 0; i < 2; i++) {
+                edit("attempt");
+                expect(cb.repeatedChange()).toBe("");
+                cb.recordToolCall("nreki_code:undo", "", FILE);
+                expect(cb.repeatedChange()).toBe("");
+            }
+            edit("attempt");
+            expect(cb.repeatedChange()).toContain("gone in 3 times");
+        });
+
+        it("counts only the times that it went in", () => {
+            for (const name of ["a", "b"]) cb.recordToolCall("nreki_code:edit", `Cannot find name '${name}'`, FILE, "format", true, "try");
+            edit("try");
+            expect(cb.repeatedChange()).toBe("");
+        });
+
+        it.each([[12, true], [13, false]])("looks at the last 15 calls: with %i others in between, told = %s", (others, told) => {
+            edit("new");
+            edit("new");
+            for (let i = 0; i < others; i++) other();
+            edit("new");
+            expect(cb.repeatedChange() !== "").toBe(told);
+        });
+
+        it("is counted in each file on its own", () => {
+            for (const file of ["src/a.ts", "src/b.ts", "src/a.ts", "src/b.ts"]) edit("new", file);
+            expect(cb.repeatedChange()).toBe("");
+        });
+
+        it("is not made up when what the edits asked for is not known", () => {
+            for (let i = 0; i < 20; i++) cb.recordToolCall("nreki_code:edit", "", FILE);
+            expect(cb.repeatedChange()).toBe("");
+        });
+
+        it("keeps a hash of the request, not the code in it", () => {
+            edit("const word = 'in the clear';");
+            expect(JSON.stringify(cb.getState().history)).not.toContain("in the clear");
+        });
+    });
+
+    it("is never tripped by a call that went well", () => {
+        // Three equal errors, too far apart to count until the calls between them are purged.
+        const failed = (error: string, file: string) => cb.recordToolCall("nreki_code:read", error, file, undefined, true).tripped;
+        for (const file of ["src/a.ts", "src/b.ts", "src/c.ts"]) {
+            expect(failed("Cannot read it", file)).toBe(false);
+            for (let i = 0; i < 4; i++) cb.recordToolCall("nreki_code:read", "", "src/busy.ts", undefined, false);
+        }
+        expect([1, 2, 3].map(i => failed(`Cannot find part ${"abc"[i - 1]}`, "src/busy.ts"))).toEqual([false, false, true]);
+        cb.softReset();
+        expect(cb.recordToolCall("nreki_code:edit", "", "src/new.ts", "format", false, "new").tripped).toBe(false);
+        expect(cb.getState().tripped).toBe(false);
     });
 
     // ── Pattern 3: Write→Test→Fail cycle ──

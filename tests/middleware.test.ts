@@ -232,15 +232,15 @@ describe("Circuit Breaker Middleware", () => {
         expect(state.escalationLevel).toBe(0);
     });
 
-    it("should still trip on text matching for write actions (edit, batch_edit) - preserved behavior", async () => {
-        // For write actions (edit, batch_edit), containsError() text matching
-        // remains active. Repeated error responses indicate a doom loop and
-        // SHOULD trip the breaker. This preserves the existing behavior.
+    it("should trip on write actions (edit, batch_edit) that are refused", async () => {
+        // Their handlers set isError on every refusal. The words of the answer alone
+        // do not count: an edit that went in can quote them ("edits that go in", below).
         const handler = async (): Promise<McpToolResponse> => ({
             content: [{
                 type: "text",
                 text: "TypeError: assignment failed at line 42",
             }],
+            isError: true,
         });
 
         // 3 calls to trigger breaker on write action
@@ -275,54 +275,57 @@ describe("Circuit Breaker Middleware", () => {
     });
 
     describe("edits that go in", () => {
-        const ANSWER = `Edit applied.\n${"a long answer ".repeat(300)}`;
-        const trips: Array<[file: string, reason: string]> = [];
-        const chronos = { recordTrip: (file: string, reason: string) => { trips.push([file, reason]); } };
+        const ANSWER = `[OK] foo.ts modified: foo\n${"a long answer ".repeat(300)}`;
+        const trips: string[] = [];
+        const chronos = { recordTrip: (file: string) => { trips.push(file); } };
         beforeEach(() => { trips.length = 0; });
 
-        const accepted = async (): Promise<McpToolResponse> => ({ content: [{ type: "text", text: ANSWER }] });
-        const edit = (change: string, file = "src/foo.ts", handler = accepted) =>
-            wrapWithCircuitBreaker(cb, "nreki_code", "batch_edit", handler, file, "foo", chronos, change);
-        const texts = (response: McpToolResponse) => response.content.map(part => part.text);
-        /** Puts a change in and takes it out until it is made for the third time. */
-        const loop = async () => {
-            for (const change of ["new", "old", "new", "old"]) expect(texts(await edit(change))).toEqual([ANSWER]);
-            return edit("new");
-        };
+        const answers = (text: string, isError?: boolean) => async (): Promise<McpToolResponse> => ({ content: [{ type: "text", text }], ...(isError ? { isError } : {}) });
+        const edit = (change: string, handler = answers(ANSWER), action = "batch_edit") =>
+            wrapWithCircuitBreaker(cb, "nreki_code", action, handler, "src/foo.ts", "foo", chronos, change);
 
-        it("warns in the edit that completes a loop, and lets the next one in", async () => {
-            const last = await loop();
-            expect(last.isError).toBeFalsy();
-            expect(last.content).toHaveLength(1);
-            expect(last.content[0].text.startsWith(`${ANSWER}\n\n**BREAK & BUILD - LEVEL 1**`)).toBe(true);
-            expect(last.content[0].text).toContain("The same change was made 3 times");
-            expect(trips).toHaveLength(1);
-            expect(trips[0].join(": ")).toMatch(/^src\/foo\.ts: The same change was made 3 times/);
-            expect(texts(await edit("something else", "src/bar.ts"))).toEqual([ANSWER]);
+        it("says that the same change keeps going in, and holds nothing against the edits that follow", async () => {
+            for (const change of ["new", "old", "new", "old"]) expect(await edit(change)).toEqual(await answers(ANSWER)());
+            for (let i = 0; i < 20; i++) {
+                const { isError, content } = await edit(i % 2 ? "old" : "new");
+                expect(isError).toBeFalsy();
+                expect(content).toHaveLength(1);
+                expect(content[0].text.startsWith(`${ANSWER}\n[Repeated change] The same change has gone in `)).toBe(true);
+                expect(content[0].text).not.toMatch(/BREAK & BUILD|HARD STOP/);
+            }
+            const more = await edit("new", async () => ({ content: [{ type: "text", text: ANSWER }], structuredContent: { files: 1 } }));
+            expect(more.content[0].text).toContain("[Repeated change]");
+            expect(more.structuredContent).toEqual({ files: 1 });
+            expect(await edit("something else")).toEqual(await answers(ANSWER)());
+            expect(cb.getState()).toMatchObject({ tripped: false, escalationLevel: 0 });
+            expect(trips).toEqual([]);
         });
 
-        it("stops the edits that follow the third loop, until something else is done", async () => {
-            await loop();
-            expect((await loop()).content[0].text).toContain("LEVEL 2");
-            expect((await loop()).content[0].text).toContain("HARD STOP");
-            const notRun = await edit("next", "src/foo.ts", () => { throw new Error("the edit was run"); });
-            expect(notRun.isError).toBe(true);
-            expect(texts(notRun).join()).toContain("HARD STOP");
-            await wrapWithCircuitBreaker(cb, "nreki_code", "read", accepted, "src/foo.ts");
-            expect(texts(await edit("next"))).toEqual([ANSWER]);
+        it.each(["edit", "batch_edit", "undo"])("does not take a good %s for a failed one because its answer quotes a failure", async action => {
+            const good = answers("[OK] foo.ts modified: foo\n[Engram ASSERT on foo]: Tests failed in CI when it returned a promise.");
+            for (let i = 0; i < 6; i++) expect(await edit(`change ${i}`, good, action)).toEqual(await good());
+            expect(cb.getState().consecutiveFailures).toBe(0);
         });
 
-        it("does not put the warning in a call that ran at the same time", async () => {
-            await loop();
-            await loop();
-            for (const change of ["new", "old", "new", "old"]) await edit(change);
+        it("still warns, and tells the memory of the file, when they are refused", async () => {
+            const refused = (name: string) => edit("try", answers(`TS2304 - Cannot find name '${name}'.`, true));
+            for (const name of ["a", "b"]) expect((await refused(name)).content[0].text).not.toContain("BREAK & BUILD");
+            const third = await refused("c");
+            expect(third.isError).toBe(true);
+            expect(third.content[0].text).toMatch(/^TS2304 - Cannot find name 'c'\.\n\n\*\*BREAK & BUILD - LEVEL 1\*\*/);
+            expect(trips).toEqual(["src/foo.ts"]);
+        });
+
+        it("leaves alone a good call that ran at the same time as the one that tripped it", async () => {
             let finish = () => {};
             const slow = wrapWithCircuitBreaker(cb, "nreki_code", "read", () => new Promise(resolve => {
                 finish = () => resolve({ content: [{ type: "text", text: "const a = 1;" }] });
             }), "src/bar.ts");
-            expect((await edit("new")).content[0].text).toContain("HARD STOP");
+            const texts: string[] = [];
+            for (const name of "abcdefghi") texts.push((await edit("try", answers(`Cannot find name '${name}'`, true))).content[0].text);
+            expect(texts.at(-1)).toContain("HARD STOP");
             finish();
-            expect(texts(await slow)).toEqual(["const a = 1;"]);
+            expect(await slow).toEqual({ content: [{ type: "text", text: "const a = 1;" }] });
         });
     });
 });
