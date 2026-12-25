@@ -250,6 +250,7 @@ import { isInsidePath } from "../../utils/project-filter.js";
 import { dependenciesMissing, withoutEnvironmentErrors } from "../missing-dependencies.js";
 import { TsErrorBaseline, errorText, withoutSuggestion } from "./ts-error-baseline.js";
 import { countHidden, noteFile } from "./ts-hidden-changes.js";
+import { InstalledFiles } from "./ts-installed-files.js";
 import { MissingTypes, isErrorType } from "./ts-missing-types.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
@@ -470,6 +471,8 @@ export class TsCompilerWrapper {
     private activeSubconfig?: { path: string; backend: TsCompilerWrapper };
     /** The same for the last configs that were asked about files that are not of this one. `asked`: with this edit already. */
     private judges: { judge: Judge; backend: TsCompilerWrapper; asked?: { old: ts.Program; now: ts.Program } }[] = [];
+    /** What the programs of the other configs read of the installed packages, the same for all. */
+    private installed = new InstalledFiles();
     public implicitJsMode = false;
     public projectRoot = "";
     private dtsBaseline = new TsErrorBaseline("");
@@ -876,6 +879,7 @@ export class TsCompilerWrapper {
         const goesBack = from !== this.builderProgram;
         // Between edits, two of them: the one of the edited file, and the one of who imports it.
         this.judges = this.judges.slice(0, 2).map(known => ({ ...known, asked: undefined }));
+        this.installed.readAgain();
         this.builderProgram = from;
         if (this.implicitJsMode) {
             const hasTsRoot = Array.from(this.rootNames).some(f => /\.(?:d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(f));
@@ -1810,7 +1814,7 @@ export class TsCompilerWrapper {
             ...files, ...[...before.keys()].filter(name => !ts.sys.fileExists(name) && selects(file, base, name)),
         ])];
         const read: ReadHost = {
-            readFile: name => this.host.readFile(name), fileExists: name => this.host.fileExists(name),
+            readFile: name => this.installed.read(name, file => this.host.readFile(file)), fileExists: name => this.host.fileExists(name),
             directoryExists: name => this.host.directoryExists?.(name) ?? ts.sys.directoryExists(name),
         };
         const keyOf = (name: string): string => ts.sys.useCaseSensitiveFileNames ? name : name.toLowerCase();
@@ -1840,6 +1844,7 @@ export class TsCompilerWrapper {
     private backendOf(): TsCompilerWrapper {
         const backend = new TsCompilerWrapper();
         backend.projectRoot = this.projectRoot;
+        backend.installed = this.installed;
         return backend;
     }
 
@@ -1847,6 +1852,7 @@ export class TsCompilerWrapper {
     private programUnder(folder: string, options: ts.CompilerOptions, roots: readonly string[], read: ReadHost, old?: ts.Program): ts.Program {
         this.compilerOptions = options;
         this.host = createProjectHost(options, { ...ts.sys, getCurrentDirectory: () => folder, ...read });
+        this.installed.shareWith(this.host, options);
         countHidden(this.host);
         this.installSourceFileCache();
         return ts.createProgram(roots.filter(read.fileExists), options, this.host, old);
@@ -1955,7 +1961,7 @@ export class TsCompilerWrapper {
         const program = this.programUnder(configDir, options, roots.filter(f => overlay.get(norm(f)) !== null), {
             readFile: file => {
                 const text = overlay.get(norm(file));
-                return text === undefined ? ts.sys.readFile(file) : text ?? undefined;
+                return text === undefined ? this.installed.read(file, ts.sys.readFile) : text ?? undefined;
             },
             fileExists: file => {
                 const text = overlay.get(norm(file));

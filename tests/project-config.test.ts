@@ -243,6 +243,14 @@ describe("a file that is not of the config of the project", () => {
         }
     });
 
+    it("sees there what an installed package has now", async () => {
+        const root = project({ "package.json": SEVEN, "tsconfig.json": "{}", "packages/a/tsconfig.json": config({ types: ["one"] }), "packages/a/src/b.ts": "export {};\n", ...TYPES });
+        const text = "export const b: number = one;\n", kernel = start(root);
+        expect((await accepts(root, text, kernel, "packages/a/src/b.ts")).codes).toEqual([]);
+        fs.writeFileSync(path.join(root, "node_modules/@types/one/index.d.ts"), 'declare const one: "1";\n');
+        expect((await accepts(root, text, kernel, "packages/a/src/b.ts")).codes).toEqual(["TS2322"]);
+    });
+
     it("goes by the other config of its folder that names it", async () => {
         const root = project({
             "package.json": SEVEN, "tsconfig.json": config({}), "tsconfig.eslint.json": config({ types: [] }, { include: ["src", "tests"] }),
@@ -518,6 +526,14 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
         expect(await ofKept(text.replace("{ id: number }", "{ id: string }").replace("id: 1", 'id: "1"'))).toEqual(["TS2322", "TS2322"]);
         expect(await ofKept(text.replace("read<{ id: number }>", "read<{ id?: number }>"))).toEqual(["TS2322", "TS2322"]);
         expect(await ofKept("export function kept(x) { return x; }\n")).toContain("TS7006");
+    });
+
+    it("sees what an installed package has now", async () => {
+        const root = monorepo({}), kernel = start(root), text = "export const a: number = one;\n";
+        const ofA = async (): Promise<string[]> => (await accepts(root, text, kernel, "packages/a/src/a.ts")).codes;
+        expect(await ofA()).toEqual([]);
+        fs.writeFileSync(path.join(root, "packages/a/node_modules/@types/one/index.d.ts"), 'declare const one: "1";\n');
+        expect(await ofA()).toEqual(["TS2322"]);
     });
 
     it("does not hold another checkout inside a package to its config", async () => {
