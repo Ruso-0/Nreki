@@ -1,9 +1,25 @@
-/** json.ts — what a text of JSON can hold, as types. */
+/**
+ * json.ts — what a text of JSON can hold, as types.
+ *
+ * TypeScript's own library declares `any` for what JSON.parse and the json() of a response give, so a field that nobody
+ * had checked passed for whatever the code around it wanted. Here both give `Json`: a field is looked at before it is used.
+ */
 
 export type Json = string | number | boolean | null | Json[] | JsonObject;
 
 /** A key that is not there reads as `undefined`. */
 export type JsonObject = { [key: string]: Json | undefined };
+
+declare global {
+    interface JSON {
+        parse(text: string): Json;
+        parse(text: string, reviver: (key: string, value: Json) => Json | undefined): Json;
+    }
+    /** What a `Response` is, among others. */
+    interface Body {
+        json(): Promise<Json>;
+    }
+}
 
 export const isJsonObject = (value: Json | undefined): value is JsonObject =>
     typeof value === "object" && value !== null && !Array.isArray(value);
