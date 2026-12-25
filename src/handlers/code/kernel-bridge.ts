@@ -67,10 +67,7 @@ export async function ensureKernelBooted(deps: RouterDependencies): Promise<bool
         );
         try {
             await ensureHologramReady(deps.kernel, deps.nrekiMode ?? "", deps.engine.getProjectRoot());
-            if (!deps.kernel.isBooted()) deps.kernel.boot(
-                deps.engine.getProjectRoot(),
-                deps.nrekiMode as "file" | "project" | "hologram",
-            );
+            if (!deps.kernel.isBooted()) deps.kernel.boot(deps.engine.getProjectRoot(), deps.nrekiMode);
         } catch (err) {
             logger.error(
                 `Kernel boot failed: ${messageOf(err)}. Falling back to Layer 1.`
@@ -124,18 +121,19 @@ function weakenedContractResponse(
  *   5. TTRD debt tracking + debt payment
  *   6. Chronos friction sync
  *
- * @param kernelResult - result from interceptAtomicBatch
+ * @param kernel - the kernel that holds the edit
+ * @param kernelResult - result from its interceptAtomicBatch
  * @param committedFiles - paths that were committed (for backup + Chronos)
- * @param deps - router dependencies (kernel, chronos)
+ * @param deps - router dependencies (engine, chronos)
  * @param rejectionHeader - header text for the rejection response
  */
 export async function processKernelResult(
+    kernel: NrekiKernel,
     kernelResult: NrekiInterceptResult,
     committedFiles: string[],
     deps: RouterDependencies,
     rejectionHeader: string,
 ): Promise<{ committed: boolean; ttrdFeedback: string; response?: McpToolResponse }> {
-    const kernel = deps.kernel!;
     let ttrdFeedback = "";
 
     if (!kernelResult.safe) {

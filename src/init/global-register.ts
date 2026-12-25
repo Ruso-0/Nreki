@@ -839,7 +839,7 @@ export function registerGlobalAgent(agent: GlobalAgent, opts: GlobalRegisterOpti
 }
 
 export function isGlobalAgent(agent: DetectedAgent): agent is GlobalAgent {
-    return (GLOBAL_AGENTS as readonly string[]).includes(agent);
+    return GLOBAL_AGENTS.some(known => known === agent);
 }
 
 /** Remove all NREKI global registrations from `home`, preserving user content. */

@@ -15,9 +15,10 @@ export function webMentions(task: string): { selectors: string[]; rest: string }
         selectors.add(selector);
         return " ";
     };
-    const rest = task.replace(/`([^`\n]+)`/g, (quoted, text: string) =>
-        QUOTED_SELECTOR.test(text) || /^[A-Za-z_][\w]*-[\w-]+$/.test(text) ? take(text) : quoted)
-        .replace(SIGILED, take);
+    const rest = task.replace(/`[^`\n]+`/g, quoted => {
+        const text = quoted.slice(1, -1);
+        return QUOTED_SELECTOR.test(text) || /^[A-Za-z_][\w]*-[\w-]+$/.test(text) ? take(text) : quoted;
+    }).replace(SIGILED, take);
     return { selectors: [...selectors], rest };
 }
 
@@ -85,8 +86,8 @@ async function pageStyles(
         let sawModuleScript = false;
         let base: URL | undefined;
         const tags = tree.rootNode.descendantsOfType(["start_tag", "self_closing_tag"]);
-        const mains = tags.filter(t => t.firstNamedChild?.text.toLowerCase() === "main").map(t => t.parent!);
-        const hitOutsideMain = mains.length > 0 && Boolean(pickedLines?.length) && pickedLines!.some(r =>
+        const mains = tags.filter(t => t.firstNamedChild?.text.toLowerCase() === "main").flatMap(t => t.parent ?? []);
+        const hitOutsideMain = mains.length > 0 && pickedLines !== undefined && pickedLines.some(r =>
             !mains.some(m => r.startLine >= m.startPosition.row + 1 && r.endLine <= m.endPosition.row + 1));
         for (const tag of tags) {
             const name = tag.firstNamedChild?.text.toLowerCase();
@@ -138,8 +139,7 @@ function expandTransitiveCssImports(
         resolvedByKey.set(key, key);
         queue.push(key);
     }
-    while (queue.length > 0) {
-        const current = queue.shift()!;
+    for (let current = queue.shift(); current !== undefined; current = queue.shift()) {
         const cssText = readFile(current);
         if (!cssText) continue;
         const masked = cssText.replace(/\/\*[\s\S]*?\*\//g, " ");
@@ -198,7 +198,8 @@ export async function linkedStylesheetRules(
         const expandedLinked = expandTransitiveCssImports(root, page.linked, readFile);
         if (!htmlFiles.has(file)) {
             if (!cssHits.some(f => expandedLinked.has(pathKey(f)))) continue;
-            addHtml.push(pageChunks.get(file)!);
+            const chunk = pageChunks.get(file);
+            if (chunk !== undefined) addHtml.push(chunk);
         }
         if (page.authoritativeLinks) readPage = true;
         for (const css of expandedLinked.keys()) {
@@ -246,7 +247,7 @@ export async function linkedStylesheetRules(
             const matchedParts = selectorParts.filter(p => taskWords.has(p)).length;
             if (matchedParts > 0) relevance += 3 + Math.min(3, (matchedParts - 1) * 2);
             if ((taskWords.has("columns") || taskWords.has("column")) && /grid-template-columns\s*:/.test(rule.raw)) relevance += 6;
-            if ([...(siblings.get(sheet + "\0" + t) ?? [])].some(s => overrides.has(s) && !overrides.get(s)!.has(rule.file))) relevance += 5;
+            if ([...(siblings.get(sheet + "\0" + t) ?? [])].some(s => overrides.get(s)?.has(rule.file) === false)) relevance += 5;
             score = Math.max(score, relevance);
         }
         if (score >= 5 && rule.raw.split("\n").length <= 80) scored.push({ rule, score });

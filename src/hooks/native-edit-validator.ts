@@ -141,9 +141,10 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
         const lintErrors = await newReactViolations(file, original, proposed);
         if (lintErrors) return deny(`React/JSX Rule Violation in ${relative}:\n${lintErrors}`);
         let checkedByKernel = false;
-        if (deps.kernel && deps.nrekiMode !== "syntax") {
+        const { kernel } = deps;
+        if (kernel && deps.nrekiMode !== "syntax") {
             if (!await ensureKernelBooted(deps)) return deny("NREKI: semantic kernel unavailable. Use batch_edit to retry.");
-            const coverage = deps.kernel.getSemanticCoverage(file, { treatAsExisting: original === null });
+            const coverage = kernel.getSemanticCoverage(file, { treatAsExisting: original === null });
             // Match batch_edit's language coverage: Java/C/etc. and unchecked JS are syntax-only.
             if (coverage.backend !== null) {
                 if (coverage.outsideProgram) {
@@ -160,7 +161,7 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
                     await deps.engine.initialize();
                     const graphDependents = await deps.engine.findDependents(relative);
                     const compilerDependents = coverage.backend === "typescript"
-                        ? await deps.kernel.findTypeScriptImporters([file]) ?? [] : [];
+                        ? await kernel.findTypeScriptImporters([file]) ?? [] : [];
                     const allDependents = [...new Set([...graphDependents, ...compilerDependents])];
                     if (coverage.backend === "lsp" && coverage.languageId === "python" && original === null && allDependents.length > 0) {
                         const hasCompanionPy = file.toLowerCase().endsWith(".pyi") && fs.existsSync(file.slice(0, -1));
@@ -172,13 +173,13 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
                     let hasOutsideDependents = false;
                     if (coverage.backend === "typescript") {
                         checkedDependents = allDependents.filter(dependent => {
-                            const c = deps.kernel!.getSemanticCoverage(dependent);
+                            const c = kernel.getSemanticCoverage(dependent);
                             const inside = c.backend === "typescript" && !c.outsideProgram;
                             if (!inside) hasOutsideDependents = true;
                             return inside;
                         });
                     }
-                    const result = await deps.kernel.previewAtomicBatch([{
+                    const result = await kernel.previewAtomicBatch([{
                         targetFile: file,
                         proposedContent: proposed.replace(/^\uFEFF/, ""),
                         baseContent: original?.replace(/^\uFEFF/, "") ?? null,

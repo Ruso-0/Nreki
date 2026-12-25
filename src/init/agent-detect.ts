@@ -116,5 +116,5 @@ export function detectAgent(cwd: string = process.cwd(), home: string = os.homed
 
 /** True if `name` is one of the known agent ids. */
 export function isKnownAgent(name: string): name is DetectedAgent {
-    return (KNOWN_AGENTS as readonly string[]).includes(name);
+    return KNOWN_AGENTS.some(agent => agent === name);
 }

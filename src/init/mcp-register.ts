@@ -510,5 +510,5 @@ export function unregisterMcp(host: McpHost, cwd: string, dryRun = false): McpAc
 }
 
 export function isMcpHost(agent: string): agent is McpHost {
-    return (MCP_HOSTS as readonly string[]).includes(agent);
+    return MCP_HOSTS.some(host => host === agent);
 }

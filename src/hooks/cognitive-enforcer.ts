@@ -134,6 +134,9 @@ interface EnforcerState {
     files: Record<string, { outlined: boolean; rawRead: boolean; focusedSymbols: string[] }>;
 }
 
+/** What the enforcer says of a call. */
+type Verdict = { penalty?: number } & ({ blocked: false; errorText?: undefined } | { blocked: true; errorText: string });
+
 export class CognitiveEnforcer {
     private passports = new Map<string, FilePassport>();
     private projectRoot: string;
@@ -362,7 +365,7 @@ export class CognitiveEnforcer {
 
     // Patch 7 (v10.6.1): edit shape pulled from EnforcerInput so the enforcer
     // stays internally self-consistent without importing semantic-edit types.
-    private validateSingleBatchEdit(edit: NonNullable<EnforcerInput["edits"]>[number]): { blocked: boolean; errorText?: string } {
+    private validateSingleBatchEdit(edit: NonNullable<EnforcerInput["edits"]>[number]): Verdict {
         // Patch mode has its own anti-ambiguity (occurrences === 1). Safe to pass through.
         if (edit.mode === "patch") return { blocked: false };
 
@@ -403,7 +406,7 @@ export class CognitiveEnforcer {
         return { blocked: false };
     }
 
-    public evaluate(tool: string, action: string, params: EnforcerInput): { blocked: boolean; errorText?: string; penalty?: number } {
+    public evaluate(tool: string, action: string, params: EnforcerInput): Verdict {
         if (tool !== "nreki_code") return { blocked: false };
         if (!["read", "compress", "edit", "batch_edit"].includes(action)) return { blocked: false };
 

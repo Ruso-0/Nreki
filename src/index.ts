@@ -21,7 +21,7 @@
 import "./bootstrap-root.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { RootsListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import { type RequestMeta, RootsListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import crypto from "crypto";
 import os from "os";
@@ -420,7 +420,7 @@ interface WorkspaceRuntime {
     shutdown: () => void;
 }
 
-const pinnedByEnv = decideProjectRoot(process.env.NREKI_PROJECT_ROOT).kind === "apply";
+const pinned = decideProjectRoot(process.env.NREKI_PROJECT_ROOT), pinnedByEnv = pinned.kind === "apply";
 let currentWorkspace: WorkspaceRuntime | null = null;
 let liveTransportConnected = false;
 let connectedClient: RouterDependencies["clientInfo"];
@@ -688,9 +688,9 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 () => {
                     logger.info("File watcher started (reactive mode).");
                     // From here its events keep them current: the first question finds them read.
-                    engine.loadTextFiles().catch((err: Error) => logger.warn(`Text files not read ahead: ${err.message}`));
+                    engine.loadTextFiles().catch(err => logger.warn(`Text files not read ahead: ${messageOf(err)}`));
                 },
-                (err: Error) => logger.error(`File watcher failed (non-fatal): ${err.message}`),
+                err => logger.error(`File watcher failed (non-fatal): ${messageOf(err)}`),
             );
 
             // A reopened index only needs a disk check: run it now, so the first
@@ -698,13 +698,14 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
             // already shows full coverage. A cold project still indexes on first use.
             void engine.initialize().then(() => {
                 if (!closed && engine.hasIndexedFiles()) engine.ensureIndexedBackground(true);
-            }).catch((err: Error) => logger.warn(`Index reconciliation at startup skipped: ${err.message}`));
+            }).catch(err => logger.warn(`Index reconciliation at startup skipped: ${messageOf(err)}`));
 
-            if (nrekiMode === "hologram" && kernel) {
+            const hologram = nrekiMode === "hologram" ? kernel : undefined;
+            if (hologram) {
                 setImmediate(async () => {
                     if (closed) return;
                     try {
-                        await ensureHologramReady(kernel!, nrekiMode, root);
+                        await ensureHologramReady(hologram, nrekiMode, root);
                         logger.info("WASM parser pre-loaded. JIT Holography ready.");
                     } catch (err) {
                         logger.warn(`WASM pre-load failed: ${messageOf(err)}`);
@@ -905,7 +906,7 @@ function workspacePath(root: string, file: string): string | null {
             if (fs.realpathSync.native(prefix) === real) {
                 // A link directly to the root must itself be shared by the client.
                 if (fs.lstatSync(prefix).isSymbolicLink()) {
-                    const granted = pinnedByEnv ? [process.env.NREKI_PROJECT_ROOT!] : [...clientRootDirs, ...configuredExtraRootDirs()];
+                    const granted = pinned.kind === "apply" ? [pinned.dir] : [...clientRootDirs, ...configuredExtraRootDirs()];
                     if (!granted.some(dir => path.relative(dir, prefix) === "")) return null;
                 }
                 return path.join(root, path.relative(prefix, file));
@@ -1190,7 +1191,7 @@ function workspaceError(text: string) {
  * Claude Code names each MCP call with the id of its tool_use block
  * (`_meta["claudecode/toolUseId"]`, the hook payload's `tool_use_id`).
  */
-function toolUseIdOf(extra: { _meta?: Record<string, unknown> } | undefined): string | undefined {
+function toolUseIdOf(extra: { _meta?: RequestMeta } | undefined): string | undefined {
     const id = extra?._meta?.["claudecode/toolUseId"];
     return typeof id === "string" ? id : undefined;
 }

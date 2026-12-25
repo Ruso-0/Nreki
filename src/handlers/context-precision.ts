@@ -95,7 +95,8 @@ export function prioritize(ranked: Excerpt[], task: string, names: Set<string>, 
         collect(hits, e.hits);
     }
     for (const e of ranked) {
-        const file = files.get(e.file)!;
+        const file = files.get(e.file);
+        if (!file) continue; // every one has it: the loop above made it
         const parts = symbols.get(e.row.id), part = e.passage ?? 0;
         const small = e.row.end_line - e.row.start_line < 220;
         const count = file.slots?.length || file.rows.size;
@@ -176,10 +177,10 @@ interface Calls {
 /** A bounded lexical approximation for C sources. Only inspect slots of files
  * admitted by this query. Incomplete evidence never creates an additional path.
  */
-function callsOf(file: FileEvidence, cache: Cache): Calls {
+function callsOf(slots: FileEvidence["slots"], cache: Cache): Calls {
     const declared = new Set<string>(), called = new Set<string>();
     let remaining = 128_000;
-    for (const slot of file.slots ?? []) {
+    for (const slot of slots ?? []) {
         const name = cache.symbols[slot], code = cache.rawCodes[slot];
         if (!name || !/^[A-Za-z_]\w{3,}$/.test(name)) continue;
         if (remaining <= 0) break;
@@ -211,7 +212,7 @@ function bridges(ranked: Excerpt[], files: Map<string, FileEvidence>, bonuses: M
     }
     if (candidates.size < 3) return;
     const [first, second, ...others] = [...candidates.values()];
-    const edges = (e: Excerpt) => callsOf(files.get(e.file)!, cache);
+    const edges = (e: Excerpt) => callsOf(files.get(e.file)?.slots, cache);
     const a = edges(first), b = edges(second);
     for (const e of others) {
         const target = edges(e);

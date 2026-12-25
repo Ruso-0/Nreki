@@ -35,6 +35,7 @@ import { safePath } from "../utils/path-jail.js";
 import { logger } from "../utils/logger.js";
 import { sessionMemory } from "../session-memory.js";
 import { messageOf } from "../utils/errors.js";
+import { dropOldest } from "../utils/drop-oldest.js";
 
 /** The tool Claude Code's hooks call. Kept out of tools/list: no agent calls it. */
 export const HOST_HOOK_TOOL = "nreki_hook";
@@ -85,7 +86,7 @@ function sessionFor(deps: RouterDependencies, id: string): EditedSession {
     if (!session) {
         session = { first: new Map(), previews: new Map(), pending: new Map(), open: new Map(), heldFor: "", holds: 0, turnHolds: 0, explained: false, saidUnchecked: new Set(), whole: false };
         sessions.set(id, session);
-        if (sessions.size > SESSIONS_MAX) sessions.delete(sessions.keys().next().value!);
+        if (sessions.size > SESSIONS_MAX) dropOldest(sessions);
     }
     return session;
 }
@@ -169,7 +170,7 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
     const root = deps.engine.getProjectRoot();
     const review: Review = { errors: [], checked: [], importers: 0, unchecked: [], reachesFurther: false };
     const typed: Array<{ targetFile: string; before: string | null }> = [];
-    const usable = !!deps.kernel && deps.nrekiMode !== "syntax" && await ensureKernelBooted(deps);
+    const kernel = await ensureKernelBooted(deps) ? deps.kernel : undefined;
     for (const [rel, before] of edits) {
         const file = path.resolve(root, rel);
         const now = currentText(file);
@@ -182,7 +183,7 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
             continue;
         }
         review.errors.push(...await lazinessIn(deps, file, rel, language, before, now));
-        const coverage = usable ? deps.kernel!.getSemanticCoverage(file, { treatAsExisting: before === null }) : { backend: null };
+        const coverage = kernel ? kernel.getSemanticCoverage(file, { treatAsExisting: before === null }) : { backend: null };
         if (coverage.backend === null) continue;
         if (coverage.outsideProgram) {
             review.unchecked.push(rel);
@@ -191,11 +192,10 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
         typed.push({ targetFile: file, before });
         review.checked.push(rel);
     }
-    if (typed.length === 0) return review;
+    if (!kernel || typed.length === 0) return review;
 
     // Most edits change a body. Only a changed API can break an importer, and checking 15 React pages takes 2 s more.
     // A language server does not compare the API: its importers go in from the start.
-    const kernel = deps.kernel!;
     const servers = typed.some(e => kernel.getSemanticCoverage(e.targetFile).backend === "lsp");
     const sameApi = (r: NrekiInterceptResult) => r.exportedApiUnchanged === true || r.exportedApiAdditive === true;
     let result = servers ? null : await kernel.reviewAppliedEdits(typed, [], whole);

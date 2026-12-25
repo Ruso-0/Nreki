@@ -19,10 +19,10 @@ import { spawn } from "child_process";
 import crypto from "crypto";
 import http from "http";
 import { readFileSync } from "node:fs";
-import type { AddressInfo } from "net";
 import { jsonAt } from "../utils/json.js";
 import { checkVoyageKey, type VoyageKeyCheck } from "../utils/voyage-key.js";
 import { isSpanish, type DialogTexts, type VoyageChoice } from "./voyage-prompt.js";
+import { onText } from "../utils/chunks.js";
 
 export interface SetupUiOptions {
     texts: DialogTexts;
@@ -229,9 +229,8 @@ function renderSetupHtml(texts: DialogTexts, token: string, es: boolean): string
 function readRequestBody(req: http.IncomingMessage, maxBytes = 8192): Promise<string> {
     return new Promise((resolve, reject) => {
         let body = "";
-        req.setEncoding("utf8");
-        req.on("data", (chunk: string) => {
-            body += chunk;
+        onText(req, text => {
+            body += text;
             if (body.length > maxBytes) {
                 req.destroy();
                 reject(new Error("payload too large"));
@@ -471,8 +470,8 @@ export async function askViaBrowserSetupUi(opts: SetupUiOptions): Promise<SetupU
 
         server.on("error", () => finish(null));
         server.listen(0, "127.0.0.1", () => {
-            const addr = server.address() as AddressInfo | null;
-            if (!addr || typeof addr.port !== "number") {
+            const addr = server.address();
+            if (!addr || typeof addr === "string") {
                 finish(null);
                 return;
             }

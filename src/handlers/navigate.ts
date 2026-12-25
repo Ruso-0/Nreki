@@ -18,7 +18,6 @@ import {
     findDefinition,
     findReferences,
     getFileOutline,
-    type SymbolKind,
     type ReferenceResult,
 } from "../ast-navigator.js";
 import { getPinnedText } from "../pin-memory.js";
@@ -33,7 +32,7 @@ import { splitQualifiedName } from "../utils/qualified-name.js";
 import { declaredEntries, isConventionalEntry } from "../utils/entry-points.js";
 import { ensureKernelBooted } from "./code/kernel-bridge.js";
 import { formatSearchProvenance, MIN_RERANK_RELEVANCE } from "../engine/searcher.js";
-import { boundedNavigation, type WarmingCoverage } from "./bounded-navigation.js";
+import { boundedNavigation, type WarmingCoverage, type WholeAnswers } from "./bounded-navigation.js";
 import { GROUP_BY_HIT_CAP } from "./fast-grep-caps.js";
 import { addGrepContext, grepGlob } from "../utils/grep-options.js";
 import { navigationStage } from "../utils/navigation-timing.js";
@@ -41,6 +40,9 @@ import { HIDDEN_NOTE, shownChunk, shownText, type ShownText } from "../utils/set
 import { findRegexMatchesInChunk, RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
 import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSelectorQuery } from "../utils/web-graph.js";
 import { asError, messageOf } from "../utils/errors.js";
+import type { FastGrepHit } from "../database.js";
+import { present } from "../utils/present.js";
+import type { NrekiEngine } from "../engine.js";
 
 /** Shown once when references lists a word that only appears inside a JS string. */
 const WEAK_JS_REF_NOTE = "[JS?] = the name only appears as a word inside a JS string: it may be data, not a class.";
@@ -76,9 +78,14 @@ const DEFINITION_BODIES = 3;
 
 // ─── Search ─────────────────────────────────────────────────────────
 
+/** What a search asks of its engine. The one of another program may lack the memory, and may not say where its hits came from. */
+type SearchEngine = NrekiEngine | (WholeAnswers & { getEngramsForFile?: undefined; getLastSearchProvenance?: undefined } & Pick<NrekiEngine,
+    "initialize" | "ensureIndexed" | "ensureIndexedBackground" | "getProjectRoot" | "getStats" | "hasFreshIndex" | "hasIndexedFiles" | "logUsage" | "search">);
+type SearchDependencies = Pick<RouterDependencies, "chronos" | "enforcer" | "sessionOutput"> & { engine: SearchEngine };
+
 export async function handleSearch(
     params: NavigateParams,
-    deps: RouterDependencies,
+    deps: SearchDependencies,
 ): Promise<McpToolResponse> {
     const started = performance.now();
     const query = (params.query ?? "").trim();
@@ -92,7 +99,7 @@ export async function handleSearch(
 }
 
 async function completeSearch(
-    params: NavigateParams, deps: RouterDependencies, acceptsPath?: (file: string) => boolean,
+    params: NavigateParams, deps: SearchDependencies, acceptsPath?: (file: string) => boolean,
 ): Promise<McpToolResponse> {
     const { engine } = deps;
     await engine.initialize();
@@ -175,7 +182,7 @@ async function completeSearch(
     // stays in outline. Matched by the chunk's qualified name (Class.method), so
     // an ASSERT engram survives body edits and never lands on a same-named
     // method of another class (C-02); bare keys from older engrams need the hash.
-    const engramsByFile = new Map<string, ReturnType<typeof engine.getEngramsForFile>>();
+    const engramsByFile = new Map<string, ReturnType<NrekiEngine["getEngramsForFile"]>>();
     const engramLines = (r: (typeof results)[number], indent: string): string => {
         const qualified = r.qualifiedName || "";
         const bare = r.symbolName || "";
@@ -318,7 +325,7 @@ export async function handleDefinition(
     const parser = engine.getParser();
     const kind = typeof params.kind === "string" ? params.kind : "any";
     // With the engine, candidates come from the index instead of re-reading the tree.
-    const found = await findDefinition(root, parser, symbol, kind as SymbolKind, engine);
+    const found = await findDefinition(root, parser, symbol, kind, engine);
     const inScope = scope.acceptsPath ?? (() => true);
     const results = found.filter(r => inScope(r.filePath));
     const locations = (list: typeof found) => list.map(r => `${r.filePath}:L${r.startLine}-L${r.endLine} (${r.kind})`).join("; ");
@@ -801,7 +808,7 @@ export async function handleMap(
     // Depth selection: skeleton (default) or full. Pressure >0.7 forces skeleton unless explicitly full.
     const depth = (params.depth === "full") ? "full" : "skeleton";
     const pressure = deps.pressure ?? 0;
-    const effectiveDepth = (pressure > 0.7 && params.depth !== "full") ? "skeleton" as const : depth as "skeleton" | "full";
+    const effectiveDepth = pressure > 0.7 && params.depth !== "full" ? "skeleton" : depth;
 
     // If full depth requested, regenerate text from map (cached text is always skeleton)
     const text = effectiveDepth === "full" ? repoMapToText(map, "full", pressure) : cachedText;
@@ -963,9 +970,7 @@ export async function handlePrepareRefactor(
                         });
                     }
                 }
-                for (let i = 0; i < node.childCount; i++) {
-                    visit(node.child(i)!);
-                }
+                for (const child of node.children) visit(child);
             }
             visit(tree.rootNode);
         });
@@ -1073,8 +1078,7 @@ export async function handleOrphanOracle(
     //    also activates its companion stub (`foo.pyi` / `pkg/__init__.pyi`) so type-only
     //    modules imported by the stub are never misclassified as dead code.
     const stack = [...roots];
-    while (stack.length > 0) {
-        const current = stack.pop()!;
+    for (let current = stack.pop(); current !== undefined; current = stack.pop()) {
         if (current.endsWith(".py")) {
             const companionStub = `${current}i`;
             if (forwardGraph.has(companionStub) && !reachable.has(companionStub)) {
@@ -1333,10 +1337,9 @@ export function hasCatastrophicBacktracking(pattern: string): boolean {
 
 export async function handleFastGrep(
     params: NavigateParams,
-    deps: RouterDependencies,
+    { engine }: Pick<RouterDependencies, "engine">,
 ): Promise<McpToolResponse> {
     const started = performance.now();
-    const { engine } = deps;
 
     const query = params.query ?? "";
     const useRegex = params.regex === true;
@@ -1388,27 +1391,18 @@ export async function handleFastGrep(
     return boundedNavigation(engine, "fast_grep", started, {
         accepts, contextLines: groupBy ? 0 : radius,
         terms: [query], scopePath, regex: useRegex, ignoreCase: params.ignore_case === true, limit: params.limit,
-    }, () => completeFastGrep(params, deps, root, scopeRel, scopePath, groupBy),
+    }, async () => present(await completeFastGrep(params, engine, root, scopeRel, scopePath, groupBy), "fast_grep gave no answer over a warm index"),
     // While the index warms, grouped counts over the files verified so far, marked partial.
-    groupBy ? warming => completeFastGrep(params, deps, root, scopeRel, scopePath, groupBy, warming) : undefined);
+    groupBy ? warming => completeFastGrep(params, engine, root, scopeRel, scopePath, groupBy, warming) : undefined);
 }
 
 type FastGrepGrouping = "match" | "file" | "count" | undefined;
 /** With `warming` (grouped answers only), it counts only the verified files, and finding
  *  nothing there gives null. */
-function completeFastGrep(
-    params: NavigateParams, deps: RouterDependencies, root: string, scopeRel: string, scopePath: string | undefined,
-    groupBy: FastGrepGrouping,
-): Promise<McpToolResponse>;
-function completeFastGrep(
-    params: NavigateParams, deps: RouterDependencies, root: string, scopeRel: string, scopePath: string | undefined,
-    groupBy: Exclude<FastGrepGrouping, undefined>, warming: WarmingCoverage,
-): Promise<McpToolResponse | null>;
 async function completeFastGrep(
-    params: NavigateParams, deps: RouterDependencies, root: string, scopeRel: string, scopePath: string | undefined,
+    params: NavigateParams, engine: NrekiEngine, root: string, scopeRel: string, scopePath: string | undefined,
     groupBy: FastGrepGrouping, warming?: WarmingCoverage,
 ): Promise<McpToolResponse | null> {
-    const { engine } = deps;
     await engine.initialize();
     const query = params.query ?? "";
     const useRegex = params.regex === true;
@@ -1567,14 +1561,14 @@ async function completeFastGrep(
             content: [{ type: "text" as const, text: missText }],
         };
     }
-    const fallbackRegexCache = new WeakMap<object, Array<{ at: number; len: number; value?: string }>>();
+    const fallbackRegexCache = new WeakMap<FastGrepHit, Array<{ at: number; len: number; value?: string }>>();
     const anyCase = !useRegex && ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
     /** Next match of the query in `raw` from `from`: its offset (-1 = none) and length. */
     const nextMatch = (
         raw: string,
         from: number,
         safeMatches?: Array<{ at: number; len: number; value?: string }>,
-        cacheKey?: object,
+        cacheKey?: FastGrepHit,
     ): { at: number; len: number; value?: string } => {
         if (useRegex) {
             let computed = safeMatches;
@@ -1837,22 +1831,23 @@ async function completeFastGrep(
         let hidden = 0;
         for (const hit of hits) {
             const { context } = hit, group = context && repeated.get(context.raw);
-            const grouped = group !== undefined && group.length >= FAST_GREP_GROUP_MIN;
-            if (grouped && printedGroups.has(context!.raw)) continue;
-            if (shownCount >= maxLines) { hidden++; continue; }
-            shownCount++;
-            if (!grouped) {
+            if (!context || !group || group.length < FAST_GREP_GROUP_MIN) {
+                if (shownCount >= maxLines) { hidden++; continue; }
+                shownCount++;
                 lines.push(hit.text());
                 coveredCount++;
                 continue;
             }
-            printedGroups.add(context!.raw);
+            if (printedGroups.has(context.raw)) continue;
+            if (shownCount >= maxLines) { hidden++; continue; }
+            shownCount++;
+            printedGroups.add(context.raw);
             coveredCount += group.length;
             const files = new Map<string, number[]>();
             for (const h of group) files.set(h.relPath, [...(files.get(h.relPath) ?? []), h.line]);
             const where = [...files].slice(0, FAST_GREP_GROUP_FILES).map(([file, at]) => `${file} L${at.join(",")}`).join("; ");
             const moreFiles = files.size > FAST_GREP_GROUP_FILES ? `; +${files.size - FAST_GREP_GROUP_FILES} more files` : "";
-            lines.push(`[${group.length}× same line] ${context!.show()} — ${where}${moreFiles}`);
+            lines.push(`[${group.length}× same line] ${context.show()} — ${where}${moreFiles}`);
         }
         if (hidden > 0) overflow.push({ relPath, count: hidden });
     }

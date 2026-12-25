@@ -185,10 +185,9 @@ export async function askViaTerminal(
     output.write(`\n${t.title}\n${t.message}\n`);
     if (t.error) output.write(`${t.error}\n`);
     const rl = readline.createInterface({ input, output, terminal: true });
-    const internals = rl as unknown as { _writeToOutput: (s: string) => void };
-    const write = internals._writeToOutput.bind(rl);
+    const write = rl._writeToOutput.bind(rl);
     let muted = false;
-    internals._writeToOutput = (s: string) => {
+    rl._writeToOutput = (s: string) => {
         if (!muted) write(s);
         else if (s.includes("\n")) write("\n");
     };

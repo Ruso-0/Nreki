@@ -177,7 +177,7 @@ function tree(files: string[], flat: number): string {
     }
     function visit(node: Branch, prefix: string, indent: string): void {
         while (node.dirs.size === 1 && !node.files.length) {
-            const [dir, child] = node.dirs.entries().next().value!;
+            const [[dir, child]] = node.dirs;
             prefix += dir + "/";
             node = child;
         }

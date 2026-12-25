@@ -15,12 +15,14 @@ export interface WarmingCoverage { files: ReadonlySet<string>; total: number | n
  * caller has one (grouped counts over the verified files) and it found something; otherwise
  * lines found on disk.
  */
+/** An engine that another program brings: it answers whole queries, and does not say how its index goes. */
+export interface WholeAnswers { getIndexProgress?: undefined }
+
 export async function boundedNavigation(
-    engine: NrekiEngine, action: NavigationMetrics["action"], started: number,
+    engine: NrekiEngine | WholeAnswers, action: NavigationMetrics["action"], started: number,
     query: PartialQuery & { outputBudget?: number }, complete: () => Promise<McpToolResponse>,
     partial?: (coverage: WarmingCoverage) => Promise<McpToolResponse | null>,
 ): Promise<McpToolResponse> {
-    // Older engine adapters implement only the complete query operations.
     if (!engine.getIndexProgress) return complete();
     const metrics: NavigationMetrics = {
         action, symbolLookupMs: 0, searchMs: 0, rerankMs: 0,

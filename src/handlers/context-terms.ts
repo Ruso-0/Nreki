@@ -13,7 +13,7 @@
 import path from "node:path";
 import type { NrekiEngine } from "../engine.js";
 import type { ChunkRecord } from "../database.js";
-import type { McpToolResponse, RouterDependencies } from "../router.js";
+import type { ContextDependencies, McpToolResponse } from "../router.js";
 import { FEW_FILES, splitPassages } from "../search/keyword-index.js";
 import { visibleEngramsForFile } from "../utils/engram-identity.js";
 import type { Json } from "../utils/json.js";
@@ -459,7 +459,7 @@ function placeName(e: Excerpt): string {
 }
 
 export async function contextForTerms(
-    deps: RouterDependencies, task: string, issues: string[], terms: string[], accepts: (file: string) => boolean,
+    deps: ContextDependencies, task: string, issues: string[], terms: string[], accepts: (file: string) => boolean,
     readCode: (rel: string) => string | null, editHint: string, tokenBudget?: number,
 ): Promise<McpToolResponse | { fallbackNotice: string }> {
     const { engine } = deps;

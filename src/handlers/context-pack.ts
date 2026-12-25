@@ -26,7 +26,7 @@
  */
 
 import path from "path";
-import type { McpToolResponse, NavigateParams, RouterDependencies } from "../router.js";
+import type { ContextDependencies, McpToolResponse, NavigateParams } from "../router.js";
 import type { ChunkRecord } from "../database.js";
 import type { SearchProvenance, SearchResult } from "../engine-types.js";
 import type { NrekiEngine } from "../engine.js";
@@ -825,13 +825,11 @@ function usedImports(root: string, file: string, fileText: string, code: string,
         }
         return out;
     }
-    return extractDependencies(fileText, ext).filter(d => d.source !== undefined && uses(d.localName)).map(d => ({
-        localName: d.localName,
-        symbol: d.symbol,
-        holds: ext === ".go"
-            ? (rel: string) => goPackageHolds(root, d.source!, rel)
-            : (rel: string) => pythonModuleHolds(d.source!, file, rel),
-    }));
+    return extractDependencies(fileText, ext).flatMap(({ localName, symbol, source }): UsedImport[] => source === undefined || !uses(localName) ? [] : [{
+        localName,
+        symbol,
+        holds: ext === ".go" ? rel => goPackageHolds(root, source, rel) : rel => pythonModuleHolds(source, file, rel),
+    }]);
 }
 
 /**
@@ -1015,7 +1013,7 @@ function definitionOrder(root: string, pathHints: string[]) {
     return (a: ChunkRecord, b: ChunkRecord) => score(b) - score(a) || a.path.localeCompare(b.path) || a.start_line - b.start_line;
 }
 
-export async function handleContext(params: NavigateParams, deps: RouterDependencies): Promise<McpToolResponse> {
+export async function handleContext(params: NavigateParams, deps: ContextDependencies): Promise<McpToolResponse> {
     const started = performance.now();
     const task = (params.query ?? "").trim();
     if (task.length < 3) return completeContext(params, deps);
@@ -1052,12 +1050,12 @@ export async function handleContext(params: NavigateParams, deps: RouterDependen
  */
 export const BATCH_HINT =
     "3 or more edits: one nreki_code batch_edit, edits:[{path, search_text, replace_text}]. They are checked together before writing.";
-const editHintFor = (deps: RouterDependencies): string => deps.sessionOutput && !/codex/i.test(deps.clientInfo?.name ?? "")
+const editHintFor = (deps: ContextDependencies): string => deps.sessionOutput && !/codex/i.test(deps.clientInfo?.name ?? "")
     ? BATCH_HINT
     : CONTEXT_EDIT_HINT;
 
 async function completeContext(
-    params: NavigateParams, deps: RouterDependencies, target: NavigationScope = {},
+    params: NavigateParams, deps: ContextDependencies, target: NavigationScope = {},
 ): Promise<McpToolResponse> {
     const { engine } = deps;
     const task = (params.query ?? "").trim();
@@ -1710,7 +1708,7 @@ async function completeContext(
         const absolute = path.resolve(root, file);
         const parsed = await parseNavigationSource(engine.getParser(), absolute, text);
         const qualified = qualifiedNames(parsed.chunks);
-        const visible = shownByFile.get(file)!;
+        const visible = shownByFile.get(file) ?? [];
         for (const [index, c] of parsed.chunks.entries()) {
             if (c.nodeType !== "func" || qualified[index] !== c.symbolName || visible.includes(c.symbolName)) continue;
             const nameWords = codeTokenize(c.symbolName);

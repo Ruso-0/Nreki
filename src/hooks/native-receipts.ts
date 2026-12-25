@@ -39,8 +39,8 @@ const TOKEN = /^[a-f0-9]{64}$/;
 const HEX_MAC = /^[a-f0-9]{64}$/;
 
 /** A Claude Code session id as the hook payload and CLAUDE_CODE_SESSION_ID spell it. */
-export const isClientSessionId = (value: unknown): value is string => typeof value === "string" && SESSION_ID.test(value);
-export const isToolUseId = (value: unknown): value is string => typeof value === "string" && TOOL_USE_ID.test(value);
+export const isClientSessionId = (value: Json | undefined): value is string => typeof value === "string" && SESSION_ID.test(value);
+export const isToolUseId = (value: Json | undefined): value is string => typeof value === "string" && TOOL_USE_ID.test(value);
 
 const sha256 = (text: string): string => crypto.createHash("sha256").update(text).digest("hex");
 
