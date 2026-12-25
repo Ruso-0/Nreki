@@ -212,7 +212,7 @@ import { MissingTypes, isErrorType } from "./ts-missing-types.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
 import { logger } from "../../utils/logger.js";
-import { createProjectHost, defaultLibrary, readProjectConfig } from "../project-config.js";
+import { createProjectHost, defaultLibrary, readProjectConfig, type ProjectConfig } from "../project-config.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
 
 /** Compare exports before a syntax-only write using the same contract rules as the project kernel. */
@@ -441,10 +441,10 @@ export class TsCompilerWrapper {
      * Called by kernel.boot() and kernel.rollbackAll().
      * The kernel copies references after this call.
      */
-    private parseEffectiveConfig(configPath: string): { effectiveConfig: string; configDir: string; parsed: ts.ParsedCommandLine } {
+    private parseEffectiveConfig(configPath: string): { effectiveConfig: string; configDir: string; parsed: ProjectConfig } {
         let effectiveConfig = configPath;
         const configDir = path.resolve(path.dirname(configPath));
-        let { parsed } = readProjectConfig(configPath, configDir);
+        let parsed = readProjectConfig(configPath, configDir);
         if (parsed.fileNames.length === 0 && (parsed.projectReferences?.length ?? 0) > 0) {
             const normDir = (d: string): string => {
                 const p = this.toPosix(path.resolve(d));
@@ -455,14 +455,14 @@ export class TsCompilerWrapper {
                 /\.(?:node|test|tests|spec|specs|vitest|jest|cypress|playwright|e2e|storybook|eslint)\./i.test(name);
             const isPrimaryApp = (name: string): boolean =>
                 /\.(?:app|web|client|src|browser|dom)\./i.test(name);
-            const candidates: Array<{ file: string; parsed: ts.ParsedCommandLine; tier: number }> = [];
+            const candidates: Array<{ file: string; parsed: ProjectConfig; tier: number }> = [];
             for (const ref of parsed.projectReferences!) {
                 const refFile = path.resolve(ts.resolveProjectReferencePath(ref));
                 if (normDir(path.dirname(refFile)) !== rootDirKey || !ts.sys.fileExists(refFile)) continue;
                 const base = path.basename(refFile);
                 if (isAuxConfig(base)) continue;
-                const { parsed: refParsed, error } = readProjectConfig(refFile, configDir);
-                if (error) continue;
+                const refParsed = readProjectConfig(refFile, configDir);
+                if (refParsed.error) continue;
                 candidates.push({ file: refFile, parsed: refParsed, tier: isPrimaryApp(base) ? 2 : 1 });
             }
             candidates.sort((a, b) => b.tier - a.tier || b.parsed.fileNames.length - a.parsed.fileNames.length);
@@ -549,7 +549,7 @@ export class TsCompilerWrapper {
         if (!this.configFile || !this.configBase) return false;
         if (ts.sys.fileExists(posixPath)) {
             try {
-                const { parsed } = readProjectConfig(this.configFile, this.configBase);
+                const parsed = readProjectConfig(this.configFile, this.configBase);
                 this.configuredFileNames = new Set(
                     parsed.fileNames.map((f) => this.toPosix(path.resolve(this.configBase!, f))),
                 );
@@ -601,8 +601,8 @@ export class TsCompilerWrapper {
                     return [candidatePosix];
                 },
             };
-            const { parsed, error } = readProjectConfig(this.configFile, configBase, virtualHost);
-            if (error) return false;
+            const parsed = readProjectConfig(this.configFile, configBase, virtualHost);
+            if (parsed.error) return false;
             return parsed.fileNames.some(f => normKey(this.toPosix(path.resolve(configBase, f))) === candidateKey);
         } catch {
             return false;

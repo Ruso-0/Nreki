@@ -198,9 +198,9 @@ export class OtherConfigScanner {
         try { mtimeMs = fs.statSync(file).mtimeMs; } catch { return null; }
         const known = this.parsed.get(file);
         if (known && known.mtimeMs === mtimeMs) return known;
-        const { parsed, error } = readProjectConfig(file, path.dirname(file));
+        const parsed = readProjectConfig(file, path.dirname(file));
         let entry: ParsedConfig;
-        if (error) {
+        if (parsed.error) {
             entry = { mtimeMs, options: {}, fileKeys: new Map(), cache: ts.createModuleResolutionCache(this.projectRoot, f => f), error: true };
         } else {
             const fileKeys = new Map<string, string>();
