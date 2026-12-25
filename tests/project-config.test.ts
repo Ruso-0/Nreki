@@ -163,7 +163,7 @@ describe("a file that is not of the config of the project", () => {
             expect(await saysOf(root, "packages/a/src/b.ts", LOOSE + LOOSE.replace("f(", "g("))).toEqual(both("TS7006", "TS7006"));
             write(root, { "packages/a/tsconfig.json": config({ noUnusedLocals: true }), "packages/a/src/b.ts": "export {};\n" });
             expect(await saysOf(root, "packages/a/src/b.ts", "export {};\nconst b = 1;\n")).toEqual(both("TS6133"));
-        }, 60_000);
+        });
 
     // Not to know `one` would hide the mistakes with all that comes from it. A file that the project does not have is only checked in file mode.
     it.each<[string, object, string[]]>([
@@ -179,7 +179,7 @@ describe("a file that is not of the config of the project", () => {
         expect(await saysOf(root, "packages/a/src/b.ts", gets)).toEqual(both());
         expect(await saysOf(root, "packages/a/src/b.ts", gets.replace("number", "string"))).toEqual(both("TS2322"));
         expect(await saysOf(root, "packages/a/src/port.ts", "export const port = [one];\n", ["packages/a/src/uses.ts"])).toEqual([["TS2365"], inProject]);
-    }, 60_000);
+    });
 
     it("cannot use the types that only another package asks for", async () => {
         const root = project({
@@ -197,7 +197,7 @@ describe("a file that is not of the config of the project", () => {
             expect(await saysOf(root, "packages/b/src/b.ts", text)).toEqual(both(code));
             expect(await saysOf(root, "src/a.ts", text)).toEqual(both(code));
         }
-    }, 60_000);
+    });
 
     it("goes by the one of the root too when both name it", async () => {
         const root = project({
@@ -209,7 +209,7 @@ describe("a file that is not of the config of the project", () => {
         expect(await saysOf(root, "packages/a/src/b.ts", "export const b: string = 1;\n")).toEqual(both("TS2322"));
         write(root, { "packages/a/src/b.ts": "export const b = 1;\n" });
         expect(await saysOf(root, "packages/a/src/b.ts", "export const b: unknown = 1;\n")).toEqual(both("b: unknown"));
-    }, 60_000);
+    });
 
     it("goes by it once and again when the root has no files", async () => {
         const root = project({
@@ -223,7 +223,7 @@ describe("a file that is not of the config of the project", () => {
                 expect((await accepts(root, `export const b: number = one;\n// ${turn}\n`, kernel, "packages/a/src/b.ts")).codes).toEqual([]);
             }
         }
-    }, 60_000);
+    });
 
     it("goes by the other config of its folder that names it", async () => {
         const root = project({
@@ -233,7 +233,7 @@ describe("a file that is not of the config of the project", () => {
         expect(await saysOf(root, "tests/a.test.ts", "export const t: number = one;\n")).toEqual(both());
         expect(await saysOf(root, "tests/a.test.ts", LOOSE)).toEqual(both("TS7006"));
         expect(await saysOf(root, "src/a.ts", "export const t: number = one;\n")).toEqual(both("TS2304"));
-    }, 60_000);
+    });
 
     it("is only held to what the config writes when it is of none", async () => {
         const files = { "package.json": SEVEN, "scripts/build.ts": "export {};\n", ...TYPES }, text = `export const t: number = one;\n${LOOSE}`;
@@ -252,7 +252,7 @@ describe("a file that is not of the config of the project", () => {
         // One that is not edited.
         const used = project({ ...files, "tsconfig.json": config({}), "scripts/build.ts": `import { a } from "../src/a.js";\nexport const n: number = a;\n${LOOSE}` });
         expect((await saysOf(used, "src/a.ts", 'export const a = "";\n', ["scripts/build.ts"]))[0]).toEqual(["TS2322"]);
-    }, 60_000);
+    });
 
     it("sees what a new file declares for all, when it is of its config", async () => {
         const root = project({
@@ -273,7 +273,7 @@ describe("a file that is not of the config of the project", () => {
         expect(await saysWith("packages/a/src/every.d.ts", "packages/b/src/b.ts", uses)).toEqual(both("packages/b/src/b.ts TS2304"));
         // This one is only asked for `one`, and the new file has no reason to be.
         expect(await saysWith("src/every.d.ts", "src/a.ts", "export const n: number[] = [EVERY, one];\n")).toEqual(both("src/a.ts TS2304"));
-    }, 60_000);
+    });
 
     // In project mode, who imports the file goes by the one of the root: the footer names the configs that ask for more.
     it.each([
@@ -287,7 +287,7 @@ describe("a file that is not of the config of the project", () => {
         });
         const [inFile] = await saysOf(root, "packages/a/src/b.ts", text, ["packages/a/src/uses.ts"]);
         expect(inFile).toEqual(["TS2322"]);
-    }, 60_000);
+    });
 
     it("only looks at the exported types of what is edited", async () => {
         const root = project({
@@ -295,7 +295,7 @@ describe("a file that is not of the config of the project", () => {
             "packages/a/src/b.ts": "export const b = 1;\n", "packages/a/src/uses.ts": 'import { b } from "./b.js";\nexport const passes = b;\n',
         });
         expect(await saysOf(root, "packages/a/src/b.ts", "export const b: unknown = 1;\n", ["packages/a/src/uses.ts"])).toEqual(both("b: unknown"));
-    }, 60_000);
+    });
 
     it("goes by the one of the root when that one names it", async () => {
         const files = { "packages/a/tsconfig.json": config({ strict: false }), "packages/a/src/b.ts": "export const b = 1;\n" };
@@ -305,7 +305,7 @@ describe("a file that is not of the config of the project", () => {
         expect(await saysOf(unnamed, "packages/a/src/b.ts", LOOSE)).toEqual(both());
         const seven = project({ ...files, "package.json": SEVEN, "tsconfig.json": config({ types: [] }, { include: ["packages"] }), "packages/a/tsconfig.json": config({ types: ["one"] }), ...TYPES });
         expect(await saysOf(seven, "packages/a/src/b.ts", "export const b: number = one;\n")).toEqual(both("TS2304"));
-    }, 60_000);
+    });
 
     it("sees there what the edit does to the files with it", async () => {
         const root = project({
@@ -327,7 +327,7 @@ describe("a file that is not of the config of the project", () => {
         await kernel.notifyExternalChange(["tsconfig.json", "packages/a/src/waits.ts"].map(name => path.join(root, name)));
         expect(await said(["late.js", 'export const late = "a";\n'])).toEqual(["waits.ts TS2322"]);
         expect(await said(["late.js", "export const late = 1;\n"])).toEqual([]);
-    }, 60_000);
+    });
 
     it("sees in another package the file that takes the place of the one it had", async () => {
         const root = project({
@@ -335,7 +335,7 @@ describe("a file that is not of the config of the project", () => {
             "packages/a/src/waits.ts": 'import { late } from "../../b/src/late";\nexport const waited: number = late;\n',
         });
         expect(await saysOf(root, "packages/b/src/late.ts", 'export const late = "a";\n', ["packages/a/src/waits.ts"])).toEqual(both("TS2322"));
-    }, 60_000);
+    });
 
     it.each<[string, Record<string, string>, string, string, string[]]>([
         ["an error that was there", { "b.ts": "export const b: string = 1;\n" }, "b.ts", "export const b: string = 1;\nexport const more = one;\n", []],
@@ -352,7 +352,7 @@ describe("a file that is not of the config of the project", () => {
             write(root, { "tsconfig.json": JSON.stringify({ compilerOptions }) });
             expect(await saysOf(root, `packages/a/src/${file}`, text)).toEqual(both(...codes));
         }
-    }, 60_000);
+    });
 
     it("goes by it before its packages are installed", async () => {
         const root = project({
@@ -362,7 +362,7 @@ describe("a file that is not of the config of the project", () => {
         const asks = 'import { app } from "server";\napp.get(request => request.url);\n';
         expect(await saysOf(root, "packages/a/src/b.ts", asks)).toEqual(both());
         expect(await saysOf(root, "packages/a/src/b.ts", asks + LOOSE)).toEqual(both("TS7006"));
-    }, 60_000);
+    });
 
     it("is of the nearest config that selects it, inside the project", () => {
         const outside = project({
@@ -513,7 +513,7 @@ describe("the libraries of a project of TypeScript 6 or 7", () => {
         write(root, { "node_modules/@types/one/index.d.ts": '/// <reference lib="esnext.collection" />\ndeclare const one: Map<string, 1>;\n' });
         expect((await accepts(root, "export const n: number = one.getOrInsert(\"a\", 1);\n")).codes).toEqual([]);
         expect((await accepts(root, "export const n: string = one.getOrInsert(\"a\", 1);\n")).codes).toEqual(["TS2322"]);
-    }, 60_000);
+    });
 
     it("can be of a package of the project with libReplacement", async () => {
         const root = path.join(project({}), "app.v1"); // pnpm has the version in the name of the folder
@@ -530,7 +530,7 @@ describe("the libraries of a project of TypeScript 6 or 7", () => {
         expect((await accepts(root, `/// <reference lib="es2026.collection" />\n${NEW_METHOD}export const p: number = page.mine;\n`)).codes).toEqual([]);
         write(root, { "tsconfig.json": config({ lib: ["es2024", "dom"] }) });
         expect((await accepts(root, "export const p = page.mine;\nexport const t = document.title;\n")).codes).toEqual(["TS2304"]);
-    }, 60_000);
+    });
 
     it("are found when the package of the platform is further up", () => {
         const root = project({ "packages/a/tsconfig.json": config({ target: "es2026" }) });
@@ -554,7 +554,7 @@ describe("the libraries of a project of TypeScript 6 or 7", () => {
         install(root, "7.1.2", "node_modules/@typescript/typescript-win32-x64/lib");
         expect((await accepts(root, NEW_METHOD, kernel)).codes).toEqual([]);
         expect((await accepts(root, NEW_METHOD.replace("n: number", "n: string"), kernel)).codes).toEqual(["TS2322"]);
-    }, 60_000);
+    });
 
     it("are all there after an install that NREKI saw halfway", () => {
         const root = project({ "tsconfig.json": config({ target: "es2025" }) }), core = "node_modules/typescript/lib/lib.es2015.core.d.ts";

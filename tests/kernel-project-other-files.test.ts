@@ -263,7 +263,7 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
         // It breaks builds.ts and reads.ts as it is: that is not of the edit.
         for (let time = 0; time < 2; time++) expect(await said("src/types.ts", `${OTHER_TYPE}export const more = 1;\n`)).toBe("yes");
         expect(await said("src/types.ts", null)).toEqual(["src/builds.ts TS2307", "src/passes.ts TS2307"]);
-    }, 60_000);
+    });
 
     /** Edits a file that nobody uses, sets the config up again as `change` says, and checks what is of the edit. */
     const UNUSED = "const unused = 1;\nexport {};\n";
@@ -297,7 +297,7 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
             expect(errorsOf(await checkFile(kernel, "src/alone.ts", `${ALONE}const unused = 1;\n`))).toEqual(["src/alone.ts TS6133"]);
             await expectGoodAndBad(kernel);
         }
-    }, 60_000);
+    });
 
     it("does not blame an edit for what changes when package.json gives another format to the files", async () => {
         const { root, kernel } = project(options, { ...FILES, "src/alone.ts": ALONE, "src/waits.ts": "export const waited = await Promise.resolve(1);\n" });
