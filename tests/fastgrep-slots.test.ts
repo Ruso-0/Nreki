@@ -6,14 +6,12 @@ it("invalidates one path without scanning unrelated slots after each append", ()
     const cache = new FastGrepRAMCache();
     cache.appendChunks(Array.from({ length: 4096 }, (_, i): FastGrepCacheRow => [i + 1, `file${i}.ts`, "f", 1, "f()"]));
     let probes = 0;
-    const countReads = (array: string[]) => new Proxy(array, {
-        get(target, key, receiver) {
-            if (typeof key === "string" && /^\d+$/.test(key)) probes++;
-            return Reflect.get(target, key, receiver);
-        },
+    /** Counts every look at one of the 4096 rows of a column. */
+    const countReads = (column: string[]): void => column.forEach((text, i) => {
+        Object.defineProperty(column, i, { get: (): string => { probes++; return text; }, set: (next: string) => { text = next; } });
     });
-    cache.paths = countReads(cache.paths);
-    cache.rawCodes = countReads(cache.rawCodes);
+    countReads(cache.paths);
+    countReads(cache.rawCodes);
     for (let i = 0; i < 16; i++) {
         const file = `file${i}.ts`;
         cache.tombstoneByPath(file);

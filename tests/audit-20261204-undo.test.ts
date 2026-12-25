@@ -5,7 +5,7 @@
  * the caller passes force:true. A backup without a record (written by an older
  * NREKI) restores as before.
  */
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -56,10 +56,10 @@ function kernelDeps(dir: string): RouterDependencies {
             initialize: async () => {},
             getProjectRoot: () => dir,
             getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
+            expectInternalEdit: () => {},
+            cancelInternalEdit: () => {},
+            invalidateCachedGraph: () => {},
+            logUsage: () => {},
             findDependents: async () => [],
             getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
         },

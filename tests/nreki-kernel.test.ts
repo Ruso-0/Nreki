@@ -677,7 +677,7 @@ describe("NREKI getLspOffset — CRLF handling", () => {
         // line 1: "line two\r\n"  (10 bytes, offset 10..19)
         // line 2: "line three"    (offset 20)
 
-        const getLspOffset = (kernel as any).getLspOffset.bind(kernel);
+        const getLspOffset = kernel["getLspOffset"].bind(kernel);
 
         // Line 0, char 0 → offset 0
         expect(getLspOffset(content, 0, 0)).toBe(0);

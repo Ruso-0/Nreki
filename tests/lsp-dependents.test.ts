@@ -6,7 +6,7 @@
  * open them, and the bounded lists of a rejection / blast-radius note.
  * Each behavioural test failed before its fix.
  */
-import { describe, it, expect, afterEach, beforeAll, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -337,10 +337,10 @@ function routerDeps(dir: string, kernel: NrekiKernel | undefined, mode: string, 
             initialize: async () => {},
             getProjectRoot: () => dir,
             getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
+            expectInternalEdit: () => {},
+            cancelInternalEdit: () => {},
+            invalidateCachedGraph: () => {},
+            logUsage: () => {},
             findDependents: async (rel: string) => graph[rel.replace(/\\/g, "/")] ?? [],
             getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
         },

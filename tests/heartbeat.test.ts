@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { applyContextHeartbeat, type McpToolResponse, type RouterDependencies } from "../src/router.js";
+import { routerParts } from "./router-parts.js";
 
 // ─── Minimal mock deps for applyContextHeartbeat ──────────────────────
 
@@ -38,33 +39,18 @@ function makeMockDeps(overrides: {
     // Token drift for heartbeat physics
     const drift = overrides.tokenDrift ?? 0;
 
-    return {
-        engine: {
-            initialize: vi.fn(),
-            getProjectRoot: () => "/mock/project/root",
-            getMetadata: (key: string) => {
-                // Provide a non-empty scratchpad so memoryPayload is non-empty
-                // when drift >= threshold, allowing heartbeat injection without
-                // depending on real filesystem pins (process.cwd() → getProjectRoot()).
-                if (key === "nreki_scratchpad") return metadata[key] ?? "test context";
-                return metadata[key] ?? null;
-            },
-            // Memory (scratchpad, plan pointer) is read from .nreki/memory.sqlite, not the index metadata.
-            getMemoryNote: (key: string) => {
-                if (key === "nreki_scratchpad") return metadata[key] ?? "test context";
-                return metadata[key] ?? null;
-            },
-            setMetadata: (key: string, value: string) => { metadata[key] = value; },
-            getStats: () => ({ filesIndexed: 0, totalChunks: 0, totalRawChars: 0, totalShorthandChars: 0, compressionRatio: 0, watchedPaths: [] }),
-            hasIndexedFiles: () => false,
-            // Drift = tokens NREKI returned (total_output); handlers log the same
-            // count as input too, so input+output double-counted it (audit T-02).
-            getUsageStats: () => ({ total_input: drift, total_output: drift, total_saved: 0, tool_calls: target }),
-        } as any,
-        monitor: {} as any,
-        sandbox: {} as any,
-        circuitBreaker: cb,
-    };
+    const { engine, ...parts } = routerParts("/mock/project/root");
+    // A non-empty scratchpad makes memoryPayload non-empty when drift >= threshold, allowing heartbeat
+    // injection without depending on real filesystem pins (process.cwd() → getProjectRoot()).
+    const held = (key: string): string | null => metadata[key] ?? (key === "nreki_scratchpad" ? "test context" : null);
+    vi.spyOn(engine, "getMetadata").mockImplementation(held);
+    // Memory (scratchpad, plan pointer) is read from .nreki/memory.sqlite, not the index metadata.
+    vi.spyOn(engine, "getMemoryNote").mockImplementation(held);
+    vi.spyOn(engine, "setMetadata").mockImplementation((key, value) => { metadata[key] = value; });
+    // Drift = tokens NREKI returned (total_output); handlers log the same
+    // count as input too, so input+output double-counted it (audit T-02).
+    vi.spyOn(engine, "getUsageStats").mockReturnValue({ total_input: drift, total_output: drift, total_saved: 0, tool_calls: target });
+    return { ...parts, engine, circuitBreaker: cb };
 }
 
 function makeResponse(text: string): McpToolResponse {

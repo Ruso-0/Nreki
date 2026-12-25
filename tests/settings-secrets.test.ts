@@ -14,6 +14,7 @@ import { handleDefinition, handleFastGrep, handleSearch } from "../src/handlers/
 import type { NavigateParams, RouterDependencies } from "../src/router.js";
 import { SessionOutput } from "../src/session-output.js";
 import { HIDDEN_NOTE, shownText } from "../src/utils/settings-secrets.js";
+import type { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 
 const VALUE = "Qw7e7Rt7yu";
 /** `%V` is the secret: it goes, and every other character stays. */
@@ -269,13 +270,13 @@ async function project(files: Record<string, string>) {
     const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
     cleanups.push(() => { engine.shutdown(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); });
     await engine.ensureIndexed();
-    const registerFocusedSymbols = vi.fn(), registerRawRead = vi.fn();
+    const registerFocusedSymbols = vi.fn<CognitiveEnforcer["registerFocusedSymbols"]>(), registerRawRead = vi.fn<CognitiveEnforcer["registerRawRead"]>();
     const deps = { engine, sessionOutput: new SessionOutput(), enforcer: { registerFocusedSymbols, registerRawRead } } as unknown as RouterDependencies;
     const handlers = { context: handleContext, fast_grep: handleFastGrep, search: handleSearch, definition: handleDefinition };
     const ask = async (action: keyof typeof handlers, params: Partial<NavigateParams>) =>
         (await handlers[action]({ action, ...params }, deps)).content.map(c => c.text).join("\n");
     /** The names of `file` that count as read after the questions so far. */
-    const read = (file: string) => registerFocusedSymbols.mock.calls.filter(([f]) => String(f).replace(/\\/g, "/").endsWith(file)).flatMap(([, names]) => names);
+    const read = (file: string) => registerFocusedSymbols.mock.calls.filter(([f]) => f.replace(/\\/g, "/").endsWith(file)).flatMap(([, names]) => names);
     return { root, ask, read, registerRawRead };
 }
 

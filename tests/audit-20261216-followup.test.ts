@@ -18,6 +18,7 @@ import { wrapWithCircuitBreaker } from "../src/middleware/circuit-breaker.js";
 import type { RouterDependencies } from "../src/router.js";
 import { filterTerminalOutput } from "../src/terminal-filter.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import type { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -191,7 +192,7 @@ describe("context spends its budget on code not shown yet", () => {
                 ? "  const voucherDiscount = subtotal * 0.85; // loyalty voucher for gold members"
                 : `  const runningTotalOfLine${i} = subtotal + (${i} * 19) + taxRateOffset;`), "  return subtotal;", "}"].join("\n");
             const { deps } = await indexed({ "src/loyalty.js": body + "\n".repeat(90) + "// end\n" });
-            const read = vi.fn();
+            const read = vi.fn<CognitiveEnforcer["registerFocusedSymbols"]>();
             const ask = async (query: string, token_budget?: number) => textOf(await handleContext({ action: "context", query, token_budget },
                 { ...deps, enforcer: { registerFocusedSymbols: read } } as unknown as RouterDependencies));
             for (const query of ["loyalty voucher discount for gold members", "fix the gold voucher in loyaltyTotal"]) {
@@ -199,9 +200,9 @@ describe("context spends its budget on code not shown yet", () => {
                 const part = await ask(query, budget);
                 expect(part).toContain("subtotal * 0.85");
                 expect(estimateTokens(part)).toBeLessThanOrEqual(budget);
-                if (!part.includes(body)) expect(read.mock.calls.flatMap(call => call[1])).not.toContain("loyaltyTotal");
+                if (!part.includes(body)) expect(read.mock.calls.flatMap(([, names]) => names)).not.toContain("loyaltyTotal");
                 expect(await ask(query, 3000)).toContain(body);
-                expect(read.mock.calls.flatMap(call => call[1])).toContain("loyaltyTotal");
+                expect(read.mock.calls.flatMap(([, names]) => names)).toContain("loyaltyTotal");
             }
         });
 

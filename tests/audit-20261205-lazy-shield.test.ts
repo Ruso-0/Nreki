@@ -79,10 +79,10 @@ function kernelDeps(dir: string): RouterDependencies {
             initialize: async () => {},
             getProjectRoot: () => dir,
             getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
+            expectInternalEdit: () => {},
+            cancelInternalEdit: () => {},
+            invalidateCachedGraph: () => {},
+            logUsage: () => {},
             findDependents: async () => [],
             getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
         },
@@ -383,9 +383,8 @@ describe("a contract weakened to a top type is refused, with no bypass", () => {
         expect(ok.safe, ok.errorText).toBe(true);
         expect(ok.regressions ?? []).toEqual([]);
         const lost = await check(extended.replace("code?: number", "code?: unknown"));
-        expect(lost.regressions).toEqual(expect.arrayContaining([
-            expect.objectContaining({ symbol: "LogEntry", oldType: expect.stringContaining("code: number"), newType: "code: unknown" }),
-        ]));
+        const weakened = lost.regressions?.find(regression => regression.symbol === "LogEntry" && regression.newType === "code: unknown");
+        expect(weakened?.oldType).toContain("code: number");
     });
 
     it("accepts object inputs and new optional object metadata while preserving output contracts", async () => {

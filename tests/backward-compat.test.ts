@@ -19,9 +19,7 @@ import {
     handleGuard,
     type RouterDependencies,
 } from "../src/router.js";
-import { CircuitBreaker } from "../src/circuit-breaker.js";
-import { AstSandbox } from "../src/ast-sandbox.js";
-import { TokenMonitor } from "../src/monitor.js";
+import { answeringRouterParts } from "./router-parts.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
 
 // ─── Shared mock ────────────────────────────────────────────────────
@@ -44,92 +42,12 @@ function createMockRoot(): string {
     return root;
 }
 
-function createMockDeps(): RouterDependencies {
-    const projectRoot = createMockRoot();
-    const mockEngine = {
-        initialize: vi.fn().mockResolvedValue(undefined),
-        search: vi.fn().mockResolvedValue([
-            {
-                path: "/src/file.ts",
-                shorthand: "fn init()",
-                rawCode: "function init() { return 1; }",
-                nodeType: "function",
-                startLine: 1,
-                endLine: 3,
-                score: 0.85,
-            },
-        ]),
-        getStats: vi.fn().mockReturnValue({
-            filesIndexed: 10,
-            totalChunks: 100,
-            compressionRatio: 0.6,
-            watchedPaths: ["/test"],
-        }),
-        hasIndexedFiles: vi.fn().mockReturnValue(true),
-        hasFreshIndex: vi.fn().mockReturnValue(true),
-        ensureIndexedBackground: vi.fn().mockReturnValue(false),
-        getParser: vi.fn().mockReturnValue({
-            initialize: vi.fn().mockResolvedValue(undefined),
-            parse: vi.fn().mockResolvedValue({ chunks: [] }),
-            isSupported: vi.fn().mockReturnValue(true),
-        }),
-        getProjectRoot: vi.fn().mockReturnValue(projectRoot),
-        indexDirectory: vi.fn().mockResolvedValue({ indexed: 5, skipped: 0, errors: 0 }),
-        getRepoMap: vi.fn().mockResolvedValue({
-            map: {},
-            text: "# Repo Map\nsrc/index.ts\nsrc/router.ts",
-            fromCache: true,
-        }),
-        compressFile: vi.fn().mockResolvedValue({
-            compressed: "fn foo() => ...",
-            chunksFound: 3,
-            originalSize: 1000,
-            compressedSize: 200,
-            ratio: 0.8,
-            tokensSaved: 200,
-        }),
-        compressFileAdvanced: vi.fn().mockResolvedValue({
-            compressed: "fn foo() => ...",
-            originalSize: 1000,
-            compressedSize: 200,
-            ratio: 0.8,
-            tokensSaved: 200,
-            breakdown: {
-                preprocessingReduction: 100,
-                tokenFilterReduction: 300,
-                structuralReduction: 400,
-            },
-        }),
-        logUsage: vi.fn(),
-        getSessionReport: vi.fn().mockReturnValue({
-            totalTokensSaved: 5000,
-            totalOriginalTokens: 15000,
-            overallRatio: 0.66,
-            durationMinutes: 10,
-            savedUsdSonnet: 0.015,
-            savedUsdOpus: 0.075,
-            byFileType: [],
-        }),
-        getMetadata: vi.fn().mockReturnValue(null),
-        getUsageStats: vi.fn().mockReturnValue({
-            total_input: 1000,
-            total_output: 500,
-            total_saved: 3000,
-            tool_calls: 15,
-        }),
-        shutdown: vi.fn(),
-        getTopHeavyFiles: vi.fn().mockReturnValue([]),
-        markFileRead: vi.fn(),
-    // TODO(v10.19.x): Deuda técnica heredada. Reemplazar escape de tipos con mock type-safe estricto para NrekiEngine.
-    } as any;
-
-    return {
-        engine: mockEngine,
-        monitor: new TokenMonitor(),
-        sandbox: new AstSandbox(),
-        circuitBreaker: new CircuitBreaker(),
-    };
-}
+const createMockDeps = (): RouterDependencies => answeringRouterParts(createMockRoot(), {
+    search: [{
+        path: "/src/file.ts", shorthand: "fn init()", rawCode: "function init() { return 1; }", nodeType: "function", startLine: 1, endLine: 3, score: 0.85,
+    }],
+    mapText: "# Repo Map\nsrc/index.ts\nsrc/router.ts",
+});
 
 afterEach(() => {
     while (tempRoots.length > 0) {

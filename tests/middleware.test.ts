@@ -129,15 +129,15 @@ describe("Circuit Breaker Middleware", () => {
         });
 
         // Trip to level 1
-        let result;
+        let result: McpToolResponse | undefined;
         for (let i = 0; i < 3; i++) {
             result = await wrapWithCircuitBreaker(cb, "nreki_code", "edit", handler, "src/foo.ts", "myFunc");
         }
 
-        expect(result!.isError).toBe(true);
-        expect(result!.content[0].text).toContain("LEVEL 1");
-        expect(result!.content[0].text).toContain("BREAK & BUILD");
-        expect(result!.content[0].text).toContain("native Write");
+        expect(result?.isError).toBe(true);
+        expect(result?.content[0].text).toContain("LEVEL 1");
+        expect(result?.content[0].text).toContain("BREAK & BUILD");
+        expect(result?.content[0].text).toContain("native Write");
     });
 
     it("Level 2 trip returns DECOMPOSE payload", async () => {
@@ -154,13 +154,13 @@ describe("Circuit Breaker Middleware", () => {
 
         // After level 1 soft-reset (amnesia total clears file history),
         // need 3 more errors to re-trip and escalate to level 2.
-        let result;
+        let result: McpToolResponse | undefined;
         for (let i = 0; i < 3; i++) {
             result = await wrapWithCircuitBreaker(cb, "nreki_code", "edit", handler, "src/foo.ts");
         }
-        expect(result!.isError).toBe(true);
-        expect(result!.content[0].text).toContain("LEVEL 2");
-        expect(result!.content[0].text).toContain("DECOMPOSE");
+        expect(result?.isError).toBe(true);
+        expect(result?.content[0].text).toContain("LEVEL 2");
+        expect(result?.content[0].text).toContain("DECOMPOSE");
         expect(cb.getState().escalationLevel).toBe(2);
     });
 

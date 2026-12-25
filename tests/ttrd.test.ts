@@ -5,6 +5,8 @@ import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { detectFileSignatureRegressions, detectSignatureRegression, extractRawSignatures } from "../src/kernel/ttrd.js";
 import { ChronosMemory } from "../src/chronos-memory.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { listIn, numberIn, objectIn, readJson } from "./json-file.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -45,6 +47,13 @@ function cleanupTempProject(dir: string): void {
 
 let dir: string;
 afterEach(() => { if (dir) cleanupTempProject(dir); });
+
+/** What the saved history says of the only file that it holds. */
+function savedFile(): JsonObject {
+    const files = objectIn(readJson(path.join(dir, ".nreki", "chronos-history.json")), "files");
+    expect(Object.keys(files)).toHaveLength(1);
+    return objectIn(Object.values(files)[0]);
+}
 
 describe("Go signature comments and literals", () => {
     const before = "func Connect(host string, port int) error { return nil }";
@@ -282,10 +291,7 @@ describe("TTRD: ChronosMemory debt tracking", () => {
         chronos.recordRegressions(path.join(dir, "dummy.ts"), regressions);
         chronos.forcePersist();
 
-        const state = JSON.parse(fs.readFileSync(
-            path.join(dir, ".nreki", "chronos-history.json"), "utf-8"
-        ));
-        const file = Object.values(state.files)[0] as any;
+        const file = savedFile();
 
         // W_ERROR(3.0) * Math.pow(20, 1.2) ≈ 3.0 * 36.41 ≈ 109.2
         expect(file.cfiScore).toBeGreaterThan(105);
@@ -302,16 +308,13 @@ describe("TTRD: ChronosMemory debt tracking", () => {
         chronos1.forcePersist();
 
         const chronos2 = new ChronosMemory(dir);
-        const state = JSON.parse(fs.readFileSync(
-            path.join(dir, ".nreki", "chronos-history.json"), "utf-8"
-        ));
-        const file = Object.values(state.files)[0] as any;
+        const debts = listIn(savedFile(), "unpaidTypeDebts");
 
-        expect(file.unpaidTypeDebts).toBeDefined();
-        expect(file.unpaidTypeDebts.length).toBe(1);
-        expect(file.unpaidTypeDebts[0].symbol).toBe("getUser");
-        expect(file.unpaidTypeDebts[0].strictType).toBe("User");
-        expect(file.unpaidTypeDebts[0].degradedType).toBe("any");
+        expect(debts.length).toBe(1);
+        const debt = objectIn(debts[0]);
+        expect(debt.symbol).toBe("getUser");
+        expect(debt.strictType).toBe("User");
+        expect(debt.degradedType).toBe("any");
     });
 
     it("debt payment: restore any back to number, debt cleared, score reduced", () => {
@@ -323,10 +326,7 @@ describe("TTRD: ChronosMemory debt tracking", () => {
         ]);
         chronos.forcePersist();
 
-        const scoreBefore = JSON.parse(fs.readFileSync(
-            path.join(dir, ".nreki", "chronos-history.json"), "utf-8"
-        ));
-        const cfiBefore = (Object.values(scoreBefore.files)[0] as any).cfiScore;
+        const cfiBefore = numberIn(savedFile(), "cfiScore");
 
         // Simulate fixing the type
         const fixedContracts = new Map<string, string>([["compute", "number"]]);
@@ -335,10 +335,7 @@ describe("TTRD: ChronosMemory debt tracking", () => {
 
         expect(paid).toContain("compute");
 
-        const scoreAfter = JSON.parse(fs.readFileSync(
-            path.join(dir, ".nreki", "chronos-history.json"), "utf-8"
-        ));
-        const fileAfter = Object.values(scoreAfter.files)[0] as any;
+        const fileAfter = savedFile();
 
         expect(fileAfter.cfiScore).toBeLessThan(cfiBefore);
         expect(fileAfter.unpaidTypeDebts).toBeUndefined();
@@ -355,10 +352,7 @@ describe("TTRD: ChronosMemory debt tracking", () => {
         ]);
         chronos.forcePersist();
 
-        const scoreBefore = JSON.parse(fs.readFileSync(
-            path.join(dir, ".nreki", "chronos-history.json"), "utf-8"
-        ));
-        const cfiBefore = (Object.values(scoreBefore.files)[0] as any).cfiScore;
+        const cfiBefore = numberIn(savedFile(), "cfiScore");
 
         const fixedContracts = new Map<string, string>([
             ["a", "string"], ["b", "number"], ["c", "boolean"],
@@ -368,10 +362,7 @@ describe("TTRD: ChronosMemory debt tracking", () => {
 
         expect(paid.length).toBe(3);
 
-        const scoreAfter = JSON.parse(fs.readFileSync(
-            path.join(dir, ".nreki", "chronos-history.json"), "utf-8"
-        ));
-        const fileAfter = Object.values(scoreAfter.files)[0] as any;
+        const fileAfter = savedFile();
 
         // SUCCESS_DISCOUNT = 0.50, so score * 0.50^3 = score * 0.125
         const expected = cfiBefore * Math.pow(0.50, 3);
@@ -588,10 +579,7 @@ export function getData(): string { return "ok"; }
         chronos.recordTrip(path.join(dir, "target.ts"), "prior error");
         chronos.forcePersist();
 
-        const stateBefore = JSON.parse(fs.readFileSync(
-            path.join(dir, ".nreki", "chronos-history.json"), "utf-8"
-        ));
-        const cfiBefore = (Object.values(stateBefore.files)[0] as any).cfiScore;
+        const cfiBefore = numberIn(savedFile(), "cfiScore");
 
         // Edit that introduces regression
         const result = await kernel.interceptAtomicBatch([{
@@ -615,10 +603,7 @@ export function getData(): string { return "ok"; }
         }
         chronos.forcePersist();
 
-        const stateAfter = JSON.parse(fs.readFileSync(
-            path.join(dir, ".nreki", "chronos-history.json"), "utf-8"
-        ));
-        const cfiAfter = (Object.values(stateAfter.files)[0] as any).cfiScore;
+        const cfiAfter = numberIn(savedFile(), "cfiScore");
 
         // Score should have INCREASED (penalty), not decreased (no success reward)
         expect(cfiAfter).toBeGreaterThan(cfiBefore);

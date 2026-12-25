@@ -4,7 +4,7 @@
  * secondary tsconfig defines no longer compiled. The other tsconfigs of the
  * project are now searched with their own options, and named.
  */
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -36,10 +36,11 @@ function project(files: Record<string, string>): string {
     return dir;
 }
 
-const MAIN = JSON.stringify({
+const MAIN_CONFIG = {
     compilerOptions: { strict: true, noEmit: true, target: "ES2022", module: "ESNext", moduleResolution: "Bundler", skipLibCheck: true },
     include: ["src/**/*.ts"],
-});
+};
+const MAIN = JSON.stringify(MAIN_CONFIG);
 /** Tests compile under their own config, with an alias the main one does not have. */
 const TESTS_WITH_ALIAS = JSON.stringify({
     extends: "./tsconfig.json",
@@ -59,10 +60,10 @@ function deps(dir: string, mode: "project" | "file"): RouterDependencies {
             initialize: async () => {},
             getProjectRoot: () => dir,
             getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
+            expectInternalEdit: () => {},
+            cancelInternalEdit: () => {},
+            invalidateCachedGraph: () => {},
+            logUsage: () => {},
             findDependents: async () => [],
             getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
         },
@@ -96,7 +97,7 @@ describe("F6: the footer accounts for the project's other tsconfigs", () => {
 
     it("a test config that compiles the source under stricter options is named too", async () => {
         const dir = project({
-            "tsconfig.json": JSON.stringify({ ...JSON.parse(MAIN), compilerOptions: { ...JSON.parse(MAIN).compilerOptions, strict: false } }),
+            "tsconfig.json": JSON.stringify({ ...MAIN_CONFIG, compilerOptions: { ...MAIN_CONFIG.compilerOptions, strict: false } }),
             "tsconfig.strict.json": JSON.stringify({ extends: "./tsconfig.json", compilerOptions: { strict: true }, include: ["src/**/*.ts"] }),
             "src/calc.ts": CALC,
         });

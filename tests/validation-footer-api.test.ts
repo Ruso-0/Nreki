@@ -13,7 +13,7 @@
  * exported API changed" after body-only fixes, and each then spent 1–3 turns
  * finding and running tsc.
  */
-import { describe, it, expect, afterEach, beforeAll, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -56,10 +56,10 @@ function fileModeProject(files: Record<string, string>, graph: Record<string, st
             initialize: async () => {},
             getProjectRoot: () => dir,
             getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
+            expectInternalEdit: () => {},
+            cancelInternalEdit: () => {},
+            invalidateCachedGraph: () => {},
+            logUsage: () => {},
             findDependents: async (rel: string) => graph[rel.replace(/\\/g, "/")] ?? [],
             getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
         },

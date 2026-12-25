@@ -8,6 +8,7 @@ import { handleContext } from "../src/handlers/context-pack.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
 import type { RouterDependencies } from "../src/router.js";
+import { firstReturned } from "./first-returned.js";
 
 const roots: string[] = [];
 const engines: NrekiEngine[] = [];
@@ -131,7 +132,7 @@ describe("compact HTML indexing", () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-html-anchor-"));
         roots.push(root);
         const file = path.join(root, "view.html");
-        const html = ['<section id="heroContainer" data-hook="animationSignal">', ...Array(160).fill("<p>row</p>"), "</section>"].join("\n");
+        const html = ['<section id="heroContainer" data-hook="animationSignal">', ...new Array<string>(160).fill("<p>row</p>"), "</section>"].join("\n");
         fs.writeFileSync(file, html);
         const engine = open(root);
         const enforcer = new CognitiveEnforcer(root);
@@ -146,7 +147,7 @@ describe("compact HTML indexing", () => {
         // Landmark sections are intentionally summarized, while an ordinary div
         // with the same shape remains a one-line editable anchor.
         const divFile = path.join(root, "plain.html");
-        const divHtml = ['<div id="heroContainer" data-hook="animationSignal">', ...Array(160).fill("<p>row</p>"), "</div>"].join("\n");
+        const divHtml = ['<div id="heroContainer" data-hook="animationSignal">', ...new Array<string>(160).fill("<p>row</p>"), "</div>"].join("\n");
         const divChunks = (await engine.getParser().parse(divFile, divHtml, "index")).chunks;
         expect(divChunks.find(chunk => chunk.symbolName === "heroContainer")?.rawCode)
             .toBe('<div id="heroContainer" data-hook="animationSignal">');
@@ -255,7 +256,7 @@ describe("persisted index freshness", () => {
         expect(search.some(r => r.rawCode.includes(CURRENT))).toBe(true);
         expect(grep.some(r => r.raw_code.includes(CURRENT))).toBe(true);
         expect(indexing).toHaveBeenCalledTimes(1);
-        const stats = await indexing.mock.results[0].value;
+        const stats = await firstReturned(indexing);
         expect(stats).toEqual({ indexed: 2, skipped: 1, errors: 0 });
     });
 

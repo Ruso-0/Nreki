@@ -60,7 +60,7 @@ const atoms: [string, string][] = [
     ["\\uD800", "\ud800"], ["\\uDC00", "\udc00"],
 ];
 
-function* patterns(): Generator<[string, string]> {
+function* patterns(): Generator<[string, string], void, void> {
     for (const [a, x] of atoms) for (const [b, y] of atoms) {
         yield [a + b, x + y];
         yield [a + "|" + b, y];

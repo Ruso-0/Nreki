@@ -10,43 +10,12 @@
  * so a future refactor cannot quietly drop the guard from any one handler.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { handleCode, handleNavigate, handleGuard, type RouterDependencies } from "../src/router.js";
-import { CircuitBreaker } from "../src/circuit-breaker.js";
-import { AstSandbox } from "../src/ast-sandbox.js";
-import { TokenMonitor } from "../src/monitor.js";
+import { routerParts } from "./router-parts.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
-
-function createMinimalDeps(tmpDir: string): RouterDependencies {
-    const mockEngine = {
-        initialize: vi.fn().mockResolvedValue(undefined),
-        getParser: vi.fn().mockReturnValue({
-            initialize: vi.fn().mockResolvedValue(undefined),
-            parse: vi.fn().mockResolvedValue({ chunks: [] }),
-            isSupported: vi.fn().mockReturnValue(true),
-        }),
-        getProjectRoot: vi.fn().mockReturnValue(tmpDir),
-        resolveImportSignatures: vi.fn().mockReturnValue([]),
-        compressFileAdvanced: vi.fn().mockResolvedValue({
-            compressed: "", originalSize: 0, compressedSize: 0, ratio: 1, tokensSaved: 0,
-            breakdown: { preprocessingReduction: 0, tokenFilterReduction: 0, structuralReduction: 0 },
-        }),
-        markFileRead: vi.fn(),
-        incrementAutoContext: vi.fn(),
-        logUsage: vi.fn(),
-        getEngramsForFile: vi.fn().mockReturnValue([]),
-        upsertEngram: vi.fn(),
-    } as any;
-
-    return {
-        engine: mockEngine,
-        monitor: new TokenMonitor(),
-        sandbox: new AstSandbox(),
-        circuitBreaker: new CircuitBreaker(),
-    };
-}
 
 describe("v11.4.2 — set_plan EISDIR/missing guard", () => {
     let tmpDir: string;
@@ -54,7 +23,7 @@ describe("v11.4.2 — set_plan EISDIR/missing guard", () => {
 
     beforeEach(() => {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v1142-setplan-"));
-        deps = createMinimalDeps(tmpDir);
+        deps = routerParts(tmpDir);
     });
 
     afterEach(() => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} });
@@ -86,7 +55,7 @@ describe("v11.4.2 — engram EISDIR/missing guard", () => {
 
     beforeEach(() => {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v1142-engram-"));
-        deps = createMinimalDeps(tmpDir);
+        deps = routerParts(tmpDir);
     });
 
     afterEach(() => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} });
@@ -114,7 +83,7 @@ describe("v11.4.2 — outline directory hint (was silent 'no symbols found' in v
 
     beforeEach(() => {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v1142-outline-"));
-        deps = createMinimalDeps(tmpDir);
+        deps = routerParts(tmpDir);
     });
 
     afterEach(() => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} });
@@ -140,7 +109,7 @@ describe("v11.4.2 — read/compress still work (no regression on v11.4.0 fix)", 
 
     beforeEach(() => {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v1142-readcomp-"));
-        deps = createMinimalDeps(tmpDir);
+        deps = routerParts(tmpDir);
     });
 
     afterEach(() => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} });

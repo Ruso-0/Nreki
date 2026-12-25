@@ -120,18 +120,18 @@ it.each(["linux", "darwin"])("keeps the chokidar backend on %s", async platform 
     const engine = new NrekiEngine({ watchPaths: [root], dbPath: ":memory:" });
     const start = vi.spyOn(chokidar, "watch");
     try {
-        const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+        const { platform: own } = process;
         let ready: Promise<void>;
         try {
             Object.defineProperty(process, "platform", { value: platform });
             ready = engine.startWatcher();
         } finally {
-            Object.defineProperty(process, "platform", original);
+            Object.defineProperty(process, "platform", { value: own });
         }
         await ready;
-        expect(start).toHaveBeenCalledWith([root], expect.objectContaining({
-            persistent: true, ignoreInitial: true, followSymlinks: false,
-        }));
+        const [watched, options] = start.mock.calls[0];
+        expect(watched).toEqual([root]);
+        expect(options).toMatchObject({ persistent: true, ignoreInitial: true, followSymlinks: false });
     } finally {
         start.mockRestore();
         engine.shutdown();
@@ -151,7 +151,7 @@ it("coalesces overflow signals and consumes named access notices covered by that
         const before = folder.entries.get("a.ts");
         if (!before || before === "dir") throw Error("Missing file stamp");
         before.atime -= 3600000;
-        const changed = vi.fn();
+        const changed = vi.fn<(file: string) => void>();
         watcher.on("change", changed);
         const reads = vi.spyOn(fs.promises, "readdir");
         for (let i = 0; i < 6; ++i) {

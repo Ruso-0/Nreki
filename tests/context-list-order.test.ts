@@ -91,7 +91,7 @@ it("always names the files of a rare term without moving the best ones down", ()
     expect(named(inCode).filter(f => rare.includes(f))).toEqual([rare[1]]);
     // With little room they go before the rest.
     const small = buildContextList({ ...order({ ranked, few: rare }), budget: 60 });
-    expect(named(small)).toEqual(expect.arrayContaining(rare));
+    for (const file of rare) expect(named(small)).toContain(file);
     expect(estimateTokens(small.text + "\n")).toBeLessThanOrEqual(60);
 });
 

@@ -216,7 +216,8 @@ describe("P1 #4 & P1 #5: Python .pyi import isolation and first-stub Write with 
         await deps.engine.initialize();
         expect(await deps.engine.findDependents("shared.pyi")).toEqual(["main.py"]);
         expect(await deps.engine.findDependents("shared.ts")).toEqual([]);
-        expect(await deps.engine.findDependents("svc_b/util.py")).toEqual(expect.arrayContaining(["svc_b/caller.py", "runner.py"]));
+        const users = await deps.engine.findDependents("svc_b/util.py");
+        for (const file of ["svc_b/caller.py", "runner.py"]) expect(users).toContain(file);
         expect(await deps.engine.findDependents("svc_a/util.py")).toEqual(["runner.py"]);
     });
 

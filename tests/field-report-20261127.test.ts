@@ -37,6 +37,9 @@ import { upgradeEnforcerHook } from "../src/init/hook-upgrade.js";
 import { runInit } from "../src/init/init-runner.js";
 import { CLAUDE_HOOK_TOOLS } from "../src/init/global-register.js";
 import type { RouterDependencies } from "../src/router.js";
+import { jsonAt } from "../src/utils/json.js";
+import { isNrekiHookCommand } from "../src/init/global-register.js";
+import { listIn, readJson } from "./json-file.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK_TEMPLATE = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
@@ -501,8 +504,8 @@ describe("7c. installs", () => {
         const claudeMd = path.join(project, "CLAUDE.md");
         fs.writeFileSync(claudeMd, `# My project\nUse pnpm.\n\n${fs.readFileSync(claudeMd, "utf8")}`);
         const settingsPath = path.join(project, ".claude", "settings.json");
-        const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-        settings.hooks.PreToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: "node my-own-guard.mjs" }] });
+        const settings = readJson(settingsPath);
+        listIn(settings, "hooks", "PreToolUse").push({ matcher: "Bash", hooks: [{ type: "command", command: "node my-own-guard.mjs" }] });
         fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
 
         // CLAUDE_CONFIG_DIR elsewhere keeps the project install on purpose (audit F3): not this test.
@@ -524,9 +527,9 @@ describe("7c. installs", () => {
         expect(md).toContain("Use pnpm.");
         expect(md).not.toContain("# NREKI ACTIVE");
 
-        const userSettings = JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8"));
-        const covered = (tool: string) => userSettings.hooks.PreToolUse.some((e: { matcher: string; hooks: Array<{ command: string }> }) =>
-            e.matcher === tool && e.hooks.some(h => h.command.includes("nreki-enforcer.mjs")));
+        const entries = listIn(readJson(path.join(home, ".claude", "settings.json")), "hooks", "PreToolUse");
+        const covered = (tool: string): boolean => entries.some(entry =>
+            jsonAt(entry, "matcher") === tool && listIn(entry, "hooks").some(isNrekiHookCommand));
         for (const tool of CLAUDE_HOOK_TOOLS) expect(covered(tool), tool).toBe(true);
         expect(fs.readFileSync(path.join(home, ".claude", "CLAUDE.md"), "utf8")).toContain("# NREKI ACTIVE");
     });

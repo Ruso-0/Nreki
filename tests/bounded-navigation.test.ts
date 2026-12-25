@@ -8,6 +8,7 @@ import { ASTParser } from "../src/parser.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
 import type { RouterDependencies } from "../src/router.js";
+import { listIn, objectIn } from "./json-file.js";
 
 // A navigation answer from a reconciled index is the index's own answer, in the format asked
 // for; only auxiliary stages (dependency graph, Voyage) have a budget, and they degrade alone.
@@ -148,14 +149,14 @@ it("with a fresh index and a slow Voyage query, search answers from BM25 and say
     vi.stubEnv("VOYAGE_API_KEY", "pa-test");
     let slowQueries = 0;
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { body: string }) => {
-        const body: { input: string[]; input_type: string } = JSON.parse(init.body);
+        const body = objectIn(JSON.parse(init.body));
         if (body.input_type === "query") {
             slowQueries++;
             await sleep(2_200); // answered, but later than the navigation budget
         }
         return {
             ok: true, status: 200, headers: new Headers(),
-            json: async () => ({ data: body.input.map((_text, index) => ({ index, embedding: [1, 0, 0, 0.05] })) }),
+            json: async () => ({ data: listIn(body, "input").map((_text, index) => ({ index, embedding: [1, 0, 0, 0.05] })) }),
         };
     }));
     const engine = engineOn(project(FILES));

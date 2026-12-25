@@ -316,7 +316,7 @@ describe("an old error that reads differently after the edit", () => {
     it.each(GROWN)("is not the edit's when a type gains, or loses, %s", async (_what, less, more, use) => {
         const [before, after] = [less, more].map(type => ({ "a.ts": `${TYPES}export declare const it: ${type};\n`, "b.ts": `import { it } from "./a.js";\n${use}\n` }));
         const said = [saidBy(before), saidBy(after)];
-        expect(said).toEqual([[expect.any(String)], [expect.any(String)]]);
+        expect(said.map(errors => errors.length)).toEqual([1, 1]);
         expect(said[0]).not.toEqual(said[1]);
         expect(await edit("file", before, { "a.ts": after["a.ts"] })).toEqual(ACCEPTED);
         expect(await edit("file", after, { "a.ts": before["a.ts"] })).toEqual(ACCEPTED);
@@ -325,7 +325,8 @@ describe("an old error that reads differently after the edit", () => {
     it.each(LACKING)("is the edit's when more is lacking, not when less is: %s", async (_what, more, less, use, code) => {
         const [before, after] = [more, less].map(type => ({ "a.ts": `export declare const it: ${type};\n`, "b.ts": `import { it } from "./a.js";\n${use}\n` }));
         const said = [saidBy(before), saidBy(after)];
-        expect(said).toEqual([[expect.stringContaining(code)], [expect.any(String)]]);
+        expect(said.map(errors => errors.length)).toEqual([1, 1]);
+        expect(said[0][0]).toContain(code);
         expect(said[0]).not.toEqual(said[1]);
         expect(await edit("file", before, { "a.ts": after["a.ts"] })).toEqual(ACCEPTED);
         expect(await edit("file", after, { "a.ts": before["a.ts"] })).toEqual({ safe: false, healed: false, errors: [`b.ts:2 ${code}`] });
@@ -474,8 +475,9 @@ describe("a new error is still the edit's", () => {
     ])("another wrong name for %s", async (_what, line, before) => {
         const files = { ...JSX, "lib.ts": "export const right = 1;\n", "box.tsx": "export declare function Box(props: { id: number }): JSX.Element;\n", "a.tsx": before };
         const last = before.lastIndexOf("class Sub") + 1;
-        const result = await edit("file", files, { "a.tsx": before.slice(0, last) + before.slice(last).replaceAll("wrong", "worse") });
-        expect(result).toMatchObject({ safe: false, healed: false, errors: [expect.stringMatching(`^a\\.tsx:${line} TS`)] });
+        const { errors, ...result } = await edit("file", files, { "a.tsx": before.slice(0, last) + before.slice(last).replaceAll("wrong", "worse") });
+        expect(result).toEqual({ safe: false, healed: false });
+        expect(errors.map(error => error.replace(/TS\d+$/, "TS"))).toEqual([`a.tsx:${line} TS`]);
     });
 
     it.each(INSTEAD)("in place of an old one, %s", async (_what, before, replaced, errors) => {
@@ -511,8 +513,9 @@ describe("a new error is still the edit's", () => {
 
     it("a call that was right, next to one that was already wrong", async () => {
         const calls = { "a.ts": "export function foo(a: number) { return a; }\n", "b.ts": "import { foo } from \"./a.js\";\nexport const bad = foo(\"x\");\nexport const good = foo(1);\n" };
-        expect(await edit("project", calls, { "a.ts": "export function foo(a: { id: number } | string[]) { return a; }\n" }))
-            .toMatchObject({ safe: false, errors: expect.arrayContaining(["b.ts:3 TS2345"]) });
+        const result = await edit("project", calls, { "a.ts": "export function foo(a: { id: number } | string[]) { return a; }\n" });
+        expect(result.safe).toBe(false);
+        expect(result.errors).toContain("b.ts:3 TS2345");
     });
 });
 

@@ -115,7 +115,7 @@ describe("context: which code it picks", () => {
 
     it("a capitalized word is looked up but is not a code name; backticks, camelCase and Class.method are", () => {
         const ids = extractTaskIdentifiers("Patient bills: fix `Visit` and DayCalendar.isFree, then Station.load() and Reminders");
-        expect(ids.capitalized).toEqual(expect.arrayContaining(["Patient", "Reminders"]));
+        for (const word of ["Patient", "Reminders"]) expect(ids.capitalized).toContain(word);
         for (const named of ["Visit", "DayCalendar", "isFree", "Station", "load"]) {
             expect(ids.strong).toContain(named);
             expect(ids.capitalized).not.toContain(named);

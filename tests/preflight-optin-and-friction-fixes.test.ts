@@ -18,6 +18,7 @@ import { nativeEditEndpoint } from "../src/hooks/native-edit-ipc.js";
 import { validateNativeEdit } from "../src/hooks/native-edit-validator.js";
 import { isAdditiveDeclarationChange } from "../src/kernel/backends/ts-compiler-wrapper.js";
 import type { RouterDependencies } from "../src/router.js";
+import { objectIn, readJson } from "./json-file.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -65,8 +66,8 @@ function runHook(root: string, payload: Record<string, unknown>, extraEnv: Recor
         });
         let stdout = "";
         let stderr = "";
-        child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
-        child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+        child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
         child.once("error", reject);
         child.once("close", code => resolve({ code, stdout, stderr }));
         child.stdin.end(JSON.stringify(payload));
@@ -121,7 +122,7 @@ describe("Claude Code token-friction & preflight opt-in regressions", () => {
 
             const markerPath = path.join(root, ".nreki", "sessions", String(pid));
             expect(fs.existsSync(markerPath)).toBe(true);
-            const metadata = JSON.parse(fs.readFileSync(markerPath, "utf8")) as { startedAt?: string; token?: string };
+            const metadata = objectIn(readJson(markerPath));
             expect(metadata.startedAt).toBeTruthy();
             expect(metadata.token).toBeUndefined();
             expect("token" in metadata).toBe(false);

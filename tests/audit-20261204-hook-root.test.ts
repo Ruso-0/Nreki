@@ -18,6 +18,7 @@ import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotoc
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { hookDirFor, publishHookMarker } from "../src/hooks/hook-dir.js";
+import { objectIn, readJson } from "./json-file.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const HOOK = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
@@ -79,7 +80,7 @@ describe("A3: the hook's folder (unit)", () => {
         const token = crypto.randomBytes(32).toString("hex");
         const remove = publishHookMarker(parent, token);
         const marker = path.join(parent, ".nreki", "sessions", String(process.pid));
-        const parsed = JSON.parse(fs.readFileSync(marker, "utf8")) as Record<string, unknown>;
+        const parsed = objectIn(readJson(marker));
         expect(parsed.readToken).toBe(token);
         expect(parsed).not.toHaveProperty("token");
         if (process.platform !== "win32") expect(fs.statSync(marker).mode & 0o777).toBe(0o600);
@@ -158,7 +159,7 @@ describe("A3: built server", () => {
         const server = await startBuiltServer(parent, { NREKI_PROJECT_ROOT: sub, CLAUDE_CODE_SESSION_ID: SESSION });
         const hookMarker = path.join(parent, ".nreki", "sessions", String(server.pid));
         try {
-            const marker = JSON.parse(fs.readFileSync(hookMarker, "utf8")) as Record<string, unknown>;
+            const marker = objectIn(readJson(hookMarker));
             expect(marker.readToken).toMatch(/^[a-f0-9]{64}$/);
             expect(marker).not.toHaveProperty("token");
             expect(fs.existsSync(path.join(sub, ".nreki", "sessions", String(server.pid)))).toBe(true);

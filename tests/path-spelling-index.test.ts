@@ -18,7 +18,8 @@ it("looks up case-only renames without visiting unrelated file rows", async () =
             // Inspect the actual lookup, not a second copy of the SQL or a wall-clock threshold.
             for (const [query] of prepare.mock.calls.slice()) {
                 const plan = sql.exec("EXPLAIN QUERY PLAN " + query)[0].values;
-                expect(plan.map(row => row[3])).toEqual([expect.stringMatching(/^SEARCH files USING /)]);
+                expect(plan).toHaveLength(1);
+                expect(plan[0][3]).toMatch(/^SEARCH files USING /);
             }
         }
     } finally {

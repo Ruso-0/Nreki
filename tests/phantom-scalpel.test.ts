@@ -19,7 +19,7 @@
  * 15. auto-context-opt-in: no auto_context means no signatures
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -36,6 +36,7 @@ import { applyContextHeartbeat } from "../src/router.js";
 import type { RouterDependencies, McpToolResponse } from "../src/router.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
+import { routerParts } from "./router-parts.js";
 
 // ─── Setup ──────────────────────────────────────────────────────────
 
@@ -392,24 +393,13 @@ describe("Phantom Scalpel: Topological Folding", () => {
 // ─── 13-14. Pressure Valve ─────────────────────────────────────────
 
 describe("Phantom Scalpel: Pressure Valve", () => {
-    function makeMockDeps(pressure: number, totalOutput: number): RouterDependencies {
-        return {
-            engine: {
-                getUsageStats: () => ({ total_input: 0, total_output: totalOutput, total_saved: 0, tool_calls: 10 }),
-                getMetadata: (key: string) => {
-                    if (key === "nreki_plan_last_drift") return "0";
-                    return null;
-                },
-                getMemoryNote: () => null,
-                setMetadata: () => {},
-            } as any,
-            monitor: {} as any,
-            sandbox: {} as any,
-            circuitBreaker: {
-                getState: () => ({ escalationLevel: 0, history: [] }),
-            } as any,
-            pressure,
-        };
+    function makeMockDeps(pressure: number, totalOutput: number, planPath: string | null = null): RouterDependencies {
+        const deps = routerParts(tmpDir);
+        vi.spyOn(deps.engine, "getUsageStats").mockReturnValue({ total_input: 0, total_output: totalOutput, total_saved: 0, tool_calls: 10 });
+        vi.spyOn(deps.engine, "getMetadata").mockImplementation(key => key === "nreki_plan_last_drift" ? "0" : null);
+        vi.spyOn(deps.engine, "getMemoryNote").mockImplementation(key => key === "nreki_master_plan" ? planPath : null);
+        vi.spyOn(deps.engine, "setMetadata").mockReturnValue(undefined);
+        return { ...deps, pressure };
     }
 
     it("13. pressure-heartbeat-kill: pressure >0.9 suppresses heartbeat", () => {
@@ -428,9 +418,7 @@ describe("Phantom Scalpel: Pressure Valve", () => {
     it("14. pressure-plan-truncate: pressure 0.75 truncates plan", () => {
         // Create a mock plan file
         const planPath = writeTmp("test-plan.md", "A".repeat(5000));
-        const deps = makeMockDeps(0.75, 100000);
-        Object.assign(deps.engine, { getMemoryNote: (key: string) => (key === "nreki_master_plan" ? planPath : null) });
-        (deps.engine as any).getProjectRoot = () => tmpDir;
+        const deps = makeMockDeps(0.75, 100000, planPath);
 
         const response: McpToolResponse = {
             content: [{ type: "text" as const, text: "tool output" }],

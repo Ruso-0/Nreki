@@ -29,6 +29,8 @@ import { onDiskCase, onDiskCaseUnder } from "../src/utils/path-case.js";
 import { latencyTracker } from "../src/utils/latency-tracker.js";
 import { trackedNrekiState } from "../src/utils/state-hygiene.js";
 import { runInit } from "../src/init/init-runner.js";
+import { type Json, jsonAt } from "../src/utils/json.js";
+import { listIn, readJson, textIn } from "./json-file.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK_TEMPLATE = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
@@ -328,9 +330,9 @@ describe("F8. project install and removal keep the user's own hooks", () => {
         write(project, "package.json", "{}");
         write(project, ".claude/settings.json", JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node my-own-guard.mjs" }] }] } }, null, 2));
         runInit({ cwd: project, home: mkTmp("nreki-f8-home-"), agent: "claude", mcp: false });
-        type Entry = { matcher: string; hooks: Array<{ command: string }> };
-        const read = () => JSON.parse(fs.readFileSync(path.join(project, ".claude", "settings.json"), "utf8")).hooks.PreToolUse as Entry[];
-        const bash = read().filter(e => e.matcher === "Bash").flatMap(e => e.hooks.map(h => h.command));
+        const read = () => listIn(readJson(path.join(project, ".claude", "settings.json")), "hooks", "PreToolUse");
+        const commandsOf = (entry: Json) => listIn(entry, "hooks").map(hook => textIn(hook, "command"));
+        const bash = read().filter(entry => jsonAt(entry, "matcher") === "Bash").flatMap(commandsOf);
         expect(bash).toContain("node my-own-guard.mjs");
         expect(bash.some(c => c.includes("nreki-enforcer.mjs"))).toBe(true);
 
@@ -340,7 +342,7 @@ describe("F8. project install and removal keep the user's own hooks", () => {
         expect(r.status, r.stderr).toBe(0);
         const left = read();
         expect(JSON.stringify(left)).not.toContain("nreki-enforcer.mjs");
-        expect(left.flatMap(e => e.hooks.map(h => h.command))).toEqual(["node my-own-guard.mjs"]);
+        expect(left.flatMap(commandsOf)).toEqual(["node my-own-guard.mjs"]);
     }, 60_000);
 });
 

@@ -3,7 +3,7 @@
  * the auto-heal defect found while verifying F-06. Each test failed on 12.1.0.
  * F-01 (writing through symbolic links) is in tests/hook-upgrade.test.ts.
  */
-import { describe, it, expect, afterEach, beforeAll, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeAll } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -61,10 +61,10 @@ function mockDeps(dir: string, graph: Record<string, string[]>, extra: Partial<R
             initialize: async () => {},
             getProjectRoot: () => dir,
             getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
+            expectInternalEdit: () => {},
+            cancelInternalEdit: () => {},
+            invalidateCachedGraph: () => {},
+            logUsage: () => {},
             findDependents: async (rel: string) => graph[rel.replace(/\\/g, "/")] ?? [],
             getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
         },
@@ -381,7 +381,7 @@ describe("F-12: secrets in ordinary code are blanked before they leave for Voyag
 describe("F-13: turns NREKI itself cost", () => {
     it("Chronos does not block a patch on a high-friction file; a replace still needs the read", async () => {
         const dir = project({ "src/a.ts": "export function total(x: number): number {\n    return x + 1;\n}\n" });
-        const chronos = { isHighFriction: () => true, hasReadUncompressed: () => false, recordTrip: vi.fn() };
+        const chronos = { isHighFriction: () => true, hasReadUncompressed: () => false, recordTrip: () => {} };
         const deps = mockDeps(dir, {}, { nrekiMode: "syntax", chronos });
         const patch = await handleEdit({ action: "edit", path: "src/a.ts", symbol: "total", mode: "patch", search_text: "x + 1", replace_text: "x + 2" }, deps);
         expect(textOf(patch)).not.toContain("High Friction");

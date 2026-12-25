@@ -110,7 +110,8 @@ it("answers concurrent cold lookups from this generation and shares the complete
             expect(text).not.toContain("embeddings are already cached");
         }
         expect(reconciliation).toHaveBeenCalledTimes(1);
-        expect(engine.getLastNavigationMetrics()).toMatchObject({ partial: true, timeToFirstMatchMs: expect.any(Number) });
+        expect(engine.getLastNavigationMetrics()?.partial).toBe(true);
+        expect(engine.getLastNavigationMetrics()?.timeToFirstMatchMs).toBeGreaterThanOrEqual(0);
         resume();
         await engine.ensureIndexed();
         const answer = await handleContext(args, deps);

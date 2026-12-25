@@ -85,14 +85,12 @@ describe("ASTParser stress: cumulative parses do not overflow WASM refcounts", (
             // 200 iterations is 2-3x the empirical threshold where the
             // pre-fix parser flooded with overflow warnings.
             for (let i = 0; i < 200; i++) {
-                let result;
                 try {
-                    result = await parser.parse(`stress-${i}.ts`, source);
+                    expect((await parser.parse(`stress-${i}.ts`, source)).chunks.length).toBeGreaterThan(0);
                 } catch (err) {
                     capturedErrors.push(`iter ${i}: ${(err as Error).message}`);
                     throw err;
                 }
-                expect(result.chunks.length).toBeGreaterThan(0);
             }
         } finally {
             process.stdout.write = originalStdoutWrite as typeof process.stdout.write;

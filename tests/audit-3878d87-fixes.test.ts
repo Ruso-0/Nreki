@@ -35,8 +35,8 @@ function runHook(root: string, payload: Record<string, unknown>, extraEnv: Recor
         });
         let stdout = "";
         let stderr = "";
-        child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
-        child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+        child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
         child.once("error", reject);
         child.once("close", code => resolve({ code, stdout, stderr }));
         child.stdin.end(JSON.stringify(payload));

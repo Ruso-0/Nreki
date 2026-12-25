@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
 import { SessionOutput } from "../src/session-output.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
@@ -79,10 +80,9 @@ describe("session output", () => {
                 stderr: "pipe",
             }));
             const call = async (name: string, args: Record<string, string | number>) => {
-                const result = await client.callTool({ name: `nreki_${name}`, arguments: args });
+                const result = CallToolResultSchema.parse(await client.callTool({ name: `nreki_${name}`, arguments: args }));
                 expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
-                return (Array.isArray(result.content) ? result.content : [])
-                    .flatMap(item => typeof item?.text === "string" ? [item.text] : []).join("\n");
+                return result.content.flatMap(item => item.type === "text" ? [item.text] : []).join("\n");
             };
             const context = () => call("navigate", { action: "context", query: "fix invoiceTotal" });
             const read = (since?: string) => call("code", { action: "read", path: "consumer.ts", ...(since ? { since } : {}) });

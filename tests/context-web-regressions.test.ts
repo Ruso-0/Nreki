@@ -66,7 +66,7 @@ describe("CSS selector evidence", () => {
     }
     it("keeps compound selectors and backticked kebab names out of path and identifier matching", () => {
         const query = "Adjust .panel-card.hot, #home-shell and `panel-card` in assets/foo-bar.css, Obj.prop, .js .css .html.";
-        expect(webMentions(query).selectors).toEqual(expect.arrayContaining([".panel-card.hot", "#home-shell", "panel-card"]));
+        for (const selector of [".panel-card.hot", "#home-shell", "panel-card"]) expect(webMentions(query).selectors).toContain(selector);
         expect(webMentions(query).selectors).toHaveLength(3);
         expect(extractTaskIdentifiers(query).pathHints).toEqual(["assets/foo-bar.css"]);
         expect(extractTaskIdentifiers(query).weak).not.toContain("panel");
