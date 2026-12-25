@@ -18,7 +18,7 @@ const c4cResult = z.object({
     task_id: z.string(),
     retriever: z.string(),
     equiv_result: z.enum(["YES", "NO", "AMBIGUOUS", "NULL"]),
-    failure_mode: z.string().nullable(),
+    failure_mode: z.string().nullish(),
 });
 type C4CResult = z.infer<typeof c4cResult>;
 

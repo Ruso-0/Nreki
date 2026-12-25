@@ -9,7 +9,7 @@ import type { z } from "zod";
 
 function checked<T>(text: string, shape: z.ZodType<T>, where: string): T {
     try {
-        return shape.parse(JSON.parse(text));
+        return shape.parse(JSON.parse(text.trim())); // without the mark that some Windows programs write at the start
     } catch (err) {
         throw new Error(`Malformed JSON at ${where}: ${err instanceof Error ? err.message : String(err)}`);
     }

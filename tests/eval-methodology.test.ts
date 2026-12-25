@@ -81,7 +81,8 @@ describe("Phase 6.0 methodology scripts", () => {
 
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-results-")), file = path.join(dir, "results.jsonl");
         const [first] = fs.readFileSync(published, "utf-8").split("\n");
-        fs.writeFileSync(file, `${first}\n\n${first.replace("\"strict_src\"", "\"strict\"")}\n`);
+        // It starts as PowerShell 5.1 writes a file: with a mark that is no part of the first row.
+        fs.writeFileSync(file, `\uFEFF${first}\n\n${first.replace("\"strict_src\"", "\"strict\"")}\n`);
         try {
             expect(() => readTaskResults(file)).toThrow(/results\.jsonl:3: [^]*strict_src/);
         } finally {
