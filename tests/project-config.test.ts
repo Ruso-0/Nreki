@@ -42,9 +42,13 @@ function install(root: string, version: string, inside = "node_modules/typescrip
     });
 }
 
-async function accepts(root: string, text: string): Promise<{ safe: boolean; codes: string[] }> {
+function start(root: string, mode: "file" | "project" = "file"): NrekiKernel {
     const kernel = new NrekiKernel();
-    kernel.boot(root, "file");
+    kernel.boot(root, mode);
+    return kernel;
+}
+
+async function accepts(root: string, text: string, kernel = start(root)): Promise<{ safe: boolean; codes: string[] }> {
     const answer = await kernel.interceptAtomicBatch([{ targetFile: path.join(root, "src", "a.ts"), proposedContent: text }]);
     await kernel.rollbackAll();
     return { safe: answer.safe, codes: (answer.structured ?? []).map(e => e.code) };
@@ -84,9 +88,62 @@ describe("a project of TypeScript 7", () => {
         expect(names(options(root))).toContain("lib.es2026.collection.d.ts");
     });
 
+    it.each([["es6", "lib.es2015.d.ts"], ["es7", "lib.es2016.d.ts"], ["esnext.regexp", "lib.es2024.regexp.d.ts"]])("knows that the library %s is in %s", (name, library) => {
+        const root = project({ "tsconfig.json": config({ lib: [name] }) });
+        install(root, "7.1.2");
+        write(root, { "node_modules/typescript/lib/lib.es2025.regexp.d.ts": "interface RegExpConstructor { escape(text: string): string; }\n" });
+        fs.rmSync(path.join(root, "node_modules/typescript/lib/lib.esnext.regexp.d.ts"), { force: true });
+        const found = names(options(root));
+        expect(found).toContain(library);
+        expect(found.filter(file => /dom|es2025/.test(file))).toEqual([]);
+    });
+
+    it.each(["dom", "webworker"])("%s has its iterables inside, also when TypeScript is not installed", async library => {
+        const root = project({ "package.json": SEVEN, "tsconfig.json": config({ lib: ["es2025", library] }) });
+        expect((await accepts(root, "export const keys = (headers: Headers): string[] => [...headers.keys()];\n")).codes).toEqual([]);
+    });
+
+    it("does not take the project's mapRoot for a list of libraries", async () => {
+        const maps = { noEmit: false, outDir: "out", sourceMap: true, mapRoot: "maps", charset: "utf8" };
+        const root = project({ "package.json": SEVEN, "base.json": config(maps), "tsconfig.json": config({ target: "es2022" }, { extends: "./base.json" }) });
+        expect((await accepts(root, MAP)).safe).toBe(true);
+        write(root, { "tsconfig.json": config({ ...maps, lib: ["es2022"] }) });
+        expect((await accepts(root, MAP)).safe).toBe(true);
+        expect(names(options(root))).toContain("lib.es2022.d.ts");
+        expect(names(options(root))).not.toContain("lib.dom.d.ts");
+    });
+
     it("respects strict: false", async () => {
         const root = project({ "package.json": SEVEN, "tsconfig.json": config({ target: "es2022", strict: false }) });
         expect((await accepts(root, "export const s: string = null;\n")).safe).toBe(true);
+        // Not for this: every file of these versions is in strict mode.
+        expect((await accepts(root, "var arguments = 1;\n")).codes).toEqual(["TS1100"]);
+    });
+
+    it.each(["file", "project"] as const)("follows the project when it changes its TypeScript, in %s mode", async mode => {
+        const types = { "node_modules/@types/one/index.d.ts": '/// <reference lib="es2020" />\ndeclare const one: 1;\n', "node_modules/@types/one/package.json": '{"name":"@types/one","version":"1.0.0"}' };
+        const forTarget = (target: string): string => config({ target, module: "esnext", moduleResolution: "bundler", types: ["one"] });
+        const root = project({ "tsconfig.json": forTarget("es2025"), "src/b.ts": "export const b = 1;\n", ...types });
+        install(root, "7.0.2");
+        const kernel = start(root, mode);
+        const setTarget = async (target: string): Promise<void> => {
+            write(root, { "tsconfig.json": forTarget(target) });
+            await kernel.notifyExternalChange([path.join(root, "tsconfig.json")]);
+        };
+        expect((await accepts(root, NEW_METHOD, kernel)).codes).toEqual(["TS2339"]);
+        install(root, "7.1.2");
+        await setTarget("es2026");
+        expect((await accepts(root, NEW_METHOD, kernel)).codes).toEqual([]);
+        expect((await accepts(root, NEW_METHOD.replace("n: number", "n: string"), kernel)).codes).toEqual(["TS2322"]);
+        // Nobody says when the package changes: its folder is not watched.
+        write(root, { "node_modules/typescript/lib/lib.es2026.collection.d.ts": "interface Map<K, V> { getOrInsert(key: K, value: V): string; }\n" });
+        expect((await accepts(root, "export const a = 2;\n", kernel)).codes).toEqual([]);
+        expect((await accepts(root, NEW_METHOD, kernel)).codes).toEqual(["TS2322"]);
+        // Back to TypeScript 5, as when changing the branch.
+        fs.rmSync(path.join(root, "node_modules/typescript"), { recursive: true });
+        await setTarget("es2022");
+        expect((await accepts(root, MAP, kernel)).codes).toEqual([]);
+        expect((await accepts(root, NEW_METHOD, kernel)).codes).toEqual(["TS2339"]);
     });
 
     it("takes target and lib from the config it extends, and the nearest one wins", () => {

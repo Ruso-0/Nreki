@@ -12,9 +12,14 @@ import * as path from "node:path";
 import * as ts from "typescript";
 import { toPosix } from "../utils/to-posix.js";
 
-interface ProjectTypeScript {
+interface Version {
+    /** As it is written. */
+    text: string;
     major: number;
     minor: number;
+}
+
+interface ProjectTypeScript extends Version {
     /** Where its `lib.*.d.ts` are. Undefined when it is not installed. */
     libraries: string | undefined;
 }
@@ -29,13 +34,10 @@ function isFolder(folder: string): boolean {
     return ts.sys.directoryExists(folder);
 }
 
-/** The value of a property of a JSON object, by its name. */
-function property(node: ts.Expression | undefined, name: string): ts.Expression | undefined {
+/** A property of a JSON object, by its name. */
+function property(node: ts.Expression | undefined, name: string): ts.PropertyAssignment | undefined {
     if (!node || !ts.isObjectLiteralExpression(node)) return undefined;
-    for (const item of node.properties) {
-        if (ts.isPropertyAssignment(item) && ts.isStringLiteral(item.name) && item.name.text === name) return item.initializer;
-    }
-    return undefined;
+    return node.properties.filter(ts.isPropertyAssignment).find(item => ts.isStringLiteral(item.name) && item.name.text === name);
 }
 
 function readJson(file: string): ts.Expression | undefined {
@@ -43,10 +45,10 @@ function readJson(file: string): ts.Expression | undefined {
     return text === undefined ? undefined : ts.parseJsonText(file, text).statements.at(0)?.expression;
 }
 
-function versionIn(node: ts.Expression | undefined): { major: number; minor: number } | undefined {
-    if (!node || !ts.isStringLiteral(node)) return undefined;
-    const found = /^(?:npm:.*@)?[\^~>=v\s]*(\d+)(?:\.(\d+))?/.exec(node.text);
-    return found ? { major: Number(found[1]), minor: Number(found[2] ?? 0) } : undefined;
+function versionIn(item: ts.PropertyAssignment | undefined): Version | undefined {
+    if (!item || !ts.isStringLiteral(item.initializer)) return undefined;
+    const { text } = item.initializer, found = /^(?:npm:.*@)?[\^~>=v\s]*(\d+)(?:\.(\d+))?/.exec(text);
+    return found ? { text, major: Number(found[1]), minor: Number(found[2] ?? 0) } : undefined;
 }
 
 /** TypeScript 7 keeps its libraries in the package of the platform, beside its own. */
@@ -74,7 +76,7 @@ function projectTypeScript(start: string): ProjectTypeScript | undefined {
         if (!asked) {
             const manifest = readJson(path.join(folder, "package.json"));
             for (const group of ["devDependencies", "dependencies", "peerDependencies"]) {
-                const range = versionIn(property(property(manifest, group), "typescript"));
+                const range = versionIn(property(property(manifest, group)?.initializer, "typescript"));
                 if (range) { asked = { ...range, libraries: undefined }; break; }
             }
         }
@@ -84,14 +86,15 @@ function projectTypeScript(start: string): ProjectTypeScript | undefined {
 
 /**
  * TypeScript 5 drops a `target` or a `lib` that it does not know. The names travel in two options of text that change no
- * check, `charset` and `mapRoot`, because those follow `extends` as `target` and `lib` do. They are taken out after.
+ * check, `charset` and `mapRoot`, because those follow `extends` as `target` and `lib` do. They are taken out after. What
+ * the project says in those two goes to `sourceRoot`, which changes no check either.
  */
 function keepNames(text: string | undefined): string | undefined {
     if (text === undefined) return undefined;
-    const file = ts.parseJsonText("tsconfig.json", text), options = property(file.statements.at(0)?.expression, "compilerOptions");
-    const target = property(options, "target"), lib = property(options, "lib");
-    if (!options || (!target && !lib)) return text;
-    const changes: Array<{ node: ts.Expression; text: string }> = [];
+    const file = ts.parseJsonText("tsconfig.json", text), options = property(file.statements.at(0)?.expression, "compilerOptions")?.initializer;
+    const target = property(options, "target")?.initializer, lib = property(options, "lib")?.initializer;
+    const changes: Array<{ node: ts.Node; text: string }> = ["charset", "mapRoot"].flatMap(name => property(options, name) ?? [])
+        .map(({ name }) => ({ node: name, text: '"sourceRoot"' }));
     if (target) {
         const name = ts.isStringLiteral(target) ? target.text.toLowerCase() : undefined;
         changes.push({ node: target, text: `${name && isNewer(name) ? '"esnext"' : target.getText(file)}, "charset": ${name ? JSON.stringify(name) : "null"}` });
@@ -110,8 +113,8 @@ function keepNames(text: string | undefined): string | undefined {
 const expanded = new Map<string, string[]>();
 
 /** Those libraries and the ones they bring in, by path: TypeScript 5 does not find the new ones by their name. */
-function libraryFiles(folder: string, names: readonly string[]): string[] {
-    const id = `${folder}\0${names.join()}`, known = expanded.get(id);
+function libraryFiles(folder: string, version: string, names: readonly string[]): string[] {
+    const id = `${folder}\0${version}\0${names.join()}`, known = expanded.get(id);
     if (known) return known;
     const files = new Set<string>();
     const at = (name: string): string => toPosix(path.join(folder, `lib${name && `.${name}`}.d.ts`));
@@ -136,6 +139,9 @@ function libraryFiles(folder: string, names: readonly string[]): string[] {
     return list;
 }
 
+/** What `lib` calls by another name than its file. */
+const LIBRARY_NAMES: ReadonlyMap<string, string> = new Map([["es6", "es2015"], ["es7", "es2016"], ["esnext.regexp", "es2024.regexp"]]);
+
 /** The libraries that a target brings when there is no `lib`. */
 function targetLibrary(target: string): string {
     if (target === "es3" || target === "es5") return "";
@@ -154,6 +160,7 @@ function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScrip
     delete options.charset;
     delete options.mapRoot;
     options.strict ??= true;
+    options.alwaysStrict ??= true; // also with `strict: false`
     options.esModuleInterop ??= true;
     options.allowSyntheticDefaultImports ??= true;
     options.noUncheckedSideEffectImports ??= true;
@@ -178,10 +185,11 @@ function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScrip
     options.types ??= [];
 
     if (options.noLib) return;
-    const wanted = names === undefined ? [targetLibrary(target)] : names.split(",").filter(Boolean);
-    // In these versions `dom` has its iterables inside.
-    const asked = version.libraries ? wanted : wanted.flatMap(name => name === "dom" ? ["dom", "dom.iterable", "dom.asynciterable"] : [olderLibrary(name)]);
-    options.lib = libraryFiles(folder, asked);
+    const wanted = names === undefined ? [targetLibrary(target)] : names.split(",").filter(Boolean).map(name => LIBRARY_NAMES.get(name) ?? name);
+    // In these versions `dom` and `webworker` have their iterables inside.
+    const asked = version.libraries ? wanted
+        : wanted.flatMap(name => name === "dom" || name === "webworker" ? [name, `${name}.iterable`, `${name}.asynciterable`] : [olderLibrary(name)]);
+    options.lib = libraryFiles(folder, version.text, asked);
     // Its files name libraries that TypeScript 5 does not know, which it would report in them.
     options.skipDefaultLibCheck ??= true;
 }
@@ -202,13 +210,10 @@ export function defaultLibrary(options: ts.CompilerOptions): string {
     return first !== undefined && path.isAbsolute(first) ? path.posix.join(path.posix.dirname(first), "lib.d.ts") : ts.getDefaultLibFilePath(options);
 }
 
-/** As TypeScript's own host, with the libraries that go with those options. */
+/** As TypeScript's own host, with the libraries that go with the options of each program. */
 export function createProjectHost(options: ts.CompilerOptions, system: ts.System): ts.CompilerHost {
     const host = ts.createIncrementalCompilerHost(options, system);
-    const file = defaultLibrary(options);
-    if (options.lib?.some(name => path.isAbsolute(name))) {
-        host.getDefaultLibFileName = () => file;
-        host.getDefaultLibLocation = () => path.posix.dirname(file);
-    }
+    host.getDefaultLibFileName = defaultLibrary;
+    host.getDefaultLibLocation = undefined; // the folder of that file
     return host;
 }
