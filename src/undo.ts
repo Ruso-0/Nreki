@@ -13,6 +13,7 @@ import path from "path";
 import crypto from "crypto";
 import { captureFileTraits, applyModeTraits } from "./utils/file-traits.js";
 import { removeStateFile, unsafeWriteTarget, writeStateFile } from "./utils/path-jail.js";
+import { codeOf } from "./utils/errors.js";
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
@@ -43,7 +44,7 @@ function diskState(resolved: string): string {
     try {
         return crypto.createHash("sha256").update(fs.readFileSync(resolved)).digest("hex");
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+        if (codeOf(err) === "ENOENT") return "absent";
         throw err;
     }
 }

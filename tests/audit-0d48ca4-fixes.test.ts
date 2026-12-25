@@ -30,6 +30,7 @@ import { handleEdit } from "../src/handlers/code/edit.js";
 import { buildValidationBanner } from "../src/handlers/code/validation-banner.js";
 import { goPackageHolds, pythonModuleHolds } from "../src/utils/import-origin.js";
 import type { RouterDependencies } from "../src/router.js";
+import { codeOf } from "../src/utils/errors.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!(); });
@@ -143,7 +144,7 @@ function linkedNreki(ctx: { skip: (note?: string) => void }): { root: string; ou
     try {
         fs.symlinkSync(outside, path.join(root, ".nreki"), process.platform === "win32" ? "junction" : "dir");
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "EPERM") ctx.skip("environment blocks directory junctions");
+        if (codeOf(err) === "EPERM") ctx.skip("environment blocks directory junctions");
         throw err;
     }
     return { root, outside };

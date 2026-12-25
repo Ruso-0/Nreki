@@ -23,6 +23,7 @@ import { MCP_CONFIG_PATH, registerMcp, unregisterMcp, launchCommand } from "../s
 import { parseInitArgs, runInit } from "../src/init/init-runner.js";
 import type { JsonObject } from "../src/utils/json.js";
 import { objectIn, readJson as readJsonFile } from "./json-file.js";
+import { codeOf } from "../src/utils/errors.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
@@ -49,7 +50,7 @@ async function removeDir(dir: string): Promise<void> {
             fs.rmSync(dir, { recursive: true, force: true });
             return;
         } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code ?? "";
+            const code = codeOf(err) ?? "";
             if (attempt >= 60 || !["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"].includes(code)) throw err;
             await new Promise((resolve) => setTimeout(resolve, 250));
         }
@@ -281,7 +282,7 @@ describe("registerMcp — JSON hosts", () => {
             try {
                 fs.symlinkSync(outside, path.join(project, ".cursor"), process.platform === "win32" ? "junction" : "dir");
             } catch (err) {
-                if ((err as NodeJS.ErrnoException).code === "EPERM") ctx.skip("environment blocks directory junctions");
+                if (codeOf(err) === "EPERM") ctx.skip("environment blocks directory junctions");
                 throw err;
             }
             const r = registerMcp("cursor", { cwd: project, ...base });

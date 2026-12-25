@@ -1,5 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { registerTestResource } from "./test-resource-registry.js";
+import { asError } from "./errors.js";
 
 export interface RegexMatch {
     at: number;
@@ -219,7 +220,7 @@ function scanBatch(
             done();
             const dead = active.threadId === -1 ||
                 (error instanceof Error && "code" in error && error.code === "ERR_WORKER_NOT_RUNNING");
-            reject(dead ? new WorkerDied("Regex worker exited before batch", { cause: error }) : error);
+            reject(dead ? new WorkerDied("Regex worker exited before batch", { cause: error }) : asError(error));
         }
     });
 }

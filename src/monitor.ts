@@ -12,6 +12,7 @@ import path from "path";
 import os from "os";
 import { isJsonObject, type Json } from "./utils/json.js";
 import { logger } from "./utils/logger.js";
+import { messageOf } from "./utils/errors.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -210,7 +211,7 @@ export class TokenMonitor {
                 this.lastReadPosition = stat.size;
             }
         } catch (err) {
-            logger.error(`Failed to read usage log: ${(err as Error).message}`);
+            logger.error(`Failed to read usage log: ${messageOf(err)}`);
         } finally {
             fs.closeSync(fd);
         }

@@ -34,6 +34,7 @@ import type { Json, JsonObject } from "../utils/json.js";
 import { safePath } from "../utils/path-jail.js";
 import { logger } from "../utils/logger.js";
 import { sessionMemory } from "../session-memory.js";
+import { messageOf } from "../utils/errors.js";
 
 /** The tool Claude Code's hooks call. Kept out of tools/list: no agent calls it. */
 export const HOST_HOOK_TOOL = "nreki_hook";
@@ -784,7 +785,7 @@ export async function handleHostHook(args: JsonObject, deps: RouterDependencies)
                 return {};
         }
     } catch (err) {
-        logger.warn(`Hook ${String(args.event)} skipped: ${(err as Error).message}`);
+        logger.warn(`Hook ${String(args.event)} skipped: ${messageOf(err)}`);
         return {};
     }
 }

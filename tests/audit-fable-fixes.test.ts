@@ -18,6 +18,7 @@ import { adoptPins, listPins } from "../src/pin-memory.js";
 import { adoptQuarantine, showUntrusted } from "../src/init/trust-db.js";
 import { getBackupPath, saveBackup, snapshotBackups } from "../src/undo.js";
 import type { RouterDependencies } from "../src/router.js";
+import { codeOf } from "../src/utils/errors.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
@@ -48,7 +49,7 @@ describe("S-01: the index applies the read tools' jail", () => {
         try {
             fs.symlinkSync(path.join(outside, "secret.ts"), path.join(dir, "src", "innocent.ts"), "file");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("file symlinks need privileges here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("file symlinks need privileges here"); return; }
             throw err;
         }
         const engine = await engineFor(dir);
@@ -62,7 +63,7 @@ describe("S-01: the index applies the read tools' jail", () => {
         try {
             fs.symlinkSync(outside, path.join(dir, "src", "linked"), "junction");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("cannot create a junction/symlink here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("cannot create a junction/symlink here"); return; }
             throw err;
         }
         const engine = await engineFor(dir);

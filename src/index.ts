@@ -79,6 +79,7 @@ import {
     pickRootsFromMcpRoots,
     sameDir,
 } from "./project-root.js";
+import { codeOf, messageOf } from "./utils/errors.js";
 
 
 // ─── Performance Mode Auto-Detection ────────────────────────────────
@@ -171,7 +172,7 @@ if (args[0] === "deinit") {
                     logger.warn(`${rel}: ${action.note}`);
                 }
             } catch (err) {
-                logger.error(`Failed to clean ${rel}: ${(err as Error).message}`);
+                logger.error(`Failed to clean ${rel}: ${messageOf(err)}`);
             }
         }
     }
@@ -186,7 +187,7 @@ if (args[0] === "deinit") {
             logger.info("Deleted .claude/hooks/nreki-enforcer.mjs");
             modified = true;
         } catch (err) {
-            logger.error(`Failed to delete hook script: ${(err as Error).message}`);
+            logger.error(`Failed to delete hook script: ${messageOf(err)}`);
         }
     }
 
@@ -204,7 +205,7 @@ if (args[0] === "deinit") {
             }
         }
     } catch (err) {
-        logger.error(`Failed to clean instruction files: ${(err as Error).message}`);
+        logger.error(`Failed to clean instruction files: ${messageOf(err)}`);
     }
 
     // 5. The root SKILL.md v10.16 appended NREKI's skill to: only NREKI's own
@@ -231,7 +232,7 @@ if (args[0] === "deinit") {
                 modified = true;
             }
         } catch (err) {
-            logger.error(`Failed to clean SKILL.md: ${(err as Error).message}`);
+            logger.error(`Failed to clean SKILL.md: ${messageOf(err)}`);
         }
     }
 
@@ -245,7 +246,7 @@ if (args[0] === "deinit") {
             logger.info(`Removed .nreki/${folder} (${what})`);
             modified = true;
         } catch (err) {
-            logger.error(`Failed to clean ${what}: ${(err as Error).message}`);
+            logger.error(`Failed to clean ${what}: ${messageOf(err)}`);
         }
     }
 
@@ -264,7 +265,7 @@ if (args[0] === "deinit") {
                     logger.warn(`${removed.path}: ${removed.note}`);
                 }
             } catch (err) {
-                logger.error(`Failed to clean ${host} MCP registration: ${(err as Error).message}`);
+                logger.error(`Failed to clean ${host} MCP registration: ${messageOf(err)}`);
             }
         }
     }
@@ -283,7 +284,7 @@ if (args[0] === "deinit") {
                 }
             }
         } catch (err) {
-            logger.error(`Failed to clean global registrations: ${(err as Error).message}`);
+            logger.error(`Failed to clean global registrations: ${messageOf(err)}`);
         }
     }
 
@@ -322,7 +323,7 @@ if (args[0] === "key") {
         }
         process.exit(0);
     } catch (err) {
-        process.stderr.write(`nreki key failed: ${(err as Error).message}\n`);
+        process.stderr.write(`nreki key failed: ${messageOf(err)}\n`);
         process.exit(1);
     }
 }
@@ -384,7 +385,7 @@ if (args[0] === "init") {
         }
         process.exit(0);
     } catch (err) {
-        process.stderr.write(`nreki init failed: ${(err as Error).message}\n`);
+        process.stderr.write(`nreki init failed: ${messageOf(err)}\n`);
         process.exit(1);
     }
 }
@@ -524,7 +525,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 kernel.registerSidecar(".go", new GoLspSidecar(root));
                 logger.info("Go project detected (go.mod). gopls sidecar registered.");
             } catch (err) {
-                logger.error(`Failed to load Go sidecar: ${(err as Error).message}`);
+                logger.error(`Failed to load Go sidecar: ${messageOf(err)}`);
             }
         }
         if (hasPyProject) {
@@ -535,7 +536,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 kernel.registerSidecar(".pyi", pySidecar);
                 logger.info(`Python project detected. ${pySidecar.command[0]} sidecar registered.`);
             } catch (err) {
-                logger.error(`Failed to load Python sidecar: ${(err as Error).message}`);
+                logger.error(`Failed to load Python sidecar: ${messageOf(err)}`);
             }
         }
     }
@@ -601,7 +602,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                             try {
                                 process.kill(pid, 0);
                             } catch (err) {
-                                if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+                                if (codeOf(err) === "ESRCH") {
                                     const stale = path.join(sessionsDir, entry);
                                     if (!unsafeWriteTarget(root, stale)) {
                                         try { fs.unlinkSync(stale); } catch { /* raced */ }
@@ -622,7 +623,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                                 return result;
                             });
                         } catch (ipcErr) {
-                            logger.warn(`Native edit IPC server unavailable (falling back to session-only marker): ${(ipcErr as Error).message}`);
+                            logger.warn(`Native edit IPC server unavailable (falling back to session-only marker): ${messageOf(ipcErr)}`);
                         }
                     }
                 }
@@ -706,7 +707,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                         await ensureHologramReady(kernel!, nrekiMode, root);
                         logger.info("WASM parser pre-loaded. JIT Holography ready.");
                     } catch (err) {
-                        logger.warn(`WASM pre-load failed: ${(err as Error).message}`);
+                        logger.warn(`WASM pre-load failed: ${messageOf(err)}`);
                     }
                 });
             }
@@ -1432,7 +1433,7 @@ async function runHostHook(args: JsonObject): Promise<McpToolResponse> {
         });
         output = await pending;
     } catch (err) {
-        logger.warn(`Hook skipped: ${(err as Error).message}`);
+        logger.warn(`Hook skipped: ${messageOf(err)}`);
     }
     return { content: [{ type: "text" as const, text: JSON.stringify(output) }] };
 }
@@ -1486,7 +1487,7 @@ async function main(): Promise<void> {
             try {
                 process.kill(initialPpid, 0);
             } catch (err) {
-                const code = (err as NodeJS.ErrnoException).code;
+                const code = codeOf(err);
                 if (code === "EPERM" || code === "EACCES") {
                     return;
                 }
@@ -1513,7 +1514,7 @@ async function main(): Promise<void> {
                 await switchWorkspace(clientRootDirs[0], "roots");
             });
         } catch (err) {
-            logger.warn(`MCP roots/list unavailable: ${(err as Error).message}`);
+            logger.warn(`MCP roots/list unavailable: ${messageOf(err)}`);
         }
     };
 
@@ -1566,7 +1567,7 @@ void (async () => {
     try {
         await main();
     } catch (error) {
-        logger.error(`Fatal error: ${error instanceof Error ? error.message : String(error)}`);
+        logger.error(`Fatal error: ${messageOf(error)}`);
         process.exit(1);
     }
 })();

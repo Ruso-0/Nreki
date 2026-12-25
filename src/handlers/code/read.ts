@@ -15,6 +15,7 @@ import { tfcCompress } from "../../compressor-foveal.js";
 import { validatePath } from "../../utils/path-guard.js";
 import { visibleEngramsForFile } from "../../utils/engram-identity.js";
 import { inspectGeneratedFileOnRead } from "../../utils/generated-guard.js";
+import { messageOf } from "../../utils/errors.js";
 
 async function readNotes(deps: RouterDependencies, file: string, content: string, focused?: ReadonlySet<string>): Promise<string> {
     const notes = await visibleEngramsForFile(deps.engine, file, content, focused);
@@ -169,7 +170,7 @@ export async function handleRead(
         return {
             content: [{
                 type: "text" as const,
-                text: `Security error: ${(err as Error).message}`,
+                text: `Security error: ${messageOf(err)}`,
             }],
             isError: true,
         };
@@ -323,7 +324,7 @@ export async function handleRead(
         return {
             content: [{
                 type: "text" as const,
-                text: `Error reading ${file_path}: ${(err as Error).message}`,
+                text: `Error reading ${file_path}: ${messageOf(err)}`,
             }],
             // READ_ONLY_ACTIONS skip the text heuristic in the circuit breaker;
             // without the explicit flag ENOENT loops were recorded as successes.
@@ -352,7 +353,7 @@ export async function handleCompress(
         return {
             content: [{
                 type: "text" as const,
-                text: `Security error: ${(err as Error).message}`,
+                text: `Security error: ${messageOf(err)}`,
             }],
             isError: true,
         };
@@ -591,7 +592,7 @@ export async function handleCompress(
         return {
             content: [{
                 type: "text" as const,
-                text: `Error compressing ${file_path}: ${(err as Error).message}`,
+                text: `Error compressing ${file_path}: ${messageOf(err)}`,
             }],
             isError: true,
         };

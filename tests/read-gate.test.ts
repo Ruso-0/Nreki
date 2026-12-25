@@ -16,6 +16,7 @@ import { NrekiEngine } from "../src/engine.js";
 import { handlePrepareRefactor, handleReferences } from "../src/handlers/navigate.js";
 import { readAdmittedSource } from "../src/utils/safe-read.js";
 import type { RouterDependencies } from "../src/router.js";
+import { codeOf } from "../src/utils/errors.js";
 
 const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
@@ -53,7 +54,7 @@ function swapForLink(folder: string, target: string): boolean {
         fs.symlinkSync(target, folder, process.platform === "win32" ? "junction" : "dir");
     } catch (err) {
         fs.renameSync(folder + "-old", folder);
-        if ((err as NodeJS.ErrnoException).code === "EPERM") return false;
+        if (codeOf(err) === "EPERM") return false;
         throw err;
     }
     // Remove the link itself before its parent (cleanups run last-in first-out).

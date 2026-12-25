@@ -62,6 +62,7 @@ import {
 import { printConsoleSummary, writeJsonReport } from "./report.js";
 import { taskResult } from "./task-results.js";
 import { jsonAt } from "../../src/utils/json.js";
+import { messageOf } from "../../src/utils/errors.js";
 
 // Re-export for backwards compatibility with downstream tooling (report
 // generators, scripts/analyze-suspects-*.ts) that pulled these types
@@ -556,7 +557,7 @@ if (isDirectInvocation) {
     try {
         await orchestrate(parseArgv(process.argv));
     } catch (err) {
-        console.error(`Orchestrator threw: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`Orchestrator threw: ${messageOf(err)}`);
         process.exit(1);
     }
 }

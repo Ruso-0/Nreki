@@ -33,6 +33,7 @@ import { hookVersion } from "./hook-upgrade.js";
 import { CLAUDE_DIRECT_HOOK_EVENTS, isDirectHook, mergeDirectHooks } from "./direct-hooks.js";
 import { isJsonObject, type Json, jsonAt, type JsonObject } from "../utils/json.js";
 import { BLOCK_BEGIN, BLOCK_END, replaceNrekiBlockSafely } from "../utils/nreki-block.js";
+import { codeOf } from "../utils/errors.js";
 
 export type GlobalAgent = McpHost;
 
@@ -136,7 +137,7 @@ export function unsafeHomeTarget(home: string, targetAbs: string): string | null
         try {
             if (fs.lstatSync(cur).isSymbolicLink()) return "symbolic link";
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "ENOENT") break;
+            if (codeOf(err) === "ENOENT") break;
             return "unreadable path";
         }
     }

@@ -35,6 +35,7 @@ import { embeddingHash, embeddingInput } from "./search/embedding-input.js";
 import { isPermissionError, ProjectFilter } from "./utils/project-filter.js";
 import { readSource } from "./utils/read-source.js";
 import { statKeyOf } from "./engine/indexer.js";
+import { messageOf } from "./utils/errors.js";
 
 /** Chunks read per keyword-index page: one query per page, the page held in memory. */
 const KEYWORD_PAGE_ROWS = 256;
@@ -291,7 +292,7 @@ export class NrekiDB {
             } catch (err) {
                 // Unreadable is not damaged (a held or failing disk): the file stays as it is, this
                 // session neither imports from it nor saves over it, and a later one reads it.
-                this.stopSaving(`${this.dbPath} could not be read (${err instanceof Error ? err.message : String(err)}); it is left as it is`);
+                this.stopSaving(`${this.dbPath} could not be read (${messageOf(err)}); it is left as it is`);
             }
         }
         const loaded = image ? new SQL.Database(image) : null;

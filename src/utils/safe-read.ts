@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isSensitivePath } from "./path-jail.js";
 import { MAX_FILE_SIZE } from "./file-filter.js";
+import { codeOf } from "./errors.js";
 
 /** Refuses a link as the last part of the path where the platform has the flag (not Windows). */
 const NO_FOLLOW: number = fs.constants.O_NOFOLLOW ?? 0;
@@ -30,7 +31,7 @@ async function folderCheck(folder: string): Promise<SkipReason | null> {
         const stat = await fs.promises.lstat(folder);
         return stat.isSymbolicLink() ? "link" : stat.isDirectory() ? null : "gone";
     } catch (err) {
-        return (err as NodeJS.ErrnoException).code === "ENOENT" ? "gone" : "unreadable";
+        return codeOf(err) === "ENOENT" ? "gone" : "unreadable";
     }
 }
 
@@ -145,7 +146,7 @@ async function readRegularFile(file: string, realRoot: string, maxBytes: number,
     try {
         handle = await fs.promises.open(file, fs.constants.O_RDONLY | NO_FOLLOW | NO_BLOCK);
     } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
+        const code = codeOf(err);
         return { skipped: code === "ENOENT" || code === "ENOTDIR" ? "gone" : code === "ELOOP" ? "link" : "unreadable" };
     }
     try {
@@ -169,7 +170,7 @@ async function readRegularFile(file: string, realRoot: string, maxBytes: number,
         }
         return { bytes: buffer.subarray(0, length) };
     } catch (err) {
-        return { skipped: (err as NodeJS.ErrnoException).code === "ENOENT" ? "gone" : "unreadable" };
+        return { skipped: codeOf(err) === "ENOENT" ? "gone" : "unreadable" };
     } finally {
         await handle.close().catch(() => undefined);
     }

@@ -18,6 +18,7 @@ import { join, resolve } from "node:path";
 import { argv, exit } from "node:process";
 import { z } from "zod";
 import { readJsonAs } from "./checked-json.js";
+import { messageOf } from "../src/utils/errors.js";
 
 /** What this script uses of each repository; corpus.json says more about them. */
 const repoEntry = z.object({ name: z.string(), commit_sha: z.string() });
@@ -120,7 +121,7 @@ function cloneOne(repo: RepoEntry): CloneResult {
         sha_actual: null,
         size_mb: null,
         status: "error",
-        error: `cache invalidation failed: ${(err as Error).message}`,
+        error: `cache invalidation failed: ${messageOf(err)}`,
       };
     }
   }

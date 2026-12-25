@@ -29,6 +29,7 @@ import { computeTokenCost, payloadTokens } from "../utils/tokenizer.js";
 import { logger } from "../../../src/utils/logger.js";
 import { lineAtOffset } from "../utils/chunks.js";
 import { z } from "zod";
+import { messageOf } from "../../../src/utils/errors.js";
 
 export const VOYAGE_MODEL = "voyage-code-3";
 export const VOYAGE_API_URL = "https://api.voyageai.com/v1/embeddings";
@@ -513,7 +514,7 @@ export async function runVoyage(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: emptyTokenCost,
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     }
 }

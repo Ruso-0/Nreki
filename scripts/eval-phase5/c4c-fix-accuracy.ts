@@ -34,6 +34,7 @@ import { readTaskResults } from "./task-results.js";
 import type { PerTaskResult } from "./task-worker-body.js";
 import type { PolyBenchTask } from "./types.js";
 import type { ChunkResult } from "./types-runners.js";
+import { messageOf } from "../../src/utils/errors.js";
 
 // ─────────────────────────────────────────────────────────────
 // CONFIG
@@ -410,7 +411,7 @@ async function main() {
             try {
                 opusResult = await invokeOpus(fixPrompt);
             } catch (err) {
-                process.stderr.write(`  Opus call failed: ${(err as Error).message}, retrying in 60s...\n`);
+                process.stderr.write(`  Opus call failed: ${messageOf(err)}, retrying in 60s...\n`);
                 await sleep(60_000);
                 try {
                     opusResult = await invokeOpus(fixPrompt);
@@ -430,7 +431,7 @@ async function main() {
                         cost_usd: 0,
                         duration_ms: 0,
                         timestamp: new Date().toISOString(),
-                        failure_mode: `opus_call_failed: ${(err2 as Error).message.slice(0, 200)}`,
+                        failure_mode: `opus_call_failed: ${messageOf(err2).slice(0, 200)}`,
                     };
                     appendFileSync(C4C_OUTPUT_PATH, JSON.stringify(r) + "\n");
                     process.stderr.write(`  → NULL (Opus failed)\n`);

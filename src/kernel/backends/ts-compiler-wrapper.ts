@@ -257,6 +257,7 @@ import {
     configOf, createProjectHost, defaultLibrary, haveOwnConfig, inNewPackages, isNamedBy, readProjectConfig, selects, type ProjectConfig,
 } from "../project-config.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
+import { messageOf } from "../../utils/errors.js";
 
 /** Compare exports before a syntax-only write using the same contract rules as the project kernel. */
 export async function standaloneContractError(
@@ -2187,7 +2188,7 @@ export class TsCompilerWrapper {
             );
         } catch (err) {
             // For one argument too many in a call to a union of functions, for instance. The edit still has its errors to tell.
-            logger.warn(`TypeScript failed while it looked for a fix of ${error.code} in ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+            logger.warn(`TypeScript failed while it looked for a fix of ${error.code} in ${filePath}: ${messageOf(err)}`);
             return [];
         }
 

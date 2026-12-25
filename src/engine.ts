@@ -59,6 +59,7 @@ import { resolveVoyageConfig } from "./search/voyage.js";
 // ─── Shared types (re-exported for backward compatibility) ──────────
 export type { SearchResult, SearchProvenance, SemanticStatus, IndexStats, EngineConfig, SessionReport } from "./engine-types.js";
 import type { EngineConfig, IndexStats, SearchProvenance, SearchResult, SemanticStatus, SessionReport } from "./engine-types.js";
+import { asError, messageOf } from "./utils/errors.js";
 
 // ─── Session Tracker ─────────────────────────────────────────────────
 
@@ -1666,7 +1667,7 @@ export class NrekiEngine {
                 }
                 resolve();
             });
-            watcher.once("error", reject);
+            watcher.once("error", err => reject(asError(err)));
         });
 
         this.watcher
@@ -1748,7 +1749,7 @@ export class NrekiEngine {
                 if (external) {
                     externalBatch.push(filePath);
                     try { await this.externalFileChange?.(filePath); }
-                    catch (err) { logger.warn(`Semantic cache refresh failed for ${filePath}: ${(err as Error).message}`); }
+                    catch (err) { logger.warn(`Semantic cache refresh failed for ${filePath}: ${messageOf(err)}`); }
                 }
                 try {
                     // A change event: compare content even if the stat looks unchanged.
@@ -1756,13 +1757,13 @@ export class NrekiEngine {
                     if (res || diskContent === null) madeChanges = true;
                 } catch (err) {
                     logger.error(
-                        `Queue error for ${filePath}: ${(err as Error).message}`
+                        `Queue error for ${filePath}: ${messageOf(err)}`
                     );
                 }
             }
             if (externalBatch.length > 0 && this.externalBatchChange) {
                 try { await this.externalBatchChange(externalBatch); }
-                catch (err) { logger.warn(`Semantic batch cache refresh failed: ${(err as Error).message}`); }
+                catch (err) { logger.warn(`Semantic batch cache refresh failed: ${messageOf(err)}`); }
             }
         } finally {
             if (madeChanges && !this.closed) {
@@ -1985,7 +1986,7 @@ export class NrekiEngine {
         try {
             this.parser.shutdown();
         } catch (err) {
-            logger.warn(`Parser shutdown failed: ${(err as Error).message}`);
+            logger.warn(`Parser shutdown failed: ${messageOf(err)}`);
         }
         this.db.close();
         this.closed = true;

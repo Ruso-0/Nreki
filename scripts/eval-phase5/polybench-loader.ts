@@ -21,6 +21,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parse } from "csv-parse/sync";
 import type { PolyBenchTask, ModifiedNode } from "./types.js";
+import { messageOf } from "../../src/utils/errors.js";
 
 export const DEFAULT_CSV_PATH = path.join(
     "scripts",
@@ -173,7 +174,7 @@ function parseStringList(s: string, field: string, instanceId: string): string[]
         return parsePythonListLiteral(s);
     } catch (e) {
         throw new Error(
-            `${field} parse failed for ${instanceId}: ${(e as Error).message}`,
+            `${field} parse failed for ${instanceId}: ${messageOf(e)}`,
         );
     }
 }
@@ -237,7 +238,7 @@ export async function loadPolyBenchVerified(csvPath: string): Promise<PolyBenchT
             modifiedNodesRaw = parseStringList(r.modified_nodes, "modified_nodes", r.instance_id);
         } catch (e) {
             process.stderr.write(
-                `[polybench-loader] WARN: skipping ${r.instance_id}: ${(e as Error).message}\n`,
+                `[polybench-loader] WARN: skipping ${r.instance_id}: ${messageOf(e)}\n`,
             );
             skipped++;
             continue;

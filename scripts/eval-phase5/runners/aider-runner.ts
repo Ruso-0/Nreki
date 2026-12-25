@@ -35,6 +35,7 @@ import type { ChunkResult, RetrievalResult } from "../types-runners.js";
 import { isTestFile } from "../ground-truth.js";
 import { constructQuery } from "./query-construction.js";
 import { payloadTokens } from "../utils/tokenizer.js";
+import { messageOf } from "../../../src/utils/errors.js";
 
 export const DEFAULT_AIDER_BINARY = path.join(
     ".venv-aider",
@@ -311,7 +312,7 @@ export async function runAider(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     }
 }

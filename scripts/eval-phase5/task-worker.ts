@@ -27,6 +27,7 @@ import {
     type TaskBodyInput,
     type TaskBodyOutput,
 } from "./task-worker-body.js";
+import { messageOf } from "../../src/utils/errors.js";
 
 if (typeof process.send !== "function") {
     throw new Error("task-worker.ts must be invoked via child_process.fork() (no IPC channel detected)");
@@ -47,7 +48,7 @@ process.once("message", async (msg: { input: TaskBodyInput }) => {
                 task_category: msg.input.task.task_category,
                 ground_truth: computeGroundTruth(msg.input.task),
                 runners: {},
-                error: `worker uncaught: ${(err as Error).message}`,
+                error: `worker uncaught: ${messageOf(err)}`,
             },
             taskDir: null,
         };

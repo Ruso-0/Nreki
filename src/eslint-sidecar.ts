@@ -18,6 +18,7 @@ import { logger } from "./utils/logger.js";
 import { readJson } from "./kernel/project-config.js";
 import type { NrekiStructuredError } from "./kernel/types.js";
 import { nrekiA11yPlugin } from "./eslint-alt-text.js";
+import { messageOf } from "./utils/errors.js";
 
 // Anti-Sweep for the rules below lives in utils/suppression-guard.ts (it checks
 // what an edit ADDS, so legacy suppressions never block unrelated edits).
@@ -220,7 +221,7 @@ export class ReactEslintSidecar {
         } catch (err) {
             // Reset para permitir retry si fue I/O transitorio
             this.initPromise = null;
-            logger.error(`ESLint shield failed to initialize: ${(err as Error).message}`);
+            logger.error(`ESLint shield failed to initialize: ${messageOf(err)}`);
             throw err;
         }
     }
@@ -290,7 +291,7 @@ export class ReactEslintSidecar {
             return errors;
 
         } catch (err) {
-            logger.warn(`ESLint validation bypassed on ${path.basename(filePath)}: ${(err as Error).message}`);
+            logger.warn(`ESLint validation bypassed on ${path.basename(filePath)}: ${messageOf(err)}`);
             return [];  // Fail-open: no bloqueamos si el linter colapsa
         }
     }

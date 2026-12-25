@@ -12,6 +12,7 @@ import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
 import { errorText } from "../ast-sandbox.js";
 import { isJsonObject, type JsonObject } from "../utils/json.js";
 import type { NativeEditRequest, NativeEditResponse } from "./native-edit-ipc.js";
+import { codeOf } from "../utils/errors.js";
 
 const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
 /** One line at a wrong level leaves out of place all those of its block. */
@@ -102,7 +103,7 @@ function diskText(file: string): string | null {
         if (fs.statSync(file).size > MAX_SOURCE_BYTES) throw new Error("NREKI: native edit target exceeds 4 MiB. Use batch_edit.");
         return fs.readFileSync(file, "utf8");
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        if (codeOf(err) === "ENOENT") return null;
         throw err;
     }
 }

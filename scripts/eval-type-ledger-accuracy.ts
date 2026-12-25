@@ -27,6 +27,7 @@ import {
     extractReturnType,
 } from "../src/utils/type-extractor.js";
 import { TsCompilerWrapper, type VfsAdapter } from "../src/kernel/backends/ts-compiler-wrapper.js";
+import { messageOf } from "../src/utils/errors.js";
 
 function makeDiskVfsAdapter(): VfsAdapter {
     // Static read-only passthrough. Since the corpus does not mutate
@@ -430,7 +431,7 @@ async function main(): Promise<void> {
                 });
             }
         } catch (err) {
-            console.error(`Failed ${file}: ${(err as Error).message}`);
+            console.error(`Failed ${file}: ${messageOf(err)}`);
         }
     }
 

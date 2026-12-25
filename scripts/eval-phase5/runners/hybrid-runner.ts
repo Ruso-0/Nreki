@@ -14,6 +14,7 @@ import { runBM25 } from "./bm25-runner.js";
 import type { PolyBenchTask } from "../types.js";
 import type { ChunkResult, RetrievalResult, TokenCost } from "../types-runners.js";
 import { payloadTokens } from "../utils/tokenizer.js";
+import { messageOf } from "../../../src/utils/errors.js";
 
 const RRF_K = 60;
 
@@ -171,7 +172,7 @@ export async function runHybrid(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     }
 }

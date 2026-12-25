@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { auditWebPage } from "../src/web-audit.js";
 import { findAuditBrowser } from "../src/utils/audit-browser.js";
 import { auditEgressPolicy, startEgressProxy, vetDestination, type EgressLookup, type EgressPolicy } from "../src/utils/audit-egress.js";
+import { messageOf } from "../src/utils/errors.js";
 
 let root: string;
 const servers: http.Server[] = [];
@@ -70,7 +71,7 @@ describe("F4: the audit browser connects only where the policy allows", () => {
                     else res.writeHead(404).end();
                 });
             } catch (err) {
-                if (required) throw new Error(`NREKI_REQUIRE_AUDIT_BROWSER=1, but 127.0.0.2 cannot be served: ${(err as Error).message}`);
+                if (required) throw new Error(`NREKI_REQUIRE_AUDIT_BROWSER=1, but 127.0.0.2 cannot be served: ${messageOf(err)}`);
                 ctx.skip(); // 127.0.0.2 is not configured on this machine (macOS)
                 return;
             }

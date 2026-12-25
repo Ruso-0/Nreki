@@ -11,6 +11,7 @@ import fs from "fs";
 import path from "path";
 import { onDiskCase, onDiskCaseUnder } from "./path-case.js";
 import { renameOverOrDiscard, writeExclusiveTemp } from "./file-traits.js";
+import { codeOf, messageOf } from "./errors.js";
 
 // ─── Sensitive File Blocklist ───────────────────────────────────────
 
@@ -102,7 +103,7 @@ export function unsafeWriteTarget(root: string, target: string): string | null {
         try {
             if (fs.lstatSync(current).isSymbolicLink()) return "a symbolic link";
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT") return "not readable";
+            if (codeOf(err) !== "ENOENT") return "not readable";
         }
         const parent = path.dirname(current);
         if (parent === current) return "outside the project";
@@ -198,7 +199,7 @@ export function safePath(workspaceRoot: string, inputPath: string): string {
             throw new Error(`Symlink escape blocked: ${inputPath} resolves outside workspace`);
         }
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        if (codeOf(err) === "ENOENT") {
             // File doesn't exist yet — resolve parent chain to catch symlink escapes
             let parent = path.dirname(resolved);
             // Walk up until we find an existing directory
@@ -217,13 +218,13 @@ export function safePath(workspaceRoot: string, inputPath: string): string {
                     throw new Error(`Symlink escape blocked in parent directory: ${inputPath}`);
                 }
             } catch (parentErr) {
-                if ((parentErr as Error).message.includes("Symlink escape blocked")) {
+                if (messageOf(parentErr).includes("Symlink escape blocked")) {
                     throw parentErr;
                 }
                 // FAIL-CLOSED: Any I/O error during security validation MUST deny access.
                 // EACCES (no permission), ELOOP (symlink loop), or any other OS error
                 // means we cannot verify the path is safe. Block it.
-                throw new Error(`Path validation failed securely during parent resolution: ${(parentErr as Error).message}`);
+                throw new Error(`Path validation failed securely during parent resolution: ${messageOf(parentErr)}`);
             }
         } else {
             throw err;
@@ -238,8 +239,8 @@ export function safePath(workspaceRoot: string, inputPath: string): string {
     } catch (err: unknown) {
         // Only tolerate ENOENT (new file, no symlink to resolve).
         // Any other error (EACCES, EPERM, EIO) = fail-closed — block access.
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw new Error(`[NREKI] Path validation failed for "${resolved}": ${(err as NodeJS.ErrnoException).code}`);
+        if (codeOf(err) !== "ENOENT") {
+            throw new Error(`[NREKI] Path validation failed for "${resolved}": ${codeOf(err)}`);
         }
     }
 

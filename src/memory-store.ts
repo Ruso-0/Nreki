@@ -17,6 +17,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
+import { asError, messageOf } from "./utils/errors.js";
 import { logger } from "./utils/logger.js";
 import { unsafeWriteTarget } from "./utils/path-jail.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
@@ -109,12 +110,8 @@ const SQLITE_BUSY = 5;
 const SQLITE_CORRUPT = 11;
 const SQLITE_NOTADB = 26;
 
-function sqliteCode(error: unknown): number | undefined {
-    return error instanceof Error && "errcode" in error && typeof error.errcode === "number" ? error.errcode & 0xff : undefined;
-}
-
-function messageOf(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
+function sqliteCode(error: Error): number | undefined {
+    return "errcode" in error && typeof error.errcode === "number" ? error.errcode & 0xff : undefined;
 }
 
 function text(value: SQLOutputValue | undefined): string {
@@ -349,7 +346,7 @@ export class MemoryStore {
                 return db;
             } catch (error) {
                 try { db?.close(); } catch { /* never opened */ }
-                const code = sqliteCode(error);
+                const code = sqliteCode(asError(error));
                 // Busy: another process is creating it; this call fails and the next one retries.
                 if (code === SQLITE_BUSY) throw error;
                 if (attempt === 0 && (code === SQLITE_CORRUPT || code === SQLITE_NOTADB || code === SQLITE_ERROR)) {
@@ -439,10 +436,10 @@ export class MemoryStore {
         return this.identity !== null && this.fileIdentity() === this.identity;
     }
 
-    private reason(error: unknown): string {
+    private reason(error: Error): string {
         return sqliteCode(error) === SQLITE_BUSY
             ? `another NREKI process kept ${this.file} locked for over ${MemoryStore.WAIT_MS} ms, so nothing was written`
-            : messageOf(error);
+            : error.message;
     }
 
     /** A read that another process's unfinished write holds up past WAIT_MS says so. */
@@ -450,7 +447,7 @@ export class MemoryStore {
         try {
             return read();
         } catch (error) {
-            if (sqliteCode(error) !== SQLITE_BUSY) throw error;
+            if (sqliteCode(asError(error)) !== SQLITE_BUSY) throw error;
             throw new Error(`[NREKI] Memory is locked by another NREKI process: one of its writes to ${this.file} ` +
                 `has not finished after ${MemoryStore.WAIT_MS} ms. Try again.`);
         }
@@ -469,7 +466,7 @@ export class MemoryStore {
         try {
             db = this.connection(true);
         } catch (error) {
-            return { ok: false, reason: this.reason(error) };
+            return { ok: false, reason: this.reason(asError(error)) };
         }
         if (!db || this.unavailable !== null) return { ok: false, reason: this.unavailable ?? "memory cannot be written here" };
         const conn = db;
@@ -482,7 +479,7 @@ export class MemoryStore {
             const value = inWriteTransaction(conn, () => work(conn));
             return { ok: true, value };
         } catch (error) {
-            return { ok: false, reason: this.reason(error) };
+            return { ok: false, reason: this.reason(asError(error)) };
         }
     }
 

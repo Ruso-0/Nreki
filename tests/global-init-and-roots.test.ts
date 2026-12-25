@@ -43,6 +43,7 @@ import { askViaBrowserSetupUi, createSetupUiController } from "../src/init/setup
 import { dialogTexts, initTerminalDefaults, isHumanInteractiveSession } from "../src/init/voyage-prompt.js";
 import { listIn, objectIn, readJson } from "./json-file.js";
 import { jsonAt } from "../src/utils/json.js";
+import { codeOf } from "../src/utils/errors.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 
@@ -56,7 +57,7 @@ async function removeDir(dir: string): Promise<void> {
             fs.rmSync(dir, { recursive: true, force: true });
             return;
         } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code ?? "";
+            const code = codeOf(err) ?? "";
             if (attempt >= 60 || !["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"].includes(code)) throw err;
             await new Promise((resolve) => setTimeout(resolve, 250));
         }
@@ -129,7 +130,7 @@ describe("project-root helpers for global MCP", () => {
         try {
             fs.symlinkSync(home, link, process.platform === "win32" ? "junction" : "dir");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") ctx.skip("environment blocks directory junctions");
+            if (codeOf(err) === "EPERM") ctx.skip("environment blocks directory junctions");
             throw err;
         }
         expect(isNonProjectLaunchDir(path.join(link, ".gemini", "config", "plugins", "nreki"), home)).toBe(true);
@@ -253,7 +254,7 @@ describe("global user-scope registration (zero per-project approval)", () => {
             try {
                 fs.symlinkSync(outside, path.join(home, ".cursor"), process.platform === "win32" ? "junction" : "dir");
             } catch (err) {
-                if ((err as NodeJS.ErrnoException).code === "EPERM") {
+                if (codeOf(err) === "EPERM") {
                     ctx.skip("environment blocks directory junctions");
                 }
                 throw err;

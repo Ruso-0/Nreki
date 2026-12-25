@@ -16,6 +16,7 @@ import { MemoryStore, stateFileFor } from "../src/memory-store.js";
 import { adoptQuarantine, inspectQuarantine } from "../src/init/trust-db.js";
 import { resetTrustKeyCache } from "../src/utils/trust.js";
 import { legacyMemoryIn, writeLegacyImage } from "./legacy-image.js";
+import { codeOf } from "../src/utils/errors.js";
 
 describe("memory in .nreki/memory.sqlite", () => {
     let root: string;
@@ -277,7 +278,7 @@ describe("memory in .nreki/memory.sqlite", () => {
         try {
             fs.symlinkSync(outside, path.join(root, ".nreki"), process.platform === "win32" ? "junction" : "dir");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("cannot create a junction or symlink here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("cannot create a junction or symlink here"); return; }
             throw err;
         }
         const db = new NrekiDB(dbPath, root);

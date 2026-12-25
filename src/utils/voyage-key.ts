@@ -11,6 +11,7 @@
 import fs from "fs";
 import path from "path";
 import { trustDir } from "./trust.js";
+import { codeOf, messageOf } from "./errors.js";
 
 const VOYAGE_URL = "https://api.voyageai.com/v1/embeddings";
 /** Printable ASCII without spaces: what a Voyage key ("pa-…") looks like. */
@@ -43,7 +44,7 @@ export function saveVoyageKey(key: string): string {
     try {
         if (fs.lstatSync(file).isSymbolicLink()) throw new Error(`${file} is a link: not writing a key through it`);
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        if (codeOf(err) !== "ENOENT") throw err;
     }
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmp, value + "\n", { flag: "wx", mode: 0o600 });
@@ -85,6 +86,6 @@ export async function checkVoyageKey(
         if (res.status === 401 || res.status === 403) return { status: "invalid", httpStatus: res.status };
         return { status: "unreachable", reason: `HTTP ${res.status}` };
     } catch (err) {
-        return { status: "unreachable", reason: (err as Error).message };
+        return { status: "unreachable", reason: messageOf(err) };
     }
 }

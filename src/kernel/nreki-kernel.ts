@@ -28,6 +28,7 @@ import { isFlowSource } from "../utils/syntax-second-opinion.js";
 import { attemptAutoHealing, attemptLspAutoHealing } from "./healer.js";
 import { countErrors, errorsBeyondBaseline, type ErrorBaseline } from "./error-baseline.js";
 import { formatErrorList } from "./error-format.js";
+import { codeOf, messageOf } from "../utils/errors.js";
 
 export { AsyncMutex } from "./mutex.js";
 export type {
@@ -89,7 +90,7 @@ function isLiveForeignPid(pid: Json | undefined): boolean {
         process.kill(pid, 0);
         return true;
     } catch (err) {
-        return (err as NodeJS.ErrnoException).code === "EPERM";
+        return codeOf(err) === "EPERM";
     }
 }
 
@@ -1739,7 +1740,7 @@ export class NrekiKernel {
                 }
                 originalFatalErrors.push(...errorsBeyondBaseline(sidecarErrors, baseline));
             } catch (err) {
-                const reason = (err as Error)?.message ?? String(err);
+                const reason = messageOf(err) ?? String(err);
                 degradedLanguages.push(sidecar.languageId);
                 sidecarWarnings.push(
                     `[⚠️ NREKI WARNING: ${sidecar.languageId} validation failed (${reason.slice(0, 160)}). ` +
@@ -2223,7 +2224,7 @@ export class NrekiKernel {
         } catch (error) {
             // PHYSICAL ROLLBACK
             logger.error(error instanceof NrekiConflictError || (physicalUndoLog.length === 0 && createdTmps.length === 0)
-                ? `Commit aborted before any write: ${(error as Error).message}`
+                ? `Commit aborted before any write: ${messageOf(error)}`
                 : `OS write failure! Physical rollback: ${error}`);
             this.diskExpectations.clear();
 
@@ -2308,8 +2309,8 @@ export class NrekiKernel {
             try {
                 fs.unlinkSync(log.backup);
             } catch (err) {
-                if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-                    logger.warn(`Committed; could not remove backup ${path.basename(log.backup)}: ${(err as Error).message}`);
+                if (codeOf(err) !== "ENOENT") {
+                    logger.warn(`Committed; could not remove backup ${path.basename(log.backup)}: ${messageOf(err)}`);
                 }
             }
         }
@@ -2317,7 +2318,7 @@ export class NrekiKernel {
             // Release stale AST versions from DocumentRegistry
             this.tsBackend.releaseMutatedDocuments(this.mutatedFiles);
         } catch (err) {
-            logger.warn(`Committed; releasing edited documents failed: ${(err as Error).message}`);
+            logger.warn(`Committed; releasing edited documents failed: ${messageOf(err)}`);
         }
         this.mutatedFiles.clear();
         this.diskExpectations.clear();
@@ -2343,8 +2344,8 @@ export class NrekiKernel {
             fs.unlinkSync(walPath);
             return;
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-            logger.warn(`Could not delete ${path.basename(walPath)} (${(err as Error).message}); marking it committed.`);
+            if (codeOf(err) === "ENOENT") return;
+            logger.warn(`Could not delete ${path.basename(walPath)} (${messageOf(err)}); marking it committed.`);
         }
         writeStateFile(this.projectRoot, walPath, JSON.stringify({
             status: "committed", pid: process.pid, ts: new Date().toISOString(), files: [],
@@ -2712,7 +2713,7 @@ export class NrekiKernel {
             const target = safePath(this.projectRoot, file);
             return sha256File(target);
         } catch (err) {
-            return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+            return codeOf(err) === "ENOENT" ? null : undefined;
         }
     }
 

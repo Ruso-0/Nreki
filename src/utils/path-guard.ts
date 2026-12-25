@@ -21,6 +21,7 @@
 
 import fs from "fs";
 import path from "path";
+import { codeOf, messageOf } from "./errors.js";
 
 export type PathGuardKind = "ok" | "missing" | "directory" | "fifo" | "device" | "symlink_loop" | "other";
 
@@ -73,7 +74,7 @@ export function validatePath(opts: ValidatePathOptions): PathGuardResult {
     try {
         stat = fs.statSync(absolutePath);
     } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
+        const code = codeOf(err);
         if (code === "ENOENT") {
             return {
                 ok: false,
@@ -93,7 +94,7 @@ export function validatePath(opts: ValidatePathOptions): PathGuardResult {
         return {
             ok: false,
             kind: "other",
-            error: `Cannot read path ${displayPath}: ${(err as Error).message}`,
+            error: `Cannot read path ${displayPath}: ${messageOf(err)}`,
             hint: `Verify the path exists and is accessible.`,
         };
     }

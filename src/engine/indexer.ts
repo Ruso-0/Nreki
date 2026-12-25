@@ -17,6 +17,7 @@ import { qualifiedNames } from "../utils/engram-identity.js";
 import { readSource } from "../utils/read-source.js";
 import { logger } from "../utils/logger.js";
 import type { EngineConfig } from "../engine-types.js";
+import { messageOf } from "../utils/errors.js";
 
 /**
  * What a reconcile must also find unchanged, besides size and mtime, before it
@@ -450,7 +451,7 @@ export class IndexPipeline {
                 if (isPermissionError(err)) {
                     unreadable.add(path.resolve(file));
                 } else {
-                    logger.error(`Error indexing ${file}: ${(err as Error).message}`);
+                    logger.error(`Error indexing ${file}: ${messageOf(err)}`);
                     errors++;
                 }
             }

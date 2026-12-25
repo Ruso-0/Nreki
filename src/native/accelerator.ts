@@ -24,6 +24,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { logger } from "../utils/logger.js";
 import { isMultilineRegexPattern, RegexMatchLimitExceeded, type RegexMatch } from "../utils/regex-worker.js";
+import { messageOf } from "../utils/errors.js";
 
 /** The addon's abiVersion(): one built for another NREKI version is not loaded. */
 const ABI_VERSION = 2;
@@ -84,7 +85,7 @@ function loadBinding(): NativeBinding | null {
         const load: (addon: string) => object = createRequire(import.meta.url);
         mod = load(file);
     } catch (err) {
-        logger.warn(`Native accelerator ${file} failed to load (JavaScript runs): ${err instanceof Error ? err.message : String(err)}`);
+        logger.warn(`Native accelerator ${file} failed to load (JavaScript runs): ${messageOf(err)}`);
         return null;
     }
     if (isBinding(mod) && mod.abiVersion() === ABI_VERSION) {

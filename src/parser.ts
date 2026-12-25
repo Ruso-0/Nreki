@@ -19,6 +19,7 @@ import { extractTypeIO } from "./utils/type-extractor.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
 import { detectHeaderLanguage } from "./utils/header-router.js";
 import { normalizeRust2024, rustCharLiteralClose, rustRawStringClose } from "./utils/rust-lexer.js";
+import { messageOf } from "./utils/errors.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -560,7 +561,7 @@ export class ASTParser {
                 this.languageCache.set(cacheKey, language);
                 return language;
             } catch (err) {
-                logger.error(`Failed to load grammar for ${ext}: ${(err as Error).message}`);
+                logger.error(`Failed to load grammar for ${ext}: ${messageOf(err)}`);
                 return null;
             }
         });
@@ -590,7 +591,7 @@ export class ASTParser {
             this.queryCache.set(cacheKey, query);
             return query;
         } catch (err) {
-            logger.error(`Failed to create query for ${ext}: ${(err as Error).message}`);
+            logger.error(`Failed to create query for ${ext}: ${messageOf(err)}`);
             return null;
         }
     }
@@ -1153,7 +1154,7 @@ export class ASTParser {
             try {
                 query.delete();
             } catch (err) {
-                logger.warn(`Failed to delete Query for ${ext}: ${(err as Error).message}`);
+                logger.warn(`Failed to delete Query for ${ext}: ${messageOf(err)}`);
             }
         }
         this.queryCache.clear();
@@ -1169,7 +1170,7 @@ export class ASTParser {
             try {
                 this.parser.delete();
             } catch (err) {
-                logger.warn(`Failed to delete Parser: ${(err as Error).message}`);
+                logger.warn(`Failed to delete Parser: ${messageOf(err)}`);
             }
             this.initialized = false;
             this.initGate = null;

@@ -41,6 +41,7 @@ import { tfcCompress } from "../../src/compressor-foveal.js";
 import { readJsonAs } from "../checked-json.js";
 import { get_encoding } from "tiktoken";
 import { z } from "zod";
+import { messageOf } from "../../src/utils/errors.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -253,7 +254,7 @@ async function main() {
                 tfc_kind: "skipped_no_engine",
                 gross_savings: null,
                 gross_savings_pct: null,
-                error: `tfcCompress threw: ${(e as Error).message}`,
+                error: `tfcCompress threw: ${messageOf(e)}`,
             });
         }
 

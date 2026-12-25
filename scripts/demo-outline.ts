@@ -22,6 +22,7 @@ import { NrekiEngine } from "../src/engine.js";
 import { handleOutline } from "../src/handlers/navigate.js";
 import type { RouterDependencies } from "../src/router.js";
 import { SpectralTopologist, SpectralMath } from "../src/kernel/spectral-topology.js";
+import { messageOf } from "../src/utils/errors.js";
 
 const DIM = "\x1b[2m";
 const BOLD = "\x1b[1m";
@@ -202,6 +203,6 @@ function runSpectralBenchmark(): void {
 try {
     await main();
 } catch (err) {
-    process.stderr.write(`demo failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.stderr.write(`demo failed: ${messageOf(err)}\n`);
     process.exit(1);
 }

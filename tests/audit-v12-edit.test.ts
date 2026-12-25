@@ -13,6 +13,7 @@ import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { saveBackup, getBackupPath, restoreBackupWithContent } from "../src/undo.js";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
+import { codeOf } from "../src/utils/errors.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isWin = process.platform === "win32";
@@ -363,7 +364,7 @@ describe("SEC-04: Claude Code enforcer hook v3", () => {
         try {
             fs.symlinkSync(outside, path.join(dir, "linked"), "junction");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") {
+            if (codeOf(err) === "EPERM") {
                 ctx.skip("cannot create a junction/symlink here (EPERM)");
                 return;
             }

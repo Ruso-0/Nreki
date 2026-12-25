@@ -26,6 +26,7 @@
 import { spawn, ChildProcess } from 'child_process';
 import { diagnosticIn } from '../src/kernel/backends/lsp-sidecar-base.js';
 import { jsonAt, type Json, type JsonObject } from '../src/utils/json.js';
+import { messageOf } from "../src/utils/errors.js";
 
 type Diagnostic = ReturnType<typeof diagnosticIn>;
 
@@ -389,6 +390,6 @@ async function main() {
 try {
     await main();
 } catch (err) {
-    console.error(`[FATAL] ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[FATAL] ${messageOf(err)}`);
     process.exit(1);
 }

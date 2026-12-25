@@ -6,12 +6,13 @@
  */
 import fs from "node:fs";
 import type { z } from "zod";
+import { messageOf } from "../src/utils/errors.js";
 
 function checked<T>(text: string, shape: z.ZodType<T>, where: string): T {
     try {
         return shape.parse(JSON.parse(text.trim())); // without the mark that some Windows programs write at the start
     } catch (err) {
-        throw new Error(`Malformed JSON at ${where}: ${err instanceof Error ? err.message : String(err)}`);
+        throw new Error(`Malformed JSON at ${where}: ${messageOf(err)}`);
     }
 }
 

@@ -13,6 +13,7 @@ import { validateNativeEdit } from "../src/hooks/native-edit-validator.js";
 import { upgradeEnforcerHook } from "../src/init/hook-upgrade.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import type { RouterDependencies } from "../src/router.js";
+import { codeOf } from "../src/utils/errors.js";
 
 const HOOK_PATH = fileURLToPath(new URL("../templates/hooks/nreki-enforcer.mjs", import.meta.url));
 
@@ -265,7 +266,7 @@ describe("Vite split tsconfig references & linked node_modules Read hook", () =>
             // Symlink directory inside node_modules pointing to `secretOutside` (no package.json!)
             fs.symlinkSync(secretOutside, path.join(sharedDeps, "escaped-dir"), "junction");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") {
+            if (codeOf(err) === "EPERM") {
                 ctx.skip("environment blocks directory junctions");
                 return;
             }

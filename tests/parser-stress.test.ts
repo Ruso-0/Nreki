@@ -15,6 +15,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { ASTParser } from "../src/parser.js";
+import { messageOf } from "../src/utils/errors.js";
 
 /**
  * Build a synthetic TS source string with N top-level functions. Each
@@ -88,7 +89,7 @@ describe("ASTParser stress: cumulative parses do not overflow WASM refcounts", (
                 try {
                     expect((await parser.parse(`stress-${i}.ts`, source)).chunks.length).toBeGreaterThan(0);
                 } catch (err) {
-                    capturedErrors.push(`iter ${i}: ${(err as Error).message}`);
+                    capturedErrors.push(`iter ${i}: ${messageOf(err)}`);
                     throw err;
                 }
             }

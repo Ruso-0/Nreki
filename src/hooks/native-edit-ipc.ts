@@ -5,6 +5,7 @@ import os from "os";
 import path from "path";
 import { z } from "zod";
 import { isJsonObject, jsonAt, type JsonObject } from "../utils/json.js";
+import { codeOf } from "../utils/errors.js";
 
 export interface NativeEditRequest {
     tool_name: string;
@@ -83,7 +84,7 @@ export async function listenWithStaleSocketRecovery(server: net.Server, endpoint
     try {
         await listenOnce(server, endpoint);
     } catch (err) {
-        if (process.platform === "win32" || (err as NodeJS.ErrnoException).code !== "EADDRINUSE") {
+        if (process.platform === "win32" || codeOf(err) !== "EADDRINUSE") {
             throw err;
         }
         if (!await isUnixSocketStale(endpoint)) throw err;

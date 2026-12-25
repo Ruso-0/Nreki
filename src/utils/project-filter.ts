@@ -7,6 +7,7 @@ import { SECONDARY_DIRS } from "./file-filter.js";
 import { GitIndex } from "./git-tracked.js";
 import { isSensitivePath } from "./path-jail.js";
 import { readSource } from "./read-source.js";
+import { codeOf } from "./errors.js";
 
 export const DEFAULT_EXTENSIONS = [
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
@@ -305,7 +306,7 @@ export async function* walkProjectFiles(root: string, filter: ProjectFilter, opt
         try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); }
         catch (error) {
             if (isPermissionError(error)) filter.unreadable.add(dir);
-            else if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+            else if (!["ENOENT", "ENOTDIR"].includes(codeOf(error) ?? "")) throw error;
             return;
         }
         entries.sort((a, b) => rank(a) - rank(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));

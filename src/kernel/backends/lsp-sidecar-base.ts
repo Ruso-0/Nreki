@@ -49,6 +49,7 @@ const SAFE_ENV_KEYS = [
 // ─── JSON-RPC 2.0 Types ─────────────────────────────────────────────
 
 import type { LspCodeAction, LspDiagnostic, LspRange, LspTextEdit } from "../types.js";
+import { asError, messageOf } from "../../utils/errors.js";
 
 interface RpcRequest {
     jsonrpc: "2.0";
@@ -329,9 +330,9 @@ export abstract class LspSidecarBase {
 
                 this.handshake().then(resolve, reject);
             } catch (e) {
-                const errMsg = e instanceof Error ? e.message : String(e);
+                const errMsg = messageOf(e);
                 this.cleanupState(`[NREKI] Synchronous boot failure for ${this.command[0]}: ${errMsg}`);
-                reject(e);
+                reject(asError(e));
             }
         });
     }

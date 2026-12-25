@@ -34,6 +34,7 @@ import * as path from "node:path";
 import * as fs from "node:fs/promises";
 import { existsSync } from "node:fs";
 import type { PolyBenchTask } from "./types.js";
+import { messageOf } from "../../src/utils/errors.js";
 
 /**
  * Injectable command runner for testability. Default uses execSync;
@@ -228,7 +229,7 @@ export async function installTaskDeps(
     } catch (e) {
         return {
             installed: false,
-            reason: (e as Error).message,
+            reason: messageOf(e),
         };
     }
 }

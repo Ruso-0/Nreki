@@ -20,6 +20,7 @@ import { isTestFile } from "../ground-truth.js";
 import { constructQuery } from "./query-construction.js";
 import { payloadTokens } from "../utils/tokenizer.js";
 import { readFileChunk } from "../utils/chunks.js";
+import { messageOf } from "../../../src/utils/errors.js";
 
 /**
  * rg --type filters scoping search to JS/TS source. Note: ripgrep's
@@ -199,7 +200,7 @@ export async function runRipgrep(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     }
 }

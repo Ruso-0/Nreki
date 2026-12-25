@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as readline from 'readline';
 import { z } from 'zod';
 import { buildDependencyGraph, computePageRank, type RepoMapEntry } from '../src/repo-map.js';
+import { messageOf } from "../src/utils/errors.js";
 
 /**
  * NREKI Chronos Miner v11.2 — Lanczos-PRO
@@ -696,7 +697,7 @@ export async function mineIndestructibleHistory(repoUrl: string) {
                             offset = contentEnd + 1;
                         }
                     } catch (err) {
-                        console.log(`[MINER] Batch chunk bypass: ${(err instanceof Error ? err.message : String(err)).slice(0, 80)}`);
+                        console.log(`[MINER] Batch chunk bypass: ${(messageOf(err)).slice(0, 80)}`);
                     }
                 }
             }
@@ -864,7 +865,7 @@ export async function mineIndestructibleHistory(repoUrl: string) {
             if (fs.existsSync(activeCommitFile)) fs.unlinkSync(activeCommitFile);
 
         } catch (err) {
-            console.log(`[MINER] Topological bypass on ${hash?.slice(0, 8)}: ${(err instanceof Error ? err.message : String(err)).slice(0, 80)}. Skipping.`);
+            console.log(`[MINER] Topological bypass on ${hash?.slice(0, 8)}: ${(messageOf(err)).slice(0, 80)}. Skipping.`);
             if (fs.existsSync(activeCommitFile)) fs.unlinkSync(activeCommitFile);
         }
     }
@@ -889,4 +890,4 @@ export async function mineIndestructibleHistory(repoUrl: string) {
 
 const repoUrl = process.argv[2];
 if (!repoUrl) { console.error('Usage: npx tsx scripts/chronos-miner.ts <repo-url>'); process.exit(1); }
-try { await mineIndestructibleHistory(repoUrl); } catch (err) { console.error(`[MINER] Fatal: ${err instanceof Error ? err.message : String(err)}`); process.exit(1); }
+try { await mineIndestructibleHistory(repoUrl); } catch (err) { console.error(`[MINER] Fatal: ${messageOf(err)}`); process.exit(1); }

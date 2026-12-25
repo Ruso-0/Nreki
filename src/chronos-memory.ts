@@ -11,6 +11,7 @@ import { logger } from "./utils/logger.js";
 import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
 import { sawSymbol } from "./utils/qualified-name.js";
+import { messageOf } from "./utils/errors.js";
 
 export interface TypeDebtRecord {
     symbol: string;
@@ -125,7 +126,7 @@ export class ChronosMemory {
             writeStateFile(this.projectRoot, this.dbPath, JSON.stringify(signed, null, 2));
         } catch (err) {
             // Runs from a timer: a throw here would be uncaught.
-            if (!this.persistWarned) logger.warn(`[NREKI] Chronos history not saved: ${(err as Error).message}`);
+            if (!this.persistWarned) logger.warn(`[NREKI] Chronos history not saved: ${messageOf(err)}`);
             this.persistWarned = true;
         }
     }

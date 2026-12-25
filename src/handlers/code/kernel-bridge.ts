@@ -11,6 +11,7 @@ import type { NrekiKernel } from "../../kernel/nreki-kernel.js";
 import { recordPostEdit, saveBackup, snapshotBackups } from "../../undo.js";
 import { logger } from "../../utils/logger.js";
 import { formatErrorList } from "../../kernel/error-format.js";
+import { messageOf } from "../../utils/errors.js";
 
 // ─── Domain-specific helper (NOT shared) ────────────────────────────
 
@@ -48,7 +49,7 @@ async function prepareHologram(kernel: NrekiKernel, projectRoot: string): Promis
         kernel.setJitClassifier(classifyAndGenerateShadow);
         logger.info("JIT Holography: parser loaded on-demand.");
     } catch (err) {
-        logger.warn(`JIT init failed: ${(err as Error).message}. Falling back to eager scan.`);
+        logger.warn(`JIT init failed: ${messageOf(err)}. Falling back to eager scan.`);
         const { ParserPool } = await import("../../parser-pool.js");
         const { scanProject } = await import("../../hologram/shadow-generator.js");
         const pool = new ParserPool(4);
@@ -72,7 +73,7 @@ export async function ensureKernelBooted(deps: RouterDependencies): Promise<bool
             );
         } catch (err) {
             logger.error(
-                `Kernel boot failed: ${(err as Error).message}. Falling back to Layer 1.`
+                `Kernel boot failed: ${messageOf(err)}. Falling back to Layer 1.`
             );
         }
     }

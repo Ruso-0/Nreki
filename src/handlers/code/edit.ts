@@ -28,6 +28,7 @@ import {
     PageStyleCoverage,
     type WebSelectorHit,
 } from "../../utils/web-graph.js";
+import { asError, messageOf } from "../../utils/errors.js";
 
 const WEB_MARKUP_OR_STYLE_EXTS = new Set([".css", ".scss", ".less", ".html", ".htm", ".json", ".md"]);
 function isWebMarkupOrStyleFile(filePath: string): boolean {
@@ -213,7 +214,7 @@ async function collectEditedEngramNotices(
                 ? `[Engram ASSERT on ${qualified}]: ${insight}`
                 : `[Engram stale on ${qualified}]: "${insight}" — code changed; re-anchor with nreki_guard action:"engram" if still applicable.`);
     } catch (err) {
-        logger.warn(`[ENGRAM] Could not compare edits for ${file}: ${(err as Error).message}`);
+        logger.warn(`[ENGRAM] Could not compare edits for ${file}: ${messageOf(err)}`);
         return ["[Engram] Could not verify anchored notes for this edit."];
     }
 }
@@ -221,7 +222,7 @@ async function collectEditedEngramNotices(
 /** Max importers type-checked per edit in file/hologram mode (unveil/check cost bound). */
 const DEPENDENT_CHECK_CAP = 50;
 
-const isConflictError = (err: unknown): boolean => (err as Error)?.name === "NrekiConflictError";
+const isConflictError = (err: Error): boolean => err.name === "NrekiConflictError";
 
 /** True when the file's semantic checker is an LSP sidecar (Go, Python). A failing lookup means "no". */
 function isLspCovered(kernel: NonNullable<RouterDependencies["kernel"]>, file: string): boolean {
@@ -371,7 +372,7 @@ export async function handleEdit(
         return {
             content: [{
                 type: "text" as const,
-                text: `Security error: ${(err as Error).message}`,
+                text: `Security error: ${messageOf(err)}`,
             }],
             isError: true,
         };
@@ -567,9 +568,9 @@ export async function handleEdit(
                 try { await deps.kernel.rollbackAll(); } catch (e) {
                     logger.error(`Rollback after kernel crash also failed: ${e}`);
                 }
-                if (isConflictError(kernelError)) {
+                if (isConflictError(asError(kernelError))) {
                     return {
-                        content: [{ type: "text" as const, text: `## Edit: CONFLICT\n\n${(kernelError as Error).message}` }],
+                        content: [{ type: "text" as const, text: `## Edit: CONFLICT\n\n${messageOf(kernelError)}` }],
                         isError: true,
                     };
                 }
@@ -776,7 +777,7 @@ export async function handleBatchEdit(
             editsByPath.set(resolved, fileEdits);
         } catch (err) {
             return {
-                content: [{ type: "text" as const, text: `Security error in edit path "${e.path}": ${(err as Error).message}` }],
+                content: [{ type: "text" as const, text: `Security error in edit path "${e.path}": ${messageOf(err)}` }],
                 isError: true,
             };
         }
@@ -1005,9 +1006,9 @@ export async function handleBatchEdit(
                     logger.error(`Rollback after kernel crash also failed: ${e}`);
                 }
                 for (const rp of acquiredLocks) releaseFileLock(rp);
-                if (isConflictError(kernelError)) {
+                if (isConflictError(asError(kernelError))) {
                     return {
-                        content: [{ type: "text" as const, text: `## Batch Edit: CONFLICT\n\n${(kernelError as Error).message}` }],
+                        content: [{ type: "text" as const, text: `## Batch Edit: CONFLICT\n\n${messageOf(kernelError)}` }],
                         isError: true,
                     };
                 }

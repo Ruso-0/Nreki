@@ -12,6 +12,7 @@ import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { classifyAndGenerateShadow } from "../src/hologram/shadow-generator.js";
 import { signState } from "../src/utils/trust.js";
 import * as crypto from "crypto";
+import { codeOf } from "../src/utils/errors.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const toPosix = (p: string) => path.normalize(p).replace(/\\/g, "/");
@@ -186,7 +187,7 @@ describe("SEC-02: auto-heal write targets are jailed", () => {
             fs.symlinkSync(outside, path.join(dir, "linked"), "junction");
             expect(can(path.join(dir, "linked", "x.ts"))).toBe(false);
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+            if (codeOf(err) !== "EPERM") throw err;
             // Reported as skipped, not green: the symlink half did not run.
             ctx.skip("cannot create a junction/symlink here (EPERM)");
         }

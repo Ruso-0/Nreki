@@ -21,6 +21,7 @@ import {
     type TypeRegression,
 } from "../src/kernel/nreki-kernel.js";
 import { detectMode } from "../src/index.js";
+import { messageOf } from "../src/utils/errors.js";
 
 // ─── Config ────────────────────────────────────────────────────────
 
@@ -588,7 +589,7 @@ async function main() {
         });
         modifiedFileCount = gitStatusOutput.trim().split("\n").filter(l => l.trim().length > 0).length;
     } catch (err) {
-        gitStatusOutput = `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+        gitStatusOutput = `ERROR: ${messageOf(err)}`;
     }
 
     console.log(`Modified files: ${modifiedFileCount}`);

@@ -24,6 +24,7 @@ import { isJsonObject, type Json, type JsonObject, withoutPrototypeKeys } from "
 import { signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
 import { logger } from "./utils/logger.js";
+import { messageOf } from "./utils/errors.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -1453,7 +1454,7 @@ export async function getOrGenerateRepoMap(
         // Never through a `.nreki` link shipped with the repository (writeStateFile).
         writeStateFile(projectRoot, cachePath, JSON.stringify({ ...cacheData, tag: signState("repo-map", JSON.stringify(cacheData)) }));
     } catch (err) {
-        logger.warn(`[NREKI] repo map not cached: ${(err as Error).message}`);
+        logger.warn(`[NREKI] repo map not cached: ${messageOf(err)}`);
     }
 
     return { map, text, fromCache: false };

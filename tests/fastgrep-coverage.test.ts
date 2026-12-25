@@ -15,6 +15,7 @@ import { NrekiEngine } from "../src/engine.js";
 import { handleFastGrep, handlePrepareRefactor, handleReferences, handleSearch } from "../src/handlers/navigate.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
 import type { NavigateParams, RouterDependencies } from "../src/router.js";
+import { codeOf } from "../src/utils/errors.js";
 
 const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
@@ -136,7 +137,7 @@ describe("regex fast_grep reads a file only under the rules that admitted it", (
         try {
             fs.symlinkSync(away, path.join(root, "src"), process.platform === "win32" ? "junction" : "dir");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("cannot create a link here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("cannot create a link here"); return; }
             throw err;
         }
         // Remove the link itself before the project folder (cleanups run last-in first-out).
@@ -157,7 +158,7 @@ describe("regex fast_grep reads a file only under the rules that admitted it", (
         try {
             fs.symlinkSync(away, path.join(root, "src"), process.platform === "win32" ? "junction" : "dir");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("cannot create a link here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("cannot create a link here"); return; }
             throw err;
         }
         cleanups.push(() => { try { fs.unlinkSync(path.join(root, "src")); } catch { fs.rmdirSync(path.join(root, "src")); } });
@@ -175,7 +176,7 @@ describe("regex fast_grep reads a file only under the rules that admitted it", (
         try {
             fs.symlinkSync(path.join(away, "secret.ts"), path.join(root, "src", "a.ts"), "file");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("file symlinks need privileges here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("file symlinks need privileges here"); return; }
             throw err;
         }
         const text = await grep(deps, "OUTSIDE_SECRET_\\d+", { regex: true });
@@ -236,7 +237,7 @@ describe("regex fast_grep reads a file only under the rules that admitted it", (
         try {
             fs.symlinkSync(away, path.join(root, "src"), process.platform === "win32" ? "junction" : "dir");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("cannot create a link here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("cannot create a link here"); return; }
             throw err;
         }
         cleanups.push(() => { try { fs.unlinkSync(path.join(root, "src")); } catch { fs.rmdirSync(path.join(root, "src")); } });

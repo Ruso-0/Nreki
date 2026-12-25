@@ -40,6 +40,7 @@ import { navigationStage } from "../utils/navigation-timing.js";
 import { HIDDEN_NOTE, shownChunk, shownText, type ShownText } from "../utils/settings-secrets.js";
 import { findRegexMatchesInChunk, RegexExecutionTimeout, RegexMatchLimitExceeded } from "../utils/regex-worker.js";
 import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSelectorQuery } from "../utils/web-graph.js";
+import { asError, messageOf } from "../utils/errors.js";
 
 /** Shown once when references lists a word that only appears inside a JS string. */
 const WEAK_JS_REF_NOTE = "[JS?] = the name only appears as a word inside a JS string: it may be data, not a class.";
@@ -570,7 +571,7 @@ export async function handleOutline(
         return {
             content: [{
                 type: "text" as const,
-                text: `Security error: ${(err as Error).message}`,
+                text: `Security error: ${messageOf(err)}`,
             }],
         };
     }
@@ -913,7 +914,7 @@ export async function handlePrepareRefactor(
                 };
             }
         } catch (err) {
-            logger.error("Predictive Blast Radius failed:", err);
+            logger.error("Predictive Blast Radius failed:", asError(err));
             // Fallthrough to Layer 1 (AST heuristics)
         }
     }
@@ -1193,7 +1194,7 @@ export async function handleTypeShape(
         resolvedPath = safePath(root, file);
     } catch (err) {
         return {
-            content: [{ type: "text" as const, text: `Security error: ${(err as Error).message}` }],
+            content: [{ type: "text" as const, text: `Security error: ${messageOf(err)}` }],
             isError: true,
         };
     }
@@ -1364,7 +1365,7 @@ export async function handleFastGrep(
             new RegExp(query, params.ignore_case ? "gim" : "gm");
         } catch (err) {
             return {
-                content: [{ type: "text" as const, text: `Error: invalid regular expression in fast_grep: ${(err as Error).message}` }],
+                content: [{ type: "text" as const, text: `Error: invalid regular expression in fast_grep: ${messageOf(err)}` }],
                 isError: true,
             };
         }
@@ -1382,7 +1383,7 @@ export async function handleFastGrep(
     let accepts: ((file: string) => boolean) | undefined;
     try { accepts = grepGlob(root, params.glob); }
     catch (err) {
-        return { isError: true, content: [{ type: "text", text: "Invalid glob: " + (err as Error).message }] };
+        return { isError: true, content: [{ type: "text", text: "Invalid glob: " + messageOf(err) }] };
     }
     return boundedNavigation(engine, "fast_grep", started, {
         accepts, contextLines: groupBy ? 0 : radius,

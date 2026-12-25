@@ -10,6 +10,7 @@ import { recordTerminalResponse } from "../../middleware/circuit-breaker.js";
 import { estimateTokens } from "../../utils/token-estimator.js";
 import { acquireFileLock, releaseFileLock } from "../../middleware/file-lock.js";
 import { logger } from "../../utils/logger.js";
+import { messageOf } from "../../utils/errors.js";
 
 // ─── Undo ───────────────────────────────────────────────────────────
 
@@ -25,7 +26,7 @@ export async function handleUndo(
         return {
             content: [{
                 type: "text" as const,
-                text: `Security error: ${(err as Error).message}`,
+                text: `Security error: ${messageOf(err)}`,
             }],
             isError: true,
         };
@@ -69,7 +70,7 @@ export async function handleUndo(
         return {
             content: [{
                 type: "text" as const,
-                text: `## nreki_undo: FAILED\n\n${(err as Error).message}`,
+                text: `## nreki_undo: FAILED\n\n${messageOf(err)}`,
             }],
             isError: true,
         };

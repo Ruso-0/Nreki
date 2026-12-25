@@ -40,6 +40,7 @@ import type { RouterDependencies } from "../src/router.js";
 import { jsonAt } from "../src/utils/json.js";
 import { isNrekiHookCommand } from "../src/init/global-register.js";
 import { listIn, readJson } from "./json-file.js";
+import { messageOf } from "../src/utils/errors.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK_TEMPLATE = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
@@ -558,7 +559,7 @@ describe("8. refusals say why", () => {
         expect(() => safePath(root, ".claude/hooks/nreki-enforcer.mjs")).toThrow(/runs code/);
         expect(() => safePath(root, ".mcp.json")).toThrow(/runs code/);
         let message = "";
-        try { safePath(root, ".env"); } catch (err) { message = (err as Error).message; }
+        try { safePath(root, ".env"); } catch (err) { message = messageOf(err); }
         expect(message).toContain("Access to sensitive file blocked");
         expect(message).not.toContain("runs code");
     });

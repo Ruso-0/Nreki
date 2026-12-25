@@ -7,6 +7,7 @@ import type { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { isJsonObject, type Json, jsonAt, type JsonObject } from "./json.js";
 import { buildSafeChildEnv, killProcessTree, resolveExecutable } from "./safe-exec.js";
+import { asError, codeOf } from "./errors.js";
 
 export function findAuditBrowser(projectRoot: string): string | null {
     const standard = process.platform === "win32"
@@ -106,7 +107,7 @@ export async function waitForDevToolsPort(
             const port = (await read(path.join(profile, "DevToolsActivePort"))).split(/\r?\n/)[0];
             if (port) return port;
         } catch (e) {
-            if (!PORT_FILE_PENDING.has((e as NodeJS.ErrnoException).code ?? "")) throw e;
+            if (!PORT_FILE_PENDING.has(codeOf(e) ?? "")) throw e;
         }
         await delay(40, undefined, { signal });
     }
@@ -297,7 +298,7 @@ export async function withAuditBrowser<T>(
         const waiting = new Map<number, (reply: JsonObject) => void>();
         const running = signal;
         const cut = new Promise<never>((_, reject) => running.addEventListener("abort", () => {
-            try { running.throwIfAborted(); } catch (reason) { reject(reason); }
+            try { running.throwIfAborted(); } catch (reason) { reject(asError(reason)); }
         }, { once: true }));
         cut.catch(() => undefined);
         const send = async (method: string, params: JsonObject = {}): Promise<JsonObject> => {

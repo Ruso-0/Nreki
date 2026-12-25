@@ -38,6 +38,7 @@ import { isTestFile } from "../ground-truth.js";
 import { constructQuery } from "./query-construction.js";
 import { payloadTokens } from "../utils/tokenizer.js";
 import { readFileChunk } from "../utils/chunks.js";
+import { messageOf } from "../../../src/utils/errors.js";
 
 export const BM25_K1 = 1.5;
 export const BM25_B = 0.75;
@@ -282,7 +283,7 @@ export async function runBM25(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     }
 }

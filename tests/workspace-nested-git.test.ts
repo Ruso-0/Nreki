@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { findNestedGitRoot, listImmediateNestedGitRepos } from "../src/utils/project-filter.js";
+import { codeOf } from "../src/utils/errors.js";
 
 let root: string;
 let fixture: string;
@@ -41,7 +42,7 @@ it.for([true, false])("recognizes a nested checkout through an alias above the w
             fs.symlinkSync(fixture, alias, process.platform === "win32" ? "junction" : "dir");
             fs.symlinkSync(root, direct, process.platform === "win32" ? "junction" : "dir");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") return ctx.skip("directory links are unavailable");
+            if (codeOf(err) === "EPERM") return ctx.skip("directory links are unavailable");
             throw err;
         }
         const viaAlias = path.join(alias, path.basename(root), "web");
@@ -135,7 +136,7 @@ it("checks the existing parent of a missing file reached through a directory lin
     try {
         fs.symlinkSync(child, alias, process.platform === "win32" ? "junction" : "dir");
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "EPERM") return ctx.skip("directory links are unavailable");
+        if (codeOf(err) === "EPERM") return ctx.skip("directory links are unavailable");
         throw err;
     }
     const call = await connect();

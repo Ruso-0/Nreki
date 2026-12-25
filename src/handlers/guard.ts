@@ -27,6 +27,7 @@ import { computeAudit, formatAuditReport } from "../audit.js";
 import { formatSearchProvenance } from "../engine/searcher.js";
 import { nativeBackend } from "../native/accelerator.js";
 import { nestedRepoHint } from "./navigation-scope.js";
+import { messageOf } from "../utils/errors.js";
 
 // ─── Pin ────────────────────────────────────────────────────────────
 
@@ -429,7 +430,7 @@ export async function handleAudit(
                 return { content: [{ type: "text", text }] };
             }
         } catch (err) {
-            return { content: [{ type: "text", text: `Web audit failed: ${(err as Error).message}` }], isError: true };
+            return { content: [{ type: "text", text: `Web audit failed: ${messageOf(err)}` }], isError: true };
         }
     }
     await engine.initialize();
@@ -500,7 +501,7 @@ export async function handleSetPlan(
         resolvedPath = safePath(deps.engine.getProjectRoot(), planPath);
     } catch (err) {
         return {
-            content: [{ type: "text" as const, text: `## Set Plan: FAILED\n\n${(err as Error).message}` }],
+            content: [{ type: "text" as const, text: `## Set Plan: FAILED\n\n${messageOf(err)}` }],
             isError: true,
         };
     }
@@ -636,7 +637,7 @@ export async function handleEngram(
         resolvedPath = safePath(root, file);
     } catch (err) {
         return {
-            content: [{ type: "text" as const, text: `Security error: ${(err as Error).message}` }],
+            content: [{ type: "text" as const, text: `Security error: ${messageOf(err)}` }],
             isError: true,
         };
     }

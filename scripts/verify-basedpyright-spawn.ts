@@ -10,6 +10,7 @@
  */
 
 import { PythonLspSidecar } from "../src/kernel/backends/python-sidecar.js";
+import { messageOf } from "../src/utils/errors.js";
 
 const projectRoot = process.argv[2] || process.cwd();
 
@@ -29,7 +30,7 @@ async function main() {
         process.exit(0);
     } catch (err) {
         const ms = Date.now() - start;
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = messageOf(err);
         console.log(`[verify] OUTCOME=SPAWN_FAIL elapsed=${ms}ms error=${msg}`);
         process.exit(1);
     }
@@ -38,6 +39,6 @@ async function main() {
 try {
     await main();
 } catch (err) {
-    console.log(`[verify] OUTCOME=UNCAUGHT error=${err instanceof Error ? err.message : String(err)}`);
+    console.log(`[verify] OUTCOME=UNCAUGHT error=${messageOf(err)}`);
     process.exit(2);
 }

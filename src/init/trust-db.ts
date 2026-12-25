@@ -21,6 +21,7 @@ import { adoptPins, type PinnedRule } from "../pin-memory.js";
 import { isJsonObject, type Json, jsonAt } from "../utils/json.js";
 import { safePath, unsafeWriteTarget } from "../utils/path-jail.js";
 import { ENGRAM_MAX_CHARS } from "../utils/engram-identity.js";
+import { codeOf, messageOf } from "../utils/errors.js";
 
 export interface QuarantinedEngram { path: string; symbol: string; astHash: string; insight: string }
 
@@ -122,7 +123,7 @@ export function liveServers(projectRoot: string): number[] {
     try { entries = fs.readdirSync(dir); } catch { return []; }
     return entries.map(e => Number.parseInt(e, 10)).filter(pid => {
         if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-        try { process.kill(pid, 0); return true; } catch (err) { return (err as NodeJS.ErrnoException).code === "EPERM"; }
+        try { process.kill(pid, 0); return true; } catch (err) { return codeOf(err) === "EPERM"; }
     });
 }
 
@@ -289,7 +290,7 @@ export async function runTrustDbCli(projectRoot: string): Promise<number> {
         }
         return 0;
     } catch (err) {
-        process.stderr.write(`nreki trust-db: ${(err as Error).message}\n`);
+        process.stderr.write(`nreki trust-db: ${messageOf(err)}\n`);
         return 1;
     }
 }
