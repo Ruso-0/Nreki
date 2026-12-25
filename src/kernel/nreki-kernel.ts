@@ -210,6 +210,11 @@ export class NrekiKernel {
         return false;
     }
 
+    /** Whether somebody waits for one of these files, that is not code (`./data.json`). New code goes in as one more root. */
+    private isAwaited(files: Iterable<string>): boolean {
+        return [...files].some(file => !this.isTypeScriptFile(file) && this.tsBackend.waitsFor(file));
+    }
+
     /**
      * Convierte una posición LSP (Línea, Carácter 0-indexed)
      * a un índice absoluto de string. Sobrevive \r\n (Windows).
@@ -1212,14 +1217,14 @@ export class NrekiKernel {
             this.phase1_injectVfs(edits, rollbackState, transactionMutated, explicitlyEditedFiles);
 
             // PHASE 2: Rebuild incremental program
-            this.tsBackend.updateProgram();
+            this.tsBackend.updateProgram(undefined, this.isAwaited(rollbackState.keys()));
 
             /** Notes again the errors from before the edit, and checks the edit with them. */
             const lookAgain = async (): Promise<NrekiInterceptResult> => {
                 await undo();
                 const from = this.tsBackend.hasSavedErrors ? undefined : this.takeCheckedBuild() ?? buildBefore;
                 this.tsBackend.purgeCache();
-                this.tsBackend.updateProgram(from);
+                this.tsBackend.updateProgram(from, true);
                 this.tsBackend.captureBaseline(undefined, this.mode);
                 return this.interceptAtomicBatchLocked(edits, dependents, computeDiff, allowHealing, true);
             };
@@ -1231,9 +1236,14 @@ export class NrekiKernel {
             // BUG 3 FIXED: Compute AI errors exactly ONCE.
             const originalFatalErrors = withoutEnvironmentErrors(
                 await this.tsBackend.getDiagnostics(filesToEvaluate, explicitlyEditedFiles, this.mode), this.projectRoot);
+            /** Whether a file has errors that another session did not save: a global that it uses can have gone since. */
+            const hasUnsavedErrors = (file: string): boolean => {
+                const program = buildBefore?.getProgram(), sf = program?.getSourceFile(file);
+                return sf !== undefined && program?.getSemanticDiagnostics(sf).length !== buildBefore?.getSemanticDiagnostics(sf).length;
+            };
             // What another session saved does not refuse an edit for the errors of other files.
-            if (canLookAgain && this.tsBackend.hasSavedErrors
-                && originalFatalErrors.some(e => !explicitlyEditedFiles.has(this.toPosix(path.resolve(this.projectRoot, e.file))))) return await lookAgain();
+            if (canLookAgain && this.tsBackend.hasSavedErrors && originalFatalErrors.map(e => this.toPosix(path.resolve(this.projectRoot, e.file)))
+                .some(file => !explicitlyEditedFiles.has(file) || hasUnsavedErrors(file))) return await lookAgain();
             const subconfigCheck = await this.tsBackend.validateEnclosingSubconfigs(edits);
             if (subconfigCheck.errors.length > 0) {
                 const seenDiag = new Set(
@@ -2767,7 +2777,7 @@ export class NrekiKernel {
                 if (this.mode === "hologram") this.buildShadowLookups();
                 this.tsBackend.releaseMutatedDocuments(new Set(changed));
                 this.logicalTime += 1000;
-                this.tsBackend.updateProgram(this.takeCheckedBuild());
+                this.tsBackend.updateProgram(this.takeCheckedBuild(), this.isAwaited(changed));
                 // Taken by the next edit that needs it. Taken here, it held the server 1 s after every native Edit
                 // of a 390-file project once the compiler had started, and the agent's next hook waited for it.
                 if (this.mode === "project") this.projectBaselineStale = true;

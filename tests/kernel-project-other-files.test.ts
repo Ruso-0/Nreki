@@ -12,7 +12,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import * as ts from "typescript";
 import { afterEach, describe, expect, it } from "vitest";
+import { TsCompilerWrapper } from "../src/kernel/backends/ts-compiler-wrapper.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import type { NrekiInterceptResult } from "../src/kernel/types.js";
 
@@ -31,13 +33,15 @@ const ONE_MORE_FIELD = RESULT.replace("ok: boolean", "ok: boolean; must: number"
 const OPTIONAL_FIELD = RESULT.replace("ok: boolean", "ok: boolean; may?: number");
 const OTHER_TYPE = RESULT.replace("ok: boolean", "ok: string");
 
-function start(root: string): NrekiKernel {
+function start(root: string, mode: "project" | "file" = "project"): NrekiKernel {
     const kernel = new NrekiKernel();
-    kernel.boot(root, "project");
+    kernel.boot(root, mode);
     return kernel;
 }
 
-function project(options: Readonly<Record<string, boolean>>, files = FILES): { root: string; kernel: NrekiKernel } {
+type Options = Readonly<Record<string, boolean | string | readonly string[] | Readonly<Record<string, readonly string[]>>>>;
+
+function project(options: Options, files: Readonly<Record<string, string>> = FILES): { root: string; kernel: NrekiKernel } {
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "nreki-other-files-")));
     dirs.push(root);
     const compilerOptions = { target: "ES2022", module: "Node16", moduleResolution: "Node16", strict: true, noEmit: true, types: [], skipLibCheck: true, ...options };
@@ -58,10 +62,17 @@ async function check(kernel: NrekiKernel, proposedContent: string): Promise<Nrek
     return result;
 }
 
+/** Changes a comment of a file. From when TypeScript has written its .d.ts once, it goes by that it still says the same. */
+async function touch(root: string, kernel: NrekiKernel, name: string): Promise<void> {
+    fs.appendFileSync(path.join(root, name), "// Passes it on.\n");
+    await kernel.notifyExternalChange([path.join(root, name)]);
+}
+
 const OPTIONS: ReadonlyArray<[string, Readonly<Record<string, boolean>>]> = [
     ["isolatedModules", { isolatedModules: true }],
     ["verbatimModuleSyntax", { verbatimModuleSyntax: true }],
-    ["neither of them", {}],
+    ["assumeChangesOnlyAffectDirectDependencies", { assumeChangesOnlyAffectDirectDependencies: true }],
+    ["none of them", {}],
 ];
 
 describe.each(OPTIONS)("project mode checks the files that an edit does not touch, with %s", (_name, options) => {
@@ -87,8 +98,10 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
     });
 
     it("sees it when the file in between has no error of its own", async () => {
-        const { kernel } = project(options, { ...FILES, "src/builds.ts": "export const built = 1;\n" });
+        const { root, kernel } = project(options, { ...FILES, "src/builds.ts": "export const built = 1;\n" });
         expect((await check(kernel, OPTIONAL_FIELD)).safe).toBe(true);
+        expect(errorsOf(await check(kernel, OTHER_TYPE))).toEqual(["src/reads.ts TS2322"]);
+        await touch(root, kernel, "src/passes.ts");
         expect(errorsOf(await check(kernel, OTHER_TYPE))).toEqual(["src/reads.ts TS2322"]);
     });
 
@@ -252,6 +265,136 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
         expect(await said("src/types.ts", null)).toEqual(["src/builds.ts TS2307", "src/passes.ts TS2307"]);
     }, 60_000);
 
+    /** Edits a file that nobody uses, sets the config up again as `change` says, and checks what is of the edit. */
+    const UNUSED = "const unused = 1;\nexport {};\n";
+    const forbidsUnused = (root: string): string => fs.readFileSync(path.join(root, "tsconfig.json"), "utf8").replace('"strict":true', '"strict":true,"noUnusedLocals":true');
+    it.each<[string, (root: string, kernel: NrekiKernel) => Promise<void> | void]>([
+        ["an edit of NREKI", async (root, kernel) => {
+            expect((await kernel.interceptAtomicBatch([{ targetFile: "tsconfig.json", proposedContent: forbidsUnused(root) }])).safe).toBe(true);
+            await kernel.commitToDisk();
+        }],
+        ["somebody that says nothing", root => {
+            fs.writeFileSync(path.join(root, "tsconfig.json"), forbidsUnused(root));
+        }],
+        ["somebody while an edit is checked", async (root, kernel) => {
+            await kernel.interceptAtomicBatch([{ targetFile: "src/alone.ts", proposedContent: ALONE.replace("1", "9") }]);
+            fs.writeFileSync(path.join(root, "tsconfig.json"), forbidsUnused(root));
+            await kernel.rollbackAll();
+        }],
+        ["the install of the package that it extends", root => {
+            fs.writeFileSync(path.join(root, "node_modules/base/tsconfig.json"), '{"compilerOptions":{"noUnusedLocals":true}}');
+        }],
+    ])("goes by the options that the config has after %s", async (_who, change) => {
+        for (const isGoodFirst of [true, false]) {
+            const { root } = project(options, { ...FILES, "src/alone.ts": ALONE, "src/unused.ts": UNUSED, "node_modules/base/tsconfig.json": "{}" });
+            const file = path.join(root, "tsconfig.json");
+            fs.writeFileSync(file, `{"extends":"base/tsconfig.json",${fs.readFileSync(file, "utf8").slice(1)}`);
+            const kernel = start(root);
+            expect(errorsOf(await checkFile(kernel, "src/alone.ts", `${ALONE}const unused = 1;\n`))).toEqual([]);
+            await change(root, kernel);
+            // The error that unused.ts has now is not of these edits.
+            if (isGoodFirst) await expectGoodAndBad(kernel);
+            expect(errorsOf(await checkFile(kernel, "src/alone.ts", `${ALONE}const unused = 1;\n`))).toEqual(["src/alone.ts TS6133"]);
+            await expectGoodAndBad(kernel);
+        }
+    }, 60_000);
+
+    it("does not blame an edit for what changes when package.json gives another format to the files", async () => {
+        const { root, kernel } = project(options, { ...FILES, "src/alone.ts": ALONE, "src/waits.ts": "export const waited = await Promise.resolve(1);\n" });
+        fs.writeFileSync(path.join(root, "package.json"), '{"name":"x"}'); // and `await` out of a function is for modules only
+        await expectGoodAndBad(kernel);
+    });
+
+    it.each<[string, Options, string, string, string]>([
+        ["a file and a folder", {}, "src/price.ts", "src/price/index.ts", "./price"],
+        ["the two folders of an alias", { paths: { "#all/*": ["./first/*", "./src/second/*"] } }, "first/price.ts", "src/second/price.ts", "#all/price"],
+        ["the two files of an alias", { paths: { "#price": ["./first/price.ts", "./src/other/index.ts"] } }, "first/price.ts", "src/other/index.ts", "#price"],
+        ["the two folders of any name", { paths: { "*": ["./*", "./src/types/*"] } }, "src/price.ts", "src/types/src/price.ts", "src/price"],
+        ["two folders that are taken for one", { rootDirs: ["./src", "./src/made"] }, "src/price.ts", "src/made/price.ts", "./price"],
+        ["two endings", { moduleSuffixes: [".web", ""] }, "src/price/index.web.ts", "src/price/index.ts", "./price"],
+    ])("sees who gets one file in the place of another: %s", async (_what, extra, first, second, from) => {
+        const asNumber = "export const price: number = 1;\n", asText = 'export const price: string = "1";\n';
+        const { root, kernel } = project({ ...options, module: "ESNext", moduleResolution: "Bundler", ...extra }, {
+            [first]: asNumber, [second]: asText,
+            "src/passes.ts": `export { price } from "${from}";\n`, "src/reads.ts": 'import { price } from "./passes";\nexport const read: number = price;\n',
+        });
+        await touch(root, kernel, "src/passes.ts");
+        for (let turn = 0; turn < 2; turn++) expect(errorsOf(await checkFile(kernel, first, null))).toEqual(["src/reads.ts TS2322"]);
+        fs.rmSync(path.join(root, first));
+        fs.writeFileSync(path.join(root, second), asNumber);
+        await kernel.notifyExternalChange([path.join(root, first), path.join(root, second)]);
+        expect(errorsOf(await checkFile(kernel, first, asText))).toEqual(["src/reads.ts TS2322"]);
+        expect(errorsOf(await checkFile(kernel, first, asNumber))).toEqual([]);
+    });
+
+    it.each<[string, string, string, string, string, Options?]>([
+        ["a private member", "export class Shop {\n    private total(of: string) { return of.length; }\n    all(): void { this.total(\"a\"); }\n}\n",
+            "return of.length;", "return of;", 'import { Shop } from "./shop.js";\nexport const total: number = new Shop()["total"]("a");\n'],
+        ["a member that a private constructor declares", "export class Shop {\n    private constructor(private of: string) {}\n    static open(): Shop { return new Shop(\"a\"); }\n    all(): string { return `${this.of}`; }\n}\n",
+            "of: string)", "of: string | number)", 'import { Shop } from "./shop.js";\nexport const of: string = Shop.open()["of"];\n'],
+        ["a type of inside a function", "export function shop() {\n    interface Total { count: number }\n    const total: Total = { count: 1 };\n    return total;\n}\n",
+            "count: number }\n    const total: Total = { count:", "sum: number }\n    const total: Total = { sum:", 'import { shop } from "./shop.js";\nexport const total: number = shop().count;\n'],
+        ["a function that never comes back", "export const shop: (why: string) => never = why => { throw new Error(why); };\n",
+            "shop: (why: string) => never = why =>", "shop = (why: string): never =>", 'import { shop } from "./shop.js";\nexport function read(of?: string): string {\n    if (of === undefined) shop("no");\n    return of;\n}\n'],
+        ["a function that asserts", "export const shop: (of?: string) => asserts of is string = of => {\n    if (of === undefined) throw new Error(\"no\");\n};\n",
+            "shop: (of?: string) => asserts of is string = of =>", "shop = (of?: string): asserts of is string =>", 'import { shop } from "./shop.js";\nexport function read(of?: string): string {\n    shop(of);\n    return of;\n}\n'],
+        ["a type behind another one of inside a function", "export function shop() {\n    interface Price { of?: number }\n    interface Total { price: Price }\n    const total: Total = { price: {} };\n    return total;\n}\n",
+            "of?: number", "of?: string", 'import { shop } from "./shop.js";\nexport const total: number = shop().price.of ?? 0;\n'],
+        ["what is only for inside", "/** @internal */\nexport const shop = 1;\n", "shop = 1", 'shop = "1"', 'import { shop } from "./shop.js";\nexport const total: number = shop;\n', { stripInternal: true }],
+    ])("sees who uses %s, that the .d.ts of the file does not say", async (_what, shop, was, is, uses, more = {}) => {
+        const { root, kernel } = project({ ...options, ...more }, { "src/shop.ts": shop, "src/uses.ts": uses });
+        // An edit that changes nothing for the others, written: now TypeScript has the .d.ts to compare.
+        const next = `${shop}// one\n`;
+        expect((await kernel.previewAtomicBatch([{ targetFile: "src/shop.ts", proposedContent: next }])).safe).toBe(true);
+        fs.writeFileSync(path.join(root, "src/shop.ts"), next);
+        await kernel.notifyExternalChange([path.join(root, "src/shop.ts")]);
+        for (let turn = 0; turn < 2; turn++) {
+            expect(new Set((await checkFile(kernel, "src/shop.ts", next.replace(was, is))).structured?.map(e => e.file))).toEqual(new Set(["src/uses.ts"]));
+            expect(errorsOf(await checkFile(kernel, "src/shop.ts", `${next}// two\n`))).toEqual([]);
+        }
+    });
+
+    const addsGlobal = (name: string): string => `export {};\ndeclare global { interface Array<T> { ${name}(): T } }\n`;
+    it("does not take an old error for a new one after a deletion that was taken back", async () => {
+        const shared = (type: string): string => `export {};\ndeclare global { interface Shared { b: ${type} } }\n`;
+        const { root, kernel } = project(options, { "src/first.ts": shared("number"), "src/second.ts": shared("string"), "src/adds.ts": addsGlobal("mine"), "src/alone.ts": ALONE });
+        fs.writeFileSync(path.join(root, "src/adds.ts"), addsGlobal("yours")); // unannounced: the next edit has to look at all of it again
+        for (const file of ["src/first.ts", "src/adds.ts", "src/alone.ts"]) expect([file, ...errorsOf(await checkFile(kernel, file, null))]).toEqual([file]);
+    });
+
+    it("does not take a new error for an old one after a deletion that was taken back", async () => {
+        const globals = "interface Shared { a: number }\ndeclare const G: Shared;\n";
+        const { root, kernel } = project(options, {
+            "src/globals.d.ts": globals, "src/more.d.ts": "interface Shared { a: string }\n", "src/uses.ts": "export const used: number = G.a;\n", "src/adds.ts": addsGlobal("mine"),
+        });
+        for (const name of ["yours", "theirs"]) {
+            fs.writeFileSync(path.join(root, "src/adds.ts"), addsGlobal(name));
+            expect((await checkFile(kernel, "src/globals.d.ts", null)).structured?.map(e => e.file)).toEqual(["src/uses.ts"]);
+            expect(errorsOf(await checkFile(kernel, "src/globals.d.ts", globals.replace("a:", "b:")))).toEqual(["src/uses.ts TS2322"]);
+            expect(errorsOf(await checkFile(kernel, "src/globals.d.ts", globals.replace("}", "; b: 1 }")))).toEqual([]);
+        }
+    });
+
+    it("does not blame an edit for a file that came without notice, once others find it", async () => {
+        const { root, kernel } = project(options, { "src/reads.ts": 'import { late } from "./late.js";\nexport const read: number = late;\n', "src/alone.ts": ALONE });
+        fs.writeFileSync(path.join(root, "src/late.ts"), 'export const late = 1;\nexport const wrong: string = 1;\n');
+        for (let turn = 0; turn < 2; turn++) {
+            expect(errorsOf(await checkFile(kernel, "src/alone.ts", null))).toEqual([]);
+            expect(errorsOf(await checkFile(kernel, "src/more.ts", "export const more: string = 1;\n"))).toEqual(["src/more.ts TS2322"]);
+        }
+    });
+
+    it("does not blame an edit for a global that went away between two sessions", async () => {
+        const uses = "export const mine: number = [1].mine();\n";
+        const { root, kernel } = project(options, { ...FILES, "src/alone.ts": ALONE, "src/adds.ts": "export {};\ndeclare global { interface Array<T> { mine(): T } }\n", "src/uses.ts": uses });
+        expect((await kernel.interceptAtomicBatch([{ targetFile: "src/alone.ts", proposedContent: ALONE.replace("1", "2") }])).safe).toBe(true);
+        await kernel.commitToDisk();
+        fs.writeFileSync(path.join(root, "src/adds.ts"), "export {};\n");
+        const next = start(root);
+        for (let turn = 0; turn < 2; turn++) expect(errorsOf(await checkFile(next, "src/uses.ts", `${uses}export const more = ${turn};\n`))).toEqual([]);
+        expect(errorsOf(await checkFile(next, "src/uses.ts", `${uses}export const more = [1].yours();\n`))).toEqual(["src/uses.ts TS2339"]);
+    });
+
     it("does not trust the errors that another session saved to refuse an edit", async () => {
         const { root, kernel } = project(options, ADDED);
         await kernel.interceptAtomicBatch([{ targetFile: "src/alone.ts", proposedContent: ALONE.replace("1", "2") }]);
@@ -263,4 +406,68 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
         const good = await next.interceptAtomicBatch([{ targetFile: "src/types.ts", proposedContent: OPTIONAL_FIELD }]);
         expect(errorsOf(good)).toEqual([]);
     });
+});
+
+it.each(["file", "project"] as const)("finds the data that a file waits for when it comes, in %s mode", async mode => {
+    const waits = 'import late from "./late.json";\nexport const waited: number = late.n;\n', data = '{"n":"a"}';
+    const { root } = project({ resolveJsonModule: true, module: "esnext", moduleResolution: "bundler" }, { "src/waits.ts": waits });
+    const kernel = start(root, mode), errorsWith = async (targetFile: string, proposedContent: string): Promise<string[]> => {
+        const result = await kernel.interceptAtomicBatch([{ targetFile, proposedContent }], ["src/waits.ts"]);
+        await kernel.rollbackAll();
+        return errorsOf(result);
+    };
+    expect(await errorsWith("src/late.json", data)).toEqual(["src/waits.ts TS2322"]);
+    expect(await errorsWith("src/late.json", '{"n":1}')).toEqual([]);
+    // Written by another: its error is not of the next edit.
+    fs.writeFileSync(path.join(root, "src/late.json"), data);
+    await kernel.notifyExternalChange([path.join(root, "src/late.json")]);
+    expect(await errorsWith("src/waits.ts", `${waits}// The same.\n`)).toEqual([]);
+    expect(await errorsWith("src/waits.ts", `${waits}export const more: number = late.n;\n`)).toEqual(["src/waits.ts TS2322"]);
+});
+
+/** `texts`: what each file says now, over what the disk has. */
+function backendOf(root: string, texts: ReadonlyMap<string, string> = new Map()): TsCompilerWrapper {
+    const backend = new TsCompilerWrapper(), textOf = (name: string): string | undefined => texts.get(path.basename(name)) ?? ts.sys.readFile(name);
+    backend.initConfig(root);
+    backend.createCompilerInfra(root, {
+        readFile: textOf, fileExists: name => ts.sys.fileExists(name), directoryExists: name => ts.sys.directoryExists(name),
+        getModifiedTime: () => new Date(0), getScriptVersion: () => "1", getScriptSnapshot: () => undefined,
+    });
+    backend.updateProgram();
+    return backend;
+}
+
+it("checks only the edited file again while nobody else can see what changed", () => {
+    const shop = [
+        "class Till { private count = 1; all(): number { return this.count; } }", "interface Total { sum: number }", "const rate = 1;",
+        "export class Shop { private total(): Total { return { sum: rate + new Till().all() }; } sum(): number { return this.total().sum; } }",
+    ];
+    const { root } = project({}, { "src/shop.ts": shop.join("\n"), "src/uses.ts": 'import { Shop } from "./shop.js";\nexport const sum: number = new Shop()["total"]().sum;\n' });
+    const texts = new Map<string, string>(), backend = backendOf(root, texts);
+    const checked = (...lines: readonly string[]): string[] => {
+        texts.set("shop.ts", lines.join("\n"));
+        backend.updateProgram();
+        const names: string[] = [];
+        for (let next = backend.tsBuilder?.getSemanticDiagnosticsOfNextAffectedFile(); next; next = backend.tsBuilder?.getSemanticDiagnosticsOfNextAffectedFile()) {
+            if ("fileName" in next.affected) names.push(path.basename(next.affected.fileName));
+        }
+        return names.sort();
+    };
+    checked(...shop); // the first time, all of them
+    checked(...shop, "// one"); // and the first change of a file, with the ones that use it
+    expect(checked(...shop, "const mine = 1, never = () => mine; interface Mine { a: 1 } class Own { private a = mine; }")).toEqual(["shop.ts"]);
+    expect(checked(shop[0].replace("count = 1", "count: number | undefined = 1"), ...shop.slice(1))).toEqual(["shop.ts"]);
+    // The type of a private member of what it exports, that a test reaches with brackets.
+    expect(checked(shop[0], "interface Total { sum: number; tax?: 1 }", ...shop.slice(2))).toEqual(["shop.ts", "uses.ts"]);
+});
+
+it("keeps what a build knows each time that it goes back to it", () => {
+    const backend = backendOf(project({}).root);
+    const build = backend.tsBuilder;
+    while (build?.getSemanticDiagnosticsOfNextAffectedFile()) { /* the first time, all of them */ }
+    // Every 100 edits it starts a build from nothing. One that goes back is not an edit.
+    for (let time = 0; time < 150; time++) {
+        backend.updateProgram(build);
+        expect([time, backend.tsBuilder?.getSemanticDiagnosticsOfNextAffectedFile()]).toEqual([time, undefined]);
+    }
 });

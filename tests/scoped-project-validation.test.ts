@@ -126,6 +126,32 @@ it("checks warm subproject edits against current importers, config and file memb
     }));
 });
 
+it.each<[string, Record<string, string>, string, string | null]>([
+    ["a private member", {
+        "shop.ts": "export class Shop { private total() { return 1; } all() { return `${this.total()}`; } }",
+        "uses.ts": "import { Shop } from './shop'; export const total: number = new Shop()['total']();",
+    }, "shop.ts", "export class Shop { private total() { return '1'; } all() { return `${this.total()}`; } }"],
+    ["a global that goes away", {
+        "adds.ts": "export {}; declare global { interface Array<T> { mine(): T } }", "uses.ts": "export const mine: number = [1].mine();",
+    }, "adds.ts", "export {};"],
+    ["a file that has the place of another", {
+        "price.ts": "export const price: number = 1;", "price/index.ts": "export const price: string = '1';",
+        "passes.ts": "export { price } from './price';", "uses.ts": "import { price } from './passes'; export const paid: number = price;",
+    }, "price.ts", null],
+])("sees in a subproject who uses %s, once and again", async (_what, files, name, proposedContent) => {
+    const dir = project({
+        "package.json": "{}", "api/tsconfig.json": '{"compilerOptions":{"strict":true,"types":[],"target":"es2022","module":"esnext","moduleResolution":"bundler"}}',
+        ...Object.fromEntries(Object.entries(files).map(([file, text]) => [`api/${file}`, text])),
+    });
+    const backend = new TsCompilerWrapper();
+    backend.initConfig(dir);
+    const check = async (text: string | null) => (await backend.validateEnclosingSubconfigs([{ targetFile: `api/${name}`, proposedContent: text }])).errors.map(e => e.file);
+    for (let turn = 0; turn < 2; turn++) {
+        expect(await check(`${files[name]} // the same for the others`)).toEqual([]);
+        expect(await check(proposedContent)).toEqual(["api/uses.ts"]);
+    }
+});
+
 it.each([
     ["script.py", "def calc(x: int) -> int:\n    return x", "def calc(x):\n    return x"],
     ["script.pyi", "def calc(x: int) -> int: ...", "def calc(x): ..."],

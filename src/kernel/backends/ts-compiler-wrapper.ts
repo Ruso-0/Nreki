@@ -196,6 +196,37 @@ function losesReach(before: ts.Program, now: ts.Program): boolean {
         return reachOf(old).some(name => !names.includes(name));
     });
 }
+/** Whether a file that came takes the place of another, or one that was there has it once a file is gone. */
+function changesPlaces(before: ts.Program, now: ts.Program): boolean {
+    const only = (one: ts.Program, other: ts.Program): string[] =>
+        one.getSourceFiles().map(sf => sf.fileName).filter(name => !other.getSourceFile(name) && !NODE_MODULES_PATH.test(name));
+    const moved = [...only(before, now), ...only(now, before)];
+    if (moved.length === 0) return false;
+    const { paths = {}, rootDirs = [], moduleSuffixes = [] } = now.getCompilerOptions();
+    /** What an import writes for a file: `src/price` is src/price.ts and src/price/index.ts. */
+    const written = (name: string): string => {
+        const file = name.replace(/(?:\.d)?\.[cm]?[jt]sx?$/i, ""), ending = moduleSuffixes.find(one => one !== "" && file.endsWith(one)) ?? "";
+        return file.slice(0, file.length - ending.length).replace(/\/index$/i, "");
+    };
+    /** The folders where an import looks for the same name: those of an alias that has several, and `rootDirs`. */
+    const folders = [
+        ...Object.entries(paths).filter(([, targets]) => targets.length > 1)
+            .flatMap(([alias, targets]) => targets.map(target => ({ alias, folder: `/${written(target).replace(/^(?:\.{1,2}\/)+/, "").split("*")[0]}` }))),
+        ...rootDirs.map(folder => ({ alias: "", folder: `${folder.replace(/\/$/, "")}/` })),
+    ];
+    const placesOf = (name: string): Set<string> => {
+        const place = written(name), places = new Set([place]);
+        for (const { alias, folder } of folders) {
+            for (let at = place.indexOf(folder); at >= 0; at = place.indexOf(folder, at + 1)) places.add(`${alias}\0${place.slice(at + folder.length)}`);
+        }
+        return places;
+    };
+    const times = new Map<string, number>();
+    for (const name of new Set([...before.getSourceFiles(), ...now.getSourceFiles()].map(sf => sf.fileName))) {
+        for (const place of placesOf(name)) times.set(place, (times.get(place) ?? 0) + 1);
+    }
+    return moved.some(name => [...placesOf(name)].some(place => (times.get(place) ?? 0) > 1));
+}
 /** ES module or CommonJS file: its names come from imports or require, not from other page scripts. */
 function isModuleSource(sf: ts.SourceFile): boolean {
     return ts.isExternalModule(sf) || /\brequire\s*\(|\bmodule\.exports\b|\bexports\.[A-Za-z_$]/.test(sf.text);
@@ -218,6 +249,7 @@ interface ContractWalk {
 import { detectFileSignatureRegressions } from "../ttrd.js";
 import { dependenciesMissing, withoutEnvironmentErrors } from "../missing-dependencies.js";
 import { TsErrorBaseline, errorText, withoutSuggestion } from "./ts-error-baseline.js";
+import { countHidden, noteFile } from "./ts-hidden-changes.js";
 import { MissingTypes, isErrorType } from "./ts-missing-types.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
@@ -367,6 +399,9 @@ const isFlowFile = (file: ts.SourceFile | undefined): boolean => {
  * keep those errors: a file that leaves Flow is compared with what it was.
  */
 const countsForEdit = (diag: ts.Diagnostic): boolean => !isThirdPartyDiagnostic(diag) && !isFlowFile(diag.file);
+
+/** What a program reads. */
+type ReadHost = Pick<ts.System, "readFile" | "fileExists" | "directoryExists">;
 
 interface CachedSourceFile {
     file: ts.SourceFile;
@@ -539,6 +574,8 @@ export class TsCompilerWrapper {
         this.configuredFileNames = new Set(this.rootNames);
         this.compilerOptions.tsBuildInfoFile = this.tsBuildInfoPath;
         this.compilerOptions.incremental = true;
+        // It is for `tsc --watch` to be quicker. Here a change would not reach who sees it through another file.
+        this.compilerOptions.assumeChangesOnlyAffectDirectDependencies = false;
     }
 
     /**
@@ -681,6 +718,7 @@ export class TsCompilerWrapper {
             return vfsAdapter.directoryExists(dirName);
         };
 
+        countHidden(this.host);
         this.installSourceFileCache();
 
         // DocumentRegistry
@@ -800,16 +838,6 @@ export class TsCompilerWrapper {
         };
     }
 
-    /**
-     * Rebuild the incremental TypeScript program.
-     * Handles corruption recovery (recreate DocumentRegistry + LanguageService)
-     * and periodic GC (kill builder every N edits).
-     *
-     * Extracted from NrekiKernel.updateProgram().
-     *
-     * `from`: the build to go on from. After an edit that does not go in, it is the one before that edit, which remembers
-     * the errors of every file as they are again.
-     */
     /** Ensure automatic `@types/*` loading matches whether a real TS file is in play under implicitJsMode. */
     public ensureImplicitTsTypes(hasTsRoot: boolean): boolean {
         if (!this.implicitJsMode) return false;
@@ -823,7 +851,32 @@ export class TsCompilerWrapper {
         return false;
     }
 
-    public updateProgram(from = this.builderProgram): void {
+    /** Every root that there has been, for one that comes back to go to its place. */
+    private readonly knownRoots = new Set<string>();
+
+    /**
+     * The files to check, always in the same order. Of two declarations that do not match, TypeScript tells of the second
+     * one: in another order the same old error is in another file, and the next edit was refused for it.
+     */
+    private roots(): string[] {
+        for (const name of this.rootNames) this.knownRoots.add(name);
+        return [...this.knownRoots].filter(name => this.rootNames.has(name));
+    }
+
+    /**
+     * Rebuild the incremental TypeScript program.
+     * Handles corruption recovery (recreate DocumentRegistry + LanguageService)
+     * and periodic GC (kill builder every N edits).
+     *
+     * Extracted from NrekiKernel.updateProgram().
+     *
+     * `from`: the build to go on from. After an edit that does not go in, it is the one before that edit, which remembers
+     * the errors of every file as they are again.
+     * `findsAgain`: look for every import again. TypeScript does not, while the files say the same: a file that came
+     * without notice stays missing for the ones that wait for it.
+     */
+    public updateProgram(from = this.builderProgram, findsAgain = false): void {
+        const goesBack = from !== this.builderProgram;
         this.builderProgram = from;
         if (this.implicitJsMode) {
             const hasTsRoot = Array.from(this.rootNames).some(f => /\.(?:d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(f));
@@ -842,23 +895,33 @@ export class TsCompilerWrapper {
             this.sourceFiles.clear();
 
             this.isStateCorrupted = false;
-        } else if (++this.editCount >= this.gcThreshold) {
+        } else if (!goesBack && ++this.editCount >= this.gcThreshold) {
+            // Not when it goes back to an older build: it would forget what that one knows, and check all of it each time.
             this.builderProgram = undefined;
             this.editCount = 0;
         }
         const before = this.builderProgram; // undefined after purge = fresh rebuild with cached files
         this.usesSavedErrors = before ? this.usesSavedErrors : this.savedBuilder !== undefined;
-        this.builderProgram = ts.createEmitAndSemanticDiagnosticsBuilderProgram(
-            Array.from(this.rootNames), this.compilerOptions, this.host, before ?? this.savedBuilder,
-        );
+        // Into a program without files TypeScript would bring the types of the one before, without the libraries, and fail.
+        const roots = this.roots(), old = findsAgain || roots.length === 0 ? undefined : before?.getProgram();
+        const program = ts.createProgram(roots, this.compilerOptions, this.host, old);
+        this.builderProgram = this.buildOf(program, before, this.savedBuilder);
         this.savedBuilder = undefined;
-        // TypeScript finds whom a change reaches by what the files import now. Whoever saw the globals or the additions
-        // that are gone would keep the errors it had, so nothing that it remembers is good.
-        const program = this.builderProgram.getProgram();
-        if (before && losesReach(before.getProgram(), program)) {
-            this.builderProgram = ts.createEmitAndSemanticDiagnosticsBuilderProgram(program, this.host);
-        }
         this.releaseUnusedSourceFiles();
+    }
+
+    /**
+     * The build of a program, that keeps what the one before knows of the files that the changes do not reach. TypeScript
+     * finds whom a change reaches by what the files import now. Whoever saw the globals or the additions that are gone would
+     * keep the errors it had, and so would whoever gets from another file (`export * from "./a"`) what is now in a third
+     * one. Nothing that it remembers is good then. `saved`: what another session wrote, that has no program.
+     */
+    private buildOf(
+        program: ts.Program, before?: ts.EmitAndSemanticDiagnosticsBuilderProgram, saved?: ts.EmitAndSemanticDiagnosticsBuilderProgram,
+    ): ts.EmitAndSemanticDiagnosticsBuilderProgram {
+        noteFile(program);
+        const old = before?.getProgram(), isTrue = !old || !(losesReach(old, program) || changesPlaces(old, program));
+        return ts.createEmitAndSemanticDiagnosticsBuilderProgram(program, this.host, isTrue ? before ?? saved : undefined);
     }
 
     /**
@@ -1572,7 +1635,7 @@ export class TsCompilerWrapper {
         if (dtsFiles.length === 0 || !this.compilerOptions?.skipLibCheck || !this.builderProgram) return;
         const baseProg = this.builderProgram.getProgram();
         const checkProg = ts.createProgram(
-            Array.from(this.rootNames),
+            this.roots(),
             { ...this.compilerOptions, skipLibCheck: false, skipDefaultLibCheck: true },
             this.host,
             baseProg,
@@ -1590,7 +1653,7 @@ export class TsCompilerWrapper {
     private collectDtsNewDiagnostics(dtsFiles: readonly string[], program: ts.Program): ts.Diagnostic[] {
         if (dtsFiles.length === 0 || !this.compilerOptions?.skipLibCheck) return [];
         const checkProg = ts.createProgram(
-            Array.from(this.rootNames),
+            this.roots(),
             { ...this.compilerOptions, skipLibCheck: false, skipDefaultLibCheck: true },
             this.host,
             program,
@@ -1602,6 +1665,15 @@ export class TsCompilerWrapper {
             if (sf) out.push(...added(checkProg.getSemanticDiagnostics(sf).filter(d => !isThirdPartyDiagnostic(d))));
         }
         return out;
+    }
+
+    /** A program with the options of another config, that reads the files through `read` and parses again only what changed. */
+    private programUnder(folder: string, options: ts.CompilerOptions, roots: readonly string[], read: ReadHost): ts.Program {
+        this.compilerOptions = options;
+        this.host = createProjectHost(options, { ...ts.sys, getCurrentDirectory: () => folder, ...read });
+        countHidden(this.host);
+        this.installSourceFileCache();
+        return ts.createProgram(roots.filter(read.fileExists), options, this.host);
     }
 
     /**
@@ -1731,10 +1803,7 @@ export class TsCompilerWrapper {
                 dir = parent;
             }
         }
-        this.compilerOptions = options;
-        this.host = createProjectHost(options, {
-            ...ts.sys,
-            getCurrentDirectory: () => configDir,
+        const program = this.programUnder(configDir, options, roots.filter(f => overlay.get(norm(f)) !== null), {
             readFile: file => {
                 const text = overlay.get(norm(file));
                 return text === undefined ? ts.sys.readFile(file) : text ?? undefined;
@@ -1745,9 +1814,7 @@ export class TsCompilerWrapper {
             },
             directoryExists: dir => directories.has(norm(dir)) || ts.sys.directoryExists(dir),
         });
-        this.installSourceFileCache();
-        const program = ts.createProgram(roots.filter(f => overlay.get(norm(f)) !== null), options, this.host);
-        const builder = ts.createEmitAndSemanticDiagnosticsBuilderProgram(program, this.host, this.builderProgram);
+        const builder = this.buildOf(program, this.builderProgram);
         this.builderProgram = builder;
         while (builder.getSemanticDiagnosticsOfNextAffectedFile()) { /* refresh affected importers */ }
         this.releaseUnusedSourceFiles();
@@ -1790,6 +1857,13 @@ export class TsCompilerWrapper {
     public isBehind(posixPath: string): boolean {
         const known = this.tsProgram?.getSourceFile(posixPath);
         return known !== undefined && known.text !== this.host.readFile(posixPath);
+    }
+
+    /** Whether a file of the project names one that the program does not have. */
+    public waitsFor(posixPath: string): boolean {
+        const program = this.tsProgram, name = path.posix.basename(posixPath);
+        return program !== undefined && !program.getSourceFile(posixPath)
+            && program.getSourceFiles().some(sf => sf.text.includes(name) && !NODE_MODULES_PATH.test(sf.fileName));
     }
 
     /** Whether something besides `edited` changed since the errors from before the edit were noted. */

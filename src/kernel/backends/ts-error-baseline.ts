@@ -405,6 +405,7 @@ class Accounts {
 export class TsErrorBaseline {
     private readonly byFile = new Map<string, SeenError[]>();
     private readonly files: readonly ts.SourceFile[];
+    private readonly options: ts.CompilerOptions | undefined;
     private readonly folders: RegExp;
     private texts?: ReadonlySet<string>;
     private count = 0;
@@ -412,6 +413,7 @@ export class TsErrorBaseline {
     /** `program`: the one these errors come from. Only its files are kept, not its checker. */
     constructor(private readonly root: string, program?: ts.Program) {
         this.files = program?.getSourceFiles() ?? [];
+        this.options = program?.getCompilerOptions();
         const native = path.resolve(root);
         this.folders = new RegExp([...new Set([native, toPosix(native), root || native])].map(escapeRegExp).join("|"), "ig");
     }
@@ -457,11 +459,16 @@ export class TsErrorBaseline {
         });
     }
 
-    /** Whether a file besides `edited` changed, came or went since these errors were noted. */
+    /** Whether a file besides `edited` changed, came or went since these errors were noted, or the options did. */
     public isOld(program: ts.Program, edited: ReadonlySet<string>): boolean {
         const isOther = (file: ts.SourceFile): boolean => !edited.has(toPosix(file.fileName)), before = this.files.filter(isOther);
-        return before.length !== program.getSourceFiles().filter(isOther).length
-            || before.some(old => program.getSourceFile(old.fileName)?.text !== old.text);
+        return JSON.stringify(this.options) !== JSON.stringify(program.getCompilerOptions())
+            || before.length !== program.getSourceFiles().filter(isOther).length
+            || before.some(old => {
+                const now = program.getSourceFile(old.fileName);
+                // The same text is another module once its package.json says so.
+                return now?.text !== old.text || now.impliedNodeFormat !== old.impliedNodeFormat;
+            });
     }
 
     public get size(): number {
