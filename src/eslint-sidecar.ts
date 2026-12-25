@@ -11,9 +11,11 @@
  * same REACT-* codes.
  */
 
+import type { ESLint } from "eslint";
 import path from "path";
 import * as ts from "typescript";
 import { logger } from "./utils/logger.js";
+import { packagesDeclaredIn } from "./kernel/missing-dependencies.js";
 import type { NrekiStructuredError } from "./kernel/types.js";
 import { nrekiA11yPlugin } from "./eslint-alt-text.js";
 
@@ -87,9 +89,7 @@ function usesReactJsx(content: string, file: string): boolean {
     if (otherImport) return false;
     const manifest = ts.findConfigFile(dir, ts.sys.fileExists, "package.json");
     if (!manifest) return true;
-    const pkg = ts.readConfigFile(manifest, ts.sys.readFile).config;
-    const packages = Object.keys({ ...pkg?.dependencies, ...pkg?.devDependencies, ...pkg?.peerDependencies,
-        ...pkg?.optionalDependencies });
+    const packages = packagesDeclaredIn(path.dirname(manifest));
     return packages.some(isReactModule) || !packages.some(name => name === "hono" || isOtherJsxModule(name));
 }
 
@@ -143,7 +143,7 @@ const SUPPORTED_EXTS = new Set([
 const MAX_FILE_SIZE = 150_000;
 
 export class ReactEslintSidecar {
-    private eslint: any = null;
+    private eslint: ESLint | null = null;
     private initPromise: Promise<void> | null = null;
     private initialized = false;
 
@@ -158,8 +158,7 @@ export class ReactEslintSidecar {
 
             const pluginReactX = (await import("eslint-plugin-react-x")).default;
             // CommonJS interop: react-hooks exposes .default
-            const reqHooks = await import("eslint-plugin-react-hooks");
-            const pluginReactHooks = (reqHooks as any).default || reqHooks;
+            const { meta, rules } = (await import("eslint-plugin-react-hooks")).default;
 
             this.eslint = new ESLint({
                 // useEslintrc fue removido en ESLint 9. NO incluir.
@@ -171,7 +170,7 @@ export class ReactEslintSidecar {
                     ],
                     languageOptions: {
                         // Sin tsParser, TSX con interface/genéricos tira fatal parse error
-                        parser: tsParserModule as any,
+                        parser: tsParserModule,
                         parserOptions: {
                             ecmaFeatures: { jsx: true },
                             sourceType: "module",
@@ -180,7 +179,7 @@ export class ReactEslintSidecar {
                     },
                     plugins: {
                         "react-x": pluginReactX,
-                        "react-hooks": pluginReactHooks,
+                        "react-hooks": { meta, rules },
                         "nreki-a11y": nrekiA11yPlugin
                     },
                     // A fixed version: no detection from the user's node_modules,
@@ -244,7 +243,7 @@ export class ReactEslintSidecar {
                 timeoutId = setTimeout(() => reject(new Error("ESLint timeout (>3s)")), 3000);
             });
 
-            let results: any;
+            let results: ESLint.LintResult[];
             try {
                 results = await Promise.race([lintTask, timeoutTask]);
             } finally {
@@ -252,7 +251,7 @@ export class ReactEslintSidecar {
                 clearTimeout(timeoutId!);
             }
 
-            if (!results || results.length === 0) return [];
+            if (results.length === 0) return [];
 
             const errors: NrekiStructuredError[] = [];
             for (const msg of results[0].messages) {

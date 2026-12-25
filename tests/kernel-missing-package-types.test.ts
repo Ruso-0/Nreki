@@ -1185,6 +1185,12 @@ it("still refuses what a table can lack, unless a package says its keys (noUnche
     expect(await check({ "src/new.js": script })).toEqual(ACCEPTED);
 });
 
+it("is not refused either when package.json starts with the mark that some Windows programs write", async () => {
+    const check = await open({ ...PROJECT, "package.json": `\uFEFF${PROJECT["package.json"]}` });
+    expect(await check({ "src/new.ts": "import { EventEmitter } from \"node:events\";\nimport { Base } from \"pkg\";\nexport class New extends Base { bus = new EventEmitter(); }\n" })).toEqual(ACCEPTED);
+    expect(await check({ "src/new.ts": "import { on } from \"pkg\";\non(\"a\", message => { notThere(message); });\n" })).toEqual(refusedFor("src/new.ts TS2304"));
+});
+
 describe("a folder with a tsconfig of its own", () => {
     const files: Files = { "package.json": "{}", ...Object.fromEntries(Object.entries(PROJECT).map(([name, content]) => [`app/${name}`, content])) };
     const inherited = "import { EventEmitter } from \"node:events\";\nexport class Watcher extends EventEmitter { run(): void { this.emit(\"change\", 1); } }\n";

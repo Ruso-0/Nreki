@@ -6,6 +6,7 @@
  */
 import fs from "fs";
 import path from "path";
+import { readSource } from "../utils/read-source.js";
 import type { NrekiStructuredError } from "./types.js";
 
 /** Missing packages, ambient globals, namespaces and JSX declarations. The others take the source tree: see ts-missing-types.ts. */
@@ -66,13 +67,10 @@ const NODE_MEMBERS = new Map([
     ["SymbolConstructor", "asyncDispose dispose"],
 ].map(([owner, names]): [string, Set<string>] => [owner, new Set(names.split(" "))]));
 
-/** What a file of JSON can hold. */
-type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
-
 /** The packages that the package.json of a folder declares. */
-function packagesDeclaredIn(dir: string): string[] {
+export function packagesDeclaredIn(dir: string): string[] {
     try {
-        const manifest: Json = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+        const manifest = JSON.parse(readSource(path.join(dir, "package.json")));
         if (!manifest || typeof manifest !== "object") return [];
         return Object.entries(manifest).flatMap(([key, value]) =>
             /dependencies$/i.test(key) && !!value && typeof value === "object" ? Object.keys(value) : []);
