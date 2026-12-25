@@ -21,7 +21,7 @@ import { createHash } from "node:crypto";
 import fs from "fs";
 import path from "path";
 import * as ts from "typescript";
-import { readProjectConfig } from "../kernel/project-config.js";
+import { jsonMistake, jsonProperty, readJson, readProjectConfig } from "../kernel/project-config.js";
 
 /** One name a file imports. */
 export interface ImportBinding {
@@ -99,39 +99,28 @@ function compilerOptions(root: string): ts.CompilerOptions {
     const config = ["tsconfig.json", "jsconfig.json"].map(n => path.join(root, n)).find(p => fs.existsSync(p));
     const host: ts.ParseConfigHost = { ...ts.sys, readDirectory: () => [] };
     let effective = config;
-    let rawConfig: unknown;
     if (config) {
-        const read = ts.readConfigFile(config, ts.sys.readFile);
-        if (!read.error) {
-            rawConfig = read.config;
-            const rec = read.config as { files?: unknown; include?: unknown; references?: unknown } | null;
-            const delegatesOnly = rec !== null && typeof rec === "object"
-                && Array.isArray(rec.files) && rec.files.length === 0
-                && rec.include === undefined && Array.isArray(rec.references) && rec.references.length > 0;
-            if (delegatesOnly) {
-                const rootDir = path.resolve(path.dirname(config));
-                const normDir = (d: string): string =>
-                    ts.sys.useCaseSensitiveFileNames ? path.resolve(d) : path.resolve(d).toLowerCase();
-                const rootKey = normDir(rootDir);
-                const parsedRefs = ts.parseJsonConfigFileContent(read.config, host, rootDir, undefined, config).projectReferences ?? [];
-                const isAux = (n: string): boolean =>
-                    /\.(?:node|test|tests|spec|specs|vitest|jest|cypress|playwright|e2e|storybook|eslint)\./i.test(n);
-                const isApp = (n: string): boolean => /\.(?:app|web|client|src|browser|dom)\./i.test(n);
-                const candidates: Array<{ file: string; raw: unknown; tier: number }> = [];
-                for (const ref of parsedRefs) {
-                    const refFile = path.resolve(ts.resolveProjectReferencePath(ref));
-                    if (normDir(path.dirname(refFile)) !== rootKey || !fs.existsSync(refFile)) continue;
-                    const base = path.basename(refFile);
-                    if (isAux(base)) continue;
-                    const refRead = ts.readConfigFile(refFile, ts.sys.readFile);
-                    if (!refRead.error) candidates.push({ file: refFile, raw: refRead.config, tier: isApp(base) ? 2 : 1 });
-                }
-                candidates.sort((a, b) => b.tier - a.tier);
-                if (candidates.length > 0) {
-                    effective = candidates[0].file;
-                    rawConfig = candidates[0].raw;
-                }
+        const written = readJson(config), files = jsonProperty(written, "files"), references = jsonProperty(written, "references");
+        const delegatesOnly = files && ts.isArrayLiteralExpression(files) && files.elements.length === 0
+            && !jsonProperty(written, "include") && references && ts.isArrayLiteralExpression(references) && references.elements.length > 0;
+        if (delegatesOnly) {
+            const rootDir = path.resolve(path.dirname(config));
+            const normDir = (d: string): string =>
+                ts.sys.useCaseSensitiveFileNames ? path.resolve(d) : path.resolve(d).toLowerCase();
+            const rootKey = normDir(rootDir);
+            const isAux = (n: string): boolean =>
+                /\.(?:node|test|tests|spec|specs|vitest|jest|cypress|playwright|e2e|storybook|eslint)\./i.test(n);
+            const isApp = (n: string): boolean => /\.(?:app|web|client|src|browser|dom)\./i.test(n);
+            const candidates: Array<{ file: string; tier: number }> = [];
+            for (const ref of readProjectConfig(config, rootDir, host).projectReferences ?? []) {
+                const refFile = path.resolve(ts.resolveProjectReferencePath(ref));
+                if (normDir(path.dirname(refFile)) !== rootKey || !fs.existsSync(refFile)) continue;
+                const base = path.basename(refFile);
+                if (isAux(base) || jsonMistake(refFile)) continue;
+                candidates.push({ file: refFile, tier: isApp(base) ? 2 : 1 });
             }
+            candidates.sort((a, b) => b.tier - a.tier);
+            effective = candidates.at(0)?.file ?? config;
         }
     }
     let stamp = "";
@@ -142,11 +131,8 @@ function compilerOptions(root: string): ts.CompilerOptions {
     } catch { /* gone meanwhile */ }
     const cached = optionsCache.get(root);
     if (cached && cached.stamp === stamp) return cached.options;
-    let options: ts.CompilerOptions = {};
-    if (effective && rawConfig !== undefined) {
-        options = readProjectConfig(effective, path.dirname(effective), host).parsed.options;
-    }
-    options = { allowJs: true, ...options };
+    const read = effective ? readProjectConfig(effective, path.dirname(effective), host) : undefined;
+    const options: ts.CompilerOptions = { allowJs: true, ...(read && !read.error ? read.options : {}) };
     optionsCache.set(root, { stamp, options });
     return options;
 }
