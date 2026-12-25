@@ -240,6 +240,9 @@ describe("a file that is not of the config of the project", () => {
         expect(await saysOf(project({ ...files, "tsconfig.json": config({}) }), "scripts/build.ts", text)).toEqual(both());
         expect(await saysOf(project({ ...files, "tsconfig.json": config({}) }), "src/a.ts", text)).toEqual(both("TS2304", "TS7006"));
         expect(await saysOf(project({ ...files, "tsconfig.json": config({ types: [], strict: true }) }), "scripts/build.ts", text)).toEqual(both("TS2304", "TS7006"));
+        // The one of the project does not know of `one`, and what comes from it can be anything.
+        const hidden = project({ ...files, "tsconfig.json": config({}), "scripts/build.ts": "const n = one;\nexport const t: number = n;\n" });
+        expect(await saysOf(hidden, "scripts/build.ts", "const n = one;\nexport const t: string = n;\n")).toEqual(both("TS2322"));
         // In the same edit as one of the project, that is held to all.
         const mixed = project({ ...files, "tsconfig.json": config({}, { include: ["src", "packages"] }), "packages/a/tsconfig.json": config({}), "packages/a/src/b.ts": "export {};\n" });
         for (const mode of ["file", "project"] as const) {
@@ -339,6 +342,7 @@ describe("a file that is not of the config of the project", () => {
         ["what another file declares for all", { "globals.d.ts": "declare const EVERY: number;\n" }, "b.ts", "export const b: number = one + EVERY;\n", []],
         ["a type that a file of declarations does not have", { "t.d.ts": "export interface T { a: number }\n" }, "t.d.ts", "export interface T { a: Nothing }\n", ["TS2304"]],
         ["an import that is missing", { "c.ts": "export const c = 1;\n", "b.ts": "export const b: number = 1;\n" }, "b.ts", "export const b = one + c;\nexport const more = [one];\n", []],
+        ["that and an exported type that says less", { "c.ts": "export const c = 1;\n", "b.ts": "export const b = one;\n" }, "b.ts", "export const b: unknown = one + c;\n", ["b: unknown"]],
     ])("goes by it with %s", async (_what, files, file, text, codes) => {
         const root = project({
             "package.json": SEVEN, "packages/a/tsconfig.json": config({ types: ["one"], skipLibCheck: true }), ...TYPES,
