@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isJsonObject, type Json } from "../utils/json.js";
 import { unsafeWriteTarget } from "../utils/path-jail.js";
 import { signState, verifyState } from "../utils/trust.js";
 import type { FrozenKeywords } from "./keyword-flat.js";
@@ -38,6 +39,21 @@ interface Header {
     pairs: number;
     wordDocs: number;
     pairDocs: number;
+}
+
+const isCount = (value: Json | undefined): value is number =>
+    typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+
+/** The sizes that a header gives; null when it is of another index, version or machine. */
+function sizesIn(header: Json, identity: KeywordIdentity): Pick<Header, "rowCount" | "docs" | "files" | "words" | "pairs" | "wordDocs" | "pairDocs"> | null {
+    if (!isJsonObject(header) || !isJsonObject(header.identity)) return null;
+    if (header.format !== FORMAT || header.tokenizer !== TOKENIZER || header.endian !== os.endianness() ||
+        header.identity.root !== identity.root || header.identity.owner !== identity.owner ||
+        header.identity.schema !== identity.schema || header.identity.generation !== identity.generation ||
+        header.identity.rows !== identity.rows) return null;
+    const { rowCount, docs, files, words, pairs, wordDocs, pairDocs } = header;
+    return isCount(rowCount) && isCount(docs) && isCount(files) && isCount(words) && isCount(pairs) && isCount(wordDocs) &&
+        isCount(pairDocs) && rowCount <= docs ? { rowCount, docs, files, words, pairs, wordDocs, pairDocs } : null;
 }
 
 const aligned = (n: number) => Math.ceil(n / 8) * 8;
@@ -93,13 +109,8 @@ export function* readKeywords(file: string, identity: KeywordIdentity): Generato
 function* decode(data: Buffer, identity: KeywordIdentity): Generator<void, FrozenKeywords | null, void> {
     const n = data.readUInt32LE(TAG_BYTES);
     if (n > HEADER_LIMIT || HEADER_START + n > data.length) return null;
-    const h: Header = JSON.parse(data.toString("utf8", HEADER_START, HEADER_START + n));
-    if (h.format !== FORMAT || h.tokenizer !== TOKENIZER || h.endian !== os.endianness() ||
-        h.identity.root !== identity.root || h.identity.owner !== identity.owner ||
-        h.identity.schema !== identity.schema || h.identity.generation !== identity.generation ||
-        h.identity.rows !== identity.rows) return null;
-    const counts = [h.rowCount, h.docs, h.files, h.words, h.pairs, h.wordDocs, h.pairDocs];
-    if (counts.some(k => !Number.isInteger(k) || k < 0 || k > 0xffffffff) || h.rowCount > h.docs) return null;
+    const h = sizesIn(JSON.parse(data.toString("utf8", HEADER_START, HEADER_START + n)), identity);
+    if (!h) return null;
 
     // Column lengths are determined by the dimensions, not arbitrary offsets
     // from disk. Typed array constructors reject any column outside the file.

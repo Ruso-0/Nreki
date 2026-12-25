@@ -20,6 +20,7 @@ import { rustCharLiteralClose, rustRawStringClose } from "./utils/rust-lexer.js"
 import { readSource } from "./utils/read-source.js";
 import { readAdmittedSource } from "./utils/safe-read.js";
 import { escapeRegExp } from "./utils/imports.js";
+import { isJsonObject, type Json, type JsonObject, withoutPrototypeKeys } from "./utils/json.js";
 import { signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
 import { logger } from "./utils/logger.js";
@@ -966,28 +967,54 @@ function serializeGraph(graph: DependencyGraph): DependencyGraphData {
     return { importedBy, inDegree, tiers, clusters, v2Score, fiedler: graph.fiedler };
 }
 
+type Is<T extends Json> = (value: Json | undefined) => value is T;
+const isText: Is<string> = value => typeof value === "string";
+const isNumber: Is<number> = value => typeof value === "number";
+const isList: Is<Json[]> = value => Array.isArray(value);
+const isTier: Is<"core" | "logic" | "leaf"> = value => value === "core" || value === "logic" || value === "leaf";
+const isCluster: Is<"cluster_a" | "cluster_b" | "bridge" | "orphan"> = value =>
+    value === "cluster_a" || value === "cluster_b" || value === "bridge" || value === "orphan";
+
+/** What an object of the cache says of each file. */
+function perFile<T extends Json>(value: Json | undefined, is: Is<T>): Map<string, T> {
+    const found = new Map<string, T>();
+    for (const [file, one] of Object.entries(isJsonObject(value) ? value : {})) if (is(one)) found.set(file, one);
+    return found;
+}
+
 /** Deserialize DependencyGraphData back to DependencyGraph. */
-function deserializeGraph(data: DependencyGraphData): DependencyGraph {
+function deserializeGraph(data: JsonObject): DependencyGraph {
     const importedBy = new Map<string, Set<string>>();
-    for (const [k, v] of Object.entries(data.importedBy)) {
-        importedBy.set(k, new Set(v));
-    }
-    const inDegree = new Map<string, number>(Object.entries(data.inDegree));
-    const tiers = new Map<string, "core" | "logic" | "leaf">(
-        Object.entries(data.tiers) as [string, "core" | "logic" | "leaf"][],
-    );
+    for (const [file, users] of perFile(data.importedBy, isList)) importedBy.set(file, new Set(users.filter(isText)));
+    return {
+        importedBy,
+        inDegree: perFile(data.inDegree, isNumber),
+        tiers: perFile(data.tiers, isTier),
+        clusters: data.clusters === undefined ? undefined : perFile(data.clusters, isCluster),
+        v2Score: data.v2Score === undefined ? undefined : perFile(data.v2Score, isNumber),
+        fiedler: isNumber(data.fiedler) ? data.fiedler : undefined,
+    };
+}
 
-    let clusters: Map<string, "cluster_a" | "cluster_b" | "bridge" | "orphan"> | undefined;
-    if (data.clusters) {
-        clusters = new Map(Object.entries(data.clusters)) as Map<string, "cluster_a" | "cluster_b" | "bridge" | "orphan">;
-    }
+function cachedEntry(value: Json): RepoMapEntry | null {
+    if (!isJsonObject(value)) return null;
+    const { filePath, exports, signatures, imports, lineCount, purpose, graphImports } = value;
+    if (!isText(filePath) || !isList(exports) || !isList(signatures) || !isList(imports) || !isNumber(lineCount)) return null;
+    return {
+        filePath, exports: exports.filter(isText), signatures: signatures.filter(isText), imports: imports.filter(isText), lineCount,
+        ...(isText(purpose) ? { purpose } : {}), ...(isList(graphImports) ? { graphImports: graphImports.filter(isText) } : {}),
+    };
+}
 
-    let v2Score: Map<string, number> | undefined;
-    if (data.v2Score) {
-        v2Score = new Map(Object.entries(data.v2Score).map(([k, v]) => [k, Number(v)]));
-    }
-
-    return { importedBy, inDegree, tiers, clusters, v2Score, fiedler: data.fiedler };
+/** The map and its text, from a cache signed on this machine; null when it is of other files or of another version of NREKI. */
+function cachedRepoMap(cached: JsonObject, digest: string): { map: RepoMap; text: string } | null {
+    const { map, text, graph } = cached;
+    if (cached.digest !== digest || cached.formatVersion !== CACHE_FORMAT_VERSION || !isText(text) || !isJsonObject(map)) return null;
+    const { version, generatedAt, totalFiles, totalLines } = map;
+    if (!isText(version) || !isText(generatedAt) || !isNumber(totalFiles) || !isNumber(totalLines) || !isList(map.entries)) return null;
+    const entries = map.entries.map(cachedEntry).filter(entry => entry !== null);
+    if (entries.length !== map.entries.length) return null;
+    return { map: { version, generatedAt, totalFiles, totalLines, entries, ...(isJsonObject(graph) ? { graph: deserializeGraph(graph) } : {}) }, text };
 }
 
 // ─── Repo Map Generation ────────────────────────────────────────────
@@ -1400,21 +1427,14 @@ export async function getOrGenerateRepoMap(
     // Check cache
     if (!forceRefresh && fs.existsSync(cachePath)) {
         try {
-            const { tag, ...cached } = JSON.parse(
-                fs.readFileSync(cachePath, "utf-8"),
-                (k, v) => (k === "__proto__" || k === "constructor" || k === "prototype" ? undefined : v),
-            ) as CachedRepoMap & { tag?: unknown };
+            const parsed = JSON.parse(fs.readFileSync(cachePath, "utf-8"), withoutPrototypeKeys);
+            const signed: JsonObject = isJsonObject(parsed) ? parsed : {};
+            const { tag, ...cached } = signed;
             // Its text goes straight into `map` output: a cache shipped with the
             // project (archives keep mtimes, so the digest can match) must not be
             // served. Only a cache signed on this machine is (NREKI-SEC-06).
-            if (verifyState("repo-map", JSON.stringify(cached), tag) &&
-                cached.digest === currentDigest && (cached.formatVersion ?? 0) === CACHE_FORMAT_VERSION) {
-                // Restore graph from cached serialized form
-                if (cached.graph) {
-                    cached.map.graph = deserializeGraph(cached.graph);
-                }
-                return { map: cached.map, text: cached.text, fromCache: true };
-            }
+            const hit = verifyState("repo-map", JSON.stringify(cached), tag) ? cachedRepoMap(cached, currentDigest) : null;
+            if (hit) return { ...hit, fromCache: true };
         } catch {
             // Cache corrupted, regenerate
         }

@@ -4,6 +4,8 @@ import * as path from "path";
 import * as os from "os";
 import { ChronosMemory } from "../src/chronos-memory.js";
 import { signState } from "../src/utils/trust.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { numberIn, objectIn, readJson } from "./json-file.js";
 
 let tempDir: string;
 
@@ -16,15 +18,25 @@ afterEach(() => {
     try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
 });
 
+const historyOf = (dir: string): string => path.join(dir, ".nreki", "chronos-history.json");
+/** What the saved history says of every file. */
+const savedFiles = (dir: string): JsonObject => objectIn(readJson(historyOf(dir)), "files");
+
+/** Changes the saved history. The file is signed (NREKI-SEC-06): it is signed again, as ChronosMemory would. */
+function editHistory(dir: string, change: (state: JsonObject) => void): void {
+    const { tag: _oldTag, ...state } = objectIn(readJson(historyOf(dir)));
+    change(state);
+    fs.writeFileSync(historyOf(dir), JSON.stringify({ ...state, tag: signState("chronos", JSON.stringify(state)) }), "utf-8");
+}
+
 describe("NREKI Chronos Memory", () => {
     it("1. Constructor creates .nreki/chronos-history.json", () => {
         const dir = createTempDir();
         const _chronos = new ChronosMemory(dir);
 
-        const dbPath = path.join(dir, ".nreki", "chronos-history.json");
-        expect(fs.existsSync(dbPath)).toBe(true);
+        expect(fs.existsSync(historyOf(dir))).toBe(true);
 
-        const state = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
+        const state = objectIn(readJson(historyOf(dir)));
         expect(state.version).toBe(1);
         expect(state.currentSessionId).toBe(1);
     });
@@ -38,9 +50,7 @@ describe("NREKI Chronos Memory", () => {
         chronos.recordTrip(path.join(dir, "fragile.ts"), "Doom loop detected on fragile.ts");
         chronos.forcePersist();
 
-        const state = JSON.parse(fs.readFileSync(path.join(dir, ".nreki", "chronos-history.json"), "utf-8"));
-        const file = state.files["fragile.ts"];
-        expect(file).toBeDefined();
+        const file = objectIn(savedFiles(dir), "fragile.ts");
         expect(file.trips).toBe(1);
         expect(file.cfiScore).toBe(10.0);
         expect(file.lastErrorPattern).toContain("Doom loop");
@@ -54,8 +64,7 @@ describe("NREKI Chronos Memory", () => {
         chronos.recordSemanticError(path.join(dir, "broken.ts"), "TS2345: Argument of type 'string' is not assignable");
         chronos.forcePersist();
 
-        const state = JSON.parse(fs.readFileSync(path.join(dir, ".nreki", "chronos-history.json"), "utf-8"));
-        const file = state.files["broken.ts"];
+        const file = objectIn(savedFiles(dir), "broken.ts");
         expect(file.semanticErrors).toBe(1);
         expect(file.cfiScore).toBe(3.0);
     });
@@ -68,8 +77,7 @@ describe("NREKI Chronos Memory", () => {
         chronos.recordHeal(path.join(dir, "healed.ts"));
         chronos.forcePersist();
 
-        const state = JSON.parse(fs.readFileSync(path.join(dir, ".nreki", "chronos-history.json"), "utf-8"));
-        const file = state.files["healed.ts"];
+        const file = objectIn(savedFiles(dir), "healed.ts");
         expect(file.autoHeals).toBe(1);
         expect(file.cfiScore).toBe(1.0);
     });
@@ -84,15 +92,13 @@ describe("NREKI Chronos Memory", () => {
         chronos.recordTrip(path.join(dir, "toxic.ts"), "loop2");
         chronos.forcePersist();
 
-        let state = JSON.parse(fs.readFileSync(path.join(dir, ".nreki", "chronos-history.json"), "utf-8"));
-        expect(state.files["toxic.ts"].cfiScore).toBe(20.0);
+        expect(objectIn(savedFiles(dir), "toxic.ts").cfiScore).toBe(20.0);
 
         // Successful edit halves CFI
         chronos.recordSuccess(path.join(dir, "toxic.ts"));
         chronos.forcePersist();
 
-        state = JSON.parse(fs.readFileSync(path.join(dir, ".nreki", "chronos-history.json"), "utf-8"));
-        expect(state.files["toxic.ts"].cfiScore).toBe(10.0);
+        expect(objectIn(savedFiles(dir), "toxic.ts").cfiScore).toBe(10.0);
     });
 
     it("6. recordSuccess on clean file does not crash or create entry", () => {
@@ -104,8 +110,7 @@ describe("NREKI Chronos Memory", () => {
         chronos.recordSuccess(path.join(dir, "clean.ts"));
         chronos.forcePersist();
 
-        const state = JSON.parse(fs.readFileSync(path.join(dir, ".nreki", "chronos-history.json"), "utf-8"));
-        expect(state.files["clean.ts"]).toBeUndefined();
+        expect(savedFiles(dir)["clean.ts"]).toBeUndefined();
     });
 
     it("7. isHighFriction returns true when CFI >= 15.0, false when < 15.0", () => {
@@ -175,13 +180,10 @@ describe("NREKI Chronos Memory", () => {
         c1.recordTrip(path.join(dir, "decay.ts"), "loop2");
         c1.forcePersist();
 
-        // Simulate 5 sessions passing by manipulating the state. The file is
-        // signed (NREKI-SEC-06): re-sign it like ChronosMemory would.
-        const dbPath = path.join(dir, ".nreki", "chronos-history.json");
-        const { tag: _oldTag, ...state } = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
-        // Set lastSessionTouched to 5 sessions ago
-        state.files["decay.ts"].lastSessionTouched = state.currentSessionId - 4;
-        fs.writeFileSync(dbPath, JSON.stringify({ ...state, tag: signState("chronos", JSON.stringify(state)) }), "utf-8");
+        // Simulate 5 sessions passing: lastSessionTouched is 5 sessions ago.
+        editHistory(dir, state => {
+            objectIn(state, "files", "decay.ts").lastSessionTouched = numberIn(state, "currentSessionId") - 4;
+        });
 
         // New session triggers decay: 20 * 0.85^5 ≈ 8.874
         const c2 = new ChronosMemory(dir);
@@ -189,9 +191,8 @@ describe("NREKI Chronos Memory", () => {
         expect(c2.isHighFriction(path.join(dir, "decay.ts"))).toBe(false);
 
         // Verify the actual score
-        const state2 = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
         const expectedScore = 20 * Math.pow(0.85, 5);
-        expect(state2.files["decay.ts"].cfiScore).toBeCloseTo(expectedScore, 2);
+        expect(objectIn(savedFiles(dir), "decay.ts").cfiScore).toBeCloseTo(expectedScore, 2);
     });
 
     it("11. GC: cfiScore < 1.0 after decay removes file from state", () => {
@@ -207,22 +208,20 @@ describe("NREKI Chronos Memory", () => {
         c1.recordTrip(path.join(dir, "keep.ts"), "loop2");
         c1.forcePersist();
 
-        // Simulate sessions passing. The file is signed (NREKI-SEC-06): without
-        // re-signing, ChronosMemory quarantines it and starts EMPTY, and this
-        // test used to pass for that reason alone.
-        const dbPath = path.join(dir, ".nreki", "chronos-history.json");
-        const { tag: _oldTag, ...state } = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
-        state.files["gc.ts"].lastSessionTouched = state.currentSessionId - 2;
-        state.files["keep.ts"].lastSessionTouched = state.currentSessionId - 2;
-        fs.writeFileSync(dbPath, JSON.stringify({ ...state, tag: signState("chronos", JSON.stringify(state)) }), "utf-8");
+        // Simulate sessions passing. Without re-signing, ChronosMemory quarantines
+        // the file and starts EMPTY, and this test used to pass for that reason alone.
+        editHistory(dir, state => {
+            const twoSessionsAgo = numberIn(state, "currentSessionId") - 2;
+            objectIn(state, "files", "gc.ts").lastSessionTouched = twoSessionsAgo;
+            objectIn(state, "files", "keep.ts").lastSessionTouched = twoSessionsAgo;
+        });
 
         // gc.ts: 1.0 * 0.85^2 = 0.7225 < 1.0 → GC'd. keep.ts: 20 * 0.85^2 = 14.45 → kept.
         const c2 = new ChronosMemory(dir);
         void c2; // suppress unused
 
-        const state2 = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
-        expect(state2.files["gc.ts"]).toBeUndefined();
-        expect(state2.files["keep.ts"]).toBeDefined();
+        expect(savedFiles(dir)["gc.ts"]).toBeUndefined();
+        expect(savedFiles(dir)["keep.ts"]).toBeDefined();
     });
 
     it("12. Dead file cleanup: deleted file is removed from state on new session", () => {
@@ -237,10 +236,7 @@ describe("NREKI Chronos Memory", () => {
         c1.forcePersist();
 
         // Verify entry exists
-        const dbPath = path.join(dir, ".nreki", "chronos-history.json");
-        let state = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
-        expect(state.files["ghost.ts"]).toBeDefined();
-        expect(state.files["ghost.ts"].cfiScore).toBe(20.0);
+        expect(objectIn(savedFiles(dir), "ghost.ts").cfiScore).toBe(20.0);
 
         // Delete the file
         fs.unlinkSync(filePath);
@@ -249,8 +245,7 @@ describe("NREKI Chronos Memory", () => {
         const c2 = new ChronosMemory(dir);
         void c2;
 
-        state = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
-        expect(state.files["ghost.ts"]).toBeUndefined();
+        expect(savedFiles(dir)["ghost.ts"]).toBeUndefined();
     });
 
     it("13. syncTechDebt updates globalTechDebt correctly", () => {
@@ -259,13 +254,11 @@ describe("NREKI Chronos Memory", () => {
 
         // Initial: 10 errors. Current: 13 errors. Delta: +3
         chronos.syncTechDebt(10, 13);
-        let state = JSON.parse(fs.readFileSync(path.join(dir, ".nreki", "chronos-history.json"), "utf-8"));
-        expect(state.globalTechDebt).toBe(3);
+        expect(readJson(historyOf(dir), "globalTechDebt")).toBe(3);
 
         // Next sync: lastKnownErrors is 13, current: 7. Delta: -6. Cumulative: 3 + (-6) = -3
         chronos.syncTechDebt(10, 7);
-        state = JSON.parse(fs.readFileSync(path.join(dir, ".nreki", "chronos-history.json"), "utf-8"));
-        expect(state.globalTechDebt).toBe(-3);
+        expect(readJson(historyOf(dir), "globalTechDebt")).toBe(-3);
     });
 
     it("14. Persistence: JSON survives reload (new ChronosMemory on same dir)", () => {
@@ -323,14 +316,10 @@ describe("NREKI Chronos Memory", () => {
         chronos.recordSemanticError(path.join(dir, "victim2.ts"), "TS2339: property missing");
         chronos.forcePersist();
 
-        const dbPath = path.join(dir, ".nreki", "chronos-history.json");
-        const state = JSON.parse(fs.readFileSync(dbPath, "utf-8"));
-
         // Victims should have CFI, editor should not
-        expect(state.files["victim1.ts"]).toBeDefined();
-        expect(state.files["victim1.ts"].cfiScore).toBe(3.0);
-        expect(state.files["victim2.ts"]).toBeDefined();
-        expect(state.files["victim2.ts"].cfiScore).toBe(3.0);
-        expect(state.files["editor.ts"]).toBeUndefined();
+        const files = savedFiles(dir);
+        expect(objectIn(files, "victim1.ts").cfiScore).toBe(3.0);
+        expect(objectIn(files, "victim2.ts").cfiScore).toBe(3.0);
+        expect(files["editor.ts"]).toBeUndefined();
     });
 });

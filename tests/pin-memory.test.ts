@@ -19,6 +19,8 @@ import os from "os";
 import { addPin, removePin, listPins, getPinnedText } from "../src/pin-memory.js";
 import { ASTParser } from "../src/parser.js";
 import { generateRepoMap, repoMapToText } from "../src/repo-map.js";
+import { jsonAt } from "../src/utils/json.js";
+import { listIn, objectIn, readJson } from "./json-file.js";
 
 // ─── Test Fixtures ──────────────────────────────────────────────────
 
@@ -250,12 +252,10 @@ describe("Pin Memory - Disk Persistence", () => {
 
         // Read directly from disk - simulates a fresh process. Signed format
         // since v12.1.0 (NREKI-SEC-06): { version: 2, pins, tag }.
-        const rawData = JSON.parse(fs.readFileSync(pinsPath, "utf-8"));
+        const rawData = objectIn(readJson(pinsPath));
         expect(rawData.version).toBe(2);
         expect(rawData.tag).toMatch(/^[0-9a-f]{64}$/);
-        expect(rawData.pins).toHaveLength(2);
-        expect(rawData.pins[0].text).toBe("Persisted rule 1");
-        expect(rawData.pins[1].text).toBe("Persisted rule 2");
+        expect(listIn(rawData, "pins").map(pin => jsonAt(pin, "text"))).toEqual(["Persisted rule 1", "Persisted rule 2"]);
 
         // listPins re-reads from disk
         const pins = listPins(testDir);

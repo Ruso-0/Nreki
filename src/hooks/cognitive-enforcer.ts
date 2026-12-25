@@ -6,6 +6,7 @@
 
 import fs from "fs";
 import path from "path";
+import { isJsonObject, type JsonObject, withoutPrototypeKeys } from "../utils/json.js";
 import { quarantineFile, signState, verifyState } from "../utils/trust.js";
 import { sawSymbol, splitQualifiedName } from "../utils/qualified-name.js";
 import { removeStateFile, writeStateFile } from "../utils/path-jail.js";
@@ -279,11 +280,9 @@ export class CognitiveEnforcer {
     private loadState() {
         try {
             if (fs.existsSync(this.stateFile)) {
-                const parsed = JSON.parse(fs.readFileSync(this.stateFile, "utf-8"), (k, v) => {
-                    if (k === "__proto__" || k === "constructor" || k === "prototype") return undefined;
-                    return v;
-                }) as EnforcerState & { tag?: unknown };
-                const { tag, ...data } = parsed;
+                const parsed = JSON.parse(fs.readFileSync(this.stateFile, "utf-8"), withoutPrototypeKeys);
+                const signed: JsonObject = isJsonObject(parsed) ? parsed : {};
+                const { tag, ...data } = signed;
                 // A passport file shipped with a repo would pre-grant "already read"
                 // for any file and switch off the blind-edit rule (S-04): only a
                 // state signed on this machine is loaded (utils/trust.ts).
@@ -291,13 +290,14 @@ export class CognitiveEnforcer {
                     quarantineFile(this.stateFile);
                     return;
                 }
-                if (data.files) {
-                    for (const [filePath, p] of Object.entries(data.files)) {
-                        // State written before keys were case-folded can hold one file twice: merge.
-                        const pass = this.getPassport(filePath);
-                        pass.outlined ||= !!p.outlined;
-                        pass.rawRead ||= !!p.rawRead;
-                        for (const s of p.focusedSymbols || []) pass.focusedSymbols.add(s);
+                for (const [filePath, p] of Object.entries(isJsonObject(data.files) ? data.files : {})) {
+                    if (!isJsonObject(p)) continue;
+                    // State written before keys were case-folded can hold one file twice: merge.
+                    const pass = this.getPassport(filePath);
+                    pass.outlined ||= p.outlined === true;
+                    pass.rawRead ||= p.rawRead === true;
+                    for (const s of Array.isArray(p.focusedSymbols) ? p.focusedSymbols : []) {
+                        if (typeof s === "string") pass.focusedSymbols.add(s);
                     }
                 }
             }

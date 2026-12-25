@@ -9,6 +9,7 @@ import { NrekiDB } from "../src/database.js";
 import { FlatKeywords } from "../src/search/keyword-flat.js";
 import { KeywordIndex } from "../src/search/keyword-index.js";
 import { signState } from "../src/utils/trust.js";
+import { numberIn, objectIn, textIn } from "./json-file.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -98,9 +99,9 @@ it.each(["corrupt", "truncated", "unsigned", "other root", "version", "tokenizer
         if (kind === "version" || kind === "tokenizer") {
             // Correct signature but wrong format: verification alone is insufficient.
             const end = 68 + bytes.readUInt32LE(64);
-            const payload = JSON.parse(bytes.toString("utf8", 68, end));
-            if (kind === "version") payload.format++;
-            else payload.tokenizer = "x" + payload.tokenizer.slice(1);
+            const payload = objectIn(JSON.parse(bytes.toString("utf8", 68, end)));
+            if (kind === "version") payload.format = numberIn(payload, "format") + 1;
+            else payload.tokenizer = "x" + textIn(payload, "tokenizer").slice(1);
             expect(bytes.write(JSON.stringify(payload), 68)).toBe(end - 68);
             const hash = crypto.createHash("sha256").update(bytes.subarray(64)).digest("hex");
             bytes.write(signState("keyword-snapshot", hash), 0);
