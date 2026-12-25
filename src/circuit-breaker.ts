@@ -7,7 +7,7 @@
  * This module monitors tool call patterns and trips a circuit breaker
  * when it detects:
  *   Pattern 1: Same error hash 3+ times in last 10 calls
- *   Pattern 2: Same file written 5+ times in last 15 calls
+ *   Pattern 2: 5 refused edits of one file in last 15 calls, or the same change made there 3 times
  *   Pattern 3: Alternating write→test→fail cycle 3+ times
  *   Pattern 4: Per-file failure threshold (3+ errors on same file, even across different actions)
  */
@@ -23,6 +23,8 @@ export interface ToolCallRecord {
     errorHash: string | null;
     filePath: string | null;
     symbolName: string | null;
+    /** What an edit asked for, hashed: the same change has the same value. */
+    change: string | null;
 }
 
 export interface CircuitBreakerState {
@@ -57,8 +59,9 @@ export interface CircuitBreakerStats {
 const MAX_HISTORY = 50;
 const SAME_ERROR_THRESHOLD = 3;
 const SAME_ERROR_WINDOW = 10;
-const SAME_FILE_THRESHOLD = 5;
-const SAME_FILE_WINDOW = 15;
+const REFUSED_EDITS_THRESHOLD = 5;
+const SAME_CHANGE_THRESHOLD = 3;
+const EDITS_WINDOW = 15;
 const WRITE_TEST_FAIL_THRESHOLD = 3;
 const PER_FILE_FAILURE_THRESHOLD = 3;
 const MAX_ESCALATION_LEVEL = 3;
@@ -157,6 +160,7 @@ export class CircuitBreaker {
     /**
      * Record a tool call and check for loop patterns.
      * Returns a LoopCheckResult indicating whether the breaker tripped.
+     * `change` is what an edit asked for, to know the same one when it comes again.
      */
     recordToolCall(
         toolName: string,
@@ -164,6 +168,7 @@ export class CircuitBreaker {
         filePath?: string,
         symbolName?: string,
         isError?: boolean,
+        change?: string,
     ): LoopCheckResult {
         const hasError = isError ?? containsError(result);
         const errorHash = hasError ? hashError(result) : null;
@@ -180,6 +185,7 @@ export class CircuitBreaker {
             errorHash,
             filePath: normalizedPath,
             symbolName: symbolName ?? null,
+            change: change ? crypto.createHash("sha256").update(change).digest("hex") : null,
         };
 
         // Ring buffer: keep last MAX_HISTORY entries
@@ -256,20 +262,23 @@ export class CircuitBreaker {
             }
         }
 
-        // Pattern 2: Same file mutated 5+ times in last 15 calls (reads/compresses excluded)
-        const recentWrites = history.slice(-SAME_FILE_WINDOW);
-        const fileCounts = new Map<string, number>();
-        for (const record of recentWrites) {
-            if (record.filePath && this.isMutation(record.toolName)) {
-                fileCounts.set(record.filePath, (fileCounts.get(record.filePath) || 0) + 1);
-            }
-        }
-
-        for (const [file, count] of fileCounts) {
-            if (count >= SAME_FILE_THRESHOLD) {
+        // Pattern 2: an edit that gets nowhere. One that goes in is progress, however many came before
+        // it, unless the same change was already made there: something keeps taking it out.
+        const last = history.at(-1);
+        if (last?.filePath && this.isMutation(last.toolName)) {
+            const edits = history.slice(-EDITS_WINDOW).filter(r => r.filePath === last.filePath && this.isMutation(r.toolName));
+            const refused = edits.filter(r => r.errorHash !== null).length;
+            if (last.errorHash && refused >= REFUSED_EDITS_THRESHOLD) {
                 return this.trip(
-                    `File ${file} modified ${count} times in last ${SAME_FILE_WINDOW} calls. ` +
-                    `Likely stuck in a loop. Stop and ask the human for guidance.`
+                    `${refused} edits of ${last.filePath} were refused in the last ${EDITS_WINDOW} calls. ` +
+                    `Stop and ask the human for guidance.`
+                );
+            }
+            const made = edits.filter(r => r.errorHash === null && r.change === last.change).length;
+            if (!last.errorHash && last.change && made >= SAME_CHANGE_THRESHOLD) {
+                return this.trip(
+                    `The same change was made ${made} times in ${last.filePath} in the last ${EDITS_WINDOW} calls. ` +
+                    `Stop and ask the human for guidance.`
                 );
             }
         }

@@ -273,4 +273,56 @@ describe("Circuit Breaker Middleware", () => {
         const state = cb.getState();
         expect(state.escalationLevel).toBeGreaterThanOrEqual(1);
     });
+
+    describe("edits that go in", () => {
+        const ANSWER = `Edit applied.\n${"a long answer ".repeat(300)}`;
+        const trips: Array<[file: string, reason: string]> = [];
+        const chronos = { recordTrip: (file: string, reason: string) => { trips.push([file, reason]); } };
+        beforeEach(() => { trips.length = 0; });
+
+        const accepted = async (): Promise<McpToolResponse> => ({ content: [{ type: "text", text: ANSWER }] });
+        const edit = (change: string, file = "src/foo.ts", handler = accepted) =>
+            wrapWithCircuitBreaker(cb, "nreki_code", "batch_edit", handler, file, "foo", chronos, change);
+        const texts = (response: McpToolResponse) => response.content.map(part => part.text);
+        /** Puts a change in and takes it out until it is made for the third time. */
+        const loop = async () => {
+            for (const change of ["new", "old", "new", "old"]) expect(texts(await edit(change))).toEqual([ANSWER]);
+            return edit("new");
+        };
+
+        it("warns in the edit that completes a loop, and lets the next one in", async () => {
+            const last = await loop();
+            expect(last.isError).toBeFalsy();
+            expect(last.content).toHaveLength(1);
+            expect(last.content[0].text.startsWith(`${ANSWER}\n\n**BREAK & BUILD - LEVEL 1**`)).toBe(true);
+            expect(last.content[0].text).toContain("The same change was made 3 times");
+            expect(trips).toHaveLength(1);
+            expect(trips[0].join(": ")).toMatch(/^src\/foo\.ts: The same change was made 3 times/);
+            expect(texts(await edit("something else", "src/bar.ts"))).toEqual([ANSWER]);
+        });
+
+        it("stops the edits that follow the third loop, until something else is done", async () => {
+            await loop();
+            expect((await loop()).content[0].text).toContain("LEVEL 2");
+            expect((await loop()).content[0].text).toContain("HARD STOP");
+            const notRun = await edit("next", "src/foo.ts", () => { throw new Error("the edit was run"); });
+            expect(notRun.isError).toBe(true);
+            expect(texts(notRun).join()).toContain("HARD STOP");
+            await wrapWithCircuitBreaker(cb, "nreki_code", "read", accepted, "src/foo.ts");
+            expect(texts(await edit("next"))).toEqual([ANSWER]);
+        });
+
+        it("does not put the warning in a call that ran at the same time", async () => {
+            await loop();
+            await loop();
+            for (const change of ["new", "old", "new", "old"]) await edit(change);
+            let finish = () => {};
+            const slow = wrapWithCircuitBreaker(cb, "nreki_code", "read", () => new Promise(resolve => {
+                finish = () => resolve({ content: [{ type: "text", text: "const a = 1;" }] });
+            }), "src/bar.ts");
+            expect((await edit("new")).content[0].text).toContain("HARD STOP");
+            finish();
+            expect(texts(await slow)).toEqual(["const a = 1;"]);
+        });
+    });
 });

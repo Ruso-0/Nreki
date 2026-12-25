@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **A long run of good edits is no longer taken for a loop.** After five edits of one file within 15 calls, NREKI refused the next `edit` or `batch_edit` without looking at it, even for another file, and an agent that went on was told to stop and ask the human. Edits that go in no longer count as a loop. The warning now comes at the fifth refused edit of a file in the last 15 calls, as before, or when the same change goes into a file for the third time. In that case the edit stays in the file and its answer carries the warning. Replaying 6,679 edits from 100 recorded sessions, the old rule refused 582 and the new one none.
+
 ## [14.4.0] - 2026-12-24
 
 **Upgrade soon.** Earlier versions can put the passwords, tokens and keys of settings files, Kubernetes Secrets included, in an agent's conversation. They can also write a Python patch in the wrong column and answer success. For a project installation, run `npx nreki@14.4.0 init --project` in that project. For a user installation, run `npx nreki@14.4.0 init --global`. Restart the editors and agent sessions that use NREKI. Indexes and memory of 14.3.0 stay valid.

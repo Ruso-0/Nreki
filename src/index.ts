@@ -1365,6 +1365,7 @@ server.registerTool(
             args.path ?? args.edits?.[0]?.path,
             args.symbol ?? args.edits?.[0]?.symbol,
             activeDeps.chronos,
+            args.action === "edit" || args.action === "batch_edit" ? JSON.stringify(args) : undefined,
         );
     }, toolUseIdOf(extra)),
 );

@@ -3,7 +3,7 @@
  *
  * Wraps all router tool handlers with automatic loop detection.
  * Records every tool call result and trips the breaker when it detects
- * destructive patterns (repeated errors, excessive edits, doom loops).
+ * destructive patterns (repeated errors, edits that get nowhere, doom loops).
  *
  * v3.1.0: 3-level escalation system ("Break & Build"):
  *   Level 1 - Rewrite: stop patching, rewrite the symbol from scratch
@@ -203,6 +203,8 @@ export function wrapWithCircuitBreaker(
     filePath?: string,
     symbolName?: string,
     chronos?: { recordTrip: (file: string, reason: string) => void },
+    /** What an edit asks for, as text: the same change made again and again is a loop too. */
+    change?: string,
 ): Promise<McpToolResponse> {
     const toolAction = `${toolName}:${action}`;
     const startedAt = performance.now();
@@ -259,7 +261,8 @@ export function wrapWithCircuitBreaker(
 
         // Record the result for pattern detection
         // Truncate to 2KB before hashing — terminal output can be megabytes
-        const responseText = response.content.map(c => c.text ?? "").filter(Boolean).join("\n").slice(0, 2048);
+        const fullText = response.content.map(c => c.text ?? "").filter(Boolean).join("\n");
+        const responseText = fullText.slice(0, 2048);
         // Read-only actions skip the containsError() text heuristic to avoid
         // false-positive trips on legitimate error mentions in source code,
         // search results, audit reports, or agent's own memory annotations.
@@ -270,24 +273,24 @@ export function wrapWithCircuitBreaker(
         const hasError = response.isError === true ||
             (!isReadOnly && containsError(responseText));
 
-        if (hasError) {
-            const loopCheck = cb.recordToolCall(
-                toolAction, responseText, filePath, symbolName, true,
+        // Tripped by a call that ran at the same time: that one carries the warning.
+        const warned = cb.getState().tripped;
+        const loopCheck = cb.recordToolCall(
+            toolAction, hasError ? responseText : "", filePath, symbolName, hasError, change,
+        );
+        if (loopCheck.tripped && (hasError || !warned)) {
+            if (chronos && filePath) chronos.recordTrip(filePath, loopCheck.reason);
+            if (loopCheck.level < 3) cb.softReset();
+            const breaker = generateBreakerResponse(
+                loopCheck.level, symbolName ?? null, filePath ?? null, loopCheck.reason,
             );
-
-            if (loopCheck.tripped) {
-                if (chronos && filePath) chronos.recordTrip(filePath, loopCheck.reason);
-                if (loopCheck.level < 3) cb.softReset();
-                const breaker = generateBreakerResponse(
-                    loopCheck.level, symbolName ?? null, filePath ?? null, loopCheck.reason,
-                );
-                // Keep the error that tripped it: it was replaced by the redirect,
-                // and the agent lost the compiler's message it needed to change course.
-                const redirect = breaker.content.map(c => c.text ?? "").join("\n");
-                return { content: [{ type: "text" as const, text: `${closeCodeBlock(responseText)}\n\n${redirect}` }], isError: true };
-            }
-        } else {
-            cb.recordToolCall(toolAction, "", filePath, symbolName);
+            const redirect = breaker.content.map(c => c.text ?? "").join("\n");
+            // This edit is in the file, so its answer stays and the warning goes with it. Kept for
+            // later, the warning took the place of the next edit, which nobody had looked at.
+            if (!hasError) return { ...response, content: [{ type: "text" as const, text: `${fullText}\n\n${redirect}` }] };
+            // Keep the error that tripped it: it was replaced by the redirect,
+            // and the agent lost the compiler's message it needed to change course.
+            return { content: [{ type: "text" as const, text: `${closeCodeBlock(responseText)}\n\n${redirect}` }], isError: true };
         }
 
         return response;
