@@ -1592,10 +1592,8 @@ export class NrekiKernel {
                     this.shadowContent.delete(p);
                     this.prunedFiles.delete(p);
                 }
-                this.tsBackend.releaseMutatedDocuments(edited);
                 this.buildBeforeEdits = undefined; // the disk has the edits, as the last build does
                 await this.rollbackAllLocked(true);
-                await this.resyncSidecarsFromDisk(edited);
                 this.mode = mode;
                 this.projectBaselineStale = mode === "project";
             }
@@ -2351,12 +2349,6 @@ export class NrekiKernel {
                 }
             }
         }
-        try {
-            // Release stale AST versions from DocumentRegistry
-            this.tsBackend.releaseMutatedDocuments(this.mutatedFiles);
-        } catch (err) {
-            logger.warn(`Committed; releasing edited documents failed: ${(err as Error).message}`);
-        }
         this.mutatedFiles.clear();
         this.diskExpectations.clear();
         this.buildBeforeEdits = undefined;
@@ -2401,7 +2393,6 @@ export class NrekiKernel {
             this.vfsDirectories.clear();
             // CRITICAL FIX: Prevent stale mutatedFiles from deleting real files
             // in the next commitToDisk() call.
-            this.tsBackend.releaseMutatedDocuments(new Set(this.mutatedFiles));
             this.mutatedFiles.clear();
             this.diskExpectations.clear();
             this.initConfig(); // Re-sync rootNames from disk
@@ -2447,9 +2438,6 @@ export class NrekiKernel {
             this.checkedEdits = this.mode === "project" && this.buildBeforeEdits && build ? { build, files: touched } : undefined;
             this.tsBackend.updateProgram(this.buildBeforeEdits);
             this.buildBeforeEdits = undefined;
-                // DR/LS synced via tsBackend
-            // Release stale AST versions from DocumentRegistry
-            this.tsBackend.releaseMutatedDocuments(this.mutatedFiles);
             // LSP overlays of the discarded transaction go back to disk content (I-01).
             await this.resyncSidecarsFromDisk(touched);
             if (!quiet) logger.warn("Hard rollback executed. VFS purged.");
@@ -2829,7 +2817,6 @@ export class NrekiKernel {
                     if (this.mode === "hologram") this.applyHologramProgramShape();
                 }
                 if (this.mode === "hologram") this.buildShadowLookups();
-                this.tsBackend.releaseMutatedDocuments(new Set(changed));
                 this.logicalTime += 1000;
                 this.tsBackend.updateProgram(this.takeCheckedBuild(), this.canMoveImports(changed));
                 // Taken by the next edit that needs it. Taken here, it held the server 1 s after every native Edit
