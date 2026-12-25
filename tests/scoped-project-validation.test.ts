@@ -109,21 +109,19 @@ it("checks warm subproject edits against current importers, config and file memb
     const backend = new TsCompilerWrapper();
     backend.initConfig(dir);
     const check = (proposedContent: string | null) => backend.validateEnclosingSubconfigs([{ targetFile: "api/model.ts", proposedContent }]);
-    expect((await check("export const value: string = 'x';")).errors).toContainEqual(expect.objectContaining({
-        file: "api/client.ts", code: "TS2322",
-    }));
+    const found = async (proposedContent: string | null) =>
+        (await check(proposedContent)).errors.map(({ file, code }) => `${file} ${code}`);
+    expect(await found("export const value: string = 'x';")).toContain("api/client.ts TS2322");
     expect((await check("export const value: number = 2;")).errors).toEqual([]);
-    expect((await check(null)).errors).toContainEqual(expect.objectContaining({ file: "api/client.ts", code: "TS2307" }));
+    expect(await found(null)).toContain("api/client.ts TS2307");
     const nullValue = "export const value: number = null;";
-    expect((await check(nullValue)).errors).toContainEqual(expect.objectContaining({ code: "TS2322" }));
+    expect((await check(nullValue)).errors.map(error => error.code)).toContain("TS2322");
     fs.writeFileSync(path.join(dir, "api/base.json"), '{"compilerOptions":{"strict":false,"skipLibCheck":true,"types":[]}}');
     expect((await check(nullValue)).errors).toEqual([]);
     fs.writeFileSync(path.join(dir, "api/client.ts"), "export const copy = 0;");
     expect((await check("export const value: string = 'x';")).errors).toEqual([]);
     fs.writeFileSync(path.join(dir, "api/new.ts"), "import {value} from './model'; export const copy: number = value;");
-    expect((await check("export const value: string = 'x';")).errors).toContainEqual(expect.objectContaining({
-        file: "api/new.ts", code: "TS2322",
-    }));
+    expect(await found("export const value: string = 'x';")).toContain("api/new.ts TS2322");
 });
 
 it.each<[string, Record<string, string>, string, string | null]>([

@@ -13,6 +13,7 @@ import { logger, setTxId, clearTxId } from "../utils/logger.js";
 import { latencyTracker } from "../utils/latency-tracker.js";
 import { TsCompilerWrapper, isAdditiveDeclarationChange } from "./backends/ts-compiler-wrapper.js";
 import type { LspSidecarBase } from "./backends/lsp-sidecar-base.js";
+import { isJsonObject, jsonAt, type Json } from "../utils/json.js";
 import { AsyncMutex } from "./mutex.js";
 import type { OtherConfigImpact } from "./other-configs.js";
 import { jsonProperty, readJson } from "./project-config.js";
@@ -82,7 +83,7 @@ function samePathLoose(a: string, b: string): boolean {
 }
 
 /** True when `pid` names a live process other than this one. */
-function isLiveForeignPid(pid: unknown): boolean {
+function isLiveForeignPid(pid: Json | undefined): boolean {
     if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
     try {
         process.kill(pid, 0);
@@ -211,7 +212,7 @@ export class NrekiKernel {
     }
 
     /** Whether somebody waits for one of these files, that is not code (`./data.json`). New code goes in as one more root. */
-    private isAwaited(files: Iterable<string>): boolean {
+    private isAwaited(files: Iterable<string, void, void>): boolean {
         return [...files].some(file => !this.isTypeScriptFile(file) && this.tsBackend.waitsFor(file));
     }
 
@@ -283,7 +284,7 @@ export class NrekiKernel {
     }
 
     /** Files whose disk content no longer matches what the edit was computed from. */
-    private findDiskConflicts(files: Iterable<string>): string[] {
+    private findDiskConflicts(files: Iterable<string, void, void>): string[] {
         const conflicts: string[] = [];
         for (const posixPath of files) {
             const expected = this.diskExpectations.get(posixPath);
@@ -331,10 +332,8 @@ export class NrekiKernel {
         for (const name of walFiles) {
             const walPath = path.join(txDir, name);
             try {
-                const wal = JSON.parse(fs.readFileSync(walPath, "utf-8")) as {
-                    status?: unknown; pid?: unknown; files?: unknown; root?: unknown; tag?: unknown;
-                };
-                if (wal && wal.status === "pending" && Array.isArray(wal.files)) {
+                const wal = JSON.parse(fs.readFileSync(walPath, "utf-8"));
+                if (isJsonObject(wal) && wal.status === "pending" && Array.isArray(wal.files)) {
                     if (isLiveForeignPid(wal.pid)) {
                         keepTxDir = true;
                         logger.warn(`WAL ${name} belongs to live process ${String(wal.pid)} (another NREKI is committing). Recovery skipped.`);
@@ -346,7 +345,7 @@ export class NrekiKernel {
                     const { tag, ...body } = wal;
                     if (!verifyState("wal", JSON.stringify(body), tag) ||
                         typeof body.root !== "string" || !samePathLoose(body.root, this.projectRoot)) {
-                        const kept = this.quarantineWal(walPath, wal.files as Array<{ backup?: unknown }>, txDir);
+                        const kept = this.quarantineWal(walPath, wal.files, txDir);
                         if (!kept) keepTxDir = true;
                         logger.warn(`WAL ${name} is not signed for this project: NOT replayed. ` +
                             (kept ? `Moved with its backups to ${path.relative(this.projectRoot, kept).replace(/\\/g, "/")} ` +
@@ -355,12 +354,12 @@ export class NrekiKernel {
                         continue;
                     }
                     logger.warn(`WAL recovery: restoring ${wal.files.length} file(s) from crashed transaction`);
-                    for (const entry of wal.files as Array<{ target?: unknown; backup?: unknown; sha256?: unknown }>) {
+                    for (const entry of wal.files) {
                         // Per-entry try-catch: one failed restore must not abort the rest.
                         try {
                             this.recoverWalEntry(entry, txDir);
                         } catch (entryErr) {
-                            logger.error(`WAL recovery failed for ${String(entry?.target)}: ${entryErr}`);
+                            logger.error(`WAL recovery failed for ${String(jsonAt(entry, "target"))}: ${entryErr}`);
                         }
                     }
                 }
@@ -379,7 +378,7 @@ export class NrekiKernel {
      * files directly inside the transactions dir) to .nreki/quarantine.
      * Returns the folder, or null if anything could not be moved.
      */
-    private quarantineWal(walPath: string, files: Array<{ backup?: unknown }>, txDir: string): string | null {
+    private quarantineWal(walPath: string, files: Json[], txDir: string): string | null {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
         const dest = path.join(this.projectRoot, ".nreki", "quarantine", `${path.basename(walPath, ".json")}-${stamp}`);
         if (unsafeWriteTarget(this.projectRoot, dest)) return null;
@@ -389,8 +388,9 @@ export class NrekiKernel {
             try { fs.renameSync(file, path.join(dest, path.basename(file))); } catch { complete = false; }
         };
         for (const entry of files) {
-            if (typeof entry?.backup !== "string") continue;
-            const bak = path.resolve(entry.backup);
+            const backup = jsonAt(entry, "backup");
+            if (typeof backup !== "string") continue;
+            const bak = path.resolve(backup);
             if (!samePathLoose(path.dirname(bak), txDir) || !WAL_BACKUP_NAME.test(path.basename(bak))) continue;
             try { if (!fs.lstatSync(bak).isFile()) continue; } catch { continue; }
             move(bak);
@@ -399,8 +399,8 @@ export class NrekiKernel {
         return complete ? dest : null;
     }
 
-    private recoverWalEntry(entry: { target?: unknown; backup?: unknown; sha256?: unknown }, txDir: string): void {
-        if (!entry || typeof entry.target !== "string" || entry.target.length === 0) {
+    private recoverWalEntry(entry: Json, txDir: string): void {
+        if (!isJsonObject(entry) || typeof entry.target !== "string" || entry.target.length === 0) {
             throw new Error("malformed entry");
         }
         // Throws on traversal, symlink escape and sensitive targets.
@@ -2807,7 +2807,7 @@ export class NrekiKernel {
      * dead (validation then reports "LSP offline") rather than left validating
      * against content that never reached disk.
      */
-    private async resyncSidecarsFromDisk(paths: Iterable<string>): Promise<void> {
+    private async resyncSidecarsFromDisk(paths: Iterable<string, void, void>): Promise<void> {
         for (const p of paths) {
             const sidecar = this.lspSidecars.get(path.extname(p).toLowerCase());
             if (!sidecar || !sidecar.isHealthy() || !sidecar.hasOpenDocument(p)) continue;
