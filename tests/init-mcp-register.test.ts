@@ -21,6 +21,8 @@ import { decideProjectRoot, applyProjectRoot } from "../src/project-root.js";
 import { detectAgent } from "../src/init/agent-detect.js";
 import { MCP_CONFIG_PATH, registerMcp, unregisterMcp, launchCommand } from "../src/init/mcp-register.js";
 import { parseInitArgs, runInit } from "../src/init/init-runner.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { objectIn, readJson as readJsonFile } from "./json-file.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
@@ -59,7 +61,9 @@ afterEach(async () => {
 });
 
 const read = (rel: string): string => fs.readFileSync(path.join(project, rel), "utf-8");
-const readJson = (rel: string): Record<string, any> => JSON.parse(read(rel));
+const readJson = (rel: string): JsonObject => objectIn(readJsonFile(path.join(project, rel)));
+/** The entry of NREKI in a file of MCP servers. */
+const nrekiIn = (rel: string, servers = "mcpServers"): JsonObject => objectIn(readJson(rel), servers, "nreki");
 const write = (rel: string, text: string): void => {
     fs.mkdirSync(path.dirname(path.join(project, rel)), { recursive: true });
     fs.writeFileSync(path.join(project, rel), text);
@@ -172,20 +176,20 @@ describe("registerMcp — JSON hosts", () => {
     it("claude: loads NREKI's tools with the first request, updates an older entry and keeps a user's choice", () => {
         write(".mcp.json", JSON.stringify({ mcpServers: { nreki: { type: "stdio", command: "npx", args: ["-y", "nreki@12.3.0"] } } }, null, 2));
         expect(registerMcp("claude", { cwd: project, ...base })).toMatchObject({ op: "rewritten" });
-        expect(readJson(".mcp.json").mcpServers.nreki.alwaysLoad).toBe(true);
+        expect(nrekiIn(".mcp.json").alwaysLoad).toBe(true);
 
         const doc = readJson(".mcp.json");
-        doc.mcpServers.nreki.alwaysLoad = false;
+        objectIn(doc, "mcpServers", "nreki").alwaysLoad = false;
         write(".mcp.json", JSON.stringify(doc, null, 2));
         expect(registerMcp("claude", { cwd: project, ...base, version: "12.4.0" })).toMatchObject({ op: "rewritten" });
-        expect(readJson(".mcp.json").mcpServers.nreki).toMatchObject({ args: ["-y", "nreki@12.4.0"], alwaysLoad: false });
+        expect(nrekiIn(".mcp.json")).toMatchObject({ args: ["-y", "nreki@12.4.0"], alwaysLoad: false });
 
         // Other hosts do not know the field.
         registerMcp("cursor", { cwd: project, ...base });
         registerMcp("copilot", { cwd: project, ...base });
-        expect(readJson(MCP_CONFIG_PATH.cursor).mcpServers.nreki).not.toHaveProperty("alwaysLoad");
-        expect(readJson(MCP_CONFIG_PATH.cursor).mcpServers.nreki.type).toBe("stdio");
-        expect(readJson(MCP_CONFIG_PATH.copilot).servers.nreki).not.toHaveProperty("alwaysLoad");
+        expect(nrekiIn(MCP_CONFIG_PATH.cursor)).not.toHaveProperty("alwaysLoad");
+        expect(nrekiIn(MCP_CONFIG_PATH.cursor).type).toBe("stdio");
+        expect(nrekiIn(MCP_CONFIG_PATH.copilot, "servers")).not.toHaveProperty("alwaysLoad");
     });
 
     it("claude: merges next to the user's servers and keeps CRLF line endings", () => {
@@ -196,22 +200,22 @@ describe("registerMcp — JSON hosts", () => {
         const text = read(".mcp.json");
         expect(text.includes("\r\n")).toBe(true);
         expect(text.replace(/\r\n/g, "").includes("\n")).toBe(false);
-        const doc = JSON.parse(text);
-        expect(doc.mcpServers.supabase).toEqual(original.mcpServers.supabase);
-        expect(doc.mcpServers.nreki.args).toEqual(["-y", "nreki@12.3.0"]);
+        expect(objectIn(readJson(".mcp.json"), "mcpServers", "supabase")).toEqual(original.mcpServers.supabase);
+        expect(nrekiIn(".mcp.json").args).toEqual(["-y", "nreki@12.3.0"]);
     });
 
     it("is idempotent, and updates its own entry to a new version keeping the user's fields", () => {
         registerMcp("claude", { cwd: project, ...base });
-        expect(registerMcp("claude", { cwd: project, ...base })).toMatchObject({ op: "skipped", note: expect.stringMatching(/already registered/) });
+        const again = registerMcp("claude", { cwd: project, ...base });
+        expect(again.op).toBe("skipped");
+        expect(again.note).toMatch(/already registered/);
 
         const doc = readJson(".mcp.json");
-        doc.mcpServers.nreki.env = { MY_FLAG: "1" };
-        doc.mcpServers.nreki.timeout = 30_000;
+        Object.assign(objectIn(doc, "mcpServers", "nreki"), { env: { MY_FLAG: "1" }, timeout: 30_000 });
         write(".mcp.json", JSON.stringify(doc, null, 2));
         const r = registerMcp("claude", { cwd: project, ...base, version: "12.4.0" });
         expect(r).toMatchObject({ op: "rewritten", note: "updated to nreki@12.4.0" });
-        const entry = readJson(".mcp.json").mcpServers.nreki;
+        const entry = nrekiIn(".mcp.json");
         expect(entry.args).toEqual(["-y", "nreki@12.4.0"]);
         expect(entry.env).toEqual({ MY_FLAG: "1" });
         expect(entry.timeout).toBe(30_000);
@@ -221,9 +225,9 @@ describe("registerMcp — JSON hosts", () => {
         const dev = { command: "node", args: ["d:/dev/nreki/dist/index.js"] };
         write(".mcp.json", JSON.stringify({ mcpServers: { nreki: dev } }));
         expect(registerMcp("claude", { cwd: project, ...base })).toMatchObject({ op: "skipped" });
-        expect(readJson(".mcp.json").mcpServers.nreki).toEqual(dev);
+        expect(nrekiIn(".mcp.json")).toEqual(dev);
         expect(registerMcp("claude", { cwd: project, ...base, force: true }).op).toBe("rewritten");
-        expect(readJson(".mcp.json").mcpServers.nreki.args).toEqual(["-y", "nreki@12.3.0"]);
+        expect(nrekiIn(".mcp.json").args).toEqual(["-y", "nreki@12.3.0"]);
     });
 
     it("never rewrites a file it cannot parse", () => {
@@ -237,11 +241,11 @@ describe("registerMcp — JSON hosts", () => {
 
     it("preserves explicit Voyage opt-in and opt-out across registrations", () => {
         registerMcp("antigravity", { cwd: project, ...base, voyage: true });
-        expect(readJson(MCP_CONFIG_PATH.antigravity).mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(nrekiIn(MCP_CONFIG_PATH.antigravity).env).toEqual({ NREKI_SEMANTIC: "voyage" });
         expect(registerMcp("antigravity", { cwd: project, ...base }).op).toBe("skipped");
-        expect(readJson(MCP_CONFIG_PATH.antigravity).mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(nrekiIn(MCP_CONFIG_PATH.antigravity).env).toEqual({ NREKI_SEMANTIC: "voyage" });
         registerMcp("antigravity", { cwd: project, ...base, voyage: false });
-        expect(readJson(MCP_CONFIG_PATH.antigravity).mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "off" });
+        expect(nrekiIn(MCP_CONFIG_PATH.antigravity).env).toEqual({ NREKI_SEMANTIC: "off" });
         expect(registerMcp("antigravity", { cwd: project, ...base }).op).toBe("skipped");
     });
 
@@ -254,7 +258,7 @@ describe("registerMcp — JSON hosts", () => {
 
     it("cursor pins the project with an absolute NREKI_PROJECT_ROOT", () => {
         registerMcp("cursor", { cwd: project, ...base });
-        expect(readJson(path.join(".cursor", "mcp.json")).mcpServers.nreki.env).toEqual({ NREKI_PROJECT_ROOT: path.resolve(project) });
+        expect(nrekiIn(path.join(".cursor", "mcp.json")).env).toEqual({ NREKI_PROJECT_ROOT: path.resolve(project) });
     });
 
     it("copilot: .vscode/mcp.json uses \"servers\" and ${workspaceFolder}", () => {
@@ -443,7 +447,7 @@ describe("init — agents and registration", () => {
         expect(result.actions.filter((a) => a.path === "AGENTS.md")).toHaveLength(1);
         expect(read("AGENTS.md")).toContain("NREKI MCP instructions");
         expect(read(MCP_CONFIG_PATH.codex)).toContain("[mcp_servers.nreki]");
-        expect(readJson(MCP_CONFIG_PATH.antigravity).mcpServers.nreki.args).toContain("nreki@12.3.0");
+        expect(nrekiIn(MCP_CONFIG_PATH.antigravity).args).toContain("nreki@12.3.0");
         expect(result.notes.some((n) => n.startsWith("Codex:"))).toBe(true);
         expect(result.notes.some((n) => n.startsWith("Antigravity:"))).toBe(true);
     });

@@ -15,6 +15,7 @@ import fs from "fs";
 import path from "path";
 import readline from "readline";
 import { fileURLToPath } from "url";
+import { jsonAt } from "../utils/json.js";
 import {
     availableVoyageKey,
     checkVoyageKey,
@@ -164,10 +165,11 @@ export function askViaWindowsDialog(t: DialogTexts): VoyageChoice | null {
     const line = (r.stdout ?? "").split(/\r?\n/).reverse().find((l) => l.trim().startsWith("{"));
     if (!line) return null;
     try {
-        const out = JSON.parse(line) as { action?: string; key?: string };
-        if (out.action === "key" && typeof out.key === "string" && out.key.trim()) return { kind: "key", key: out.key.trim() };
-        if (out.action === "use-saved") return { kind: "use-saved" };
-        if (out.action === "local") return { kind: "local" };
+        const out = JSON.parse(line);
+        const action = jsonAt(out, "action"), key = jsonAt(out, "key");
+        if (action === "key" && typeof key === "string" && key.trim()) return { kind: "key", key: key.trim() };
+        if (action === "use-saved") return { kind: "use-saved" };
+        if (action === "local") return { kind: "local" };
         return { kind: "skip" };
     } catch {
         return null;

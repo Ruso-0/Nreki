@@ -25,14 +25,17 @@ import path from "path";
 import { fileURLToPath } from "url";
 import type { DetectedAgent } from "./agent-detect.js";
 import { detectAgent, isKnownAgent, KNOWN_AGENTS } from "./agent-detect.js";
-import { CLAUDE_DIRECT_HOOK_EVENTS, hasDirectHooks, isDirectHook, mergeDirectHooks } from "./direct-hooks.js";
+import { hasDirectHooks } from "./direct-hooks.js";
 import {
+    addClaudeHooks,
     CLAUDE_HOOK_EVENTS,
     CLAUDE_HOOK_MATCHERS,
-    type ClaudeHookEvent,
     defaultGlobalAgents,
     isGlobalAgent,
+    isNrekiHookCommand,
+    ODD_CLAUDE_HOOKS,
     registerGlobalAgent,
+    removeClaudeHooks,
     rulesForOtherClients,
     sameText,
     sentinelBlockOf,
@@ -42,11 +45,13 @@ import {
     isMcpHost, launchCommand, projectNrekiVersions, registerMcp, removeEmptyDirs, unregisterMcp, type McpAction,
 } from "./mcp-register.js";
 import { isNonProjectLaunchDir, sameDir } from "../project-root.js";
+import { isJsonObject, type Json, jsonAt, type JsonObject } from "../utils/json.js";
 import { unsafeWriteTarget } from "../utils/path-jail.js";
 import { hasDeprecatedNrekiRules } from "../utils/stale-instructions.js";
 import { BLOCK_BEGIN, BLOCK_END, replaceNrekiBlockSafely } from "../utils/nreki-block.js";
 import { availableVoyageKey } from "../utils/voyage-key.js";
 import { trackedAmong } from "../utils/state-hygiene.js";
+import { versionIn } from "../version.js";
 
 type WriteMode = "write" | "append" | "skip-if-marked";
 
@@ -114,7 +119,7 @@ export interface InitResult {
 /** Version of the installed package (dist/init → ../../package.json). */
 export function packageVersion(): string {
     const here = path.dirname(fileURLToPath(import.meta.url));
-    return (JSON.parse(fs.readFileSync(path.resolve(here, "..", "..", "package.json"), "utf-8")) as { version: string }).version;
+    return versionIn(path.resolve(here, "..", "..", "package.json"));
 }
 
 /** Resolve templates/ shipped inside the installed package. */
@@ -407,17 +412,12 @@ function mergeClaudeSettings(cwd: string, dryRun: boolean): InitResult["actions"
     const unsafe = unsafeWriteTarget(cwd, targetRel);
     if (unsafe) return { path: targetRel, op: "skipped", note: `${unsafe}: not touched` };
 
-    type HookEntry = { matcher: string; hooks: Array<{ type: string; command: string }> };
-    interface ClaudeSettings {
-        hooks?: Partial<Record<ClaudeHookEvent, HookEntry[]>>;
-        [key: string]: unknown;
-    }
-
-    let settings: ClaudeSettings = {};
+    let settings: JsonObject = {};
     if (fs.existsSync(settingsPath)) {
         try {
-            const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as unknown;
-            if (parsed && typeof parsed === "object") settings = parsed as ClaudeSettings;
+            const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
+            if (!isJsonObject(parsed)) return { path: targetRel, op: "skipped", note: "settings.json is not a JSON object" };
+            settings = parsed;
         } catch {
             // Malformed JSON — fall through with empty defaults. The user's
             // existing settings.json would be overwritten, which is destructive,
@@ -426,32 +426,8 @@ function mergeClaudeSettings(cwd: string, dryRun: boolean): InitResult["actions"
         }
     }
 
-    if (!settings.hooks) settings.hooks = {};
-
-    // Bash/PowerShell: the hook measures only plain whole-file dumps (`cat big.ts`) and lets the rest pass.
-    const command = CLAUDE_PROJECT_HOOK_COMMAND;
-    let added = 0;
-    for (const event of CLAUDE_HOOK_EVENTS) {
-        const entries = settings.hooks[event] ?? (settings.hooks[event] = []);
-        for (const matcher of CLAUDE_HOOK_MATCHERS[event]) {
-            const entry = entries.find(h => h.matcher === matcher);
-            const mine = entry?.hooks?.find(isNrekiHookCommand);
-            if (!entry) {
-                entries.push({ matcher, hooks: [{ type: "command", command }] });
-                added++;
-            } else if (mine && mine.command !== command) {
-                mine.command = command; // the relative form of earlier versions
-                added++;
-            } else if (Array.isArray(entry.hooks) && !mine) {
-                // The user's own hook for this tool (a Bash guard, say) keeps running beside NREKI's.
-                entry.hooks.push({ type: "command", command });
-                added++;
-            }
-        }
-    }
-
-    added += mergeDirectHooks(settings.hooks);
-
+    const added = addClaudeHooks(settings, CLAUDE_PROJECT_HOOK_COMMAND);
+    if (added === null) return { path: targetRel, op: "skipped", note: ODD_CLAUDE_HOOKS };
     if (added === 0) {
         return { path: targetRel, op: "skipped", note: "PreToolUse/PostToolUse hooks already wired" };
     }
@@ -463,27 +439,22 @@ function mergeClaudeSettings(cwd: string, dryRun: boolean): InitResult["actions"
     return { path: targetRel, op: "merged", note: `added ${added} hook matcher(s)` };
 }
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 /**
  * Claude Code runs a hook in the folder its shell is in: after an agent's `cd src`, the relative
  * `node .claude/hooks/nreki-enforcer.mjs` of earlier versions failed on every call (A/B of 2026-12-17).
  */
 export const CLAUDE_PROJECT_HOOK_COMMAND = 'node "${CLAUDE_PROJECT_DIR}/.claude/hooks/nreki-enforcer.mjs"';
-const isNrekiHookCommand = (h: unknown): h is { command: string } =>
-    isPlainObject(h) && typeof h.command === "string" && h.command.includes("nreki-enforcer.mjs");
-/** Either kind: the hook file, or a call to the server (init/direct-hooks.ts). */
-const isNrekiHook = (h: unknown): boolean => isNrekiHookCommand(h) || isDirectHook(h);
 
 /** True when `settingsAbs` runs NREKI's hook for every matcher of every event NREKI registers. */
 function settingsRunNrekiHook(settingsAbs: string): boolean {
-    let parsed: unknown;
-    try { parsed = JSON.parse(fs.readFileSync(settingsAbs, "utf-8").replace(/^﻿/, "")); } catch { return false; }
-    const hooks = isPlainObject(parsed) && isPlainObject(parsed.hooks) ? parsed.hooks : undefined;
-    if (!hooks || !hasDirectHooks(hooks)) return false;
+    let settings: Json;
+    try { settings = JSON.parse(fs.readFileSync(settingsAbs, "utf-8").replace(/^﻿/, "")); } catch { return false; }
+    const hooks = jsonAt(settings, "hooks");
+    if (!isJsonObject(hooks) || !hasDirectHooks(hooks)) return false;
     return CLAUDE_HOOK_EVENTS.every(event => {
         const entries = hooks[event];
         return Array.isArray(entries) && CLAUDE_HOOK_MATCHERS[event].every(matcher =>
-            entries.some(e => isPlainObject(e) && e.matcher === matcher && Array.isArray(e.hooks) && e.hooks.some(isNrekiHookCommand)));
+            entries.some(e => isJsonObject(e) && e.matcher === matcher && Array.isArray(e.hooks) && e.hooks.some(isNrekiHookCommand)));
     });
 }
 
@@ -500,32 +471,12 @@ export function stripNrekiHookCommands(cwd: string, rel: string, dryRun: boolean
     const unsafe = unsafeWriteTarget(cwd, rel);
     if (unsafe) return { action: { path: rel, op: "skipped", note: `${unsafe}: not touched` }, references: true };
     const raw = fs.readFileSync(abs, "utf-8");
-    let parsed: unknown = null;
+    let parsed: Json = null;
     try { parsed = JSON.parse(raw.replace(/^﻿/, "")); } catch { parsed = null; }
-    if (!isPlainObject(parsed)) {
+    if (!isJsonObject(parsed)) {
         return { action: { path: rel, op: "skipped", note: "not a JSON object: not touched" }, references: raw.includes("nreki-enforcer.mjs") };
     }
-    const hooks = isPlainObject(parsed.hooks) ? parsed.hooks : null;
-    let removed = 0;
-    // Both events: a PostToolUse entry left behind would run a deleted hook
-    // file after every Read (hook v8 registers PostToolUse too).
-    for (const event of new Set<string>([...CLAUDE_HOOK_EVENTS, ...CLAUDE_DIRECT_HOOK_EVENTS])) {
-        const entries = hooks && Array.isArray(hooks[event]) ? hooks[event] as unknown[] : null;
-        if (!hooks || !entries) continue;
-        const kept: unknown[] = [];
-        let removedHere = 0;
-        for (const entry of entries) {
-            if (!isPlainObject(entry) || !Array.isArray(entry.hooks)) { kept.push(entry); continue; }
-            const others = entry.hooks.filter(h => !isNrekiHook(h));
-            removedHere += entry.hooks.length - others.length;
-            if (others.length > 0) kept.push({ ...entry, hooks: others });
-        }
-        if (removedHere === 0) continue;
-        removed += removedHere;
-        if (kept.length > 0) hooks[event] = kept;
-        else delete hooks[event];
-    }
-    if (hooks && removed > 0 && Object.keys(hooks).length === 0) delete parsed.hooks;
+    const removed = removeClaudeHooks(parsed);
     const references = JSON.stringify(parsed).includes("nreki-enforcer.mjs");
     if (removed === 0) return { action: null, references };
     const empty = Object.keys(parsed).length === 0;

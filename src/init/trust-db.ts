@@ -18,6 +18,7 @@ import { NrekiDB } from "../database.js";
 import { unsignedMemoryIn, type MemoryWrite } from "../memory-store.js";
 import { trustKeyProblem } from "../utils/trust.js";
 import { adoptPins, type PinnedRule } from "../pin-memory.js";
+import { isJsonObject, type Json, jsonAt } from "../utils/json.js";
 import { safePath, unsafeWriteTarget } from "../utils/path-jail.js";
 import { ENGRAM_MAX_CHARS } from "../utils/engram-identity.js";
 
@@ -30,7 +31,16 @@ export interface QuarantineReport {
     db?: QuarantinedMemory;
     /** A copy of .nreki/memory.sqlite, offering only the rows this user did not sign. */
     memory?: QuarantinedMemory;
-    pins?: { file: string; pins: PinnedRule[] };
+    pins?: { file: string; pins: PinToReview[] };
+}
+
+/** What the owner reads of a quarantined pin, and what is restored of it. */
+type PinToReview = Pick<PinnedRule, "id" | "text">;
+
+function pinToReview(item: Json): PinToReview | null {
+    if (!isJsonObject(item) || Object.hasOwn(item, "__proto__")) return null;
+    const { id, text } = item;
+    return typeof id === "string" && typeof text === "string" ? { id, text } : null;
 }
 
 const quarantineDir = (root: string) => path.join(root, ".nreki", "quarantine");
@@ -97,14 +107,9 @@ export async function inspectQuarantine(projectRoot: string): Promise<Quarantine
     const pinsFile = newest(dir, "pins.json.");
     if (pinsFile) {
         try {
-            const raw = JSON.parse(fs.readFileSync(pinsFile, "utf-8")) as unknown;
-            const list = Array.isArray(raw) ? raw : (raw as { pins?: unknown })?.pins;
-            if (Array.isArray(list)) {
-                const pins = list.filter((p): p is PinnedRule =>
-                    typeof p === "object" && p !== null && typeof (p as PinnedRule).text === "string" &&
-                    typeof (p as PinnedRule).id === "string" && !Object.hasOwn(p, "__proto__"));
-                report.pins = { file: pinsFile, pins };
-            }
+            const raw = JSON.parse(fs.readFileSync(pinsFile, "utf-8"));
+            const list = Array.isArray(raw) ? raw : jsonAt(raw, "pins");
+            if (Array.isArray(list)) report.pins = { file: pinsFile, pins: list.map(pinToReview).filter(pin => pin !== null) };
         } catch { /* unreadable: nothing to offer */ }
     }
     return report;

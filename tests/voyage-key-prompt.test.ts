@@ -21,6 +21,7 @@ import {
 import { applyAutoVoyageRuntimeDefaults, resolveVoyageConfig } from "../src/search/voyage.js";
 import { askViaTerminal, dialogTexts, promptForVoyage, type DialogTexts, type VoyageChoice } from "../src/init/voyage-prompt.js";
 import { parseInitArgs } from "../src/init/init-runner.js";
+import { objectIn, readJson, textIn } from "./json-file.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
@@ -180,7 +181,7 @@ describe("the Voyage box", () => {
             const input = new PassThrough();
             const output = new PassThrough();
             let shown = "";
-            output.on("data", (b) => { shown += String(b); });
+            output.on("data", (typedBack: Buffer) => { shown += String(typedBack); });
             const pending = askViaTerminal(dialogTexts(hasSavedKey, undefined, "en-US"), input, output);
             input.write(`${typed}\n`);
             return { choice: await pending, shown };
@@ -228,10 +229,11 @@ describe("the Voyage box", () => {
         init("--no-voyage");
         init();
         const dir = scope === "--global" ? home : project;
-        const json = JSON.parse(fs.readFileSync(path.join(dir, scope === "--global" ? ".claude.json" : ".mcp.json"), "utf8"));
-        expect(json.mcpServers.nreki.env.NREKI_SEMANTIC).toBe("off");
+        const written = objectIn(readJson(path.join(dir, scope === "--global" ? ".claude.json" : ".mcp.json")), "mcpServers", "nreki", "env");
+        expect(Object.keys(written)).toEqual(["NREKI_SEMANTIC"]);
+        expect(written.NREKI_SEMANTIC).toBe("off");
         expect(fs.readFileSync(path.join(dir, ".codex", "config.toml"), "utf8")).toContain('NREKI_SEMANTIC = "off"');
-        const runtimeEnv = { ...env, ...json.mcpServers.nreki.env };
+        const runtimeEnv = { ...env, NREKI_SEMANTIC: textIn(written, "NREKI_SEMANTIC") };
         applyAutoVoyageRuntimeDefaults(runtimeEnv);
         expect(resolveVoyageConfig(runtimeEnv)).toBeNull();
     });

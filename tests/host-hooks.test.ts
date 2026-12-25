@@ -11,6 +11,8 @@ import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { dependenciesMissing } from "../src/kernel/missing-dependencies.js";
 import { addPin } from "../src/pin-memory.js";
 import type { RouterDependencies } from "../src/router.js";
+import { jsonAt, type JsonObject } from "../src/utils/json.js";
+import { listIn, objectIn } from "./json-file.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
@@ -514,13 +516,13 @@ describe("what an agent asked to remember comes back after a compaction", () => 
 describe("registering the direct hooks", () => {
     it("adds them beside the user's, updates old ones and repeats nothing", () => {
         const mine = { hooks: [{ type: "command", command: "echo mine" }] };
-        const hooks: Record<string, unknown> = { Stop: [mine], PostToolUse: [{ matcher: "Edit|Write|MultiEdit", hooks: [{ type: "command", command: "prettier" }] }] };
+        const hooks: JsonObject = { Stop: [mine], PostToolUse: [{ matcher: "Edit|Write|MultiEdit", hooks: [{ type: "command", command: "prettier" }] }] };
         expect(hasDirectHooks(hooks)).toBe(false);
         expect(mergeDirectHooks(hooks)).toBe(6);
         expect(hasDirectHooks(hooks)).toBe(true);
         expect(mergeDirectHooks(hooks)).toBe(0);
-        expect((hooks.Stop as unknown[])[0]).toEqual(mine);
-        expect((hooks.PreToolUse as Array<{ matcher: string }>).map(e => e.matcher)).toEqual(["Edit|Write|MultiEdit", "Bash|PowerShell"]);
+        expect(jsonAt(hooks, "Stop", 0)).toEqual(mine);
+        expect(listIn(hooks, "PreToolUse").map(entry => jsonAt(entry, "matcher"))).toEqual(["Edit|Write|MultiEdit", "Bash|PowerShell"]);
         const original = { type: "command", command: "echo user" };
         const legacy = { matcher: "Edit|Write", hooks: [original, { type: "mcp_tool", tool: "nreki_hook" }] };
         const oldSettings = { PreToolUse: [legacy] };
@@ -528,9 +530,9 @@ describe("registering the direct hooks", () => {
         expect(oldSettings.PreToolUse[0]).toEqual({ matcher: "Edit|Write", hooks: [original] });
         expect(oldSettings.PreToolUse.filter(e => e.hooks.some(isDirectHook))).toHaveLength(2);
         expect(JSON.stringify(oldSettings.PreToolUse)).toContain("${tool_input.edits}");
-        const calls = Object.values(hooks).flatMap(entries => (entries as Array<{ hooks: Array<Record<string, unknown>> }>).flatMap(e => e.hooks)).filter(isDirectHook);
+        const calls = Object.values(hooks).flatMap(entries => listIn(entries).flatMap(entry => listIn(entry, "hooks"))).filter(isDirectHook);
         expect(calls).toHaveLength(6);
-        calls[0].timeout = 1;
+        objectIn(calls[0]).timeout = 1;
         expect(hasDirectHooks(hooks)).toBe(false);
         expect(mergeDirectHooks(hooks)).toBe(1);
         expect(hasDirectHooks(hooks)).toBe(true);

@@ -193,7 +193,9 @@ describe("F8: deinit removes NREKI's skill from the root SKILL.md, not what foll
     it("a skill edited inside is not cut: deinit reports where", () => {
         const edited = LEGACY_ROOT_SKILL.replace("## 3. BLAST RADIUS", "- Nota del equipo: no tocar /legacy.\n\n## 3. BLAST RADIUS");
         expect(edited).not.toBe(LEGACY_ROOT_SKILL);
-        expect(replaceNrekiBlockSafely(`${edited}\n## Entregas\n`, ["name: nreki-optimizer"], "")).toEqual({ ambiguous: expect.any(Number) });
+        const line = edited.split("\n").indexOf("- Nota del equipo: no tocar /legacy.") + 1;
+        expect(line).toBeGreaterThan(1);
+        expect(replaceNrekiBlockSafely(`${edited}\n## Entregas\n`, ["name: nreki-optimizer"], "")).toEqual({ ambiguous: line });
     });
 });
 

@@ -32,6 +32,7 @@ import {
     rootUriToDir,
 } from "../src/project-root.js";
 import {
+    isNrekiHookCommand,
     registerGlobalAgent,
     unregisterGlobalAll,
     unsafeHomeTarget,
@@ -40,6 +41,8 @@ import {
 import { parseInitArgs, runInit } from "../src/init/init-runner.js";
 import { askViaBrowserSetupUi, createSetupUiController } from "../src/init/setup-ui.js";
 import { dialogTexts, initTerminalDefaults, isHumanInteractiveSession } from "../src/init/voyage-prompt.js";
+import { listIn, objectIn, readJson } from "./json-file.js";
+import { jsonAt } from "../src/utils/json.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 
@@ -182,45 +185,43 @@ describe("global user-scope registration (zero per-project approval)", () => {
         expect(res.agents).toEqual(["claude", "codex", "antigravity", "cursor", "copilot"]);
 
         // 1. Claude Code: ~/.claude.json user scope + global CLAUDE.md + skill + hook
-        const claudeJson = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf-8"));
+        const claudeJson = objectIn(readJson(path.join(home, ".claude.json")));
         expect(claudeJson.numStartups).toBe(7);
-        expect(claudeJson.mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
-        expect(claudeJson.mcpServers.nreki).not.toHaveProperty("alwaysLoad");
+        expect(objectIn(claudeJson, "mcpServers", "nreki").env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(objectIn(claudeJson, "mcpServers", "nreki")).not.toHaveProperty("alwaysLoad");
         expect(fs.existsSync(path.join(home, ".claude", "CLAUDE.md"))).toBe(true);
         expect(fs.existsSync(path.join(home, ".claude", "skills", "nreki-optimizer", "SKILL.md"))).toBe(true);
         expect(fs.existsSync(path.join(home, ".claude", "hooks", "nreki-enforcer.mjs"))).toBe(true);
 
         // The project's files are only reported (field report 2026-11-30): the stale pin is named.
-        const kept = JSON.parse(fs.readFileSync(path.join(projectA, ".mcp.json"), "utf-8"));
-        expect(kept.mcpServers.nreki.args).toEqual(["-y", "nreki@12.4.1"]);
+        expect(readJson(path.join(projectA, ".mcp.json"), "mcpServers", "nreki", "args")).toEqual(["-y", "nreki@12.4.1"]);
         expect(res.notes.some(n => n.includes(".mcp.json entry (nreki@12.4.1)"))).toBe(true);
         expect(res.notes.some(n => n.includes("--migrate-project"))).toBe(true);
 
         // --migrate-project moves the stale repo .mcp.json nreki entry away; supabase preserved!
         runInit({ cwd: projectA, home, global: true, migrateProject: true, agents: ["claude"], voyage: true, version: "12.5.0" });
-        const repoMcp = JSON.parse(fs.readFileSync(path.join(projectA, ".mcp.json"), "utf-8"));
-        expect(repoMcp.mcpServers.nreki).toBeUndefined();
-        expect(repoMcp.mcpServers.supabase).toEqual({ type: "http", url: "https://mcp.supabase.com/mcp" });
+        const repoServers = objectIn(readJson(path.join(projectA, ".mcp.json")), "mcpServers");
+        expect(repoServers.nreki).toBeUndefined();
+        expect(repoServers.supabase).toEqual({ type: "http", url: "https://mcp.supabase.com/mcp" });
 
         // 2. Antigravity: global plugin bundle at ~/.gemini/config/plugins/nreki/
         const agyDir = path.join(home, ".gemini", "config", "plugins", "nreki");
-        const pluginManifest = JSON.parse(fs.readFileSync(path.join(agyDir, "plugin.json"), "utf-8"));
-        expect(pluginManifest.name).toBe("nreki");
-        const agyMcp = JSON.parse(fs.readFileSync(path.join(agyDir, "mcp_config.json"), "utf-8"));
-        expect(agyMcp.mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
-        expect(agyMcp.mcpServers.nreki).not.toHaveProperty("alwaysLoad"); // a Claude Code field
+        expect(readJson(path.join(agyDir, "plugin.json"), "name")).toBe("nreki");
+        const agyEntry = objectIn(readJson(path.join(agyDir, "mcp_config.json")), "mcpServers", "nreki");
+        expect(agyEntry.env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(agyEntry).not.toHaveProperty("alwaysLoad"); // a Claude Code field
         // Lazy on purpose: agy called call_mcp_tool at its first step; eager cost +1,195 tokens per request.
-        expect(agyMcp.mcpServers.nreki).not.toHaveProperty("tools");
+        expect(agyEntry).not.toHaveProperty("tools");
         expect(fs.readFileSync(path.join(agyDir, "rules", "AGENTS.md"), "utf-8")).toContain("project_root");
         expect(fs.readFileSync(path.join(agyDir, "rules", "AGENTS.md"), "utf-8")).not.toContain("patch 80 lines");
         expect(fs.existsSync(path.join(agyDir, "skills", "nreki-optimizer", "SKILL.md"))).toBe(true);
         expect(fs.existsSync(path.join(agyDir, "assets", "logo.svg"))).toBe(true);
 
         // 3. Cursor: ~/.cursor/mcp.json + ~/.cursor/rules/nreki.mdc
-        const cursorMcp = JSON.parse(fs.readFileSync(path.join(home, ".cursor", "mcp.json"), "utf-8"));
-        expect(cursorMcp.mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
-        expect(cursorMcp.mcpServers.nreki).not.toHaveProperty("alwaysLoad");
-        expect(cursorMcp.mcpServers.nreki.type).toBe("stdio");
+        const cursorEntry = objectIn(readJson(path.join(home, ".cursor", "mcp.json")), "mcpServers", "nreki");
+        expect(cursorEntry.env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(cursorEntry).not.toHaveProperty("alwaysLoad");
+        expect(cursorEntry.type).toBe("stdio");
         expect(fs.existsSync(path.join(home, ".cursor", "rules", "nreki.mdc"))).toBe(true);
 
         // 4. Codex: ~/.codex/config.toml (no hardcoded cwd) + ~/.codex/AGENTS.md
@@ -231,8 +232,7 @@ describe("global user-scope registration (zero per-project approval)", () => {
         expect(fs.existsSync(path.join(home, ".codex", "AGENTS.md"))).toBe(true);
 
         // 5. VS Code Copilot: Code/User/mcp.json
-        const vscodeMcp = JSON.parse(fs.readFileSync(path.join(vscodeUserDir(home), "mcp.json"), "utf-8"));
-        expect(vscodeMcp.servers.nreki.env).toEqual({
+        expect(readJson(path.join(vscodeUserDir(home), "mcp.json"), "servers", "nreki", "env")).toEqual({
             NREKI_PROJECT_ROOT: "${workspaceFolder}",
             NREKI_SEMANTIC: "voyage",
         });
@@ -240,7 +240,7 @@ describe("global user-scope registration (zero per-project approval)", () => {
         // Clean global uninstall preserves user data in ~/.claude.json
         const removed = unregisterGlobalAll(home);
         expect(removed.some((r) => r.op === "removed")).toBe(true);
-        const cleanedClaudeJson = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf-8"));
+        const cleanedClaudeJson = objectIn(readJson(path.join(home, ".claude.json")));
         expect(cleanedClaudeJson.numStartups).toBe(7);
         expect(cleanedClaudeJson.mcpServers).toBeUndefined();
         expect(fs.existsSync(agyDir)).toBe(false);
@@ -270,12 +270,12 @@ describe("global user-scope registration (zero per-project approval)", () => {
     it.each([true, false])("Claude Code user scope preserves an explicit alwaysLoad:%s on update", (preference) => {
         const file = path.join(home, ".claude.json");
         registerGlobalAgent("claude", { home, version: "12.5.0" });
-        const doc = JSON.parse(fs.readFileSync(file, "utf-8"));
-        expect(doc.mcpServers.nreki).not.toHaveProperty("alwaysLoad");
-        doc.mcpServers.nreki.alwaysLoad = preference;
+        const doc = readJson(file), written = objectIn(doc, "mcpServers", "nreki");
+        expect(written).not.toHaveProperty("alwaysLoad");
+        written.alwaysLoad = preference;
         fs.writeFileSync(file, JSON.stringify(doc, null, 2));
         registerGlobalAgent("claude", { home, version: "12.5.1" });
-        const entry = JSON.parse(fs.readFileSync(file, "utf-8")).mcpServers.nreki;
+        const entry = objectIn(readJson(file), "mcpServers", "nreki");
         expect(entry.alwaysLoad).toBe(preference);
         expect(JSON.stringify(entry.args)).toContain("nreki@12.5.1");
     });
@@ -291,14 +291,11 @@ describe("global user-scope registration (zero per-project approval)", () => {
         }, null, 2));
 
         registerGlobalAgent("claude", { home, version: "12.5.1" });
-        const wired = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as {
-            hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }> };
-        };
-        const editEntry = wired.hooks.PreToolUse.find((h) => h.matcher === "Edit");
-        expect(editEntry?.hooks.map((h) => h.command.includes("nreki-enforcer.mjs"))).toEqual([false, true]);
+        const editEntry = listIn(readJson(settingsPath), "hooks", "PreToolUse").find(entry => jsonAt(entry, "matcher") === "Edit");
+        expect(listIn(editEntry, "hooks").map(isNrekiHookCommand)).toEqual([false, true]);
 
         unregisterGlobalAll(home);
-        const after = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as Record<string, unknown>;
+        const after = objectIn(readJson(settingsPath));
         expect(after.model).toBe("opus");
         expect(after.hooks).toEqual({ PreToolUse: [{ matcher: "Edit", hooks: [userHook] }] });
     });
@@ -364,7 +361,7 @@ describe("local browser Voyage API Key setup box", () => {
             headerToken: ctrl.token,
             rawBody: JSON.stringify({ action: "key", key: "pa-bad_key_0000" }),
         });
-        const badJson = JSON.parse(badRes.body) as { ok: boolean; error?: string };
+        const badJson = objectIn(JSON.parse(badRes.body));
         expect(badJson.ok).toBe(false);
         expect(badJson.error).toContain("401");
         expect(ctrl.outcome).toBeNull();
@@ -376,11 +373,18 @@ describe("local browser Voyage API Key setup box", () => {
             headerToken: ctrl.token,
             rawBody: JSON.stringify({ action: "key", key: "pa-valid_voyage_key_12345" }),
         });
-        expect((JSON.parse(okRes.body) as { ok: boolean }).ok).toBe(true);
+        expect(jsonAt(JSON.parse(okRes.body), "ok")).toBe(true);
         expect(ctrl.outcome).toEqual({
             choice: { kind: "key", key: "pa-valid_voyage_key_12345" },
             verified: { status: "valid" },
         });
+    });
+
+    it.each(["null", "[]", "3", "{\"action\":\"other\"}", "{\"action\":\"key\",\"key\":7}"])("does nothing with an order that it does not know: %s", async rawBody => {
+        const controller = createSetupUiController({ texts: dialogTexts(false, undefined, "en-US"), locale: "en-US", check: async () => ({ status: "valid" }) });
+        const response = await controller.dispatch({ method: "POST", pathname: "/api/submit", headerToken: controller.token, rawBody });
+        expect(response.status).toBe(404);
+        expect(controller.outcome).toBeNull();
     });
 
     it.each([
@@ -396,7 +400,7 @@ describe("local browser Voyage API Key setup box", () => {
             method: "POST", pathname: "/api/submit", headerToken: controller.token,
             rawBody: JSON.stringify({ action: "key", key: "pa-fixture-only" }),
         });
-        const result: { ok: boolean; message: string } = JSON.parse(response.body);
+        const result = objectIn(JSON.parse(response.body));
         expect(result.ok).toBe(true);
         expect(result.message).toContain(pending);
         expect(result.message).not.toContain(saved);

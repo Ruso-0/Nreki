@@ -20,7 +20,9 @@
 
 import fs from "fs";
 import path from "path";
+import { isJsonObject, type Json, jsonAt, type JsonObject } from "../utils/json.js";
 import { unsafeWriteTarget } from "../utils/path-jail.js";
+import { versionIn } from "../version.js";
 
 export type McpHost = "claude" | "codex" | "antigravity" | "cursor" | "copilot";
 
@@ -79,34 +81,23 @@ export function projectNrekiVersions(cwd: string): { pins: Array<{ path: string;
         } catch { /* absent or unreadable */ }
     }
     let installed: string | null = null;
-    try {
-        const pkg = JSON.parse(fs.readFileSync(path.join(cwd, "node_modules", "nreki", "package.json"), "utf-8"));
-        if (typeof pkg?.version === "string") installed = pkg.version;
-    } catch { /* not installed locally */ }
+    try { installed = versionIn(path.join(cwd, "node_modules", "nreki", "package.json")); } catch { /* not installed locally */ }
     return { pins, installed };
 }
 
 const NREKI_SPEC = /^nreki(@\S+)?$/;
 
 /** True when a JSON entry's args launch the published nreki package. */
-function launchesNreki(entry: unknown): boolean {
-    if (!entry || typeof entry !== "object") return false;
-    const args = (entry as { args?: unknown }).args;
+function launchesNreki(entry: Json | undefined): boolean {
+    const args = jsonAt(entry, "args");
     return Array.isArray(args) && args.some((a) => typeof a === "string" && NREKI_SPEC.test(a));
 }
 
 /** JSON with sorted keys, for "is this already what we would write" checks. */
-function canonical(value: unknown): string {
+function canonical(value: Json | undefined): string {
     if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-    if (value && typeof value === "object") {
-        const obj = value as Record<string, unknown>;
-        return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonical(obj[k])}`).join(",")}}`;
-    }
+    if (isJsonObject(value)) return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
     return JSON.stringify(value);
-}
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-    return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
 function ensureDir(dir: string): void {
@@ -145,9 +136,9 @@ function rootKeyOf(host: JsonHost): "mcpServers" | "servers" {
 }
 
 /** The entry NREKI writes for a JSON host, before merging with an existing one. */
-function freshJsonEntry(host: JsonHost, opts: McpRegisterOptions): Record<string, unknown> {
+function freshJsonEntry(host: JsonHost, opts: McpRegisterOptions): JsonObject {
     const { command, args } = launchCommand(opts.version, opts.platform);
-    const entry: Record<string, unknown> = host === "antigravity"
+    const entry: JsonObject = host === "antigravity"
         ? { command, args }
         : { type: "stdio", command, args };
     // Claude Code defers MCP tools behind ToolSearch by default, which costs every session one
@@ -162,31 +153,31 @@ function freshJsonEntry(host: JsonHost, opts: McpRegisterOptions): Record<string
 }
 
 /** Overlay NREKI's fields on an entry it wrote before, keeping the user's additions. */
-function mergeJsonEntry(existing: Record<string, unknown>, fresh: Record<string, unknown>): Record<string, unknown> {
-    const merged: Record<string, unknown> = { ...existing, ...fresh };
+function mergeJsonEntry(existing: JsonObject, fresh: JsonObject): JsonObject {
+    const merged: JsonObject = { ...existing, ...fresh };
     // A user who set alwaysLoad (false defers NREKI's tools again) keeps that choice.
     if (typeof existing.alwaysLoad === "boolean") merged.alwaysLoad = existing.alwaysLoad;
-    const env: Record<string, unknown> = {
-        ...(isPlainObject(existing.env) ? existing.env : {}),
-        ...(isPlainObject(fresh.env) ? fresh.env : {}),
+    const env: JsonObject = {
+        ...(isJsonObject(existing.env) ? existing.env : {}),
+        ...(isJsonObject(fresh.env) ? fresh.env : {}),
     };
     if (Object.keys(env).length > 0) merged.env = env;
     else delete merged.env;
     return merged;
 }
 
-function readJson(abs: string): { text: string; doc: Record<string, unknown> } | { text: string; error: string } {
+function readJson(abs: string): { text: string; doc: JsonObject } | { text: string; error: string } {
     const text = fs.readFileSync(abs, "utf-8");
     try {
-        const parsed = JSON.parse(text.replace(/^﻿/, "")) as unknown;
-        if (!isPlainObject(parsed)) return { text, error: "is not a JSON object" };
+        const parsed = JSON.parse(text.replace(/^﻿/, ""));
+        if (!isJsonObject(parsed)) return { text, error: "is not a JSON object" };
         return { text, doc: parsed };
     } catch {
         return { text, error: "is not valid JSON (comments are not supported)" };
     }
 }
 
-function serializeJson(doc: unknown, previous: string | null): string {
+function serializeJson(doc: JsonObject, previous: string | null): string {
     const eol = previous !== null && previous.includes("\r\n") ? "\r\n" : "\n";
     return JSON.stringify(doc, null, 2).replace(/\n/g, eol) + eol;
 }
@@ -200,7 +191,7 @@ function registerJson(host: JsonHost, opts: McpRegisterOptions): McpAction {
     const rootKey = rootKeyOf(host);
     const fresh = freshJsonEntry(host, opts);
     let previous: string | null = null;
-    let doc: Record<string, unknown> = {};
+    let doc: JsonObject = {};
     if (fs.existsSync(abs)) {
         const read = readJson(abs);
         if ("error" in read) {
@@ -215,19 +206,19 @@ function registerJson(host: JsonHost, opts: McpRegisterOptions): McpAction {
     }
 
     const servers = doc[rootKey];
-    if (servers !== undefined && !isPlainObject(servers)) {
+    if (servers !== undefined && !isJsonObject(servers)) {
         return { path: rel, op: "skipped", note: `"${rootKey}" is not an object; not touched` };
     }
-    const existing = isPlainObject(servers) ? servers.nreki : undefined;
+    const existing = servers?.nreki;
 
-    let next: Record<string, unknown>;
+    let next: JsonObject;
     let op: McpAction["op"];
     if (existing !== undefined) {
-        const ours = isPlainObject(existing) && launchesNreki(existing);
+        const ours = isJsonObject(existing) && launchesNreki(existing) ? existing : null;
         if (!ours && !opts.force) {
             return { path: rel, op: "skipped", note: "a \"nreki\" entry NREKI did not write is present (use --force to replace it)" };
         }
-        next = ours ? mergeJsonEntry(existing as Record<string, unknown>, fresh) : fresh;
+        next = ours ? mergeJsonEntry(ours, fresh) : fresh;
         if (canonical(existing) === canonical(next)) {
             return { path: rel, op: "skipped", note: `already registered (nreki@${opts.version})` };
         }
@@ -238,7 +229,7 @@ function registerJson(host: JsonHost, opts: McpRegisterOptions): McpAction {
     }
 
     if (!opts.dryRun) {
-        const out = { ...doc, [rootKey]: { ...(isPlainObject(servers) ? servers : {}), nreki: next } };
+        const out = { ...doc, [rootKey]: { ...servers, nreki: next } };
         writeText(abs, serializeJson(out, previous));
     }
     return { path: rel, op, note: op === "rewritten" ? `updated to nreki@${opts.version}` : undefined };
@@ -254,7 +245,7 @@ function unregisterJson(host: JsonHost, cwd: string, dryRun: boolean): McpAction
     if ("error" in read) return null;
     const rootKey = rootKeyOf(host);
     const servers = read.doc[rootKey];
-    if (!isPlainObject(servers) || !launchesNreki(servers.nreki)) return null;
+    if (!isJsonObject(servers) || !launchesNreki(servers.nreki)) return null;
 
     const rest = { ...servers };
     delete rest.nreki;

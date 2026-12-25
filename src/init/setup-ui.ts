@@ -20,6 +20,7 @@ import crypto from "crypto";
 import http from "http";
 import { readFileSync } from "node:fs";
 import type { AddressInfo } from "net";
+import { jsonAt } from "../utils/json.js";
 import { checkVoyageKey, type VoyageKeyCheck } from "../utils/voyage-key.js";
 import { isSpanish, type DialogTexts, type VoyageChoice } from "./voyage-prompt.js";
 
@@ -315,9 +316,10 @@ export function createSetupUiController(opts: {
                 if (pathname === "/api/submit") {
                     ctrl.opened = true;
                     opts.onOpened?.();
-                    const parsed = JSON.parse(rawBody ?? "{}") as { action?: string; key?: string };
+                    const sent = JSON.parse(rawBody ?? "{}");
+                    const action = jsonAt(sent, "action"), typedKey = jsonAt(sent, "key");
 
-                    if (parsed.action === "local") {
+                    if (action === "local") {
                         const outcome: SetupUiOutcome = { choice: { kind: "local" } };
                         ctrl.outcome = outcome;
                         opts.onFinish?.(outcome);
@@ -333,7 +335,7 @@ export function createSetupUiController(opts: {
                         };
                     }
 
-                    if (parsed.action === "use-saved") {
+                    if (action === "use-saved") {
                         const outcome: SetupUiOutcome = { choice: { kind: "use-saved" } };
                         ctrl.outcome = outcome;
                         opts.onFinish?.(outcome);
@@ -349,8 +351,8 @@ export function createSetupUiController(opts: {
                         };
                     }
 
-                    if (parsed.action === "key" && typeof parsed.key === "string") {
-                        const key = parsed.key.trim();
+                    if (action === "key" && typeof typedKey === "string") {
+                        const key = typedKey.trim();
                         if (!/^[\x21-\x7e]{8,256}$/.test(key)) {
                             return {
                                 status: 200,
