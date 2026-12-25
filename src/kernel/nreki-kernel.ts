@@ -828,7 +828,9 @@ export class NrekiKernel {
     ): Promise<NrekiInterceptResult> {
         await this.flushExternalChangesLocked();
         const isBehind = ({ targetFile }: NrekiEdit): boolean => this.tsBackend.isBehind(this.toPosix(path.resolve(this.projectRoot, targetFile)));
-        if (this.mode === "project" && this.mutatedFiles.size === 0 && (this.projectBaselineStale || edits.some(isBehind))) {
+        // Taking an edit back reads the tsconfig again: a file that came or went without a word enters the program then.
+        if (this.mode === "project" && this.mutatedFiles.size === 0
+            && (this.projectBaselineStale || edits.some(isBehind) || this.tsBackend.isBaselineOld(new Set()))) {
             this.tsBackend.updateProgram(this.takeCheckedBuild());
             this.tsBackend.captureBaseline(undefined, this.mode);
             this.projectBaselineStale = false;
@@ -940,6 +942,10 @@ export class NrekiKernel {
             };
             for (const posixPath of explicitlyEditedFiles) {
                 ensurePreExistingInRoots(posixPath);
+            }
+            // One that the edit deletes too: whoever imports it had no error until now.
+            for (const { targetFile, proposedContent } of this.mode === "hologram" ? [] : edits) {
+                if (proposedContent === null) ensurePreExistingInRoots(this.toPosix(path.resolve(this.projectRoot, targetFile)));
             }
 
             if (this.mode === "file") {

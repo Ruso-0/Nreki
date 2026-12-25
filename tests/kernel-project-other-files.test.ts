@@ -235,6 +235,23 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
         expect(errorsOf(await checkFile(kernel, "src/alone.ts", `${broken}export const more: string = 1;\n`))).toEqual(["src/alone.ts TS2322"]);
     });
 
+    it.each([["nothing", undefined], ["a good edit", "export const alone = 2;\n"], ["a refused one", 'export const alone: number = "";\n']])(
+        "notes the errors that a file brings when it comes back and nobody says so, with %s in between", async (_between, other) => {
+        const { root } = project(options, { ...FILES, "src/alone.ts": "export const alone = 1;\n", "src/types.ts": OTHER_TYPE });
+        fs.rmSync(path.join(root, "src/types.ts"));
+        const kernel = start(root);
+        fs.writeFileSync(path.join(root, "src/types.ts"), OTHER_TYPE); // git checkout
+        const said = async (targetFile: string, proposedContent: string | null): Promise<string[] | "yes"> => {
+            const result = await kernel.interceptAtomicBatch([{ targetFile, proposedContent }]);
+            await kernel.rollbackAll();
+            return result.safe ? "yes" : errorsOf(result);
+        };
+        if (other !== undefined) await said("src/alone.ts", other);
+        // It breaks builds.ts and reads.ts as it is: that is not of the edit.
+        for (let time = 0; time < 2; time++) expect(await said("src/types.ts", `${OTHER_TYPE}export const more = 1;\n`)).toBe("yes");
+        expect(await said("src/types.ts", null)).toEqual(["src/builds.ts TS2307", "src/passes.ts TS2307"]);
+    }, 60_000);
+
     it("does not trust the errors that another session saved to refuse an edit", async () => {
         const { root, kernel } = project(options, ADDED);
         await kernel.interceptAtomicBatch([{ targetFile: "src/alone.ts", proposedContent: ALONE.replace("1", "2") }]);
