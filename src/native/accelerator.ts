@@ -46,11 +46,10 @@ interface NativeBinding {
     dotTopK(matrix: Int8Array, dim: number, query: Float64Array, k: number): { indices: number[]; scores: number[] };
 }
 
-function isBinding(mod: unknown): mod is NativeBinding {
-    if (typeof mod !== "object" || mod === null) return false;
-    const m = mod as Record<string, unknown>;
-    return typeof m.abiVersion === "function" && typeof m.RegexScanner === "function" && typeof m.dotTopK === "function";
-}
+const isBinding = (addon: object): addon is NativeBinding =>
+    "abiVersion" in addon && typeof addon.abiVersion === "function" &&
+    "RegexScanner" in addon && typeof addon.RegexScanner === "function" &&
+    "dotTopK" in addon && typeof addon.dotTopK === "function";
 
 /** The addon's file name for this platform, as napi-rs names it. */
 export function addonFileName(platform: string = process.platform, arch: string = process.arch): string {
@@ -80,9 +79,10 @@ function loadBinding(): NativeBinding | null {
     } catch {
         return null; // not built for this platform
     }
-    let mod: unknown;
+    let mod: object;
     try {
-        mod = createRequire(import.meta.url)(file);
+        const load: (addon: string) => object = createRequire(import.meta.url);
+        mod = load(file);
     } catch (err) {
         logger.warn(`Native accelerator ${file} failed to load (JavaScript runs): ${err instanceof Error ? err.message : String(err)}`);
         return null;
@@ -110,7 +110,7 @@ export function nativeBackend(): "rust-napi" | "js-fallback" {
 /** Sets of UTF-16 code units: sorted, disjoint [first, last] ranges within the BMP. */
 type CodeSet = ReadonlyArray<readonly [number, number]>;
 
-function codeSet(ranges: Iterable<readonly [number, number]>): CodeSet {
+function codeSet(ranges: Iterable<readonly [number, number], void, void>): CodeSet {
     const out: Array<[number, number]> = [];
     for (const [lo, hi] of [...ranges].sort((a, b) => a[0] - b[0])) {
         const last = out[out.length - 1];

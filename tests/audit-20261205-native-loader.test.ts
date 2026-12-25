@@ -18,11 +18,11 @@ vi.mock("module", async (importOriginal) => {
     return {
         ...actual,
         createRequire: (from: string | URL) => {
-            const real = actual.createRequire(from);
+            const real = actual.createRequire(from), load: (id: string) => object = real;
             return Object.assign((id: string) => {
                 requested.push(id);
                 if (requireFails && (id.endsWith(".node") || id.startsWith("@nreki/"))) throw new Error(`Cannot find module '${id}'`);
-                return real(id);
+                return load(id);
             }, real);
         },
     };

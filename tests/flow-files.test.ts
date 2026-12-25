@@ -175,7 +175,7 @@ describe("the syntax of a Flow file", () => {
     });
 
     it("code nested past what the parsers can follow takes good edits and refuses broken ones", async () => {
-        for (const long of [Array(20_000).fill("'a'").join(" + "), "[".repeat(500) + "1" + "]".repeat(500)]) {
+        for (const long of [new Array<string>(20_000).fill("'a'").join(" + "), "[".repeat(500) + "1" + "]".repeat(500)]) {
             const source = `const long = ${long};\nfunction f(a: ?string): number {\n  return 1;\n}\n`;
             expect(await valid(source.replace("return 1;", "return 2;"), source)).toBe(true);
             expect(await valid(source.replace("return 1;", "return (1;"), source)).toBe(false);

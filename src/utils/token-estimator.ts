@@ -59,8 +59,7 @@ function getEncoder(): import("tiktoken").Tiktoken | null {
     if (_encoderInitAttempted) return null;
     _encoderInitAttempted = true;
     try {
-        const _require = createRequire(import.meta.url);
-        const { get_encoding } = _require("tiktoken") as typeof import("tiktoken");
+        const { get_encoding } = createRequire(import.meta.url)("tiktoken");
         // o200k_base: the tokenizer of current OpenAI models (Codex) and of NREKI's
         // token-economy tests; cl100k_base set budgets in another unit.
         _encoder = get_encoding("o200k_base");
