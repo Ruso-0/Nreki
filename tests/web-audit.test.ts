@@ -36,7 +36,7 @@ it("waits while Chrome still holds DevToolsActivePort open (EBUSY on Windows CI)
         return step;
     };
     await expect(waitForDevToolsPort(root, AbortSignal.timeout(5_000), read)).resolves.toBe("53421");
-    expect(reads).toEqual(Array(5).fill("DevToolsActivePort"));
+    expect(reads).toEqual(new Array<string>(5).fill("DevToolsActivePort"));
 
     await expect(waitForDevToolsPort(root, AbortSignal.timeout(5_000), async () => { throw failing("EISDIR"); })).rejects.toThrow(/EISDIR/);
     await expect(waitForDevToolsPort(root, AbortSignal.timeout(200), async () => { throw failing("EBUSY"); })).rejects.toThrow(/timeout|aborted/i);
@@ -116,11 +116,11 @@ it("finds the page target on the browser's DevTools port", async () => {
 
 it("starts the audit browser without the OS keyring, and through the egress proxy when one is given", () => {
     const plain = auditBrowserArgs("audit-profile");
-    expect(plain).toEqual(expect.arrayContaining(["--user-data-dir=audit-profile", "--password-store=basic", "--use-mock-keychain"]));
+    for (const flag of ["--user-data-dir=audit-profile", "--password-store=basic", "--use-mock-keychain"]) expect(plain).toContain(flag);
     expect(plain.some(arg => arg.startsWith("--proxy-server="))).toBe(false);
     expect(plain.at(-1)).toBe("about:blank");
-    expect(auditBrowserArgs("audit-profile", "http://127.0.0.1:9"))
-        .toEqual(expect.arrayContaining(["--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=<-loopback>", "--password-store=basic"]));
+    const proxied = auditBrowserArgs("audit-profile", "http://127.0.0.1:9");
+    for (const flag of ["--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=<-loopback>", "--password-store=basic"]) expect(proxied).toContain(flag);
 });
 
 it("validates HTML targets before opening a browser and forwards HTTP URLs", async () => {

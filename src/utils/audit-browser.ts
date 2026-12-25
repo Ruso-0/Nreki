@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { isJsonObject, type Json, jsonAt, type JsonObject } from "./json.js";
 import { buildSafeChildEnv, killProcessTree, resolveExecutable } from "./safe-exec.js";
 
 export function findAuditBrowser(projectRoot: string): string | null {
@@ -38,8 +39,46 @@ export interface AuditEvent {
     };
 }
 
+const textIn = (value: Json | undefined): string | undefined => typeof value === "string" ? value : undefined;
+
+/** An argument of a console call: a primitive comes as its value, anything else with its description. */
+function consoleArgument(arg: Json): { value?: string | number | boolean; description?: string } {
+    const value = jsonAt(arg, "value");
+    return {
+        value: typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? value : undefined,
+        description: textIn(jsonAt(arg, "description")),
+    };
+}
+
+/** The fields the audit uses of what the browser says, each one checked. */
+function auditEvent(method: string, params: Json | undefined): AuditEvent {
+    const said = isJsonObject(params) ? params : {};
+    const text = textIn(jsonAt(said, "exceptionDetails", "text"));
+    const requestUrl = textIn(jsonAt(said, "request", "url")), responseUrl = textIn(jsonAt(said, "response", "url"));
+    const status = jsonAt(said, "response", "status");
+    return {
+        method,
+        params: {
+            type: textIn(said.type),
+            args: Array.isArray(said.args) ? said.args.map(consoleArgument) : undefined,
+            exceptionDetails: text === undefined ? undefined
+                : { text, exception: { description: textIn(jsonAt(said, "exceptionDetails", "exception", "description")) } },
+            name: textIn(said.name),
+            loaderId: textIn(said.loaderId),
+            requestId: textIn(said.requestId),
+            resourceType: textIn(said.resourceType),
+            request: requestUrl === undefined ? undefined : { url: requestUrl },
+            response: responseUrl === undefined || typeof status !== "number" ? undefined : { status, url: responseUrl },
+            errorText: textIn(said.errorText),
+            canceled: said.canceled === true,
+            url: textIn(said.url),
+        },
+    };
+}
+
 export interface AuditConnection {
-    send<T = void>(method: string, params?: object): Promise<T>;
+    /** What the browser answers to one command of its protocol. */
+    send(method: string, params?: JsonObject): Promise<JsonObject>;
     signal: AbortSignal;
 }
 
@@ -108,8 +147,14 @@ export class StartupProgress {
 }
 
 /** A startup that ran out of time, as opposed to a browser that exited or failed. */
-const startupTimedOut = (startup: AbortSignal): boolean =>
-    startup.aborted && (startup.reason as { name?: unknown } | undefined)?.name === "TimeoutError";
+function startupTimedOut(startup: AbortSignal): boolean {
+    try {
+        startup.throwIfAborted();
+        return false;
+    } catch (reason) {
+        return reason instanceof Error && reason.name === "TimeoutError";
+    }
+}
 
 /** The browser's last output for an error message; nothing when it printed nothing. */
 const stderrNote = (output: string): string => output ? `\nBrowser stderr (last 4 KB):\n${output}` : "";
@@ -179,9 +224,9 @@ export async function findAuditPage(
         progress.reach("asking /json/list for a page");
         for (;;) {
             try {
-                const tabs: { id: string; type: string }[] = await (await fetch("http://127.0.0.1:" + port + "/json/list", { signal: startup })).json();
-                const tab = tabs.find(target => target.type === "page");
-                if (tab) return { port, pageId: tab.id };
+                const tabs = await (await fetch("http://127.0.0.1:" + port + "/json/list", { signal: startup })).json();
+                const pageId = Array.isArray(tabs) ? jsonAt(tabs.find(target => jsonAt(target, "type") === "page"), "id") : undefined;
+                if (typeof pageId === "string") return { port, pageId };
             } catch (error) {
                 // A refused connection or a half-written list is asked again; an abort ends the wait.
                 if (startup.aborted) throw error;
@@ -248,30 +293,37 @@ export async function withAuditBrowser<T>(
         signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(AUDIT_RUN_MS)]);
 
         let nextId = 0;
-        const replies = new EventTarget();
-        const send = async <R>(method: string, params: object = {}): Promise<R> => {
+        /** The commands that wait for their reply, by number. */
+        const waiting = new Map<number, (reply: JsonObject) => void>();
+        const running = signal;
+        const cut = new Promise<never>((_, reject) => running.addEventListener("abort", () => {
+            try { running.throwIfAborted(); } catch (reason) { reject(reason); }
+        }, { once: true }));
+        cut.catch(() => undefined);
+        const send = async (method: string, params: JsonObject = {}): Promise<JsonObject> => {
+            running.throwIfAborted();
             const id = ++nextId;
-            const reply = once(replies, String(id), { signal });
+            const answered = new Promise<JsonObject>(resolve => waiting.set(id, resolve));
             ws.send(JSON.stringify({ id, method, params }));
-            const [event] = await reply;
-            const packet = (event as CustomEvent<{ error?: { message: string }; result: R }>).detail;
-            if (packet.error) throw new Error(method + ": " + packet.error.message);
-            return packet.result;
+            const reply = await Promise.race([answered, cut]);
+            if (reply.error) throw new Error(method + ": " + (textIn(jsonAt(reply, "error", "message")) ?? "the browser refused the command"));
+            return isJsonObject(reply.result) ? reply.result : {};
         };
-        ws.addEventListener("message", event => {
-            const packet = JSON.parse(String(event.data));
-            if (packet.id !== undefined) replies.dispatchEvent(new CustomEvent(String(packet.id), { detail: packet }));
-            else {
-                if (packet.method === "Fetch.requestPaused" && packet.params?.requestId) {
-                    const requestUrl = packet.params.request?.url;
-                    const permitted = typeof requestUrl === "string" && allowRequest(requestUrl, packet.params.resourceType);
-                    const method = permitted ? "Fetch.continueRequest" : "Fetch.failRequest";
-                    const params = permitted
-                        ? { requestId: packet.params.requestId }
-                        : { requestId: packet.params.requestId, errorReason: "BlockedByClient" };
-                    void send(method, params).catch(() => undefined);
+        ws.addEventListener("message", (event: MessageEvent<string | ArrayBuffer | Blob>) => {
+            const packet = typeof event.data === "string" ? JSON.parse(event.data) : null;
+            if (!isJsonObject(packet)) return;
+            if (typeof packet.id === "number") {
+                waiting.get(packet.id)?.(packet);
+                waiting.delete(packet.id);
+            } else if (typeof packet.method === "string") {
+                const heard = auditEvent(packet.method, packet.params);
+                const { requestId, request, resourceType } = heard.params;
+                if (heard.method === "Fetch.requestPaused" && requestId) {
+                    const permitted = request !== undefined && allowRequest(request.url, resourceType);
+                    void (permitted ? send("Fetch.continueRequest", { requestId })
+                        : send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" })).catch(() => undefined);
                 }
-                onEvent(packet);
+                onEvent(heard);
             }
         });
         return await inspect({
@@ -280,7 +332,7 @@ export async function withAuditBrowser<T>(
         });
     } catch (error) {
         if (signal === startup && startupTimedOut(startup)) throw startupTimeoutError(startupMs, progress, output());
-        if (signal.aborted) throw signal.reason;
+        signal.throwIfAborted();
         throw error;
     } finally {
         starting = false;

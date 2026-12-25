@@ -6,6 +6,7 @@
  * The client requests float output, then normalizes and quantizes vectors locally.
  */
 
+import { type Json, jsonAt } from "../utils/json.js";
 import { logger } from "../utils/logger.js";
 import { availableVoyageKey, readSavedVoyageKey } from "../utils/voyage-key.js";
 
@@ -116,21 +117,24 @@ export async function voyageEmbed(
             ...(limits ? { limits } : {}),
         };
     }
-    let json: { data?: Array<{ embedding?: number[]; index?: number }> };
+    let answer: Json;
     try {
-        json = (await res.json()) as typeof json;
+        answer = await res.json();
     } catch {
         return { ok: false, retryable: true, reason: "malformed JSON response" };
     }
     const mismatch = { ok: false, retryable: false, reason: "response did not match the request" } as const;
-    if (!Array.isArray(json?.data) || json.data.length !== texts.length) return mismatch;
+    const data = jsonAt(answer, "data");
+    if (!Array.isArray(data) || data.length !== texts.length) return mismatch;
     const vectors: Float32Array[] = new Array(texts.length);
     let dim: number | undefined;
-    for (const [i, row] of json.data.entries()) {
-        const at = row?.index ?? i;
-        const values = row?.embedding;
-        if (!Number.isInteger(at) || at < 0 || at >= texts.length || vectors[at] ||
-            !Array.isArray(values) || !values.length || !values.every(Number.isFinite)) return mismatch;
+    for (const [i, row] of data.entries()) {
+        const at = jsonAt(row, "index") ?? i;
+        const embedding = jsonAt(row, "embedding");
+        if (typeof at !== "number" || !Number.isInteger(at) || at < 0 || at >= texts.length || vectors[at] ||
+            !Array.isArray(embedding) || !embedding.length) return mismatch;
+        const values = embedding.filter(value => typeof value === "number");
+        if (values.length !== embedding.length || !values.every(Number.isFinite)) return mismatch;
         dim ??= values.length;
         if (values.length !== dim) return mismatch;
         vectors[at] = new Float32Array(values);

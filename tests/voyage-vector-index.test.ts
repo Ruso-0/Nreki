@@ -14,6 +14,7 @@ import { NrekiEngine } from "../src/engine.js";
 import { NrekiDB } from "../src/database.js";
 import { VectorIndex } from "../src/search/vector-index.js";
 import { resolveVoyageConfig } from "../src/search/voyage.js";
+import { voyageRequest, type VoyageRequest } from "./voyage-request.js";
 
 const FILES: Record<string, string> = {
     "src/guard/limits.ts":
@@ -39,11 +40,10 @@ function conceptVector(text: string): number[] {
     return v;
 }
 
-type Body = { input: string[]; model: string; input_type: string };
 function voyageMock(status = 200) {
-    const calls: Body[] = [];
+    const calls: VoyageRequest[] = [];
     const fn = vi.fn(async (_url: string, init: { body: string }) => {
-        const body = JSON.parse(init.body) as Body;
+        const body = voyageRequest(init.body);
         calls.push(body);
         if (status !== 200) return { ok: false, status, headers: new Headers(), json: async () => ({}) };
         return {
@@ -237,7 +237,7 @@ describe("Voyage semantic index (opt-in)", () => {
 
         optIn();
         vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { body: string }) => {
-            const body = JSON.parse(init.body) as Body;
+            const body = voyageRequest(init.body);
             const vecFor = (text: string): number[] => {
                 if (body.input_type === "query") return [1, 0, 0, 0];
                 if (text.includes("suppression-guard.ts")) return [0.98, 0.20, 0, 0];
@@ -316,7 +316,7 @@ describe("Voyage semantic index (opt-in)", () => {
                 first = false;
                 return { ok: false, status: 429, headers: new Headers(), json: async () => ({}) };
             }
-            const body = JSON.parse(init.body) as Body;
+            const body = voyageRequest(init.body);
             return { ok: true, status: 200, headers: new Headers(), json: async () => ({ data: body.input.map((t, index) => ({ index, embedding: conceptVector(t) })) }) };
         }));
         const index = new VectorIndex(db, { apiKey: "k", model: "voyage-code-4" }, dir, { retryBaseMs: 1 });
@@ -348,7 +348,7 @@ describe("Voyage semantic index (opt-in)", () => {
         const accepted: number[] = [];
         let recent: Array<{ at: number; tokens: number }> = [];
         vi.stubGlobal("fetch", vi.fn(async (_u: string, init: { body: string }) => {
-            const body = JSON.parse(init.body) as Body;
+            const body = voyageRequest(init.body);
             const tokens = Math.ceil(body.input.reduce((n, t) => n + t.length, 0) / 3.5);
             const now = Date.now();
             recent = recent.filter(r => now - r.at < WINDOW);

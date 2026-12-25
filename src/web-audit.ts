@@ -3,6 +3,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { safePath } from "./utils/path-jail.js";
 import { type AuditEvent, findAuditBrowser, withAuditBrowser } from "./utils/audit-browser.js";
+import { jsonAt } from "./utils/json.js";
 import { auditLayout } from "./utils/audit-layout.js";
 import { withAuditTarget } from "./utils/audit-target.js";
 import { auditEgressPolicy, privateAuditsEnabled, startEgressProxy, stripBrackets } from "./utils/audit-egress.js";
@@ -268,10 +269,12 @@ export async function auditWebPage(root: string, target: WebAuditOptions): Promi
             await send("Emulation.setDeviceMetricsOverride", {
                 width: firstVp.width, height: firstVp.height, deviceScaleFactor: 1, mobile: false,
             });
-            const nav = await send<{ frameId: string; loaderId?: string; errorText?: string }>("Page.navigate", { url });
-            if (nav.errorText) throw new Error("Navigation failed: " + nav.errorText);
+            const nav = await send("Page.navigate", { url });
+            if (typeof nav.errorText === "string" && nav.errorText) throw new Error("Navigation failed: " + nav.errorText);
+            const { loaderId } = nav;
+            const pending = (): boolean => typeof loaderId === "string" && loaderId !== "" && !loaded.has(loaderId);
             const started = Date.now();
-            while (nav.loaderId && !loaded.has(nav.loaderId) && Date.now() - started < 10_000) {
+            while (pending() && Date.now() - started < 10_000) {
                 await delay(50, undefined, { signal });
             }
             // Capture initial asynchronous resource/font loads without waiting for streaming connections.
@@ -280,7 +283,7 @@ export async function auditWebPage(root: string, target: WebAuditOptions): Promi
             while (Date.now() - Math.max(lastActivity, settled) < 250 && Date.now() - settled < maxSettleMs) {
                 await delay(50, undefined, { signal });
             }
-            const world = await send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId: nav.frameId, worldName: "nreki-audit" });
+            const world = await send("Page.createIsolatedWorld", { frameId: nav.frameId, worldName: "nreki-audit" });
             // Let decoded @font-face faces settle before measuring text metrics and overflow.
             await send("Runtime.evaluate", {
                 contextId: world.executionContextId,
@@ -301,18 +304,19 @@ export async function auditWebPage(root: string, target: WebAuditOptions): Promi
                         awaitPromise: true,
                     }).catch(() => undefined);
                 }
-                const layout = await send<{ result: { value?: string }; exceptionDetails?: { text: string } }>("Runtime.evaluate", {
+                const layout = await send("Runtime.evaluate", {
                     contextId: world.executionContextId, expression: auditLayout, returnByValue: true,
                 });
-                if (layout.exceptionDetails || typeof layout.result.value !== "string") {
-                    throw new Error("Could not inspect document layout: " + (layout.exceptionDetails?.text ?? "missing layout result"));
+                const report = jsonAt(layout, "result", "value"), failure = jsonAt(layout, "exceptionDetails", "text");
+                if (layout.exceptionDetails || typeof report !== "string") {
+                    throw new Error("Could not inspect document layout: " + (typeof failure === "string" ? failure : "missing layout result"));
                 }
-                layoutReports.push(layout.result.value);
+                layoutReports.push(report);
             }
 
             return [
                 "Web audit — " + (target.path ?? displayUrl(url)),
-                ...(nav.loaderId && !loaded.has(nav.loaderId) ? ["Partial observation: page load is still pending."] : []),
+                ...(pending() ? ["Partial observation: page load is still pending."] : []),
                 "Console errors: " + consoleCount, ...consoleErrors.map(line => "  " + line),
                 "Failed resources: " + resourceCount, ...resourceErrors.map(line => "  " + line),
                 ...(blockedFontCount > 0

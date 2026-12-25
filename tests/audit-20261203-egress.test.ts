@@ -154,7 +154,7 @@ describe("F4: the egress policy, address by address", () => {
             req.on("connect", (res, socket) => resolve({ status: res.statusCode ?? 0, body: "", socket }));
             req.on("response", res => {
                 let body = "";
-                res.on("data", c => { body += c; });
+                res.on("data", (c: Buffer) => { body += String(c); });
                 res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
             });
             req.on("error", reject);

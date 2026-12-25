@@ -10,6 +10,7 @@ import { handleContext } from "../src/handlers/context-pack.js";
 import { handleStatus } from "../src/handlers/guard.js";
 import { TokenMonitor } from "../src/monitor.js";
 import type { RouterDependencies } from "../src/router.js";
+import { voyageRequest } from "./voyage-request.js";
 
 function textOf(r: { content: Array<{ text?: string }> }): string {
     return r.content.map(c => c.text ?? "").join("\n");
@@ -233,19 +234,18 @@ describe("Field report fixes: fast_grep pipe alternation, CSS context coupling, 
         let failQuery = false;
         let wrongDim = true;
         vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-            const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string[]; input_type?: string; documents?: string[] };
+            const body = voyageRequest(init?.body);
             if (String(url).endsWith("/rerank")) {
-                return Response.json({ data: body.documents!.map((_, index) => ({ index, relevance_score: 1 / (index + 1) })) });
+                return Response.json({ data: body.documents.map((_, index) => ({ index, relevance_score: 1 / (index + 1) })) });
             }
-            if (body.input?.[0].includes("malformed reply")) return Response.json({ data: {} });
-            if (body.input?.[0] === "temporary dimension change" && wrongDim) {
+            if (body.input[0].includes("malformed reply")) return Response.json({ data: {} });
+            if (body.input[0] === "temporary dimension change" && wrongDim) {
                 return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
             }
             if (body.input_type === "query" && failQuery) {
                 return new Response("rate limit", { status: 429, headers: { "retry-after": "5" } });
             }
-            const inputs = body.input ?? [];
-            const data = inputs.map((text, index) => {
+            const data = body.input.map((text, index) => {
                 const vec = new Array<number>(8).fill(0.1);
                 if (/grid|column|verific|contact-layout/i.test(text)) vec[0] = 0.95;
                 else vec[1] = 0.95;
