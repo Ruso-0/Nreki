@@ -7,18 +7,16 @@ import { NrekiEngine } from "../src/engine.js";
 import { TokenMonitor } from "../src/monitor.js";
 import type { RouterDependencies } from "../src/router.js";
 
-/** Nothing is started: the engine reads no file and opens no index until something asks it to. */
-export const routerParts = (root: string): RouterDependencies => ({
-    engine: new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] }),
-    monitor: new TokenMonitor(),
-    sandbox: new AstSandbox(),
-    circuitBreaker: new CircuitBreaker(),
-});
+/** The engine does not start when the router asks it to, so it opens no index and leaves nothing on the disk. */
+export function routerParts(root: string): RouterDependencies {
+    const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
+    vi.spyOn(engine, "initialize").mockResolvedValue(undefined);
+    return { engine, monitor: new TokenMonitor(), sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker() };
+}
 
 /** The same, with an engine that answers every question at once, as if it had indexed ten files. */
 export function answeringRouterParts(root: string, answers: { search: Awaited<ReturnType<NrekiEngine["search"]>>; mapText: string }): RouterDependencies {
     const parts = routerParts(root), { engine } = parts;
-    vi.spyOn(engine, "initialize").mockResolvedValue(undefined);
     vi.spyOn(engine, "search").mockResolvedValue(answers.search);
     vi.spyOn(engine, "getStats").mockReturnValue({
         filesIndexed: 10, totalChunks: 100, totalRawChars: 1000, totalShorthandChars: 400, compressionRatio: 0.6, watchedPaths: ["/test"],

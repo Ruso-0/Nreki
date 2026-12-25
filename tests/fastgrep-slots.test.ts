@@ -6,17 +6,19 @@ it("invalidates one path without scanning unrelated slots after each append", ()
     const cache = new FastGrepRAMCache();
     cache.appendChunks(Array.from({ length: 4096 }, (_, i): FastGrepCacheRow => [i + 1, `file${i}.ts`, "f", 1, "f()"]));
     let probes = 0;
-    /** Counts every look at one of the 4096 rows of a column. */
-    const countReads = (column: string[]): void => column.forEach((text, i) => {
-        Object.defineProperty(column, i, { get: (): string => { probes++; return text; }, set: (next: string) => { text = next; } });
+    /** Counts every look at the rows of a column, from one on. */
+    const countReads = (column: string[], from: number): void => column.slice(from).forEach((text, i) => {
+        Object.defineProperty(column, from + i, { get: (): string => { probes++; return text; }, set: (next: string) => { text = next; } });
     });
-    countReads(cache.paths);
-    countReads(cache.rawCodes);
+    countReads(cache.paths, 0);
+    countReads(cache.rawCodes, 0);
     for (let i = 0; i < 16; i++) {
         const file = `file${i}.ts`;
         cache.tombstoneByPath(file);
         cache.tombstoneByPath(file);
         cache.appendChunks([[5000 + i, file, "g", 1, "g()"]]);
+        countReads(cache.paths, 4096 + i);
+        countReads(cache.rawCodes, 4096 + i);
         expect(cache.slotsByFile().get(file)).toEqual([4096 + i]);
     }
     expect(cache.tombstoneCount).toBe(16);

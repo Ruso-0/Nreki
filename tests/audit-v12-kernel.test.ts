@@ -388,6 +388,7 @@ describe("kernel helpers hardened by the audit", () => {
         expect(before).toBeDefined();
         await kernel.interceptAtomicBatch([{ targetFile: a, proposedContent: "export const a = 2;\n" }]);
         await kernel.commitToDisk();
+        expect(version()).toBeDefined();
         expect(version()).not.toBe(before);
     });
 

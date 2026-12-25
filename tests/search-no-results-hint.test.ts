@@ -22,7 +22,6 @@ import os from "os";
 
 function depsWithEmptySearch(tmpDir: string, hasIndexed: boolean): RouterDependencies {
     const deps = routerParts(tmpDir);
-    vi.spyOn(deps.engine, "initialize").mockResolvedValue(undefined);
     vi.spyOn(deps.engine, "hasIndexedFiles").mockReturnValue(hasIndexed);
     vi.spyOn(deps.engine, "hasFreshIndex").mockReturnValue(hasIndexed);
     vi.spyOn(deps.engine, "ensureIndexedBackground").mockReturnValue(false);
