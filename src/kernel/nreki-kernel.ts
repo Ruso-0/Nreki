@@ -15,6 +15,7 @@ import { TsCompilerWrapper, isAdditiveDeclarationChange } from "./backends/ts-co
 import type { LspSidecarBase } from "./backends/lsp-sidecar-base.js";
 import { AsyncMutex } from "./mutex.js";
 import type { OtherConfigImpact } from "./other-configs.js";
+import { jsonProperty, readJson } from "./project-config.js";
 import type {
     NrekiStructuredError, NrekiEdit,
     NrekiInterceptResult, LspDependentsCoverage,
@@ -2659,22 +2660,15 @@ export class NrekiKernel {
 
     private pythonStubRoots(): string[] {
         const roots = new Set([this.projectRoot, path.posix.join(this.projectRoot, "src")]);
-        const config = path.posix.join(this.projectRoot, "pyrightconfig.json");
-        if (ts.sys.fileExists(config)) {
-            const data = ts.readConfigFile(config, ts.sys.readFile).config;
-            const addPaths = (values: unknown): void => {
-                if (!Array.isArray(values)) return;
-                for (const item of values) {
-                    if (typeof item === "string") roots.add(this.resolvePosixPath(item));
-                }
-            };
-            addPaths(data?.extraPaths);
-            if (Array.isArray(data?.executionEnvironments)) {
-                for (const env of data.executionEnvironments) {
-                    if (typeof env?.root === "string") roots.add(this.resolvePosixPath(env.root));
-                    addPaths(env?.extraPaths);
-                }
-            }
+        const config = readJson(path.posix.join(this.projectRoot, "pyrightconfig.json"));
+        const items = (list?: ts.Expression): readonly ts.Expression[] => list && ts.isArrayLiteralExpression(list) ? list.elements : [];
+        const add = (folder?: ts.Expression): void => {
+            if (folder && ts.isStringLiteral(folder)) roots.add(this.resolvePosixPath(folder.text));
+        };
+        for (const folder of items(jsonProperty(config, "extraPaths"))) add(folder);
+        for (const env of items(jsonProperty(config, "executionEnvironments"))) {
+            add(jsonProperty(env, "root"));
+            for (const folder of items(jsonProperty(env, "extraPaths"))) add(folder);
         }
         return [...roots];
     }
