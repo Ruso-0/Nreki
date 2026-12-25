@@ -9,6 +9,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import picomatch from "picomatch";
 import * as ts from "typescript";
 import { toPosix } from "../utils/to-posix.js";
 
@@ -21,6 +22,10 @@ export interface ProjectConfig {
     errors: ts.Diagnostic[];
     /** The file cannot be read, or there is a mistake in its JSON. */
     error: ts.Diagnostic | undefined;
+    /** Whether what it leaves out has the value of TypeScript 6 or 7: `strict`, and no `@types` package by itself. */
+    assumesNew: boolean;
+    /** Whether it does not say which packages of types it wants. */
+    leavesTypes: boolean;
     /** Whether it would read otherwise now: it changed, one that it extends did, or the project's TypeScript did. */
     isOld: () => boolean;
 }
@@ -230,15 +235,17 @@ function defaultModule(target: ts.ScriptTarget): ts.ModuleKind {
 }
 
 /** The options as TypeScript 6 or 7 understands them, for TypeScript 5. */
-function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScript, base: string): void {
+function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScript, base: string, governs: boolean): void {
     const target = options.charset, names = options.mapRoot;
     delete options.charset;
     delete options.mapRoot;
-    options.strict ??= true;
-    options.alwaysStrict ??= true;
+    if (governs) {
+        options.strict ??= true;
+        options.alwaysStrict ??= true;
+        options.noUncheckedSideEffectImports ??= true;
+    }
     options.esModuleInterop ??= true;
     options.allowSyntheticDefaultImports ??= true;
-    options.noUncheckedSideEffectImports ??= true;
     // For a target that TypeScript 5 does not know, `esnext` takes its place and this one keeps what it means for `module`.
     options.module ??= options.target !== undefined && target && isKnownTarget(target) ? defaultModule(options.target) : ts.ModuleKind.ES2022;
     options.target ??= ts.ScriptTarget.ESNext;
@@ -251,7 +258,7 @@ function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScrip
         const all = ts.getAutomaticTypeDirectiveNames({ ...options, types: undefined }, ts.sys);
         options.types = [...new Set([...all, ...options.types.filter(name => name !== "*")])];
     }
-    options.types ??= [];
+    if (governs) options.types ??= [];
 
     // Its libraries name others that TypeScript 5 does not know, which it would report in them.
     options.skipDefaultLibCheck ??= true;
@@ -262,11 +269,17 @@ function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScrip
     options.libReplacement = false; // done here: TypeScript 5 does not find them by a path
 }
 
+const parseConfig = (file: string, text: string | undefined, base: string, host: ts.ParseConfigHost): ts.ParsedCommandLine =>
+    ts.parseJsonSourceFileConfigFileContent(ts.parseJsonText(toPosix(file), text ?? "{}"), host, base, undefined, file);
+
 /** "Unknown compiler option", with a similar name and without one. */
 const UNKNOWN_OPTION = new Set([5023, 5025]);
 
-/** The options and the files of a tsconfig, with what its project's TypeScript understands. */
-export function readProjectConfig(file: string, base: string, host: ts.ParseConfigHost = ts.sys): ProjectConfig {
+/**
+ * The options and the files of a tsconfig, with what its project's TypeScript understands. `governs`: whether it is the
+ * one of the files that are checked with it. When it is of others, what it leaves out forbids them nothing.
+ */
+export function readProjectConfig(file: string, base: string, host: ts.ParseConfigHost = ts.sys, governs = true): ProjectConfig {
     const folder = path.dirname(file), version = projectTypeScript(folder), isNew = version !== undefined && version.major >= 6;
     const texts = new Map<string, string | undefined>();
     const read = (name: string): string | undefined => {
@@ -274,21 +287,88 @@ export function readProjectConfig(file: string, base: string, host: ts.ParseConf
         texts.set(name, text);
         return isNew ? keepNames(text) : text;
     };
-    const text = read(file);
-    const { options, fileNames, projectReferences, errors } = ts.parseJsonSourceFileConfigFileContent(
-        ts.parseJsonText(toPosix(file), text ?? "{}"), { ...host, readFile: read }, base, undefined, file,
-    );
+    const text = read(file), { options, fileNames, projectReferences, errors } = parseConfig(file, text, base, { ...host, readFile: read });
     const config: ProjectConfig = {
         // A copy: TypeScript hides the text of the file in the options, and with it reports their errors in another way.
         options: { ...options }, fileNames, projectReferences, errors, error: jsonMistake(file, () => text),
+        assumesNew: isNew && governs, leavesTypes: options.types === undefined,
         isOld: () => [...texts].some(([name, was]) => host.readFile(name) !== was)
             || JSON.stringify(projectTypeScript(folder)) !== JSON.stringify(version),
     };
     if (isNew) {
-        writeOutDefaults(config.options, version, base);
+        writeOutDefaults(config.options, version, base, governs);
         config.errors = errors.filter(e => !UNKNOWN_OPTION.has(e.code)); // it can be an option that came after TypeScript 5
     }
     return config;
+}
+
+/** The folders of packages, that a wildcard does not enter: only a path that names them does. */
+const PACKAGE_FOLDER = /(?:^|\/)(?:node_modules|bower_components|jspm_packages)\//i;
+
+/** Whether a config selects a file, that does not need to be there yet. It lists no folder. */
+export function selects(config: string, base: string, file: string): boolean {
+    const keyOf = (name: string): string => {
+        const posix = toPosix(path.resolve(name));
+        return ts.sys.useCaseSensitiveFileNames ? posix : posix.toLowerCase();
+    };
+    const wanted = keyOf(file), text = ts.sys.readFile(config);
+    const { fileNames } = parseConfig(config, text, base, {
+        useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
+        readFile: name => ts.sys.readFile(name),
+        fileExists: name => keyOf(name) === wanted || ts.sys.fileExists(name),
+        readDirectory: (rootDir, extensions, excludes, includes) => {
+            if (extensions.length > 0 && !extensions.some(ext => wanted.endsWith(ext.toLowerCase()))) return [];
+            const root = keyOf(rootDir).replace(/\/+$/, ""), relative = path.posix.relative(root, wanted);
+            const matches = (spec: string): boolean => {
+                const pattern = path.posix.relative(root, keyOf(path.resolve(rootDir, spec.replace(/[\\/]+$/, "") || ".")));
+                const last = path.posix.basename(pattern);
+                const isFolder = /[\\/]$/.test(spec) || pattern === "" || (!last.includes("*") && !last.includes("?") && !/\.[^.]+$/.test(last));
+                return picomatch.isMatch(relative, pattern === "" ? "**/*" : isFolder ? `${pattern}/**/*` : pattern, { dot: false });
+            };
+            const enters = PACKAGE_FOLDER.test(relative) ? includes.filter(spec => PACKAGE_FOLDER.test(`${toPosix(spec)}/`)) : includes;
+            return enters.some(matches) && !(excludes ?? []).some(matches) ? [toPosix(path.resolve(file))] : [];
+        },
+    });
+    return !jsonMistake(config, () => text) && fileNames.some(name => keyOf(path.resolve(base, name)) === wanted);
+}
+
+/** Whether a config says itself which files are its own. When it does not, they are all the ones below it. */
+function namesFiles(config: string): boolean {
+    const written = readJson(config);
+    return (jsonProperty(written, "include") ?? jsonProperty(written, "files")) !== undefined;
+}
+
+/** Whether a config says itself that a file is its own. */
+export const isNamedBy = (config: string, file: string): boolean => namesFiles(config) && selects(config, path.dirname(config), file);
+
+/** Whether some files are below a config of their own, as the packages of a monorepo. The config of a project that has no files points to others. */
+export function haveOwnConfig(files: readonly string[], base: string): boolean {
+    const seen = new Set([toPosix(path.resolve(base))]);
+    return files.length === 0 || files.some(file => {
+        for (let folder = path.posix.dirname(file); !seen.has(folder); folder = path.posix.dirname(folder)) {
+            if (["tsconfig.json", "jsconfig.json"].some(name => ts.sys.fileExists(path.posix.join(folder, name)))) return true;
+            seen.add(folder);
+        }
+        return false;
+    });
+}
+
+/**
+ * The nearest config that selects a file, up to the root of the project: the one that an editor goes by when it is a
+ * `tsconfig.json`. The rest of a folder (`tsconfig.spec.json`) count when they name their files, which the base of others
+ * does not. The one of ESLint is not to check types with.
+ */
+export function configOf(file: string, root: string): string | undefined {
+    const top = path.resolve(root);
+    for (let folder = path.dirname(path.resolve(file)); ; folder = path.dirname(folder)) {
+        const others = ts.sys.readDirectory(folder, [".json"], undefined, ["tsconfig.*.json", "jsconfig.*.json"], 1)
+            .map(name => path.basename(name)).filter(name => !/\beslint\b/i.test(name)).sort();
+        for (const name of ["tsconfig.json", "jsconfig.json", ...others]) {
+            const config = path.join(folder, name);
+            if (ts.sys.fileExists(config) && (!others.includes(name) || namesFiles(config)) && selects(config, folder, file)) return config;
+        }
+        if (path.relative(top, folder) === "" || path.dirname(folder) === folder) return undefined;
+    }
 }
 
 /** The library file that goes with some options. The others are looked for in its folder, which can be the project's. */

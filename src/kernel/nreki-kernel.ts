@@ -1234,8 +1234,8 @@ export class NrekiKernel {
             if (canLookAgain && this.tsBackend.isBaselineOld(new Set([...rollbackState.keys(), ...this.mutatedFiles]))) return await lookAgain();
 
             // BUG 3 FIXED: Compute AI errors exactly ONCE.
-            const originalFatalErrors = withoutEnvironmentErrors(
-                await this.tsBackend.getDiagnostics(filesToEvaluate, explicitlyEditedFiles, this.mode), this.projectRoot);
+            const textsBefore = new Map([...rollbackState].map(([file, { content }]) => [file, content]));
+            const originalFatalErrors = await this.errorsOf(filesToEvaluate, explicitlyEditedFiles, textsBefore);
             /** Whether a file has errors that another session did not save: a global that it uses can have gone since. */
             const hasUnsavedErrors = (file: string): boolean => {
                 const program = buildBefore?.getProgram(), sf = program?.getSourceFile(file);
@@ -1297,7 +1297,7 @@ export class NrekiKernel {
                 const tHealStart = performance.now();
                 const healing = allowHealing ? await this.phase4_healingCascade(
                     originalFatalErrors, explicitlyEditedFiles, filesToEvaluate, transactionMutated,
-                    sidecarResult.sidecarBaselines,
+                    sidecarResult.sidecarBaselines, textsBefore,
                 ) : { healed: false, appliedFixes: [], newlyTouchedFiles: new Set<string>(), finalErrors: originalFatalErrors };
 
                 if (healing.healed) {
@@ -1335,7 +1335,8 @@ export class NrekiKernel {
                     for (const f of healing.newlyTouchedFiles) finalEditedFiles.add(f);
                     const postContracts = await this.tsBackend.extractCanonicalTypes(finalEditedFiles);
                     const regressions = [
-                        ...this.tsBackend.computeTypeRegressions(preContracts, postContracts),
+                        ...await this.tsBackend.regressionsAsEachConfigSays(
+                            this.tsBackend.computeTypeRegressions(preContracts, postContracts), finalEditedFiles, textsBefore),
                         ...subconfigCheck.regressions,
                     ];
                     const evaluatedDependents = collectEvaluatedDependents();
@@ -1406,7 +1407,8 @@ export class NrekiKernel {
             // TTRD post-contracts (clean path)
             const postContracts = await this.tsBackend.extractCanonicalTypes(contractFiles);
             const regressions = [
-                ...this.tsBackend.computeTypeRegressions(preContracts, postContracts),
+                ...await this.tsBackend.regressionsAsEachConfigSays(
+                    this.tsBackend.computeTypeRegressions(preContracts, postContracts), contractFiles, textsBefore),
                 ...subconfigCheck.regressions,
             ];
             const evaluatedDependents = collectEvaluatedDependents();
@@ -1451,6 +1453,14 @@ export class NrekiKernel {
         } finally {
             clearTxId();
         }
+    }
+
+    /** What the edit in memory breaks. `before`: the edited files as they were, `undefined` for what the disk has. */
+    private async errorsOf(
+        filesToEvaluate: Set<string>, editedFiles: Set<string>, before: ReadonlyMap<string, string | null | undefined>,
+    ): Promise<NrekiStructuredError[]> {
+        const errors = withoutEnvironmentErrors(await this.tsBackend.getDiagnostics(filesToEvaluate, editedFiles, this.mode), this.projectRoot);
+        return withoutEnvironmentErrors(this.tsBackend.errorsAsEachConfigSays(errors, filesToEvaluate, before), this.projectRoot);
     }
 
     /** Validate a native tool's exact proposal without committing or auto-healing. */
@@ -1804,6 +1814,7 @@ export class NrekiKernel {
         filesToEvaluate: Set<string>,
         transactionMutated: Set<string>,
         sidecarBaselines: ReadonlyMap<LspSidecarBase, ErrorBaseline>,
+        before: ReadonlyMap<string, string | null | undefined>,
     ): Promise<{
         healed: boolean;
         appliedFixes: string[];
@@ -1859,7 +1870,7 @@ export class NrekiKernel {
                 recompileAndEvaluate: async (evalSet, editSet) => {
                     this.logicalTime += 1000;
                     this.tsBackend.updateProgram();
-                    return await this.tsBackend.getDiagnostics(evalSet, editSet, this.mode);
+                    return await this.errorsOf(evalSet, editSet, before);
                 },
                 executeRollback: (undoLog, isMacro) => {
                     for (const [p, state] of undoLog.entries()) {
