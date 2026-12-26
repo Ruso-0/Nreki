@@ -43,7 +43,7 @@ import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSel
 import { asError, messageOf } from "../utils/errors.js";
 import type { FastGrepHit } from "../database.js";
 import { present } from "../utils/present.js";
-import type { NrekiEngine } from "../engine.js";
+import type { GrepTally, NrekiEngine } from "../engine.js";
 
 /** Shown once when references lists a word that only appears inside a JS string. */
 const WEAK_JS_REF_NOTE = "[JS?] = the name only appears as a word inside a JS string: it may be data, not a class.";
@@ -73,7 +73,6 @@ const preview = (source: ShownText, from: number, to: number, lead = ""): LinePr
     ({ raw: lead + source.text.slice(from, to), show: () => lead + source.slice(from, to) });
 /** A line repeated this often is printed once, with every location. */
 const FAST_GREP_GROUP_MIN = 3;
-const FAST_GREP_GROUP_FILES = 40;
 /** Definitions shown with their body; the others are listed as locations. */
 const DEFINITION_BODIES = 3;
 
@@ -1438,15 +1437,17 @@ async function completeFastGrep(
     // index's rules (examined -1: not reported). Every search reads the same files: the largest
     // counts stand.
     const readCoverage = { examined: -1, skipped: 0, text: 0 };
+    const tally: GrepTally = { lines: new Map() };
     const runGrep = async (q: string, ignoreCase: boolean) => {
         const pattern = useRegex ? new RegExp(q, ignoreCase ? "im" : "m") : undefined;
         const coverage = { examined: -1, skipped: 0, text: 0 };
         try {
             // The project's text files NREKI does not index are searched too, after the code.
-            const hits = await navigationStage("searchMs", () => engine.fastGrep(q, fetchLimit, {
+            const hits = await navigationStage("searchMs", () => engine.fastGrep(q, groupBy ? fetchLimit : limit, {
                 ignoreCase, scopePath, regex: useRegex, pattern, ...(warming ? { onlyFiles: warming.files } : {}),
-                text: true, coverage, accepts,
+                text: true, coverage, accepts, tally: groupBy ? undefined : tally,
             }));
+            if (tally.interrupted) regexFailure = tally.interrupted;
             readCoverage.examined = Math.max(readCoverage.examined, coverage.examined);
             readCoverage.skipped = Math.max(readCoverage.skipped, coverage.skipped);
             readCoverage.text = Math.max(readCoverage.text, coverage.text);
@@ -1495,6 +1496,7 @@ async function completeFastGrep(
         const pipeTerms = [...new Set(terms.map(t => t.trim()))];
         if (pipeTerms.length >= 2 && pipeTerms.length <= 12 &&
             pipeTerms.every(t => t.length >= 2) && pipeTerms.some(t => t.length >= 3)) {
+            tally.all = true;
             const seenChunk = new Set<string>();
             const merged: typeof chunks = [];
             const matchedTerms: string[] = [];
@@ -1554,7 +1556,7 @@ async function completeFastGrep(
         if (regexFailure) {
             return {
                 isError: true,
-                content: [{ type: "text" as const, text: `Error: ${regexFailure}. Narrow the scope or simplify the pattern.` }],
+                content: [{ type: "text" as const, text: `Error: ${regexFailure}. ${groupBy ? "" : "Incomplete search: at least 0 match(es). "}Narrow the scope or simplify the pattern.` }],
             };
         }
         const tried = ignoreCase || query.toLowerCase() !== query.toUpperCase() ? " (in any case)" : "";
@@ -1632,6 +1634,11 @@ async function completeFastGrep(
         arr.push(c);
         byFile.set(c.path, arr);
     }
+
+    // Chunks can overlap each other and the first file past the preview limit.
+    // Subtract every physical line we actually list before adding the remainder.
+    const remaining = new Map<string, Set<number>>();
+    for (const [file, rows] of tally.lines) remaining.set(path.relative(root, file).replace(/\\/g, "/"), rows);
 
     const skippedFiles = readCoverage.skipped > 0 ? `${readCoverage.skipped} file(s) skipped: ${SKIP_WHY}` : "";
     // A grouped total is partial while the index warms, past the hit cap, or over skipped files.
@@ -1754,6 +1761,7 @@ async function completeFastGrep(
 
                 if (!reportedLines.has(exactLine)) {
                     reportedLines.add(exactLine);
+                    if (remaining.size) remaining.get(relPath)?.delete(exactLine);
                     matchCount++;
                     if (chunk.text_file) textFilesHit.add(relPath);
                     else symbolsHit.add(`${relPath}\u0000${symName}`);
@@ -1864,24 +1872,32 @@ async function completeFastGrep(
             coveredCount += group.length;
             const files = new Map<string, number[]>();
             for (const h of group) files.set(h.relPath, [...(files.get(h.relPath) ?? []), h.line]);
-            const where = [...files].slice(0, FAST_GREP_GROUP_FILES).map(([file, at]) => `${file} L${at.join(",")}`).join("; ");
-            const moreFiles = files.size > FAST_GREP_GROUP_FILES ? `; +${files.size - FAST_GREP_GROUP_FILES} more files` : "";
-            lines.push(`[${group.length}× same line] ${context.show()} — ${where}${moreFiles}`);
+            const where = [...files].map(([file, at]) => `${file} L${at.join(",")}`).join("; ");
+            lines.push(`[${group.length}× same line] ${context.show()} — ${where}`);
         }
         if (hidden > 0) overflow.push({ relPath, count: hidden });
     }
 
+    for (const [relPath, rows] of remaining) {
+        if (!rows.size) continue;
+        truncated = true;
+        matchCount += rows.size;
+        const existing = overflow.find(entry => entry.relPath === relPath);
+        if (existing) existing.count += rows.size;
+        else overflow.push({ relPath, count: rows.size });
+    }
     if (sources.some(source => source.hid)) lines.push(HIDDEN_NOTE);
     if (omittedContext) lines.push("[Neighbouring lines capped at 80. Narrow the query or path for more.]");
     const inTextFiles = textFilesHit.size > 0 ? ` and ${textFilesHit.size} text file(s)` : "";
-    lines.splice(1, 0, `Found ${matchCount} match(es) within ${symbolsHit.size} AST symbol(s)${inTextFiles}.\n`);
+    const summary = truncated || regexFailure ? "" : ` within ${symbolsHit.size} AST symbol(s)${inTextFiles}`;
+    lines.splice(1, 0, `Found ${regexFailure ? "at least " : ""}${matchCount} match(es)${summary}.\n`);
+    if (regexFailure) lines.push(`[Incomplete search: ${regexFailure}. Narrow the scope or simplify the pattern.]`);
     if (overflow.length > 0) {
         const hidden = matchCount - coveredCount;
-        const listed = overflow.slice(0, 40).map(o => `${o.relPath} (${o.count})`).join(", ");
-        const more = overflow.length > 40 ? `, +${overflow.length - 40} more files` : "";
-        const chunkCap = truncated ? ` across first ${chunks.length} chunks (limit=${limit})` : "";
+        const listed = overflow.map(o => `${o.relPath} (${o.count})`).join(", ");
+        const cap = truncated && shownCount < maxLines ? `Showing first ${chunks.length} chunks (limit=${limit})` : `Output capped at ${shownCount} lines`;
         lines.push(
-            `\n[Output capped at ${shownCount} lines${chunkCap}. ${hidden} more match(es) in: ${listed}${more}. ` +
+            `\n[${cap}. ${hidden} more match(es) in: ${listed}. ` +
             `Pass limit (up to 500), group_by:"count"|"match", or refine query.]`,
         );
     } else if (truncated) {

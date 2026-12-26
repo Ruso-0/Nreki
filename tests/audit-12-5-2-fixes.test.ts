@@ -316,7 +316,7 @@ describe("F7. literal mentions: only text to change, within token_budget", () =>
             partsOf(engine),
         ));
         expect(text).toContain('"Limpieza" (any case): 60 line(s) in 30 file(s)');
-        expect(text).toContain('fast_grep query:"Limpieza" ignore_case:true lists them');
+        expect(text).toContain('fast_grep query:"Limpieza" ignore_case:true for a preview');
         expect(text).not.toMatch(/src\/page\d+\.ts:L1,L2; src\/page/);
     });
 });

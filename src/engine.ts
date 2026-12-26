@@ -43,7 +43,7 @@ import { ProjectTextFiles } from "./search/text-files.js";
 import { regexCandidate } from "./search/regex-prefilter.js";
 import { RegexTexts } from "./search/regex-texts.js";
 import { registerTestResource } from "./utils/test-resource-registry.js";
-import { runRegexOverBatches, type RegexMatch } from "./utils/regex-worker.js";
+import { RegexExecutionTimeout, RegexMatchLimitExceeded, runRegexOverBatches, type RegexMatch } from "./utils/regex-worker.js";
 import { nativeRegexScan } from "./native/accelerator.js";
 
 // ─── Sub-pipelines (v8.5 decomposition) ──────────────────────────────
@@ -152,6 +152,41 @@ type UsageRow = [tool: string, input: number, output: number, saved: number];
 type ContextUsage = { row: UsageRow; files: readonly string[]; form: "lf" | "original" };
 
 const NOT_STARTED = "The engine is used before initialize()";
+
+/** For callers that need a complete line inventory past their preview limit.
+ * A file straddling the boundary contributes all its lines. Consumers take
+ * the union with the preview. Pipe alternatives also need that union.
+ */
+export interface GrepTally {
+    lines: Map<string, Set<number>>;
+    all?: boolean;
+    interrupted?: string;
+}
+
+function recordLines(tally: GrepTally, file: string, text: string) {
+    let lines = tally.lines.get(file);
+    let line = 1, nl = text.indexOf("\n");
+    return (at: number) => {
+        while (nl !== -1 && nl < at) {
+            line++;
+            nl = text.indexOf("\n", nl + 1);
+        }
+        if (!lines) {
+            lines = new Set<number>();
+            tally.lines.set(file, lines);
+        }
+        lines.add(line);
+    };
+}
+
+function literalOffsets(text: string, query: string, folded: RegExp | null, visit: (at: number, length: number) => void): void {
+    if (folded) {
+        folded.lastIndex = 0;
+        for (let m = folded.exec(text); m; m = folded.exec(text)) visit(m.index, m[0].length);
+    } else {
+        for (let at = text.indexOf(query); at !== -1; at = text.indexOf(query, at + query.length)) visit(at, query.length);
+    }
+}
 
 export class NrekiEngine {
     public readonly fgCache = new FastGrepRAMCache();
@@ -1171,6 +1206,7 @@ export class NrekiEngine {
              * and files that could not be read again under the index's rules (`skipped`).
              */
             coverage?: { examined: number; skipped: number; text: number };
+            tally?: GrepTally;
         } = {},
     ): Promise<FastGrepHit[]> {
         // `onlyFiles` (from verifiedFiles) searches a warming index as it stands, without waiting for it.
@@ -1199,11 +1235,11 @@ export class NrekiEngine {
                 limit,
                 inScope,
                 opts.coverage,
-                textFiles,
+                textFiles, opts.tally,
             );
         }
         // Literal text too: the indexed chunks only name each line's symbol.
-        return this.fastGrepLiteralOnFiles(queryText, opts.ignoreCase === true, limit, inScope, opts.coverage, textFiles);
+        return this.fastGrepLiteralOnFiles(queryText, opts.ignoreCase === true, limit, inScope, opts.coverage, textFiles, opts.tally);
     }
 
     /** Production files followed by secondary files, split at the first secondary path. */
@@ -1220,22 +1256,6 @@ export class NrekiEngine {
      * that indexed it, utils/safe-read.ts) until the file's chunks change. Text beside a
      * declaration on its line, or across two, used to be lost: the chunks were the text searched.
      * Production files come first, then tests, scripts and docs (C-03), each in cache order. A
-     * file whose text cannot be read now answers from its indexed chunks, as before. `limit`
-     * counts hits: a chunk that holds matches whole, and one per file for the lines of the rest.
-     */
-    /**
-     * Literal search over each indexed file's physical text, kept in RAM once read (under the rules
-     * that indexed it, utils/safe-read.ts) until the file's chunks change. Text beside a
-     * declaration on its line, or across two, used to be lost: the chunks were the text searched.
-     * Production files come first, then tests, scripts and docs (C-03), each in cache order. A
-     * file whose text cannot be read now answers from its indexed chunks, as before. `limit`
-     * counts hits: a chunk that holds matches whole, and one per file for the lines of the rest.
-     */
-    /**
-     * Literal search over each indexed file's physical text, kept in RAM once read (under the rules
-     * that indexed it, utils/safe-read.ts) until the file's chunks change. Text beside a
-     * declaration on its line, or across two, used to be lost: the chunks were the text searched.
-     * Production files come first, then tests, scripts and docs (C-03), each in cache order. A
      * file whose text cannot be read now is skipped and counted, as regex mode does: its chunks
      * hold what the path no longer does. The project's text files NREKI does not index come last.
      * `limit` counts hits: a chunk that holds matches whole, and one per file for the lines of the
@@ -1243,32 +1263,40 @@ export class NrekiEngine {
      */
     private async fastGrepLiteralOnFiles(
         query: string, ignoreCase: boolean, limit: number, inScope: (slot: number) => boolean,
-        coverage?: { examined: number; skipped: number; text: number }, textFiles: readonly string[] = [],
+        coverage?: { examined: number; skipped: number; text: number }, textFiles: readonly string[] = [], tally?: GrepTally,
     ): Promise<FastGrepHit[]> {
         const folded = ignoreCase ? new RegExp(escapeRegExp(query), "gi") : null;
         if (coverage) { coverage.examined = 0; coverage.skipped = 0; coverage.text = 0; }
         const results: FastGrepHit[] = [];
         const checks = new ReadChecks();
+        const collect = (file: string, kept: { text: string; holders: readonly number[] }, plain: boolean) => {
+            const left = limit - results.length;
+            const hits = left > 0 ? this.literalHitsOfText(file, kept, query, folded) : [];
+            if (tally && (tally.all || left === 0 || hits.length > left)) {
+                literalOffsets(kept.text, query, folded, recordLines(tally, file, kept.text));
+            }
+            for (let i = 0; i < hits.length && i < left; i++) {
+                const hit = hits[i];
+                results.push(plain ? { ...hit, text_file: true } : hit);
+            }
+            return !tally && results.length >= limit;
+        };
         await this.eachIndexedText(this.literalFiles(inScope), checks, (file, kept) => {
             if (!kept) {
                 if (coverage) coverage.skipped++;
                 return false;
             }
             if (coverage) coverage.examined++;
-            results.push(...this.literalHitsOfText(file, kept, query, folded).slice(0, limit - results.length));
-            return results.length >= limit;
+            return collect(file, kept, false);
         });
-        if (results.length >= limit) return results;
+        if (!tally && results.length >= limit) return results;
         await this.textFiles.eachText(textFiles, checks, (file, text) => {
             if (text === null) {
                 if (coverage) coverage.skipped++;
                 return false;
             }
             if (coverage) coverage.text++;
-            for (const hit of this.literalHitsOfText(file, { text, holders: [] }, query, folded)) {
-                if (results.length < limit) results.push({ ...hit, text_file: true });
-            }
-            return results.length >= limit;
+            return collect(file, { text, holders: [] }, true);
         });
         return results;
     }
@@ -1377,12 +1405,7 @@ export class NrekiEngine {
             if (spanStart === -1) spanStart = lineStart; // matches come in text order
             spanEnd = Math.max(spanEnd, nl === -1 ? text.length : nl);
         };
-        if (folded) {
-            folded.lastIndex = 0;
-            for (let m = folded.exec(text); m; m = folded.exec(text)) place(m.index, m[0].length);
-        } else {
-            for (let at = text.indexOf(query); at !== -1; at = text.indexOf(query, at + query.length)) place(at, query.length);
-        }
+        literalOffsets(text, query, folded, place);
         const hits: FastGrepHit[] = [...held].sort((a, b) => cache.startIndexes[a] - cache.startIndexes[b]).map(i => ({
             path: file, raw_code: cache.rawCodes[i], start_line: cache.startLines[i], symbol_name: cache.symbols[i],
             start_index: cache.startIndexes[i], end_index: cache.endIndexes[i], source: text,
@@ -1458,7 +1481,7 @@ export class NrekiEngine {
      */
     private async fastGrepRegexOnFiles(
         source: string, flags: string, limit: number, inScope: (slot: number) => boolean,
-        coverage?: { examined: number; skipped: number; text: number }, textFiles: readonly string[] = [],
+        coverage?: { examined: number; skipped: number; text: number }, textFiles: readonly string[] = [], tally?: GrepTally,
     ): Promise<FastGrepHit[]> {
         const cache = this.fgCache;
         const files = this.literalFiles(inScope).map(file => ({ file, textFile: false }))
@@ -1480,12 +1503,18 @@ export class NrekiEngine {
         let nativeFound: Array<RegexMatch[] | null> = [];
         let forWorker: number[] = [];
         const collect = (found: ReadonlyArray<readonly RegexMatch[]>): boolean => {
-            for (let k = 0; k < live.length && results.length < limit; k++) {
+            for (let k = 0; k < live.length && (tally || results.length < limit); k++) {
                 if (found[k].length === 0) continue;
                 const { file, textFile, text } = live[k];
-                results.push(...this.regexHitsOfFile(file, text, found[k], textFile ? [] : cache.slotsByFile().get(file) ?? [], textFile));
+                const left = limit - results.length;
+                const hits = left > 0 ? this.regexHitsOfFile(file, text, found[k], textFile ? [] : cache.slotsByFile().get(file) ?? [], textFile) : [];
+                if (tally && (left === 0 || hits.length > left)) {
+                    const record = recordLines(tally, file, text);
+                    for (const m of found[k]) record(m.at);
+                }
+                results.push(...(tally ? hits.slice(0, left) : hits));
             }
-            return results.length >= limit;
+            return !tally && results.length >= limit;
         };
         const rootOf = (file: string) => roots.find(r => file.startsWith(r + path.sep)) ?? roots.find(r => isInsidePath(r, file));
         type Read = string | false | null | undefined;
@@ -1556,12 +1585,17 @@ export class NrekiEngine {
             // batch that still counts against the regex deadline.
             return collect(nativeFound.map(found => found ?? [])) ? null : [];
         };
-        await runRegexOverBatches(source, flags, nextBatch, found => {
-            if (!native) return collect(found);
-            const merged = [...nativeFound];
-            forWorker.forEach((k, j) => { merged[k] = found[j]; });
-            return collect(merged.map(m => m ?? []));
-        });
+        try {
+            await runRegexOverBatches(source, flags, nextBatch, found => {
+                if (!native) return collect(found);
+                const merged = [...nativeFound];
+                forWorker.forEach((k, j) => { merged[k] = found[j]; });
+                return collect(merged.map(m => m ?? []));
+            });
+        } catch (error) {
+            if (!tally || !(error instanceof RegexExecutionTimeout || error instanceof RegexMatchLimitExceeded)) throw error;
+            tally.interrupted = error.message;
+        }
         return results;
     }
 
