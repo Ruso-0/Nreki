@@ -364,20 +364,12 @@ function jsDocAnyReferences(filePath: string, text: string, kind: ts.ScriptKind)
     return found.sort((a, b) => a.line - b.line || a.column - b.column);
 }
 
-/** The first reference `find` reports in `proposed` that `original` does not account for, or null. */
-function addedReference(
-    find: (filePath: string, text: string, kind: ts.ScriptKind) => AnyReference[],
-    filePath: string, original: string | null, proposed: string, kind: ts.ScriptKind,
-): AnyLocation | null {
-    const after = find(filePath, proposed, kind);
-    if (after.length === 0) return null;
-    return firstAddedAny(original ? find(filePath, original, kind) : [], after);
-}
-
 /** TypeScript only (synchronous): a new `any` type keyword, or null. */
 export function findNewExplicitAny(filePath: string, original: string | null, proposed: string): AnyLocation | null {
     const kind = tsScriptKindFor(filePath);
-    return kind === null ? null : addedReference(tsAnyReferences, filePath, original, proposed, kind);
+    if (kind === null) return null;
+    const after = tsAnyReferences(filePath, proposed, kind);
+    return after.length === 0 ? null : firstAddedAny(original ? tsAnyReferences(filePath, original, kind) : [], after);
 }
 
 export interface NewAny extends AnyLocation {
