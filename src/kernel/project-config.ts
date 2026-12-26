@@ -345,7 +345,8 @@ function takerOf(folder: string, extensions: readonly string[], excludes: readon
     return file => extensions.some(one => file.toLowerCase().endsWith(one)) && included?.test(file) === true && !excluded?.test(file);
 }
 
-const keyOf = (name: string): string => {
+/** The same for all the ways in which a file can be named. */
+export const keyOf = (name: string): string => {
     const posix = toPosix(path.resolve(name));
     return ts.sys.useCaseSensitiveFileNames ? posix : posix.toLowerCase();
 };

@@ -259,7 +259,7 @@ import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
 import { logger } from "../../utils/logger.js";
 import {
-    createProjectHost, defaultLibrary, haveOwnConfig, inNewPackages, ProjectConfigs, readProjectConfig, type Judge, type ProjectConfig,
+    createProjectHost, defaultLibrary, haveOwnConfig, inNewPackages, keyOf as fileKey, ProjectConfigs, readProjectConfig, type Judge, type ProjectConfig,
 } from "../project-config.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
 
@@ -480,6 +480,8 @@ export class TsCompilerWrapper {
     private readonly configs = new ProjectConfigs();
     /** The nearest config of some files that none has, until the next edit. */
     private readonly looseConfigs = new Map<string, ProjectConfig>();
+    /** See filesOfProject. */
+    private ofProject?: ReadonlySet<string>;
     public implicitJsMode = false;
     public projectRoot = "";
     private dtsBaseline = new TsErrorBaseline("");
@@ -930,6 +932,7 @@ export class TsCompilerWrapper {
         this.links.readAgain(edit);
         this.configs.readAgain(edit);
         this.looseConfigs.clear();
+        this.ofProject = undefined;
         // Between edits, a few of them: the one of the edited file, the one of who imports it, and those that turned out not to have it.
         this.judges = this.judges.slice(0, 4).map(known => ({ ...known, asked: undefined }));
     }
@@ -1760,17 +1763,17 @@ export class TsCompilerWrapper {
         const isProject = this.isProject(config), { fileNames } = this.configs.project(config);
         // One that imports it is enough then, though it can come through others.
         if (fileNames.length > MANY_FILES) return (this.importersOf(new Set([file])) ?? []).some(name => this.configs.selects(config, name));
-        if (isProject) return this.programOfProject(fileNames).getSourceFile(file) !== undefined;
+        if (isProject) return this.filesOfProject(fileNames).has(fileKey(file));
         const { old, now } = this.programsUnder({ file: config, governs: true }, new Set(), before, read);
         return (read.fileExists(file) ? now : old).getSourceFile(file) !== undefined;
     }
 
-    /** The program of the project with only the files that its config selects. This one has the edited files besides. */
-    private programOfProject(files: readonly string[]): ts.Program {
+    /** What the program of the project would have with only the files that its config selects. This one has the edited files besides. */
+    private filesOfProject(selected: readonly string[]): ReadonlySet<string> {
         const { host, tsProgram } = this;
-        return ts.createProgram(files, this.compilerOptions, {
+        return this.ofProject ??= new Set(ts.createProgram(selected, this.compilerOptions, {
             ...host, getSourceFile: (name, ...how) => shareable(tsProgram?.getSourceFile(name)) ?? host.getSourceFile(name, ...how),
-        });
+        }).getSourceFiles().map(source => fileKey(source.fileName)));
     }
 
     /** Whether a file uses a global name, or a module, that only an installed package declares for everybody: `process`, "node:fs". */
@@ -1811,8 +1814,10 @@ export class TsCompilerWrapper {
             const errorsIn = (program: ts.Program): ts.Diagnostic[][] => program.getSourceFiles()
                 .filter(sf => files.has(this.toPosix(sf.fileName)))
                 .map(sf => [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)].filter(d => countsForEdit(d) && !this.isAboutReference(judge.file, d)));
+            const found = errorsIn(now);
+            if (found.flat().length === 0) continue; // none can be new
             for (const diag of errorsIn(old).flat()) baseline.add(diag);
-            const added = errorsIn(now).flatMap(baseline.compare(now));
+            const added = found.flatMap(baseline.compare(now));
             const left = new MissingTypes(now, backend.host, this.projectRoot, baseline).without(added).map(d => this.toStructured(d));
             out.push(...withoutEnvironmentErrors(left, this.projectRoot)
                 .filter(e => !out.some(one => one.file === e.file && one.line === e.line && one.column === e.column && one.code === e.code)));
@@ -1824,7 +1829,8 @@ export class TsCompilerWrapper {
     public async regressionsAsEachConfigSays(regressions: TypeRegression[], edited: ReadonlySet<string>, before: TextsBefore): Promise<TypeRegression[]> {
         const { judges, judged } = this.judgesOf(new Set(regressions.map(r => r.filePath)), edited, edited, before);
         const out = regressions.filter(r => !judged.has(r.filePath));
-        for (const { judge, files } of judges) {
+        // From the last one that was asked for the errors: of many, only a few programs are kept.
+        for (const { judge, files } of judges.reverse()) {
             const { backend, old, now } = this.programsUnder(judge, files, before);
             out.push(...backend.computeTypeRegressions(await backend.extractCanonicalTypes(files, old), await backend.extractCanonicalTypes(files, now))
                 .filter(r => !out.some(one => one.filePath === r.filePath && one.symbol === r.symbol)));

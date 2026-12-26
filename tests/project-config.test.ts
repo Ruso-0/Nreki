@@ -317,6 +317,21 @@ describe("a file that is not of the config of the project", () => {
         }
     });
 
+    it.each(["file", "project"] as const)("goes by the config of the project from the edit that imports it to the one that leaves it, on one kernel (%s mode)", async mode => {
+        const root = project({ "tsconfig.json": config({}, { include: ["src"] }), "src/main.ts": "export {};\n", "tools/deep.ts": "export const deep = 1;\n", "package.json": SEVEN, ...TYPES });
+        const kernel = start(root, mode), codes = async (targetFile: string, proposedContent: string): Promise<string[]> => {
+            const { safe, structured = [] } = await kernel.interceptAtomicBatch([{ targetFile, proposedContent }]);
+            await (safe && targetFile === "src/main.ts" ? kernel.commitToDisk() : kernel.rollbackAll());
+            return structured.map(e => e.code);
+        };
+        const usesType = "export const deep: number = one;\n"; // of a package that TypeScript 7 only reads when a config asks for it
+        expect(await codes("tools/deep.ts", usesType)).toEqual([]);
+        expect(await codes("src/main.ts", 'import "../tools/deep.js";\n')).toEqual([]);
+        expect(await codes("tools/deep.ts", usesType)).toEqual(["TS2304"]);
+        expect(await codes("src/main.ts", "export {};\n")).toEqual([]);
+        expect(await codes("tools/deep.ts", usesType)).toEqual([]);
+    });
+
     it.each(["^7.1.2", "^5.9.3"])("reads the sources of a referenced project without holding them to where its own files are, with TypeScript %s", async version => {
         const own = { rootDir: "src", composite: true, outDir: "dist", strict: true, module: "esnext", moduleResolution: "bundler" };
         const root = project({
