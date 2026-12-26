@@ -454,26 +454,6 @@ export class AdvancedCompressor {
             },
         };
     }
-
-    /**
-     * Quick estimate of advanced compression savings.
-     */
-    static estimateSavings(
-        fileContent: string,
-        level: CompressionLevel = "medium"
-    ): { estimatedRatio: number; estimatedTokensSaved: number } {
-        const tokens = estimateTokens(fileContent);
-        const ratioByLevel: Record<CompressionLevel, number> = {
-            light: 0.50,
-            medium: 0.75,
-            aggressive: 0.92,
-        };
-        const ratio = ratioByLevel[level];
-        return {
-            estimatedRatio: ratio,
-            estimatedTokensSaved: Math.round(tokens * ratio),
-        };
-    }
 }
 
 // ─── Legacy Compressor (Tier-based, backward compat) ──────────────────
