@@ -69,7 +69,7 @@ function flowSyntaxErrors(code: string): SyntaxError[] | null {
             parse(code);
             return [];
         } catch (error) {
-            const place = placeOf(error);
+            const place = error instanceof Error ? placeOf(error) : null;
             if (place) first ??= { line: place.line, column: place.column + 1, nodeType: "ERROR", context: code.split("\n")[place.line - 1] ?? "" };
         }
     }

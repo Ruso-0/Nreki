@@ -15,6 +15,7 @@ export interface NativeEditRequest {
 export interface NativeEditResponse {
     status: "allow" | "deny" | "skip";
     error?: string;
+    lspOffline?: boolean;
 }
 
 export interface NativeEditServer {

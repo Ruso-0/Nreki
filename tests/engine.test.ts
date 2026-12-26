@@ -19,6 +19,8 @@ import os from "os";
 import { NrekiDB } from "../src/database.js";
 import { TokenMonitor } from "../src/monitor.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
+import { ASTParser } from "../src/parser.js";
+import { estimateTokens } from "../src/utils/token-estimator.js";
 import { Compressor } from "../src/compressor.js";
 
 // ─── Test Fixtures ───────────────────────────────────────────────────
@@ -330,22 +332,15 @@ describe("Porter Stemmer (via KeywordIndex)", () => {
     });
 });
 
-// ─── Compressor Static Tests ────────────────────────────────────────
-
-describe("Compressor (static)", () => {
-    it("should estimate savings for different tiers", () => {
-        const savings1 = Compressor.estimateSavings(SAMPLE_TS_CODE, 1);
-        const savings2 = Compressor.estimateSavings(SAMPLE_TS_CODE, 2);
-        const savings3 = Compressor.estimateSavings(SAMPLE_TS_CODE, 3);
-
-        expect(savings1.estimatedRatio).toBeGreaterThan(savings2.estimatedRatio);
-        expect(savings2.estimatedRatio).toBeGreaterThan(savings3.estimatedRatio);
-        expect(savings1.estimatedTokensSaved).toBeGreaterThan(0);
-    });
-
-    it("should have higher savings at Tier 1 than Tier 3", () => {
-        const tier1 = Compressor.estimateSavings(SAMPLE_TS_CODE, 1);
-        const tier3 = Compressor.estimateSavings(SAMPLE_TS_CODE, 3);
-        expect(tier1.estimatedTokensSaved).toBeGreaterThan(tier3.estimatedTokensSaved);
+describe("Compressor", () => {
+    const tiers: Array<1 | 2 | 3> = [1, 2, 3];
+    it.each(tiers)("reports savings from the actual tier %i text", async tier => {
+        const parser = new ASTParser();
+        await parser.initialize();
+        const result = await new Compressor(parser).compress("auth.ts", SAMPLE_TS_CODE, { tier, includeHeader: false });
+        expect(result.tier).toBe(tier);
+        expect(result.chunksFound).toBeGreaterThan(0);
+        expect(result.tokensSaved).toBe(Math.max(0, estimateTokens(SAMPLE_TS_CODE) - estimateTokens(result.compressed)));
+        expect(result.ratio).toBeCloseTo(Math.max(0, 1 - result.compressed.length / SAMPLE_TS_CODE.length));
     });
 });

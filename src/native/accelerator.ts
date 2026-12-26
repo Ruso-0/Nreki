@@ -43,7 +43,10 @@ interface NativeRegexScanner {
 
 interface NativeBinding {
     abiVersion(): number;
-    RegexScanner: new (pattern: string, multiline: boolean, maxMatches: number) => NativeRegexScanner;
+    RegexScanner: {
+        new (pattern: string, multiline: boolean, maxMatches: number): NativeRegexScanner;
+        readonly prototype: NativeRegexScanner;
+    };
     dotTopK(matrix: Int8Array, dim: number, query: Float64Array, k: number): { indices: number[]; scores: number[] };
 }
 
@@ -51,7 +54,8 @@ interface NativeBinding {
 export type Addon = Partial<NativeBinding>;
 
 const isBinding = (addon: Addon | null): addon is NativeBinding =>
-    typeof addon?.abiVersion === "function" && typeof addon.RegexScanner === "function" && typeof addon.dotTopK === "function";
+    typeof addon?.abiVersion === "function" && typeof addon.dotTopK === "function"
+    && typeof addon.RegexScanner?.prototype?.scan === "function" && typeof addon.RegexScanner === "function";
 
 /** The addon's file name for this platform, as napi-rs names it. */
 export function addonFileName(platform: string = process.platform, arch: string = process.arch): string {
@@ -81,17 +85,16 @@ function loadBinding(): NativeBinding | null {
     } catch {
         return null; // not built for this platform
     }
-    let mod: Addon | null;
     try {
         const load: (addon: string) => Addon | null = createRequire(import.meta.url);
-        mod = load(file);
+        const mod = load(file);
+        if (isBinding(mod) && mod.abiVersion() === ABI_VERSION) {
+            logger.debug(`Native accelerator loaded: ${file}`);
+            return mod;
+        }
     } catch (err) {
         logger.warn(`Native accelerator ${file} failed to load (JavaScript runs): ${messageOf(err)}`);
         return null;
-    }
-    if (isBinding(mod) && mod.abiVersion() === ABI_VERSION) {
-        logger.debug(`Native accelerator loaded: ${file}`);
-        return mod;
     }
     logger.warn(`Native accelerator ${file} was built for another NREKI version: ignored (JavaScript runs).`);
     return null;

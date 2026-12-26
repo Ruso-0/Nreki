@@ -238,7 +238,7 @@ export async function processKernelResult(
         let totalCfiDiscount = 0;
         for (const fp of committedFiles) {
             const posixPath = kernel.resolvePosixPath(fp);
-            const fileContracts = kernelResult.postContracts.get(posixPath);
+            const fileContracts = kernelResult.postTypes?.get(posixPath) ?? kernelResult.postContracts.get(posixPath);
 
             const cfiBefore = deps.chronos.getFileCFI(fp);
             const paid = deps.chronos.assessDebtPayments(fp, fileContracts);
@@ -257,19 +257,10 @@ export async function processKernelResult(
                 `Strict typing restored for: ${allPaid.join(" | ")}.\n` +
                 `Technical debt resolved. File friction score (CFI) reduced by ${totalCfiDiscount.toFixed(1)} points. Excellent engineering.`;
         }
-
-        deps.chronos.syncTechDebt(
-            kernel.getInitialErrorCount(),
-            kernel.getCurrentErrorCount(),
-        );
     } else if (deps.chronos) {
         for (const fp of committedFiles) {
             deps.chronos.recordSuccess(fp);
         }
-        deps.chronos.syncTechDebt(
-            kernel.getInitialErrorCount(),
-            kernel.getCurrentErrorCount(),
-        );
     }
 
     if (kernelResult.architectureDiff) {

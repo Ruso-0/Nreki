@@ -14,7 +14,7 @@ import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
-import { detectMode } from "../src/detect-mode.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) await clean(); });
@@ -381,7 +381,8 @@ describe("type_shape resolves values, not only types", () => {
         expect(box).toContain("class Box");
         expect(box).toContain("size: number");
         expect(box).toContain("grow(by: number): Box");
-        expect(box).toContain("new (size: number)");
+        expect(box).toContain("new (size: number): Box");
+        expect(box).not.toContain("new new");
         for (const s of ["total", "LIMIT", "label", "counter", "Box"]) expect(shape(s)).not.toMatch(/=\s*any\b|:\s*any\b/);
     });
 
@@ -410,20 +411,20 @@ describe("type_shape resolves values, not only types", () => {
 
 // ─── Design 5: a tsconfig turns the kernel on at any size ───────────
 
-describe("detectMode: project markers switch semantic checking on", () => {
+describe("detectModeAsync: project markers switch semantic checking on", () => {
     const tsFiles = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`src/f${i}.ts`, `export const v${i} = ${i};\n`]));
 
-    it("a small TypeScript project with a tsconfig.json is type-checked (file mode)", () => {
-        expect(detectMode(tmp("nreki-mode-ts-", { "tsconfig.json": "{}", ...tsFiles(4) }))).toBe("file");
-        expect(detectMode(tmp("nreki-mode-js-", { "jsconfig.json": "{}", "a.js": "export const a = 1;\n" }))).toBe("file");
+    it("a small TypeScript project with a tsconfig.json is type-checked (file mode)", async () => {
+        expect(await detectModeAsync(tmp("nreki-mode-ts-", { "tsconfig.json": "{}", ...tsFiles(4) }))).toBe("file");
+        expect(await detectModeAsync(tmp("nreki-mode-js-", { "jsconfig.json": "{}", "a.js": "export const a = 1;\n" }))).toBe("file");
     });
 
-    it("without any marker a small folder stays syntax-only", () => {
-        expect(detectMode(tmp("nreki-mode-none-", tsFiles(4)))).toBe("syntax");
+    it("without any marker a small folder stays syntax-only", async () => {
+        expect(await detectModeAsync(tmp("nreki-mode-none-", tsFiles(4)))).toBe("syntax");
     });
 
-    it("size thresholds above are unchanged", () => {
-        expect(detectMode(tmp("nreki-mode-200-", { "tsconfig.json": "{}", ...tsFiles(200) }))).toBe("file");
-        expect(detectMode(tmp("nreki-mode-201-", { "tsconfig.json": "{}", ...tsFiles(201) }))).toBe("project");
+    it("size thresholds above are unchanged", async () => {
+        expect(await detectModeAsync(tmp("nreki-mode-200-", { "tsconfig.json": "{}", ...tsFiles(200) }))).toBe("file");
+        expect(await detectModeAsync(tmp("nreki-mode-201-", { "tsconfig.json": "{}", ...tsFiles(201) }))).toBe("project");
     });
 });

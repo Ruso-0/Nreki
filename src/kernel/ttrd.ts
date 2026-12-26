@@ -191,14 +191,6 @@ export function extractRawSignatureLists(content: string, ext: string): Map<stri
     return bySymbol;
 }
 
-export function extractRawSignatures(content: string, ext: string): Map<string, string> {
-    const out = new Map<string, string>();
-    for (const [sym, list] of extractRawSignatureLists(content, ext)) {
-        out.set(sym, list[list.length - 1]);
-    }
-    return out;
-}
-
 /** A Go signature without the type-parameter list after its name. */
 function withoutGoTypeParams(sig: string): string {
     return sig.replace(/^(func\s+(?:\([^)]*\)\s+)?[A-Za-z_]\w*)\s*\[(?:[^[\]]|\[[^[\]]*\])*\]/, "$1");
@@ -315,11 +307,4 @@ export function detectFileSignatureRegressions(
         }
     }
     return out;
-}
-
-export function isToxicType(typeStr: string): boolean {
-    const s = typeStr.trim();
-    if (s === "object" || s.replace(/\s/g, "") === "{}") return true;
-    if (/\b(any|unknown|Function)\b/.test(s)) return true;
-    return false;
 }

@@ -5,6 +5,7 @@ import {
     runRegexInWorker, runRegexOverBatches, type RegexMatch,
 } from "../src/utils/regex-worker.js";
 import { defined } from "./defined.js";
+import type { Json } from "../src/utils/json.js";
 
 /** What these tests see of a thread: which one a message went to, and that it ends. Node says `any` of what a message holds. */
 interface Thread {
@@ -12,6 +13,7 @@ interface Thread {
     terminate(this: Thread): Promise<number>;
     unref(this: Thread): void;
     listenerCount(event: "message" | "messageerror"): number;
+    emit(event: "message", answer: Json): boolean;
 }
 const threads: Thread = Worker.prototype;
 const watchMessages = () => vi.spyOn(threads, "postMessage");
@@ -22,6 +24,26 @@ afterEach(() => {
 });
 
 describe("persistent regex worker", () => {
+    it("refuses sparse text batches before the worker scans an absent value", async () => {
+        await expect(runRegexInWorker("x", "", new Array<string>(1))).rejects.toThrow(/without texts/);
+    });
+
+    it("rejects incomplete replies instead of reporting a successful empty or partial search", async () => {
+        const sent = watchMessages();
+        const malformed: Json[] = [
+            { matches: [[]] },
+            { matches: [[]], truncated: "yes" },
+            { matches: [], truncated: false },
+            { matches: [new Array<Json>(1)], truncated: false },
+            { matches: [[{ at: -1, len: 1 }]], truncated: false },
+            { matches: [[{ at: 0, len: 0 }]], truncated: false },
+        ];
+        for (const reply of malformed) {
+            sent.mockImplementationOnce(() => { defined(sent.mock.contexts.at(-1)).emit("message", reply); });
+            await expect(runRegexInWorker("x", "", ["x"])).rejects.toThrow(/Regex worker/);
+        }
+    });
+
     it("reuses one unreferenced thread and resets pattern, flags, offsets and multiline mode", async () => {
         const sent = watchMessages();
         const parked = vi.spyOn(threads, "unref");

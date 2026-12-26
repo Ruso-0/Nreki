@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { NrekiDB } from "../src/database.js";
-import { detectMode, detectModeAsync } from "../src/detect-mode.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 import { isPermissionError } from "../src/utils/errors.js";
 import { ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
 import { handleContext } from "../src/handlers/context-pack.js";
@@ -120,7 +120,6 @@ describe("subtrees and files the process cannot read", () => {
             if (path.resolve(String(p)) === rules) throw permissionError("EACCES", "open", rules);
             return realRead(p, options);
         });
-        expect(() => detectMode(root)).not.toThrow();
         await expect(detectModeAsync(root)).resolves.toBeTypeOf("string");
         const filter = new ProjectFilter(root);
         const files: string[] = [];
@@ -135,7 +134,6 @@ describe("subtrees and files the process cannot read", () => {
         write("src/a.ts");
         write("pgdata/base.ts");
         denyRead(path.join(root, "pgdata"));
-        expect(() => detectMode(root)).not.toThrow();
         await expect(detectModeAsync(root)).resolves.toBe("file");
         const filter = new ProjectFilter(root);
         const files: string[] = [];

@@ -532,11 +532,6 @@ export class ASTParser {
         return grammarExtension(ext) in LANGUAGE_CONFIGS;
     }
 
-    /** Get supported file extensions. */
-    getSupportedExtensions(): string[] {
-        return [...Object.keys(LANGUAGE_CONFIGS), ".pyi"];
-    }
-
     /** Load a Tree-sitter language grammar from WASM. A-08: Serializes concurrent loads.
      *  For .h headers, accepts optional wasmFile override for dynamic C/C++ routing. */
     private async loadLanguage(ext: string, overrideWasm?: string): Promise<Parser.Language | null> {

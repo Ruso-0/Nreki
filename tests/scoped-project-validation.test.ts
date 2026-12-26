@@ -96,7 +96,7 @@ it.each(["file", "hologram"] as const)("scopes diagnostics after a %s commit and
         expect((await kernel.interceptAtomicBatch([{ targetFile, proposedContent }])).safe).toBe(true);
         await kernel.commitToDisk();
         expect(kernel.getStagingSize()).toBe(0);
-        expect(kernel.getCurrentErrorCount()).toBe(0);
+        expect(kernel.getBaselineErrorCount()).toBe(0);
         expect(kernel.getTrackedFiles()).toBe(ambientRoots);
         expect(fs.readFileSync(path.join(dir, targetFile), "utf8")).toBe(proposedContent);
     }

@@ -51,25 +51,6 @@ class ModeProbe {
     }
 }
 
-/** Synchronous API for callers that probe a local project directly. */
-export function detectMode(dir: string): Mode {
-    const filter = new ProjectFilter(dir);
-    const probe = new ModeProbe(dir);
-    const stack = [filter.root];
-    for (let current = stack.pop(); current !== undefined && !probe.decided; current = stack.pop()) {
-        let entries: fs.Dirent[];
-        try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
-        for (const entry of entries) {
-            if (!entry.isDirectory() && !isSource(entry.name)) continue;
-            if (!filter.allowsEntry(current, entry)) continue;
-            if (entry.isDirectory()) stack.push(path.join(current, entry.name));
-            else probe.add(entry.name);
-            if (probe.decided) break;
-        }
-    }
-    return probe.mode;
-}
-
 /** The MCP startup path keeps servicing IO while it checks a large project. */
 export async function detectModeAsync(dir: string): Promise<Mode> {
     const probe = new ModeProbe(dir);

@@ -154,12 +154,6 @@ export function templateLinesFrom(text: string, offset: number): string {
     return text.slice(offset).split(/\r?\n/).filter(isTemplateLine).join("\n");
 }
 
-/** The block's own text (what NREKI wrote), or null. */
-export function nrekiBlockText(text: string, markers: readonly string[]): string | null {
-    const span = locateNrekiBlock(text, markers);
-    return span && span.end > span.start ? text.slice(span.start, span.end) : null;
-}
-
 /**
  * Replace (or, with "", remove) NREKI's block. `null`: no block. `"ambiguous"`:
  * the old block is mixed with the user's text and nothing was changed.

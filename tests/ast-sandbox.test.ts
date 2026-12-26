@@ -203,7 +203,7 @@ const broken = {
 // ─── Diff Validation ─────────────────────────────────────────────────
 
 describe("Diff validation", () => {
-    it("should show what changed when new code has errors", async () => {
+    it("identifies the syntax error in the proposed code", async () => {
         const original = `
 function greet(name: string): string {
     return "Hello, " + name;
@@ -219,23 +219,19 @@ const config = {
     b: 2
 };
 `;
-        const result = await sandbox.validateDiff(original, broken, "typescript");
+        const result = await sandbox.validateCode(broken, "typescript", original);
 
         expect(result.valid).toBe(false);
         expect(result.errors.length).toBeGreaterThan(0);
 
-        // Diff context should show Was/Now for changed lines
-        const hasDiffContext = result.errors.some(
-            (e) => e.context.includes("Was:") || e.context.includes("Now:")
-        );
-        expect(hasDiffContext).toBe(true);
+        expect(result.errors.some(error => error.line >= 7 && error.context.length > 0)).toBe(true);
     });
 
     it("should pass when new code is valid", async () => {
         const original = `const x = 1;`;
         const fixed = `const x = 2;\nconst y = 3;`;
 
-        const result = await sandbox.validateDiff(original, fixed, "typescript");
+        const result = await sandbox.validateCode(fixed, "typescript", original);
 
         expect(result.valid).toBe(true);
         expect(result.errors).toHaveLength(0);

@@ -904,7 +904,11 @@ export async function handlePrepareRefactor(
                     "Verify each occurrence before renaming.";
                 if (multipleFiles && deps.kernel) return { content: [{ type: "text", text: caution }] };
             }
-            if (defs.length === 1 && deps.kernel && await ensureKernelBooted(deps)) {
+            // A partial program cannot enumerate references. Do not boot it just
+            // to hit predictBlastRadius's domain guard and log an expected error.
+            if (defs.length === 1 && deps.kernel && deps.nrekiMode !== "hologram" &&
+                deps.kernel.mode !== "hologram" && /\.[cm]?[jt]sx?$/i.test(defs[0].filePath) &&
+                await ensureKernelBooted(deps)) {
                 const targetFile = safePath(projectRoot, defs[0].filePath);
                 const br = deps.kernel.predictBlastRadius(targetFile, symbolName);
 
@@ -1004,7 +1008,8 @@ export async function handlePrepareRefactor(
 
     const lines: string[] = [`## Prepare Refactor: \`${symbolName}\``];
     if (caution) lines.push(caution);
-    if (scope.scopePath) lines.push("Name matches across the project. Verify which refer to the selected declaration.");
+    const partial = deps.nrekiMode === "hologram" || deps.kernel?.mode === "hologram";
+    lines.push(`Name matches across the project, not checked by TypeScript${partial ? " (hologram mode)" : ""}. Verify each occurrence.`);
 
     if (highConfidence.length > 0) {
         lines.push(`### HIGH CONFIDENCE (${highConfidence.length} - structural usage)`);
@@ -1209,7 +1214,15 @@ export async function handleTypeShape(
         };
     }
 
-    const shape = deps.kernel.getTypeShape(resolvedPath, symbol);
+    let shape: string | null;
+    try {
+        shape = deps.kernel.getTypeShape(resolvedPath, symbol);
+    } catch (err) {
+        return {
+            content: [{ type: "text", text: `Cannot inspect ${file} with TypeScript: ${messageOf(err)}` }],
+            isError: true,
+        };
+    }
     if (!shape) {
         return {
             content: [{ type: "text" as const, text: `Oracle: type shape for \`${symbol}\` not found in ${file}. Ensure the symbol is exported or declared at the top level.` }],

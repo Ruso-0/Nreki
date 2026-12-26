@@ -13,6 +13,7 @@ import type { Addon } from "../src/native/accelerator.js";
 /** Every specifier accelerator.ts's require() was asked for. */
 const requested: string[] = [];
 let requireFails = false, exportsNothing = false;
+let incompatible: "abi" | "scanner" | undefined;
 
 vi.mock(import("module"), async (importOriginal) => {
     const actual = await importOriginal();
@@ -23,6 +24,16 @@ vi.mock(import("module"), async (importOriginal) => {
             return Object.assign((id: string) => {
                 requested.push(id);
                 if (requireFails && (id.endsWith(".node") || id.startsWith("@nreki/"))) throw new Error(`Cannot find module '${id}'`);
+                if (id.endsWith(".node") && incompatible) {
+                    return {
+                        abiVersion() {
+                            if (incompatible === "abi") throw new Error("Cannot read ABI");
+                            return 2;
+                        },
+                        RegexScanner: incompatible === "scanner" ? class {} : class { scan() { return []; } },
+                        dotTopK: () => ({ indices: [], scores: [] }),
+                    };
+                }
                 return exportsNothing && id.endsWith(".node") ? null : load(id);
             }, real);
         },
@@ -50,6 +61,7 @@ beforeEach(() => {
     delete process.env.NREKI_NATIVE;
     requested.length = 0;
     requireFails = exportsNothing = false;
+    incompatible = undefined;
 });
 afterEach(() => {
     vi.restoreAllMocks();
@@ -67,6 +79,14 @@ describe("T1: the accelerator loads only this checkout's addon", () => {
         const addons = requested.filter(id => id.endsWith(".node"));
         expect(addons).toHaveLength(1);
         expect(addons[0].endsWith(path.join("crates", "nreki-core", accel.addonFileName()))).toBe(true);
+    });
+
+    it("falls back when the ABI check throws or the scanner has no scan method", async () => {
+        addonLstat("file");
+        incompatible = "abi";
+        expect((await freshAccelerator()).nativeBackend()).toBe("js-fallback");
+        incompatible = "scanner";
+        expect((await freshAccelerator()).nativeBackend()).toBe("js-fallback");
     });
 
     it("an addon that exports nothing leaves JavaScript running", async () => {

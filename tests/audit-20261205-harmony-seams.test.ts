@@ -2,7 +2,7 @@
  * Cross-system harmony seams (2026-12-05):
  * 1. TypeScript files in projects that have a manifest (`package.json`, `pyproject.toml`,
  *    `go.mod`) and NO `tsconfig.json`/`jsconfig.json`:
- *    - `detectMode()` activates the kernel in `"file"` mode (`implicitJsMode = true`).
+ *    - `detectModeAsync()` activates the kernel in `"file"` mode (`implicitJsMode = true`).
  *    - `getSemanticCoverage()` reports `outsideProgram: false` + `unconfiguredTs: true`
  *      so native `Edit`/`Write` runs RAM validation instead of falsely claiming an active
  *      tsconfig excluded the file.
@@ -16,7 +16,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { detectMode } from "../src/detect-mode.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 import { NrekiEngine } from "../src/engine.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
@@ -58,7 +58,7 @@ function makeProject(files: Record<string, string>): string {
     return dir;
 }
 
-function makeDeps(dir: string): RouterDependencies {
+async function makeDeps(dir: string): Promise<RouterDependencies> {
     const engine = new NrekiEngine({ watchPaths: [dir], dbPath: path.join(dir, ".nreki.db") });
     const sandbox = new AstSandbox();
     const kernel = new NrekiKernel();
@@ -70,7 +70,7 @@ function makeDeps(dir: string): RouterDependencies {
         engine,
         sandbox,
         kernel,
-        nrekiMode: detectMode(dir),
+        nrekiMode: await detectModeAsync(dir),
         monitor: new TokenMonitor(),
         circuitBreaker: new CircuitBreaker(dir),
     };
@@ -95,7 +95,7 @@ describe("Seam 1: TypeScript in manifest projects without tsconfig.json", () => 
             "consumer.ts": 'import { getUser } from "./app.js";\nexport const currentId: number = getUser().id;\n',
         });
 
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
         expect(deps.nrekiMode).toBe("file");
 
         // Native Edit on an existing TS file without tsconfig.json runs RAM validation instead of refusing.
@@ -189,7 +189,7 @@ describe("Seam 2: Python .pyi stubs across navigation, graph, sidecar and TTRD",
             "main.py": "from svc import total\nfrom native_ext import fast_hash\n\nprint(total([1, 2]), fast_hash(b'x'))\n",
         });
 
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
         await deps.engine.initialize();
         await deps.engine.indexDirectory(dir);
 
@@ -228,7 +228,7 @@ describe("Seam 2: Python .pyi stubs across navigation, graph, sidecar and TTRD",
             "pyproject.toml": '[project]\nname = "demo"\n',
             "svc.pyi": stub,
         });
-        const deps = makeDeps(pyDir);
+        const deps = await makeDeps(pyDir);
 
         // Kernel path (handleBatchEdit): stripping return annotation `-> int` is refused.
         const lostReturn = await handleBatchEdit({

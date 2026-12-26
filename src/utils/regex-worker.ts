@@ -28,14 +28,27 @@ export class RegexMatchLimitExceeded extends Error {
 type WorkerResult = { matches: RegexMatch[][]; truncated: boolean } | { error: string };
 
 const isMatch = (value: Json): value is RegexMatch => isJsonObject(value)
-    && typeof value.at === "number" && typeof value.len === "number" && (value.value === undefined || typeof value.value === "string");
-const areMatches = (value: Json): value is RegexMatch[] => Array.isArray(value) && value.every(isMatch);
+    && typeof value.at === "number" && Number.isSafeInteger(value.at) && value.at >= 0
+    && typeof value.len === "number" && Number.isSafeInteger(value.len) && value.len > 0
+    && (value.value === undefined || typeof value.value === "string");
+
+function areMatches(value: Json | undefined, count: number): value is RegexMatch[][] {
+    if (Array.isArray(value) === false || value.length !== count) return false;
+    // A structured clone can preserve holes, which Array.every skips.
+    for (const row of value) {
+        if (Array.isArray(row) === false) return false;
+        for (const match of row) if (isMatch(match) === false) return false;
+    }
+    return true;
+}
 
 /** What the thread answered, looked at before it counts. */
-function resultOf(answer: Json): WorkerResult {
-    const matches = jsonAt(answer, "matches"), error = jsonAt(answer, "error");
-    if (Array.isArray(matches) && matches.every(areMatches)) return { matches, truncated: jsonAt(answer, "truncated") === true };
-    return { error: typeof error === "string" ? error : "Regex worker gave an answer without matches" };
+function resultOf(answer: Json, count: number): WorkerResult {
+    const error = jsonAt(answer, "error");
+    if (typeof error === "string") return { error };
+    const matches = jsonAt(answer, "matches"), truncated = jsonAt(answer, "truncated");
+    if (typeof truncated === "boolean" && areMatches(matches, truncated ? 0 : count)) return { matches, truncated };
+    return { error: "Regex worker gave an invalid or incomplete batch of matches" };
 }
 
 /** True when a regex pattern explicitly spans across line breaks (\n, \r, [\s\S]). */
@@ -163,7 +176,7 @@ function scanBatch(
             active.off("messageerror", onError);
             active.off("exit", onExit);
         };
-        const onMessage = (answer: Json): void => { done(); resolve(resultOf(answer)); };
+        const onMessage = (answer: Json): void => { done(); resolve(resultOf(answer, texts.length)); };
         const onError = (error: Error): void => { done(); reject(error); };
         // An uncaught worker exception terminates its thread. A malformed
         // response or a normal reply carrying a regex error does not.

@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
-import { detectMode } from "../src/detect-mode.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 import { NrekiEngine } from "../src/engine.js";
 import { ReactEslintSidecar } from "../src/eslint-sidecar.js";
 import { handleBatchEdit, handleEdit } from "../src/handlers/code/edit.js";
@@ -46,7 +46,7 @@ describe("implicit JS diagnostics for static sites", () => {
         const original = "export const legacy = alreadyBroken;\n";
         const file = write("scripts/entry.js", original);
         write("scripts/site.css", "body { color: red }\n");
-        expect(detectMode(root)).toBe("file");
+        expect(await detectModeAsync(root)).toBe("file");
         const kernel = new NrekiKernel();
         kernel.boot(root, "file");
         expect(kernel.getSemanticCoverage(file)).toMatchObject({ backend: "typescript", implicitJs: true, outsideProgram: false });

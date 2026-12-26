@@ -1217,13 +1217,6 @@ export class NrekiDB {
         };
     }
 
-    /** Directory reconciliation also flushes a pending incremental source edit. */
-    saveIndexChanges(): void {
-        // Refreshed stat rows are saved too: otherwise every start re-reads the
-        // files whose stat moved without their content changing.
-        if (this.savedChunkGeneration !== this._chunkGeneration || this.statsTouched) this.save();
-    }
-
     /** Reconciliation saves its changes now, or in the background while another process holds
      *  the index lock: the reconciled index is served from memory meanwhile. */
     saveIndexChangesSoon(onFailure?: (error: Error) => void): void {

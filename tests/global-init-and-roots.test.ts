@@ -557,6 +557,23 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
         }
     }, 120_000);
 
+    it("the offline Voyage fixture refuses malformed input, including a non-string input_type", () => {
+        const preload = path.join(repoRoot, "tests", "programs", "voyage-fixture.cjs");
+        const result = spawnSync(process.execPath, ["--require", preload, "--input-type=module", "--eval", `
+            export {};
+            for (const args of [{input: ["x"], input_type: false}, {input: [], input_type: "query"}]) {
+                const body = JSON.stringify({model: "fixture-embed", ...args});
+                try { await fetch("https://api.voyageai.com/v1/embeddings", {body}); }
+                catch (error) {
+                    if (error instanceof Error && error.message === "unexpected fixture request") continue;
+                    throw error;
+                }
+                throw new Error("accepted malformed input");
+            }
+        `], { encoding: "utf8", windowsHide: true });
+        expect(result.status, result.stderr).toBe(0);
+    });
+
     it.each(["project_root", "roots/list"])("retains Voyage settings and isolates indexes when %s changes workspaces", async binding => {
         const launch = path.join(home, ".gemini", "config", "plugins", "nreki");
         fs.mkdirSync(launch, { recursive: true });

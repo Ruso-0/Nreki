@@ -9,7 +9,7 @@ import path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
-import { detectMode } from "../src/detect-mode.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleBatchEdit, handleEdit } from "../src/handlers/code/edit.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
@@ -35,12 +35,12 @@ afterEach(() => {
 
 const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8");
 /** The tools over a real compiler, as the server starts them for this project. */
-function open(files: Record<string, string>): RouterDependencies {
+async function open(files: Record<string, string>): Promise<RouterDependencies> {
     for (const [file, content] of Object.entries(files)) {
         fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
         fs.writeFileSync(path.join(root, file), content);
     }
-    const mode = detectMode(root);
+    const mode = await detectModeAsync(root);
     const kernel = new NrekiKernel();
     if (mode !== "syntax") kernel.boot(root, mode);
     engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
@@ -72,7 +72,7 @@ describe.each(PROJECTS)("a Flow file in %s", (_, dir, setup) => {
     const MIDDLE = "export function middle(c: mixed, d: Object, ...rest: Array<?string>): {| +c: string |} {\n  return { c: String(c) };\n}\n\n";
 
     it("takes new code with types, one edit or several", async () => {
-        const deps = project();
+        const deps = await project();
         const several = await batch(deps,
             { path: file, search_text: "return a + 1;", replace_text: "const more: ?number = a;\n  return (more: any) + 2;" },
             { path: file, search_text: "export function last(", replace_text: MIDDLE + "export function last(" });
@@ -85,7 +85,7 @@ describe.each(PROJECTS)("a Flow file in %s", (_, dir, setup) => {
     });
 
     it("still refuses broken syntax and says where", async () => {
-        const deps = project();
+        const deps = await project();
         const patch = { path: file, search_text: "return a + 1;", replace_text: "return (a + 1;" };
         for (const { refused, text } of [await batch(deps, patch), await single(deps, patch)]) {
             expect(refused, text).toBe(true);
@@ -101,7 +101,7 @@ describe.each(PROJECTS)("a Flow file in %s", (_, dir, setup) => {
         ["await in a function that is no longer async", "async function load(", "function load("],
     ])("still refuses %s", async (_name, search_text, replace_text) => {
         const source = "// @flow\nexport async function load(list) {\n  const one = 1;\n  await list;\n  return <b>{list}</b>;\n}\n";
-        const deps = open({ ...setup, [`${dir}view.js`]: source });
+        const deps = await open({ ...setup, [`${dir}view.js`]: source });
         const patch = { path: `${dir}view.js`, search_text, replace_text };
         for (const { refused, text } of [await batch(deps, patch), await single(deps, patch)]) expect(refused, text).toBe(true);
         expect(read(`${dir}view.js`)).toBe(source);
@@ -109,14 +109,14 @@ describe.each(PROJECTS)("a Flow file in %s", (_, dir, setup) => {
 
     it("a file that only holds a Flow sample in a string is judged as any other", async () => {
         const source = "/** The sample of a test. */\nexport const sample = `\n// @flow\ntype A = string;\n`;\nexport function total(x) {\n  return x;\n}\n";
-        const deps = open({ ...setup, [`${dir}sample.js`]: source });
+        const deps = await open({ ...setup, [`${dir}sample.js`]: source });
         const typed = await batch(deps, { path: `${dir}sample.js`, search_text: "return x;", replace_text: "const y: number = x;\n  return y;" });
         expect(typed.refused, typed.text).toBe(true);
         expect(read(`${dir}sample.js`)).toBe(source);
     });
 
     it("keeps judging the other files of the batch", async () => {
-        const deps = open({ ...setup, [`${dir}name.js`]: FLOW, [`${dir}thing.js`]: THING, [`${dir}plain.js`]: "export function total(x) {\n  return x;\n}\n" });
+        const deps = await open({ ...setup, [`${dir}name.js`]: FLOW, [`${dir}thing.js`]: THING, [`${dir}plain.js`]: "export function total(x) {\n  return x;\n}\n" });
         const good = { path: file, search_text: "return a + 1;", replace_text: "const b: number = a;\n  return b;" };
         const typed = await batch(deps, good, { path: `${dir}plain.js`, search_text: "return x;", replace_text: "const y: number = x;\n  return y;" });
         expect(typed.refused, typed.text).toBe(true);
@@ -125,7 +125,7 @@ describe.each(PROJECTS)("a Flow file in %s", (_, dir, setup) => {
     });
 
     it("a file that leaves Flow is compared with what it was", async () => {
-        const deps = project();
+        const deps = await project();
         const only = await batch(deps, { path: file, search_text: "// @flow\n", replace_text: "" });
         expect(only.refused, only.text).toBe(false);
         const typo = await batch(deps, { path: file, search_text: "  return a + 1;", replace_text: "  const b: number = a;\n  return b;" });

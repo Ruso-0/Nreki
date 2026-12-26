@@ -22,7 +22,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as ts from "typescript";
-import { readProjectConfig } from "./project-config.js";
+import { ProjectConfigs, readProjectConfig } from "./project-config.js";
 
 export interface OtherConfigImpact {
     /** Project-relative POSIX paths of configs to compile too: importers outside the main program, or the edited files under stricter options. */
@@ -175,6 +175,18 @@ export class OtherConfigScanner {
     selects(file: string): boolean {
         const key = this.key(file);
         return [...this.parsed.values()].some(config => config.fileKeys.has(key));
+    }
+
+    /** Selection by the configs on disk, including the main one. Share the parsed patterns across a batch. */
+    projectSelection(): (file: string) => boolean {
+        const selection = new ProjectConfigs();
+        return file => {
+            if (selection.configOf(file, this.projectRoot, () => false)?.governs) return true;
+            // A sibling folder can select this file too, for example checks/tsconfig.tools.json.
+            const { configs, overflow } = this.discover(Date.now());
+            const includes = (config: string) => selection.selects(config, file);
+            return configs.some(includes) || overflow.some(includes);
+        };
     }
 
     /** A file came or went: the files that each config selects, and where the imports led, are looked for again. */

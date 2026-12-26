@@ -97,6 +97,21 @@ it("goes by the configs that there are now, also the one that the root sends to"
     expect(found()).toBeUndefined();
 });
 
+it("keeps a root with include and skips a broken preferred reference when the root delegates", () => {
+    const references = [{ path: "./tsconfig.app.json" }, { path: "./tsconfig.lib.json" }];
+    const options = (target: string) => ({ paths: { "#shop": [target] } });
+    write("root.ts", "export const fee = 1;");
+    write("lib.ts", "export const fee = 2;");
+    write("tsconfig.lib.json", JSON.stringify({ compilerOptions: options("./lib.ts") }));
+    write("tsconfig.app.json", "{");
+    write("tsconfig.json", JSON.stringify({
+        files: [], include: ["*.ts"], references, compilerOptions: options("./root.ts"),
+    }));
+    expect(site("fee", new ImportQuery(), "#shop")?.file).toBe(file("root.ts"));
+    write("tsconfig.json", JSON.stringify({ files: [], references }));
+    expect(site("fee", new ImportQuery(), "#shop")?.file).toBe(file("lib.ts"));
+});
+
 it("evicts by estimated bytes in least-recently-used order and skips an oversized summary", () => {
     const tables = ImportQuery["tables"];
     const body = (size: number) => 'import item from "' + "x".repeat(size) + '";';

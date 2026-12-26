@@ -239,7 +239,7 @@ describe("native preflight validation", () => {
             tool_name: "Edit",
             tool_input: { file_path: "service.py", old_string: "return a + 1", new_string: "return a + 2" },
         }, deps);
-        expect(offlineRes).toEqual({ status: "allow" });
+        expect(offlineRes).toEqual({ status: "allow", lspOffline: true });
         expect(preview).toHaveBeenCalledTimes(1);
 
         preview.mockResolvedValueOnce({

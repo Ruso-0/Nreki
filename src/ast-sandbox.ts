@@ -185,11 +185,6 @@ export class AstSandbox {
         this.loadGate = Promise.resolve();
     }
 
-    /** Get supported language names. */
-    getSupportedLanguages(): string[] {
-        return Object.keys(LANGUAGE_MAP);
-    }
-
     /** Detect language from a file extension. */
     detectLanguage(filePath: string): string | null {
         const ext = path.extname(filePath).toLowerCase();
@@ -353,43 +348,6 @@ export class AstSandbox {
         } finally {
             this.pool.release(language, parser);
         }
-    }
-
-    /**
-     * Validate new code against the original, showing what changed.
-     *
-     * Parses the NEW code only. If it has errors, enhances the
-     * error context by showing the original line vs the new line.
-     */
-    async validateDiff(
-        originalCode: string,
-        newCode: string,
-        language: string
-    ): Promise<ValidationResult> {
-        const result = await this.validateCode(newCode, language, originalCode);
-
-        if (!result.valid) {
-            const origLines = originalCode.split("\n");
-            const newLines = newCode.split("\n");
-
-            for (const error of result.errors) {
-                const lineIdx = error.line - 1;
-                if (lineIdx >= 0 && lineIdx < newLines.length) {
-                    const newLine = newLines[lineIdx];
-                    const origLine =
-                        lineIdx < origLines.length
-                            ? origLines[lineIdx]
-                            : "(new line)";
-                    if (newLine !== origLine) {
-                        error.context +=
-                            `\n  Was: ${origLine.trim()}` +
-                            `\n  Now: ${newLine.trim()}`;
-                    }
-                }
-            }
-        }
-
-        return result;
     }
 
     /**

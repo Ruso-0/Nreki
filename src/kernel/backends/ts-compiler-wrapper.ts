@@ -235,6 +235,7 @@ function isModuleSource(sf: ts.SourceFile): boolean {
     return ts.isExternalModule(sf) || /\brequire\s*\(|\bmodule\.exports\b|\bexports\.[A-Za-z_$]/.test(sf.text);
 }
 import type { NrekiStructuredError, PreEditContract, TypeRegression } from "../nreki-kernel.js";
+import { weakenedContract } from "../contract-comparison.js";
 type ContractMember = PreEditContract["members"] extends Map<string, infer M> ? M : never;
 
 interface ContractWalk {
@@ -435,6 +436,11 @@ function checksTypes({ allowJs, checkJs = false }: ts.CompilerOptions, file: str
 
 /** With more files than these, a program takes seconds to make. */
 const MANY_FILES = 1000;
+
+/** What TypeScript 5 has against the options of a config, and 6 and 7 do not: `bundler` with CommonJS, and `ignoreDeprecations: "6.0"`. */
+const ONLY_IN_5 = new Set([5095, 5103]);
+/** "Cannot find module", in the ways that TypeScript says it. */
+const MISSING_MODULE = new Set([2307, 2792, 2882]);
 
 interface CachedSourceFile {
     file: ts.SourceFile;
@@ -1099,6 +1105,50 @@ export class TsCompilerWrapper {
         return this.baseline.size;
     }
 
+    /**
+     * How many errors `tsc -p` finds in the project, and how many of them it does not show until others are fixed. What an
+     * edit is compared with does not say it: that program has the files that the edits bring besides, and of the rest it
+     * knows the errors of some. This is another program, with the files that the config selects now. `from`: a build that
+     * can know a part of them. Undefined when the project has no config, or one without files.
+     */
+    public projectErrors(
+        from = this.usesSavedErrors ? undefined : this.builderProgram,
+    ): { errors: number; hidden: number; files: number; build: ts.EmitAndSemanticDiagnosticsBuilderProgram } | undefined {
+        const { configFile, configBase } = this;
+        if (!configFile || !configBase) return undefined;
+        this.lookAgain();
+        const config = readProjectConfig(configFile, configBase), selected = config.fileNames.map(name => this.toPosix(path.resolve(configBase, name)));
+        // One that is on the disk, and not for the host, is not in what is counted. The ones that nobody finds are an error.
+        const roots = [...new Set([...selected, ...this.newFilesOf(configFile, this.vfsAdapter?.texts?.keys() ?? [])])]
+            .filter(name => this.host.fileExists(name) || !ts.sys.fileExists(name));
+        if (roots.length === 0) return undefined;
+        // The types that the config asks for, that here can be all the installed ones.
+        const build = this.buildOf(ts.createProgram(roots, { ...this.compilerOptions, types: config.options.types }, this.host), from);
+        const counts = (diag: ts.Diagnostic): boolean => diag.category === ts.DiagnosticCategory.Error
+            && !(config.assumesNew && ONLY_IN_5.has(diag.code)) && !this.isMissingForNreki(diag)
+            // Of the projects that it sends to, `tsc` reads what they emit.
+            && !this.isAboutReference(configFile, diag) && !(diag.file && this.configs.isOfReference(configFile, diag.file.fileName));
+        const { noEmit, noEmitOnError, declaration, composite } = config.options;
+        const steps = [
+            [...config.error ? [config.error] : [], ...config.errors], build.getSyntacticDiagnostics(),
+            [...build.getOptionsDiagnostics(), ...build.getGlobalDiagnostics()], build.getSemanticDiagnostics(),
+            declaration || composite ? build.getDeclarationDiagnostics() : [],
+        ].map(step => step.filter(counts));
+        // `tsc` shows the ones of a step when the steps before it have none. If it writes files, that shows more: the ones of the
+        // declarations, or with `noEmitOnError` all but them.
+        const shown = steps.filter((_, i) => i < 2 || steps.slice(1, i).every(step => step.length === 0) || !noEmit && !!noEmitOnError === (i < 4));
+        const numberOf = (some: readonly ts.Diagnostic[][]): number => ts.sortAndDeduplicateDiagnostics(some.flat()).length, errors = numberOf(steps);
+        return { errors, hidden: errors - numberOf(shown), files: roots.length, build };
+    }
+
+    /** Whether an error says that a module is missing, and it is one that NREKI does not give to TypeScript: a file of secrets. */
+    private isMissingForNreki(diag: ts.Diagnostic): boolean {
+        const name = MISSING_MODULE.has(diag.code) ? /'([^']+)'/.exec(errorText(diag))?.[1] : undefined;
+        if (name === undefined || !diag.file) return false;
+        const file = ts.resolveModuleName(name, diag.file.fileName, this.compilerOptions, ts.sys).resolvedModule?.resolvedFileName;
+        return file !== undefined && !this.host.fileExists(file) && !this.vfsAdapter?.texts?.has(this.toPosix(file));
+    }
+
     // ─── TTRD Methods (moved from kernel) ───
 
     /**
@@ -1371,6 +1421,9 @@ export class TsCompilerWrapper {
             const sf = program.getSourceFile(posixPath);
             if (!sf) continue;
 
+            // A readable source with no remaining exports can cancel its debts.
+            // A source missing from the program cannot tell us that.
+            contracts.set(posixPath, new Map());
             const fileSymbol = checker.getSymbolAtLocation(sf);
             if (!fileSymbol || !fileSymbol.exports) continue;
 
@@ -1441,58 +1494,8 @@ export class TsCompilerWrapper {
             for (const [symbol, oldData] of preSymbols.entries()) {
                 const newData = postSymbols.get(symbol);
                 if (!newData) continue;
-                // Removing an old any/unknown must not mask a different member's
-                // loss of type, even when the export's aggregate score improved.
-                let newlyUnsafe = newData.hardToxicity > oldData.hardToxicity ||
-                    (newData.isUntyped && !oldData.isUntyped) || (newData.opaque && !oldData.opaque);
-                if (!newlyUnsafe) for (const [name, member] of newData.members) {
-                    if (!member.outputRisk) continue;
-                    const before = oldData.members.get(name);
-                    if ((before || member.opaqueReturn) && member.outputRisk > (before?.outputRisk ?? 0)) {
-                        newlyUnsafe = true;
-                        break;
-                    }
-                }
-                if (!newlyUnsafe && newData.toxicity <= oldData.toxicity) continue;
-
-                // If a discriminant itself changed, fall back to the old field path.
-                // Only a branch we can match proves that its optional field is genuinely new.
-                const oldFields = new Map<string, ContractMember>();
-                const oldBranches = new Set<string>();
-                for (const [key, member] of oldData.members) {
-                    oldFields.set(member.path ?? key, member);
-                    if (member.branch) oldBranches.add(member.branch);
-                }
-                const previousMember = (key: string, member: ContractMember): ContractMember | undefined =>
-                    oldData.members.get(key) ?? (member.branch && oldBranches.has(member.branch) ? undefined : oldFields.get(member.path ?? key));
-                let allowedIncrease = 0;
-                for (const [key, input] of newData.objectInputs ?? []) {
-                    const before = oldData.objectInputs?.get(key);
-                    if (input?.broad && before && (before.nullish & ~input.nullish) === 0) {
-                        allowedIncrease += Math.max(0, input.toxicity - before.toxicity);
-                    } else if (input?.optionalAt && before === undefined) {
-                        const oldArity = oldData.inputArity?.get(input.optionalAt.signature);
-                        if (oldArity !== undefined && input.optionalAt.position >= oldArity) allowedIncrease += input.toxicity;
-                    }
-                }
-                for (const [name, member] of newData.members) {
-                    if (member.optionalUnknown && !previousMember(name, member)) allowedIncrease += member.optionalUnknown;
-                }
-                if (newlyUnsafe || newData.toxicity - allowedIncrease > oldData.toxicity) {
-                    let oldType = oldData.typeStr;
-                    let newType = newData.typeStr;
-                    if (oldType === newType) {
-                        for (const [name, member] of newData.members) {
-                            const before = previousMember(name, member);
-                            if (member.toxicity - (before ? 0 : member.optionalUnknown) <= (before?.toxicity ?? 0)
-                                && (member.outputRisk ?? 0) <= (before?.outputRisk ?? 0)) continue;
-                            oldType = `${member.path ?? name}: ${before?.typeStr ?? "(new member)"}`;
-                            newType = `${member.path ?? name}: ${member.typeStr}`;
-                            break;
-                        }
-                    }
-                    regressions.push({ filePath, symbol, oldType, newType });
-                }
+                const change = weakenedContract(oldData, newData);
+                if (change) regressions.push({ filePath, symbol, ...change, before: oldData });
             }
 
             for (const [symbol, newData] of postSymbols.entries()) {
@@ -2177,11 +2180,6 @@ export class TsCompilerWrapper {
         return this.isStateCorrupted;
     }
 
-    // ─── Bridge for attemptAutoHealing (deleted in Act 5) ───
-    get tsLastDiagnostics(): ts.Diagnostic[] {
-        return this.lastRawDiagnostics;
-    }
-
     get baselineCount(): number {
         return this.baseline.size;
     }
@@ -2309,13 +2307,13 @@ export class TsCompilerWrapper {
     // REMOVED (NREKI-GAR-04): fixMissingProperties — fabricates values for missing
     // required fields (0, "", false, and `throw new Error("Function not implemented.")`
     // for methods): it compiles and silently changes business data.
-    // KEPT: fixPromiseResolve only adds a `<void>` type argument; fixAddOverrideModifier
-    // only adds the `override` keyword. Neither changes runtime behavior.
+    // The same TS action also offers to remove an override or widen an explicit
+    // Promise<T> to Promise<T | void>. Only accept the two missing annotations.
     private static readonly SAFE_FIXES = new Set([
         "import",
         "fixMissingImport",
-        "fixPromiseResolve",
-        "fixAddOverrideModifier",
+        "addVoidToPromise",
+        "fixOverrideModifier",
     ]);
 
     async getAutoFixes(filePath: string, error: NrekiStructuredError): Promise<BackendFix[]> {
@@ -2372,6 +2370,13 @@ export class TsCompilerWrapper {
         const results: BackendFix[] = [];
         for (const fix of tsFixes) {
             if (!TsCompilerWrapper.SAFE_FIXES.has(fix.fixName)) continue;
+            if (fix.fixName === "fixOverrideModifier" || fix.fixName === "addVoidToPromise") {
+                const insert = fix.fixName === "fixOverrideModifier" ? "override" : "<void>";
+                const [file] = fix.changes;
+                if (fix.changes.length !== 1 || this.toPosix(file.fileName) !== posixPath ||
+                    file.textChanges.length !== 1 || file.textChanges[0].span.length !== 0 ||
+                    file.textChanges[0].newText.trim() !== insert) continue;
+            }
             if (ambiguousImport && fix.fixName === "import") continue;
 
             results.push({
@@ -2400,12 +2405,46 @@ export class TsCompilerWrapper {
      * answers the error type, printed as `any`: a false contract. Values are
      * resolved with getTypeOfSymbolAtLocation instead.
      */
-    public getTypeShape(posixPath: string, symbolName: string): string | null {
-        if (!this.builderProgram) return null;
-        const program = this.builderProgram.getProgram();
-        const checker = program.getTypeChecker();
+    public getTypeShape(posixPath: string, symbolName: string, hologram = false): string | null {
+        if (!this.builderProgram) throw new Error("TypeScript program unavailable.");
+        let program = this.builderProgram.getProgram();
+        // A package can use different paths or ambient declarations even when
+        // the root also includes its files. Keep the edit's config caches intact.
+        const configs = new ProjectConfigs();
+        const inspect = (options: ts.CompilerOptions, roots: readonly string[], folder: string): ts.Program => {
+            // The edit host deliberately hides sources and may serve shadow declarations.
+            // Ask about the disk file, its real imports and the ambient roots in isolation.
+            // Never unveil a file or replace the builder used for the next transaction.
+            const host = createProjectHost(options, {
+                ...ts.sys, getCurrentDirectory: () => folder,
+                realpath: name => this.links.placeOf(name),
+            });
+            return ts.createProgram(roots, options, host);
+        };
+        let imported: ts.Program | undefined;
+        const own = configs.configOf(posixPath, this.projectRoot, file => {
+            if (this.isProject(file)) return program.getSourceFile(posixPath) !== undefined;
+            const { options, fileNames } = configs.project(file);
+            if (fileNames.length > MANY_FILES) {
+                return (this.importersOf(new Set([posixPath])) ?? []).some(name => configs.selects(file, name));
+            }
+            const candidate = inspect(options, fileNames, path.dirname(file));
+            if (candidate.getSourceFile(posixPath) === undefined) return false;
+            imported = candidate;
+            return true;
+        });
+        if (imported) {
+            program = imported;
+        } else if (own?.governs && this.isProject(own.file) === false) {
+            const { options, fileNames } = configs.project(own.file);
+            const roots = fileNames.length > MANY_FILES ? fileNames.filter(name => /\.d\.[cm]?ts$/i.test(name)) : fileNames;
+            program = inspect(options, [...roots, posixPath], path.dirname(own.file));
+        } else if (hologram) {
+            program = inspect(this.compilerOptions, [...this.rootNames, posixPath], this.projectRoot);
+        }
         const sourceFile = program.getSourceFile(posixPath);
-        if (!sourceFile) return null;
+        if (!sourceFile) throw new Error("File unavailable in the TypeScript program.");
+        const checker = program.getTypeChecker();
 
         const unalias = (s: ts.Symbol): ts.Symbol =>
             s.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s;
@@ -2458,7 +2497,7 @@ export class TsCompilerWrapper {
             const members = this.describeMembers(checker, checker.getDeclaredTypeOfSymbol(symbol), classDecl);
             const ctorType = checker.getTypeOfSymbolAtLocation(symbol, classDecl);
             for (const sig of ctorType.getConstructSignatures()) {
-                members.push(`new ${checker.signatureToString(sig, classDecl, full, ts.SignatureKind.Construct)}`);
+                members.push(checker.signatureToString(sig, classDecl, full, ts.SignatureKind.Construct));
             }
             for (const prop of ctorType.getProperties()) {
                 if (prop.getName() === "prototype" || this.isHiddenMember(prop)) continue;

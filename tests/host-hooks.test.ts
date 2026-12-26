@@ -4,6 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
+import { ChronosMemory } from "../src/chronos-memory.js";
+import { handleCode } from "../src/router.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleHostHook } from "../src/hooks/host-hooks.js";
 import { hasDirectHooks, isDirectHook, mergeDirectHooks } from "../src/init/direct-hooks.js";
@@ -58,6 +60,96 @@ async function session(files: Record<string, string>, mode: "file" | "project" |
 }
 
 describe("native edits are type-checked without a tool call", () => {
+    it("checks compiler-only callers and names consumers of another config in the same batch", async () => {
+        const s = await session({
+            "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART,
+            "other/receipt.ts": RECEIPT.replace("./price", "../src/price"),
+        });
+        vi.spyOn(s.engine, "findDependents").mockResolvedValue([]);
+        const kernel = defined(s.kernel);
+        vi.spyOn(kernel, "findOtherConfigImpact").mockResolvedValue({
+            configs: ["tsconfig.other.json"], importers: ["other/receipt.ts"], users: [], ofUsers: [], unsearched: [],
+        });
+        await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
+        const answer = await s.batch();
+        expect(answer).toContain("cart.ts:4:12 TS2554");
+        expect(answer).toContain("did not check the types of receipt.ts");
+    });
+
+    it("only advises skipping tsc after the compiler confirms that all configs were checked", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        const complete = vi.spyOn(defined(s.kernel), "isAllAsked").mockReturnValue(true);
+        await s.edit("src/price.ts", "return unit;", "return unit + 1;");
+        expect(await s.batch()).toContain("do not run tsc");
+        expect(complete).toHaveBeenCalledWith(["src/price.ts"], []);
+    });
+
+    it("reviews an isolated LSP edit once and reports when its server is offline", async () => {
+        const before = "def price():\n    return 1\n";
+        const s = await session({ "price.py": before, "pyproject.toml": "[project]\n" });
+        const kernel = defined(s.kernel);
+        vi.spyOn(kernel, "getSemanticCoverage").mockReturnValue({ backend: "lsp", languageId: "python" });
+        const review = vi.spyOn(kernel, "reviewAppliedEdits").mockResolvedValue({
+            safe: true, exitCode: 0, degradedLanguages: ["python"],
+        });
+        await s.edit("price.py", "return 1", "return 2");
+        const answer = await s.batch();
+        expect(review).toHaveBeenCalledExactlyOnceWith([{ targetFile: s.at("price.py"), before }]);
+        expect(answer).toContain("did not check the types of price.py");
+        expect(answer).not.toContain("no new errors");
+    });
+
+    it("an empty batch never schedules a warm-up for an already running kernel", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        defined(s.kernel).boot(s.root, "file");
+        vi.useFakeTimers();
+        try {
+            await s.batch();
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("charges a native regression once and rewards a real restoration through edit", async () => {
+        const rel = "src/limit.ts";
+        const s = await session({ "tsconfig.json": TSCONFIG, [rel]: "export const limit = 3;\n" });
+        const history = new ChronosMemory(s.root);
+        s.deps.chronos = history;
+        cleanups.push(() => history.forcePersist());
+        const patch = (search_text: string, replace_text: string) =>
+            handleCode("edit", { action: "edit", path: rel, mode: "patch", search_text, replace_text }, s.deps);
+        const loose = "JSON.parse('3')";
+        expect((await patch("= 3", "= " + loose)).isError).toBe(true);
+        expect(history.getFileCFI(rel)).toBe(0);
+        await s.edit(rel, "= 3", "= " + loose);
+        expect(await s.batch()).toContain("weaker type limit:");
+        const charged = history.getFileCFI(rel);
+        expect(charged).toBeGreaterThan(0);
+        expect((await s.send("stop")).decision).toBe("block");
+        expect(history.getFileCFI(rel)).toBe(charged);
+        const repair = await patch(loose, "3");
+        expect(repair.content[0].text).toContain("[TTRD BOUNTY]");
+        expect(history.getFileCFI(rel)).toBeLessThan(charged);
+        expect(await s.send("stop")).toEqual({});
+    });
+
+    it("settles a native regression on reverting even if no other files changed", async () => {
+        const rel = "src/limit.ts";
+        const s = await session({ "tsconfig.json": TSCONFIG, [rel]: "export const limit = 3;\n" });
+        const history = new ChronosMemory(s.root);
+        s.deps.chronos = history;
+        cleanups.push(() => history.forcePersist());
+        await s.edit(rel, "= 3", "= JSON.parse('3')");
+        await s.batch();
+        const charged = history.getFileCFI(rel);
+        expect(charged).toBeGreaterThan(0);
+        await s.edit(rel, "JSON.parse('3')", "3");
+        await s.batch();
+        expect(history.getFileCFI(rel)).toBeLessThan(charged);
+        expect(history.assessDebtPayments(rel, new Map([["limit", "3"]]))).toEqual([]);
+    });
+
     it.each(["file", "project", "hologram"] as const)("says who a changed signature breaks, and when they are fixed (%s mode)", async mode => {
         const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART, "src/receipt.ts": RECEIPT }, mode);
         await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
@@ -413,7 +505,7 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.send("stop")).toEqual({});
         vi.spyOn(defined(s.kernel), "reviewAppliedEdits").mockRejectedValueOnce(new Error("temporary outage"));
         await s.edit("src/price.ts", "return unit;", "return String(unit);");
-        expect(await s.batch()).toBe("");
+        expect(await s.batch()).toContain("could not check");
         expect((await s.send("stop")).reason).toContain("TS2322");
     });
 
@@ -490,7 +582,9 @@ describe("native edits are type-checked without a tool call", () => {
     it("checks syntax where there is no type checker, and says nothing about types there", async () => {
         const s = await session({ "app/util.py": "def add(a, b):\n    return a + b\n", "web/site.css": ".a { color: red }\n" }, "syntax");
         await s.edit("app/util.py", "return a + b", "return (a + b");
-        expect(await s.batch()).toContain("app/util.py:2");
+        const syntax = await s.batch();
+        expect(syntax).toContain("app/util.py:2");
+        expect(syntax).not.toContain("type-checked");
         await s.edit("app/util.py", "return (a + b", "return a - b");
         expect(await s.batch()).toBe("NREKI: the errors it reported are fixed.");
         await s.edit("app/util.py", "    return a - b", "    c = a\n      return c - b");
@@ -499,6 +593,12 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.batch()).toBe("NREKI: the errors it reported are fixed.");
         await s.edit("web/site.css", "color: red", "color: blue");
         expect(await s.batch()).toBe("");
+    });
+
+    it("identifies a missing language backend in a mixed project", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/app.py": "value = 1\n" });
+        await s.edit("src/app.py", "1", "2");
+        expect(await s.batch()).toContain("did not check the types of app.py");
     });
 
     it("packages that are not installed are not the edit's fault", async () => {
@@ -531,7 +631,16 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.batch()).toBe("");
         vi.spyOn(defined(s.kernel), "reviewAppliedEdits").mockRejectedValue(new Error("compiler crashed"));
         await s.edit("src/price.ts", "return unit;", "return unit + 1;");
-        expect(await s.batch()).toBe("");
+        expect(await s.batch()).toContain("could not check");
+        expect((await s.send("stop")).systemMessage).toContain("could not check");
+    });
+
+    it("calls out an unavailable kernel instead of announcing a clean native review", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        vi.spyOn(defined(s.kernel), "boot").mockImplementation(() => { throw new Error("invalid config"); });
+        await s.edit("src/price.ts", "return unit;", "return String(unit);");
+        expect(await s.batch()).toContain("could not check");
+        expect((await s.send("stop")).systemMessage).toContain("could not check");
     });
 });
 
@@ -899,7 +1008,7 @@ describe("an edit that adds an any or a suppression is refused before it is writ
 
     it.runIf(process.platform === "win32")("reads the paths of Git Bash", async () => {
         const { OUT, IN, shell } = await besideAProject();
-        const msys = (p: string) => p.replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`);
+        const msys = (p: string) => p.replace(/^[A-Za-z]:/, drive => `/${drive.charAt(0).toLowerCase()}`);
         expect(await shell(doc(`"${msys(OUT)}/x.mjs"`))).toEqual({});
         expect(await shell(doc("/tmp/x.py", "print(1)"))).toEqual({});
         expect(await shell(`cd ${msys(OUT)} && ${doc("x.mjs")}`)).toEqual({});

@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
-import { detectFileSignatureRegressions, detectSignatureRegression, extractRawSignatures } from "../src/kernel/ttrd.js";
+import { detectFileSignatureRegressions, detectSignatureRegression, extractRawSignatureLists } from "../src/kernel/ttrd.js";
 import { ChronosMemory } from "../src/chronos-memory.js";
 import type { JsonObject } from "../src/utils/json.js";
 import { listIn, numberIn, objectIn, readJson } from "./json-file.js";
@@ -64,9 +64,9 @@ describe("Go signature comments and literals", () => {
         "/* interface{} ( \"\nfunc Phantom(value any) {}) */",
     ])("compares multiline signatures through comment %s", comment => {
         const after = ["func Connect(", `    host string, ${comment}`, "    port int,", ") error { return nil }"].join("\n");
-        const signatures = extractRawSignatures(after, ".go");
+        const signatures = extractRawSignatureLists(after, ".go");
         expect([...signatures.keys()]).toEqual(["Connect"]);
-        expect(signatures.get("Connect")).toMatch(/port int,\s*\) error$/);
+        expect(signatures.get("Connect")?.[0]).toMatch(/port int,\s*\) error$/);
         expect(detectFileSignatureRegressions(before, after, ".go")).toEqual([]);
         expect(detectFileSignatureRegressions(after, after.replace("port int", "port any"), ".go")[0]?.symbol).toBe("Connect");
         expect(detectFileSignatureRegressions(after, after.replace(") error", ")"), ".go")[0]?.reason).toMatch(/Lost return/);
@@ -74,7 +74,7 @@ describe("Go signature comments and literals", () => {
 
     it("ignores type-like text in Go literals while preserving struct tags in the signature", () => {
         const withTag = 'func Connect(host struct { Name string `json:"any/*)"` }, port int) error';
-        expect(extractRawSignatures(withTag + " { return nil }", ".go").get("Connect")).toBe(withTag);
+        expect(extractRawSignatureLists(withTag + " { return nil }", ".go").get("Connect")).toEqual([withTag]);
         expect(detectSignatureRegression(before, withTag, ".go").isRegression).toBe(false);
         expect(detectSignatureRegression(withTag, withTag.replace("port int", "port interface /* details */ {}"), ".go").isRegression).toBe(true);
     });

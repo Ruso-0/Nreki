@@ -67,6 +67,17 @@ describe("native-edit local IPC", () => {
         expect(fs.readFileSync(path.join(root, "a.ts"), "utf8")).toContain("= 1");
     });
 
+    it("reports a missing checker without granting permission on behalf of the host", async () => {
+        const root = project();
+        await running(root, async () => ({ status: "allow", lspOffline: true }));
+        const result = await invoke(root, "Write", { file_path: "offer.py", content: "count: int = 1\n" });
+        expect(result.code).toBe(0);
+        expect(result.stderr).toBe("");
+        expect(result.stdout).toContain('"hookEventName":"PreToolUse"');
+        expect(result.stdout).toContain("LSP offline");
+        expect(result.stdout).not.toContain("permissionDecision");
+    });
+
     it("blocks invalid edits with the exact compiler diagnostic", async () => {
         const root = project();
         const error = "a.ts:1:14 TS2322: El tipo 'string' no se puede asignar a 'number'.";
@@ -141,10 +152,10 @@ describe("native-edit local IPC", () => {
         expect(result.stderr).toContain("validation failed");
     });
 
-    it("does not silently allow a malformed response from a connected server", async () => {
+    it.each(["{", JSON.stringify({ status: "allow", lspOffline: "false" })])("rejects malformed validator reply %s", async reply => {
         const root = project();
         const endpoint = nativeEditEndpoint(root);
-        const server = net.createServer(socket => { socket.on("error", () => {}); socket.once("data", () => socket.end("{\n")); });
+        const server = net.createServer(socket => { socket.on("error", () => {}); socket.once("data", () => socket.end(reply + "\n")); });
         await new Promise<void>(resolve => server.listen(endpoint, resolve));
         cleanups.push(() => server.close());
         marker(root, "a".repeat(64));

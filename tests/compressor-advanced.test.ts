@@ -15,6 +15,7 @@ import {
     preprocess,
     findNoiseRanges,
 } from "../src/compressor.js";
+import { estimateTokens } from "../src/utils/token-estimator.js";
 import { ASTParser } from "../src/parser.js";
 
 // ─── Test Fixtures ───────────────────────────────────────────────────
@@ -195,29 +196,15 @@ describe("Preprocessing (Stage 1)", () => {
 
 // ─── Compression Level Tests ────────────────────────────────────────
 
-describe("Compression Levels (static estimates)", () => {
-    it("light should estimate ~50% reduction", async () => {
-        const est = AdvancedCompressor.estimateSavings(SAMPLE_TS_CODE, "light");
-        expect(est.estimatedRatio).toBeCloseTo(0.50, 1);
-        expect(est.estimatedTokensSaved).toBeGreaterThan(0);
-    });
-
-    it("medium should estimate ~75% reduction", async () => {
-        const est = AdvancedCompressor.estimateSavings(SAMPLE_TS_CODE, "medium");
-        expect(est.estimatedRatio).toBeCloseTo(0.75, 1);
-    });
-
-    it("aggressive should estimate ~92% reduction", async () => {
-        const est = AdvancedCompressor.estimateSavings(SAMPLE_TS_CODE, "aggressive");
-        expect(est.estimatedRatio).toBeCloseTo(0.92, 1);
-    });
-
-    it("should have increasing savings: light < medium < aggressive", async () => {
-        const light = AdvancedCompressor.estimateSavings(SAMPLE_TS_CODE, "light");
-        const medium = AdvancedCompressor.estimateSavings(SAMPLE_TS_CODE, "medium");
-        const aggressive = AdvancedCompressor.estimateSavings(SAMPLE_TS_CODE, "aggressive");
-        expect(light.estimatedTokensSaved).toBeLessThan(medium.estimatedTokensSaved);
-        expect(medium.estimatedTokensSaved).toBeLessThan(aggressive.estimatedTokensSaved);
+describe("Compression levels", () => {
+    const levels: Array<"light" | "medium" | "aggressive"> = ["light", "medium", "aggressive"];
+    it.each(levels)("reports savings from the %s output", async level => {
+        const compressor = new AdvancedCompressor(stage1Parser);
+        const result = await compressor.compress("auth.ts", SAMPLE_TS_CODE, level);
+        expect(result.level).toBe(level);
+        expect(result.ratio).toBeCloseTo(1 - result.compressed.length / SAMPLE_TS_CODE.length);
+        expect(result.tokensSaved).toBe(estimateTokens(SAMPLE_TS_CODE) - estimateTokens(result.compressed));
+        expect(result.tokensSaved).toBeGreaterThan(0);
     });
 });
 

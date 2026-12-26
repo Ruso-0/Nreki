@@ -6,7 +6,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { detectMode } from "../src/detect-mode.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 import { NrekiEngine } from "../src/engine.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
@@ -55,7 +55,7 @@ function makeProject(files: Record<string, string>, baseDir = os.tmpdir()): stri
     return dir;
 }
 
-function makeDeps(dir: string, opts: { withPythonSidecar?: boolean } = {}): RouterDependencies {
+async function makeDeps(dir: string, opts: { withPythonSidecar?: boolean } = {}): Promise<RouterDependencies> {
     const engine = new NrekiEngine({ watchPaths: [dir], dbPath: path.join(dir, ".nreki.db") });
     const sandbox = new AstSandbox();
     const kernel = new NrekiKernel();
@@ -73,7 +73,7 @@ function makeDeps(dir: string, opts: { withPythonSidecar?: boolean } = {}): Rout
         engine,
         sandbox,
         kernel,
-        nrekiMode: detectMode(dir),
+        nrekiMode: await detectModeAsync(dir),
         monitor: new TokenMonitor(),
         circuitBreaker: new CircuitBreaker(dir),
     };
@@ -93,9 +93,9 @@ describe("P1 #1: >1,000 TypeScript files without tsconfig + JIT hologram importe
             files[`generated/m${i}.ts`] = `export const v${i} = ${i};\n`;
         }
         const dir = makeProject(files);
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
 
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
         const res = await handleBatchEdit({
             action: "batch_edit",
             edits: [{ path: "lib.ts", symbol: "userId", new_code: 'export function userId(): string { return "1"; }' }],
@@ -114,7 +114,7 @@ describe("P1 #1: >1,000 TypeScript files without tsconfig + JIT hologram importe
             "lib.ts": "export function userId(): number { return 1; }\n",
             "consumer.ts": 'import { userId } from "./lib.js";\nexport const id: number = userId();\n',
         });
-        const deps = { ...makeDeps(dir), nrekiMode: "hologram" as const };
+        const deps: RouterDependencies = { ...await makeDeps(dir), nrekiMode: "hologram" };
         const res = await handleBatchEdit({
             action: "batch_edit",
             edits: [{ path: "lib.ts", symbol: "userId", new_code: 'export function userId(): string { return "1"; }' }],
@@ -136,7 +136,7 @@ describe("P1 #2: TypeScript with subproject tsconfig.json when root only has pac
             }),
             "packages/api/src/index.ts": original,
         });
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
 
         const nativeBad = await validateNativeEdit({
             tool_name: "Edit",
@@ -171,7 +171,7 @@ describe("P1 #3: Edited .d.ts files are type-checked even when skipLibCheck is t
 
         // 1. Implicit mode (package.json, no tsconfig -> skipLibCheck: true)
         const implicitDir = makeProject({ "package.json": "{}", "x.d.ts": validDts });
-        const implicitDeps = makeDeps(implicitDir);
+        const implicitDeps = await makeDeps(implicitDir);
         const implicitBatch = await handleBatchEdit({
             action: "batch_edit",
             edits: [{ path: "x.d.ts", symbol: "Sub", mode: "patch", search_text: "name: string", replace_text: "id: string" }],
@@ -185,7 +185,7 @@ describe("P1 #3: Edited .d.ts files are type-checked even when skipLibCheck is t
             "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, skipLibCheck: true, noEmit: true }, include: ["*.d.ts"] }),
             "x.d.ts": validDts,
         });
-        const cfgDeps = makeDeps(cfgDir);
+        const cfgDeps = await makeDeps(cfgDir);
         const nativeDts = await validateNativeEdit({
             tool_name: "Edit",
             tool_input: { file_path: "x.d.ts", old_string: "name: string", new_string: "id: string" },
@@ -215,7 +215,7 @@ describe("P1 #4 & P1 #5: Python .pyi import isolation and first-stub Write with 
             "svc_b/caller.py": "from util import f\nprint(f())\n",
             "runner.py": "from util import f\nprint(f())\n",
         });
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
         await deps.engine.initialize();
         expect(await deps.engine.findDependents("shared.pyi")).toEqual(["main.py"]);
         expect(await deps.engine.findDependents("shared.ts")).toEqual([]);
@@ -232,7 +232,7 @@ describe("P1 #4 & P1 #5: Python .pyi import isolation and first-stub Write with 
             "shared.ts": "export const count = 'ts';\n",
             "main.py": "from shared import count\n\n\ndef run() -> int:\n    return count()\n",
         });
-        const deps4 = makeDeps(dir4, { withPythonSidecar: true });
+        const deps4 = await makeDeps(dir4, { withPythonSidecar: true });
         const bad4 = await handleBatchEdit({
             action: "batch_edit",
             edits: [{ path: "shared.pyi", symbol: "count", new_code: "def count() -> str: ..." }],
@@ -247,7 +247,7 @@ describe("P1 #4 & P1 #5: Python .pyi import isolation and first-stub Write with 
             "svc.py": "def total() -> int:\n    return 1\n",
             "client.py": "from svc import total\n\n\ndef read_total() -> int:\n    return total()\n",
         });
-        const deps5 = makeDeps(dir5, { withPythonSidecar: true });
+        const deps5 = await makeDeps(dir5, { withPythonSidecar: true });
         const badWrite = await validateNativeEdit({
             tool_name: "Write",
             tool_input: { file_path: "svc.pyi", content: "def total() -> str: ...\n" },
@@ -287,7 +287,7 @@ describe("P1 #6: Python/stub annotation loss per parameter, overload, homonymous
         ].join("\n");
 
         const dir = makeProject({ "pyproject.toml": '[project]\nname = "demo"\n', "api.pyi": stub });
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
 
         // 1. Partial parameter annotation loss (`x: int, y: str` -> `x, y: str`)
         const partial = await handleBatchEdit({
@@ -336,7 +336,7 @@ describe("Additional confirmed defects (#1-#5)", () => {
             "package.json": "{}",
             "node_modules/@types/demo/index.d.ts": "declare const DEMO_VERSION: string;\n",
         });
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
         const res = await validateNativeEdit({
             tool_name: "Write",
             tool_input: { file_path: "new.ts", content: "export const count: number = 2;\n" },
@@ -359,7 +359,7 @@ describe("Additional confirmed defects (#1-#5)", () => {
             "child/src/app.js": "export const value = 1;\n",
         });
         const childDir = path.join(parent, "child");
-        const deps = makeDeps(childDir);
+        const deps = await makeDeps(childDir);
         const editRes = await validateNativeEdit({
             tool_name: "Edit",
             tool_input: { file_path: "src/app.js", old_string: "value = 1", new_string: "value = 2" },
@@ -375,7 +375,7 @@ describe("Additional confirmed defects (#1-#5)", () => {
             "svc.pyi": "def get_item(key: str) -> str: ...\n",
             "consumer.py": "from svc import get_item\n\n\ndef run_task(raw: str) -> str:\n    return get_item(raw)\n",
         });
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
         await deps.engine.initialize();
         await deps.engine.indexDirectory(dir);
 
@@ -405,7 +405,7 @@ describe("Additional confirmed defects (#1-#5)", () => {
             "pkg/__init__.pyi": "from pkg_types import Config\nVALUE: Config\n",
             "pkg_types.py": "class Config:\n    pass\n",
         });
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
         const orphans = await handleOrphanOracle({ action: "orphan_oracle" }, deps);
         const out = textOf(orphans);
         expect(out).not.toContain("contracts.py");
@@ -424,7 +424,7 @@ describe("Additional confirmed defects (#1-#5)", () => {
             ].join("\n"),
             "main.py": "from prices import PriceAlias, DEFAULT_PRICE, DiscountRate\nprint(DEFAULT_PRICE)\n",
         });
-        const deps = makeDeps(dir);
+        const deps = await makeDeps(dir);
         await deps.engine.initialize();
         await deps.engine.indexDirectory(dir);
 

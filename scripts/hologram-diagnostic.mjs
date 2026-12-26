@@ -61,7 +61,6 @@ async function main() {
     console.log(`  Boot time: ${bootMs}ms`);
     console.log(`  Tracked files (rootNames): ${kernel.getTrackedFiles()}`);
     console.log(`  Baseline error count: ${kernel.getBaselineErrorCount()}`);
-    console.log(`  Initial error count: ${kernel.getInitialErrorCount()}`);
 
     // Step 4: Get actual baseline diagnostic details
     console.log("\n--- First 20 baseline diagnostics ---");

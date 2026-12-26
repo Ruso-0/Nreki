@@ -454,26 +454,6 @@ export class AdvancedCompressor {
             },
         };
     }
-
-    /**
-     * Quick estimate of advanced compression savings.
-     */
-    static estimateSavings(
-        fileContent: string,
-        level: CompressionLevel = "medium"
-    ): { estimatedRatio: number; estimatedTokensSaved: number } {
-        const tokens = estimateTokens(fileContent);
-        const ratioByLevel: Record<CompressionLevel, number> = {
-            light: 0.50,
-            medium: 0.75,
-            aggressive: 0.92,
-        };
-        const ratio = ratioByLevel[level];
-        return {
-            estimatedRatio: ratio,
-            estimatedTokensSaved: Math.round(tokens * ratio),
-        };
-    }
 }
 
 // ─── Legacy Compressor (Tier-based, backward compat) ──────────────────
@@ -662,18 +642,5 @@ export class Compressor {
             return `${docLines.join("\n")}\n${tier2}`;
         }
         return tier2;
-    }
-
-    static estimateSavings(
-        fileContent: string,
-        tier: CompressionTier = 1
-    ): { estimatedRatio: number; estimatedTokensSaved: number } {
-        const tokens = estimateTokens(fileContent);
-        const ratioByTier: Record<CompressionTier, number> = { 1: 0.75, 2: 0.5, 3: 0.3 };
-        const ratio = ratioByTier[tier];
-        return {
-            estimatedRatio: ratio,
-            estimatedTokensSaved: Math.round(tokens * ratio),
-        };
     }
 }

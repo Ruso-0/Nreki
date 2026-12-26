@@ -19,11 +19,11 @@ import type { OtherConfigImpact } from "./other-configs.js";
 import { jsonProperty, readJson } from "./project-config.js";
 import type {
     NrekiStructuredError, NrekiEdit,
-    NrekiInterceptResult, LspDependentsCoverage,
+    NrekiInterceptResult, LspDependentsCoverage, ProjectErrorCount,
     TsHealingContext, LspHealingContext, TypeRegression,
 } from "./types.js";
-import { detectFileSignatureRegressions, isToxicType } from "./ttrd.js";
-import { withoutEnvironmentErrors } from "./missing-dependencies.js";
+import { detectFileSignatureRegressions } from "./ttrd.js";
+import { dependenciesMissing, withoutEnvironmentErrors } from "./missing-dependencies.js";
 import { isFlowSource } from "../utils/syntax-second-opinion.js";
 import { attemptAutoHealing, attemptLspAutoHealing } from "./healer.js";
 import { countErrors, errorsBeyondBaseline, type ErrorBaseline } from "./error-baseline.js";
@@ -138,7 +138,8 @@ export class NrekiKernel {
         return { applied: this._healingStats.applied, failed: this._healingStats.failed };
     }
     private mutatedFiles = new Set<string>();
-    private bootErrorCount: number = -1;
+    /** The text that each file had before the session edited it, `null` for one that was not there. */
+    private readonly textsAtStart = new Map<string, string | null>();
 
     /**
      * Monotonic per-file version for content that lives on DISK (not in the
@@ -723,16 +724,12 @@ export class NrekiKernel {
             this.tsBackend.captureBaseline(undefined, this.mode);
         }
 
-        // Capture initial error count at boot (immutable after this point)
-        this.bootErrorCount = this.getBaselineErrorCount();
-
         this.booted = true;
         // Log backend info for diagnostics
         logger.info(`Backend: ${this.tsBackend.name} (healing: ${this.tsBackend.capabilities.supportsAutoHealing}, ttrd: ${this.tsBackend.capabilities.supportsTTRD})`);
         logger.info(
             `Kernel booted. Tracking ${this.rootNames.size} files. ` +
-            `Baseline: ${this.tsBackend.baselineCount} invariants. ` +
-            `Boot errors: ${this.bootErrorCount}.`
+            `Baseline: ${this.tsBackend.baselineCount} invariants.`
         );
     }
 
@@ -799,17 +796,6 @@ export class NrekiKernel {
      * Cost: O(K) where K = exports in the given files only.
      */
     // extractCanonicalTypes moved to backend (Strangler Fig Act 4)
-
-    /**
-     * Check if a type string contains toxic type patterns.
-     * Uses word boundaries to avoid false positives on identifiers
-     * like "Company" or "ManyToMany".
-     *
-     * Shared with file fragility tracker via static method.
-     */
-    public static isToxicType(typeStr: string): boolean {
-        return isToxicType(typeStr);
-    }
 
     /**
      * Walk a ts.Type tree and compute a toxicity score using TypeFlags.
@@ -1018,9 +1004,6 @@ export class NrekiKernel {
                 this.tsBackend.updateProgram();
                 // DR/LS synced via tsBackend
                 this.tsBackend.captureBaseline(filesToEvaluate, this.mode);
-                if (this.bootErrorCount === -1) {
-                    this.bootErrorCount = this.getBaselineErrorCount();
-                }
             } else if (this.mode === "project" && addedExistingRoot) {
                 this.tsBackend.updateProgram();
                 this.tsBackend.captureBaseline(undefined, this.mode);
@@ -1362,6 +1345,7 @@ export class NrekiKernel {
                             fixSummary +
                             patchNotice,
                         regressions: regressions.length > 0 ? regressions : undefined,
+                        postTypes: postContracts,
                         postContracts: postContracts.size > 0
                             ? new Map([...postContracts].map(([file, syms]) =>
                                 [file, new Map([...syms].map(([sym, contract]) => [sym, contract.typeStr]))]
@@ -1426,6 +1410,7 @@ export class NrekiKernel {
                 exitCode: 0,
                 latencyMs: (() => { const l = (performance.now() - t0).toFixed(2); latencyTracker.record("intercept", parseFloat(l)); return l; })(),
                 regressions: regressions.length > 0 ? regressions : undefined,
+                postTypes: postContracts,
                 postContracts: postContracts.size > 0
                     ? new Map([...postContracts].map(([file, syms]) =>
                         [file, new Map([...syms].map(([sym, contract]) => [sym, contract.typeStr]))]
@@ -1555,6 +1540,7 @@ export class NrekiKernel {
         return this.mutex.withLock(async () => {
             if (this.mutatedFiles.size > 0) throw new Error("[NREKI] Another edit is awaiting commit.");
             const edited = new Set(edits.map(e => this.resolvePosixPath(safePath(this.projectRoot, e.targetFile))));
+            this.noteStart(edits.map(e => [this.resolvePosixPath(safePath(this.projectRoot, e.targetFile)), e.before?.replace(/^\uFEFF/, "") ?? null]));
             // The rest of the disk first. The watcher reports these files too: their new text is the proposal below, and
             // each rebuild of the program costs ~100 ms on a 70-file React project.
             for (const file of dependents) {
@@ -1674,13 +1660,16 @@ export class NrekiKernel {
                 if (!currentlyInRoots && this.isTypeScriptFile(posixPath)) {
                     this.rootNames.add(posixPath);
                 }
-                let dir = path.posix.dirname(posixPath);
-                const rootPosixDir = this.toPosix(path.resolve(this.projectRoot));
-                while (dir.length >= rootPosixDir.length && dir !== rootPosixDir && dir !== ".") {
-                    this.vfsDirectories.add(dir);
-                    dir = path.posix.dirname(dir);
-                }
+                this.stageFoldersOf(posixPath);
             }
+        }
+    }
+
+    /** The folders of a file in memory are there for the compiler, also when the disk does not have them. */
+    private stageFoldersOf(posixPath: string): void {
+        const root = this.toPosix(path.resolve(this.projectRoot));
+        for (let dir = path.posix.dirname(posixPath); dir.length >= root.length && dir !== root && dir !== "."; dir = path.posix.dirname(dir)) {
+            this.vfsDirectories.add(dir);
         }
     }
 
@@ -2088,6 +2077,7 @@ export class NrekiKernel {
         return this.mutex.withLock(async () => {
         const physicalUndoLog: { target: string; backup: string | null }[] = [];
         const createdTmps: string[] = [];
+        const textsBefore = new Map<string, string | null>();
         // Targets Phase 2 actually changed: a backup missing for one of these
         // means the rollback cannot put it back.
         const written = new Set<string>();
@@ -2131,6 +2121,7 @@ export class NrekiKernel {
             // PHASE 1: Physical backup
             for (const posixPath of filesToCommit) {
                 const osPath = path.normalize(posixPath);
+                textsBefore.set(posixPath, this.diskContentOrNull(posixPath));
                 if (fs.existsSync(osPath)) {
                     if (!fs.existsSync(txDir)) fs.mkdirSync(txDir, { recursive: true });
                     const bak = path.join(txDir, `${crypto.randomBytes(4).toString("hex")}.bak`);
@@ -2254,6 +2245,7 @@ export class NrekiKernel {
             // "restored" (audit 2026-12-03 F1). If the WAL cannot be retired, the
             // rollback below still has every backup.
             if (walWritten) this.retireWal(walPath);
+            this.noteStart(textsBefore);
         } catch (error) {
             // PHYSICAL ROLLBACK
             logger.error(error instanceof NrekiConflictError || (physicalUndoLog.length === 0 && createdTmps.length === 0)
@@ -2847,11 +2839,12 @@ export class NrekiKernel {
     public getTypeShape(targetFile: string, symbolName: string): string | null {
         if (!this.booted) throw new Error("Kernel not booted.");
         const posixPath = this.resolvePosixPath(targetFile);
-        return this.tsBackend.getTypeShape(posixPath, symbolName);
+        return this.tsBackend.getTypeShape(posixPath, symbolName, this.mode === "hologram");
     }
 
     /** Files staged in the VFS. Read by tests only. */
     public getStagingSize(): number { return this.vfs.size; }
+    /** Files of the program that the edits are checked with, and not of the config: `countProjectErrors` has those. Read by tests only. */
     public getTrackedFiles(): number { return this.rootNames.size; }
     /**
      * @internal
@@ -2860,26 +2853,64 @@ export class NrekiKernel {
     public hasRootName(filePath: string): boolean {
         return this.rootNames.has(this.resolvePosixPath(filePath));
     }
+    /** How many errors an edit is compared with. They are not the ones of the project: `countProjectErrors` has those. Read by tests only. */
     public getBaselineErrorCount(): number {
         return this.tsBackend.getBaselineErrorCount();
     }
 
-    /**
-     * Error count captured once at boot time. Immutable after boot.
-     * Used by the file fragility tracker for session health delta calculation.
-     */
-    public getInitialErrorCount(): number {
-        return Math.max(0, this.bootErrorCount);
+    /** Keeps what the session finds in each file that it edits. What it adds to the errors of the project is told from there. */
+    private noteStart(texts: Iterable<readonly [string, string | null], void, void>): void {
+        for (const [file, text] of this.mode === "hologram" ? [] : texts) {
+            if (!this.textsAtStart.has(file) && (this.isTypeScriptFile(file) || /\.json$/i.test(file))) this.textsAtStart.set(file, text);
+        }
     }
 
     /**
-     * Cached diagnostic count for the full project in project mode, or for the
-     * most recently checked files in file and hologram modes.
-     *
-     * Cost: O(1) - no compiler invocation needed.
+     * How many errors `tsc` finds in the project, and how many it would find without the edits of this session: what others
+     * change counts in both. It is for the reports, and not for an edit: it can take as long as `tsc`.
      */
-    public getCurrentErrorCount(): number {
-        return this.getBaselineErrorCount();
+    public async countProjectErrors(): Promise<ProjectErrorCount> {
+        if (!this.booted) return { notCounted: "the check of types has not started: it does with the first edit" };
+        if (this.mode === "hologram") return { notCounted: "in hologram mode, for more than 1,000 files, NREKI checks the ones that an edit reaches. For the whole project, run tsc" };
+        return this.mutex.withLock(async () => {
+            if (this.vfs.size > 0) return { notCounted: "an edit is waiting to be written" };
+            try {
+                await this.flushExternalChangesLocked();
+                const config = this.tsBackend.validatedConfigName();
+                if (config === undefined) return { notCounted: "there is no tsconfig.json at the root to say which files are of the project" };
+                if (dependenciesMissing(path.join(this.projectRoot, config), this.projectRoot)) {
+                    return { notCounted: "the packages of package.json are not installed, and tsc would give errors for that" };
+                }
+                const edited = [...this.textsAtStart].filter(([file, text]) => this.diskContentOrNull(file) !== text);
+                const isSameConfig = !edited.some(([file]) => this.tsBackend.isConfigFile(file));
+                const old = isSameConfig && edited.length > 0 ? this.withTexts(edited, () => this.tsBackend.projectErrors()) : undefined;
+                // In file mode, the build of the edits knows next to nothing of the project.
+                const now = this.tsBackend.projectErrors(this.mode === "file" ? old?.build : undefined);
+                if (!now) return { notCounted: `${config} selects no files` };
+                const before = edited.length > 0 ? old?.errors ?? 0 : now.errors;
+                return { errors: now.errors, hidden: now.hidden, before: isSameConfig ? before : undefined, files: now.files, config };
+            } catch (err) {
+                return { notCounted: `TypeScript failed: ${messageOf(err)}` };
+            }
+        });
+    }
+
+    /** What `look` says while some files have another text for the compiler. Nothing may be staged. */
+    private withTexts<T>(texts: ReadonlyArray<readonly [string, string | null]>, look: () => T): T {
+        const clock = new Map(this.vfsClock), folders = new Set(this.vfsDirectories);
+        this.logicalTime += 1000;
+        for (const [file, text] of texts) {
+            this.vfs.set(file, text);
+            this.vfsClock.set(file, new Date(this.logicalTime));
+            if (text !== null) this.stageFoldersOf(file);
+        }
+        try {
+            return look();
+        } finally {
+            this.vfs.clear();
+            this.vfsClock = clock;
+            this.vfsDirectories = folders;
+        }
     }
 
     // ─── Hologram mode API ─────────────────────────────────
@@ -2920,11 +2951,6 @@ export class NrekiKernel {
     /** Get number of files classified on-demand by JIT. Read by tests only. */
     public getJitCacheSize(): number {
         return this.jitClassifiedCache.size;
-    }
-
-    /** The monotonic logical clock that stamps VFS writes. Read by tests only. */
-    public getLogicalTime(): number {
-        return this.logicalTime;
     }
 
     /** Get the current TypeScript Program (for harvester .d.ts emission). */

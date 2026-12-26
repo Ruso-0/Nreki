@@ -58,22 +58,6 @@ function isMixinRestElement(node: ts.Node): boolean {
         && signature.parameters.length === 1;
 }
 
-/** The `any` type keywords of a TypeScript text, in source order. */
-function tsAnyReferences(filePath: string, text: string, kind: ts.ScriptKind): AnyReference[] {
-    const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, kind);
-    const lines = text.split(/\r?\n/);
-    const found: AnyReference[] = [];
-    const visit = (node: ts.Node): void => {
-        if (node.kind === ts.SyntaxKind.AnyKeyword && !isMixinRestElement(node)) {
-            found.push(referenceTo(sf, lines, node));
-            return;
-        }
-        ts.forEachChild(node, visit);
-    };
-    ts.forEachChild(sf, visit);
-    return found;
-}
-
 function jsScriptKindFor(filePath: string): ts.ScriptKind | null {
     const lower = filePath.toLowerCase();
     if (lower.endsWith(".jsx")) return ts.ScriptKind.JSX;
@@ -300,12 +284,6 @@ function typeRisks(filePath: string, text: string, kind: ts.ScriptKind, trackInp
  * Compare counts within each declaration, so moving or formatting an existing
  * annotation is allowed and removing one cannot hide a new one elsewhere.
  */
-export function firstAddedAny(before: readonly AnyReference[], after: readonly AnyReference[]): AnyLocation | null {
-    const first = addedAnys(before, after)[0];
-    return first ? { line: first.line, column: first.column } : null;
-}
-
-/** Every reference of `after` that `before` does not account for, by the same count as firstAddedAny. */
 export function addedAnys(before: readonly AnyReference[], after: readonly AnyReference[]): AnyReference[] {
     const baseline = new Map<string, { count: number; lines: Map<string, number> }>();
     for (const ref of before) {
@@ -373,22 +351,6 @@ function jsDocAnyReferences(filePath: string, text: string, kind: ts.ScriptKind)
     };
     for (const doc of docs) visit(doc);
     return found.sort((a, b) => a.line - b.line || a.column - b.column);
-}
-
-/** The first reference `find` reports in `proposed` that `original` does not account for, or null. */
-function addedReference(
-    find: (filePath: string, text: string, kind: ts.ScriptKind) => AnyReference[],
-    filePath: string, original: string | null, proposed: string, kind: ts.ScriptKind,
-): AnyLocation | null {
-    const after = find(filePath, proposed, kind);
-    if (after.length === 0) return null;
-    return firstAddedAny(original ? find(filePath, original, kind) : [], after);
-}
-
-/** TypeScript only (synchronous): a new `any` type keyword, or null. */
-export function findNewExplicitAny(filePath: string, original: string | null, proposed: string): AnyLocation | null {
-    const kind = tsScriptKindFor(filePath);
-    return kind === null ? null : addedReference(tsAnyReferences, filePath, original, proposed, kind);
 }
 
 export interface NewAny extends AnyLocation {

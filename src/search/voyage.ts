@@ -77,11 +77,6 @@ export function voyageLogOnce(key: string, level: "info" | "warn", msg: string):
     logger[level](msg);
 }
 
-/** Test hook: forget which messages were already logged. */
-export function resetVoyageLogs(): void {
-    logged.clear();
-}
-
 /** One embeddings request. Never throws. */
 export async function voyageEmbed(
     cfg: VoyageConfig,

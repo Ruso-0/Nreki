@@ -12,12 +12,81 @@ import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
 import { sawSymbol } from "./utils/qualified-name.js";
 import { messageOf } from "./utils/errors.js";
+import type { PreEditContract, ProjectErrorCount, TypeRegression } from "./kernel/types.js";
+import { weakenedContract } from "./kernel/contract-comparison.js";
+
+/** A portable baseline for the comparison. Tuples keep symbol names out of JSON object keys.
+ * A null arity denotes an unbounded rest parameter, which JSON cannot encode as Infinity. */
+interface SavedContract {
+    toxicity: number;
+    hardToxicity: number;
+    isUntyped: boolean;
+    opaque: boolean;
+    members: Array<[key: string, type: string, toxicity: number, risk: number, path: string, branch: string]>;
+    inputs: Array<[key: string, nullish: number | null, toxicity: number]>;
+    arity: Array<[key: string, max: number | null]>;
+}
+
+function saveContract(contract: PreEditContract): SavedContract {
+    const { toxicity, hardToxicity, isUntyped, opaque } = contract;
+    return {
+        toxicity, hardToxicity, isUntyped, opaque,
+        members: [...contract.members].map(([key, m]) =>
+            [key, m.typeStr, m.toxicity, m.outputRisk ?? 0, m.path ?? key, m.branch ?? ""]),
+        inputs: [...contract.objectInputs ?? []].map(([key, input]) => [key, input?.nullish ?? null, input?.toxicity ?? 0]),
+        arity: [...contract.inputArity ?? []].map(([key, max]) => [key, Number.isFinite(max) ? max : null]),
+    };
+}
+
+function savedContractIn(value: Json | undefined): SavedContract | undefined {
+    if (!isJsonObject(value)) return;
+    const { toxicity, hardToxicity, isUntyped, opaque, members, inputs, arity } = value;
+    if (typeof toxicity !== "number" || typeof hardToxicity !== "number" || typeof isUntyped !== "boolean"
+        || typeof opaque !== "boolean" || !Array.isArray(members) || !Array.isArray(inputs) || !Array.isArray(arity)) return;
+    const saved: SavedContract = { toxicity, hardToxicity, isUntyped, opaque, members: [], inputs: [], arity: [] };
+    for (const row of members) {
+        if (!Array.isArray(row)) return;
+        const [key, type, score, risk, field, branch] = row;
+        if (typeof key !== "string" || typeof type !== "string" || typeof score !== "number"
+            || typeof risk !== "number" || typeof field !== "string" || typeof branch !== "string") return;
+        saved.members.push([key, type, score, risk, field, branch]);
+    }
+    for (const row of inputs) {
+        if (!Array.isArray(row)) return;
+        const [key, nullish, score] = row;
+        if (typeof key !== "string" || (nullish !== null && typeof nullish !== "number") || typeof score !== "number") return;
+        saved.inputs.push([key, nullish, score]);
+    }
+    for (const row of arity) {
+        if (!Array.isArray(row)) return;
+        const [key, max] = row;
+        if (typeof key !== "string" || (max !== null && typeof max !== "number")) return;
+        saved.arity.push([key, max]);
+    }
+    return saved;
+}
+
+/** Before this information was saved, only the displayed type survived. For those ledgers use
+ * a strict baseline without allowances for pre-existing unsafe members. */
+function originalContract(debt: TypeDebtRecord): PreEditContract {
+    const b = debt.baseline;
+    return {
+        typeStr: debt.strictType, toxicity: b?.toxicity ?? 0, hardToxicity: b?.hardToxicity ?? 0,
+        isUntyped: b?.isUntyped ?? false, opaque: b?.opaque ?? false,
+        members: new Map(b?.members.map(([key, typeStr, toxicity, outputRisk, path, branch]) =>
+            [key, { typeStr, toxicity, outputRisk, path, branch, optionalUnknown: 0 }])),
+        objectInputs: new Map(b?.inputs.map(([key, nullish, toxicity]) =>
+            [key, nullish === null ? null : { nullish, toxicity, broad: false }])),
+        inputArity: new Map(b?.arity.map(([key, max]) => [key, max ?? Infinity])),
+    };
+}
 
 export interface TypeDebtRecord {
     symbol: string;
     strictType: string;
     degradedType: string;
     sessionIntroduced: number;
+    baseline?: SavedContract;
 }
 
 export interface FileFragility {
@@ -33,8 +102,15 @@ export interface FileFragility {
 export interface ChronosState {
     version: 1;
     currentSessionId: number;
-    globalTechDebt: number;
+    /** The errors that the project had the first time that they were counted, and the day. */
+    firstErrors?: { count: number; day: string };
     files: Record<string, FileFragility>;
+}
+
+/** The day here, as 2026-12-26. */
+function today(): string {
+    const now = new Date(), two = (n: number): string => String(n).padStart(2, "0");
+    return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
 }
 
 const numberIn = (value: Json | undefined): number => typeof value === "number" ? value : 0;
@@ -43,10 +119,13 @@ function debtIn(value: Json): TypeDebtRecord | null {
     if (!isJsonObject(value)) return null;
     const { symbol, strictType, degradedType, sessionIntroduced } = value;
     return typeof symbol === "string" && typeof strictType === "string" && typeof degradedType === "string"
-        ? { symbol, strictType, degradedType, sessionIntroduced: numberIn(sessionIntroduced) } : null;
+        ? { symbol, strictType, degradedType, sessionIntroduced: numberIn(sessionIntroduced), baseline: savedContractIn(value.baseline) } : null;
 }
 
-/** The history that a file signed on this machine holds. A field that is not there counts as nothing yet. */
+/**
+ * The history that a file signed on this machine holds. A field that is not there counts as nothing yet. The number that
+ * older versions saved as `globalTechDebt` did not come from the errors of the project: it is left out.
+ */
 function stateIn(saved: JsonObject): ChronosState {
     const files: ChronosState["files"] = {};
     for (const [file, data] of Object.entries(isJsonObject(saved.files) ? saved.files : {})) {
@@ -62,7 +141,11 @@ function stateIn(saved: JsonObject): ChronosState {
                 ? { unpaidTypeDebts: data.unpaidTypeDebts.map(debtIn).filter(debt => debt !== null) } : {}),
         };
     }
-    return { version: 1, currentSessionId: numberIn(saved.currentSessionId), globalTechDebt: numberIn(saved.globalTechDebt), files };
+    const first = isJsonObject(saved.firstErrors) ? saved.firstErrors : {}, { count, day } = first;
+    return {
+        version: 1, currentSessionId: numberIn(saved.currentSessionId),
+        ...(typeof count === "number" && typeof day === "string" ? { firstErrors: { count, day } } : {}), files,
+    };
 }
 
 export class ChronosMemory {
@@ -73,7 +156,6 @@ export class ChronosMemory {
     private persistWarned = false;
     private uncompressedReads = new Set<string>();
     private readonly readSymbols = new Map<string, Set<string>>();
-    private lastKnownErrors: number | null = null;
 
     // CFI Weights & Decay Configuration
     private readonly SESSION_DECAY = 0.85;
@@ -104,7 +186,7 @@ export class ChronosMemory {
                     (moved ? ` (old file moved to ${moved}).` : "."));
             } catch { /* Corrupt, start fresh */ }
         }
-        return { version: 1, currentSessionId: 0, globalTechDebt: 0, files: {} };
+        return { version: 1, currentSessionId: 0, files: {} };
     }
 
     /** Sessions recorded so far (signed history only). */
@@ -216,17 +298,6 @@ export class ChronosMemory {
         return this.state.files[this.normalize(filePath)]?.cfiScore ?? 0;
     }
 
-    /** Get all tracked file paths with their CFI scores. */
-    public getAllFileCFI(): Map<string, number> {
-        const result = new Map<string, number>();
-        for (const [file, data] of Object.entries(this.state.files)) {
-            if (data.cfiScore > 0) {
-                result.set(file, data.cfiScore);
-            }
-        }
-        return result;
-    }
-
     // Error tracking
     public recordTrip(filePath: string, errorPattern: string): void {
         const f = this.getFile(filePath);
@@ -254,50 +325,48 @@ export class ChronosMemory {
         const f = this.state.files[norm];
         if (f && f.cfiScore > 0) {
             f.cfiScore *= this.SUCCESS_DISCOUNT;
-            if (f.cfiScore < 1.0) delete this.state.files[norm];
+            if (f.cfiScore < 1.0 && !f.unpaidTypeDebts?.length) delete this.state.files[norm];
             this.schedulePersist();
         }
     }
 
-    /**
-     * Record type regressions with submodular penalty.
-     * Penalty grows logarithmically: 1 regression = 6 pts, 3 = 12, 15 = 24.
-     * Stores the original strict type in a debt ledger for future restoration guidance.
-     */
-    public recordRegressions(filePath: string, regressions: Array<{ symbol: string; oldType: string; newType: string }>): void {
+    public hasTypeDebt(filePath: string): boolean {
+        return Boolean(this.state.files[this.normalize(filePath)]?.unpaidTypeDebts?.length);
+    }
+
+    /** Repeated reviews of the same on-disk change must not charge it again. */
+    public recordRegressions(filePath: string, regressions: ReadonlyArray<Omit<TypeRegression, "filePath">>): void {
         if (!regressions || regressions.length === 0) return;
         const f = this.getFile(filePath);
 
-        // Supermodular penalty: cost grows faster than linear.
-        // 1 reg = 3.45 pts | 3 reg = 12.5 pts | 5 reg = 22.5 pts | 10 reg = 47.5 pts
-        const penalty = this.W_ERROR * Math.pow(regressions.length, 1.2);
-        f.cfiScore += penalty;
-
-        // Debt ledger: store the original strict type so future agents
-        // know exactly what to restore, instead of guessing.
+        let added = 0;
+        // Only the displayed warnings are capped. Truncating unpaid symbols
+        // would charge them as new on every review of the same change.
         if (!f.unpaidTypeDebts) f.unpaidTypeDebts = [];
+        const bySymbol = new Map(f.unpaidTypeDebts.map(debt => [debt.symbol, debt]));
         for (const reg of regressions) {
-            const existing = f.unpaidTypeDebts.find(d => d.symbol === reg.symbol);
+            const existing = bySymbol.get(reg.symbol);
             if (!existing) {
-                f.unpaidTypeDebts.push({
+                added++;
+                const debt = {
                     symbol: reg.symbol,
                     strictType: reg.oldType.substring(0, 150),
                     degradedType: reg.newType.substring(0, 150),
                     sessionIntroduced: this.state.currentSessionId,
-                });
-            } else {
+                    baseline: reg.before && saveContract(reg.before),
+                };
+                f.unpaidTypeDebts.push(debt);
+                bySymbol.set(reg.symbol, debt);
+            } else if (existing.degradedType !== reg.newType.substring(0, 150)) {
                 // If degraded further, update current state but keep the original strict type
                 existing.degradedType = reg.newType.substring(0, 150);
+                this.schedulePersist();
             }
         }
+        if (added === 0) return;
+        f.cfiScore += this.W_ERROR * Math.pow(added, 1.2);
 
-        // A-04: Cap debt ledger at 50 entries per file to prevent unbounded growth
-        if (f.unpaidTypeDebts.length > 50) {
-            f.unpaidTypeDebts.sort((a, b) => a.sessionIntroduced - b.sessionIntroduced);
-            f.unpaidTypeDebts = f.unpaidTypeDebts.slice(-50);
-        }
-
-        f.lastErrorPattern = `[TYPE DEBT] ${regressions.length} symbol(s) weakened`;
+        f.lastErrorPattern = `[TYPE DEBT] ${added} symbol(s) weakened`;
         this.schedulePersist();
     }
 
@@ -307,7 +376,7 @@ export class ChronosMemory {
      * If the symbol was deleted entirely: debt cancelled (demolition is valid).
      * Returns list of symbols that were resolved.
      */
-    public assessDebtPayments(filePath: string, currentContracts: Map<string, string> | undefined): string[] {
+    public assessDebtPayments(filePath: string, currentContracts: ReadonlyMap<string, string | PreEditContract> | undefined): string[] {
         const norm = this.normalize(filePath);
         const f = this.state.files[norm];
         if (!f || !f.unpaidTypeDebts || f.unpaidTypeDebts.length === 0) return [];
@@ -319,25 +388,30 @@ export class ChronosMemory {
         const paidSymbols: string[] = [];
 
         f.unpaidTypeDebts = f.unpaidTypeDebts.filter(debt => {
-            const currentType = currentContracts ? currentContracts.get(debt.symbol) : undefined;
+            const current = currentContracts.get(debt.symbol);
 
             // If the symbol no longer exists in the file exports,
             // it was deleted. Deletion is a valid way to remove debt.
-            if (!currentType) {
+            if (current === undefined) {
                 paidSymbols.push(`${debt.symbol} (removed)`);
                 return false;
             }
 
-            // Only exact restoration clears debt. The previous
-            // `!isToxicType` branch allowed gaming: UserConfig → any → string
-            // cleared the debt because isToxicType("string") = false.
-            // The agent must restore the ORIGINAL type to clear the penalty.
-            if (currentType.trim() === debt.strictType.trim()) {
+            // A direct edit to this type would incur no debt. Older clients
+            // sending only display strings can still prove an exact repair.
+            const displayed = typeof current === "string" ? current : current.typeStr;
+            const paid = typeof current === "string" || !debt.baseline && displayed === debt.strictType
+                ? displayed.trim() === debt.strictType.trim()
+                : !weakenedContract(originalContract(debt), current);
+            if (paid) {
                 paidSymbols.push(debt.symbol);
-                return false; // Debt cleared: exact type restored
+                return false;
             }
-
-            return true; // Still toxic, debt remains
+            if (debt.degradedType !== displayed) {
+                debt.degradedType = displayed;
+                this.schedulePersist();
+            }
+            return true;
         });
 
         if (paidSymbols.length > 0) {
@@ -348,15 +422,6 @@ export class ChronosMemory {
         }
 
         return paidSymbols;
-    }
-
-    // Tech debt tracking
-    public syncTechDebt(initialErrors: number, currentErrors: number): void {
-        // AUDIT FIX: Accumulate delta since LAST sync, not since boot
-        const baseline = this.lastKnownErrors ?? initialErrors;
-        this.state.globalTechDebt += (currentErrors - baseline);
-        this.lastKnownErrors = currentErrors;
-        this.forcePersist();
     }
 
     public getContextWarnings(filePath: string): string {
@@ -383,21 +448,34 @@ export class ChronosMemory {
         return warning;
     }
 
-    public getHealthReport(initialErrors: number, currentErrors: number): string {
-        const sessionDelta = currentErrors - initialErrors;
-        const trend = sessionDelta < 0 ? "🟢 IMPROVING (Debt Paid)" : sessionDelta > 0 ? "🔴 DEGRADING (Debt Added)" : "⚪ STABLE";
-
-        return [
-            `+--------------------------------------------------+`,
-            `|          NREKI CHRONOS HEALTH SCORE              |`,
-            `+--------------------------------------------------+`,
-            `|  Session ID:              ${String(this.state.currentSessionId).padStart(23)} |`,
-            `|  Initial Boot Errors:     ${String(initialErrors).padStart(23)} |`,
-            `|  Current Project Errors:  ${String(currentErrors).padStart(23)} |`,
-            `|  Session Delta:           ${String((sessionDelta > 0 ? '+' : '') + sessionDelta).padStart(23)} |`,
-            `|  Global Tech Debt:        ${String(this.state.globalTechDebt).padStart(23)} |`,
-            `|  Project Trend:           ${String(trend).padStart(23)} |`,
-            `+--------------------------------------------------+`
-        ].join("\n");
+    /** What the errors of the project say of the session. The first count of a project is kept, to tell how they go from then on. */
+    public getHealthReport(count: ProjectErrorCount): string {
+        const row = (label: string, value: string | number): string => `|  ${`${label}:`.padEnd(24)}${String(value).padStart(23)} |`;
+        const change = (n: number): string => n > 0 ? `+${n}` : String(n);
+        const rows = [row("Session ID", this.state.currentSessionId)];
+        let note: string;
+        if ("notCounted" in count) {
+            rows.push(row("Current Project Errors", "not counted"));
+            note = `Not counted: ${count.notCounted}.`;
+        } else {
+            const { errors, hidden, before, files, config } = count;
+            if (!this.state.firstErrors) {
+                this.state.firstErrors = { count: before ?? errors, day: today() };
+                this.schedulePersist();
+            }
+            const first = this.state.firstErrors, delta = errors - (before ?? errors);
+            rows.push(
+                row("Without Session Edits", before ?? "not compared"),
+                row("Current Project Errors", errors),
+                row("Session Delta", before === undefined ? "not compared" : change(delta)),
+                row("Global Tech Debt", `${change(errors - first.count)} since ${first.day}`),
+                ...(before === undefined ? [] : [row("Project Trend", delta < 0 ? "🟢 IMPROVING" : delta > 0 ? "🔴 DEGRADING" : "⚪ STABLE")]),
+            );
+            note = `Errors as \`tsc -p ${config}\` finds them in the ${files} files that it selects.`
+                + (hidden > 0 ? ` It shows ${hidden} of them only when the others are fixed.` : "")
+                + (before === undefined ? " This session changed the tsconfig, so what it added is not compared." : "");
+        }
+        const line = `+${"-".repeat(50)}+`;
+        return [line, "|          NREKI CHRONOS HEALTH SCORE              |", line, ...rows, line, note].join("\n");
     }
 }
