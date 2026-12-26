@@ -5,7 +5,8 @@ import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 it("deep audit reports measured type density, coupling and the local risk around a spectral gap collapse", async () => {
     // A ring has a repeated first nonzero eigenvalue. Each node has just
     // two neighbours, so the local report should name three files.
-    const files = Array.from({ length: 12 }, (_, i) => "ring" + i + ".ts");
+    const files: string[] = [];
+    for (let i = 0; i < 12; i++) files.push("ring" + i + ".ts");
     const graph = {
         importedBy: new Map(files.map((file, i) => [file, new Set([files[(i + 1) % files.length]])])),
         inDegree: new Map(files.map(file => [file, 1])),
