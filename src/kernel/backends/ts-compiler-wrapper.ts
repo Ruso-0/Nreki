@@ -39,6 +39,8 @@ export interface VfsAdapter {
     directoryExists(dirName: string): boolean;
     getScriptVersion(fileName: string): string;
     getScriptSnapshot(fileName: string): ts.IScriptSnapshot | undefined;
+    /** What the edit has of each file, `null` for one that it deletes. */
+    readonly texts?: ReadonlyMap<string, string | null>;
 }
 
 /** What files that never import some edited files can still see of them. */
@@ -699,21 +701,20 @@ export class TsCompilerWrapper {
         this.originalReadFile = (fileName: string) => ts.sys.readFile(fileName);
         this.originalFileExists = (fileName: string) => ts.sys.fileExists(fileName);
 
-        const eyes: ReadHost = {
+        const files = this.links.follow({
             readFile: file => vfsAdapter.readFile(file), fileExists: file => vfsAdapter.fileExists(file), directoryExists: folder => vfsAdapter.directoryExists(folder),
-        };
-        const followed = this.links.follow(eyes), files = (): ReadHost => this.compilerOptions.preserveSymlinks ? followed : eyes;
+        }, () => this.compilerOptions.preserveSymlinks);
         // Override with VfsAdapter (kernel's eyes)
         this.host.readFile = (fileName: string): string | undefined => {
             // .tsbuildinfo bypasses VFS — it's infrastructure
             if (fileName.endsWith(".tsbuildinfo")) {
                 return this.originalReadFile.call(this.host, fileName);
             }
-            return files().readFile(fileName);
+            return files.readFile(fileName);
         };
 
         this.host.fileExists = (fileName: string): boolean => {
-            return files().fileExists(fileName);
+            return files.fileExists(fileName);
         };
 
         // Patch 7 (v10.6.1): ts.CompilerHost doesn't declare getModifiedTime
@@ -727,7 +728,7 @@ export class TsCompilerWrapper {
         };
 
         this.host.directoryExists = (dirName: string): boolean => {
-            return files().directoryExists(dirName);
+            return files.directoryExists(dirName);
         };
 
         countHidden(this.host);
@@ -924,9 +925,9 @@ export class TsCompilerWrapper {
     }
 
     /** For another edit, or another look at the same one: what the disk said can have changed. */
-    private lookAgain(): void {
+    private lookAgain(edit = this.vfsAdapter?.texts): void {
         this.installed.readAgain();
-        this.links.readAgain();
+        this.links.readAgain(edit);
         this.configs.readAgain();
         this.looseConfigs.clear();
         // Between edits, a few of them: the one of the edited file, the one of who imports it, and those that turned out not to have it.
@@ -1916,8 +1917,8 @@ export class TsCompilerWrapper {
                 return text === undefined ? read.fileExists(name) : text !== null;
             },
         });
-        // With another set of files, an import of one that did not change can be of another file: none is taken from before.
-        const areSame = [...before.keys()].every(name => read.fileExists(name) === (texts.get(keyOf(name)) !== null));
+        // With another set of files or a new package.json, an import of one that did not change can be of another file: none is taken from before.
+        const areSame = [...before.keys()].every(name => path.posix.basename(name) !== "package.json" && read.fileExists(name) === (texts.get(keyOf(name)) !== null));
         const now = backend.programUnder(base, options, roots, read, areSame ? old : undefined);
         backend.builderProgram = backend.buildOf(now);
         backend.releaseUnusedSourceFiles();
@@ -1938,7 +1939,7 @@ export class TsCompilerWrapper {
     /** A program with the options of another config, that reads the files through `read` and parses again only what changed. */
     private programUnder(folder: string, options: ts.CompilerOptions, roots: readonly string[], read: ReadHost, old?: ts.Program): ts.Program {
         this.compilerOptions = options;
-        const files = options.preserveSymlinks ? this.links.follow(read) : read;
+        const files = this.links.follow(read, () => options.preserveSymlinks);
         this.host = createProjectHost(options, { ...ts.sys, getCurrentDirectory: () => folder, realpath: name => this.links.placeOf(name), ...files });
         this.installed.shareWith(this.host, options);
         countHidden(this.host);
@@ -1955,7 +1956,6 @@ export class TsCompilerWrapper {
     ): Promise<PackageCheck> {
         const errors: NrekiStructuredError[] = [], regressions: TypeRegression[] = [], judged = new Set<string>();
         if (edits.length === 0) return { errors, regressions, judged };
-        if (!this.builderProgram) this.lookAgain(); // without a program here, nobody did it for this edit
         const norm = (p: string): string => {
             const posix = this.toPosix(path.resolve(p));
             return ts.sys.useCaseSensitiveFileNames ? posix : posix.toLowerCase();
@@ -1968,6 +1968,7 @@ export class TsCompilerWrapper {
             beforeOverlay.set(norm(abs), pre);
             afterOverlay.set(norm(abs), edit.proposedContent);
         }
+        if (!this.builderProgram) this.lookAgain(afterOverlay); // without a program here, nobody did it for this edit
 
         const groups: { judge: Judge; targetSet: Set<string> }[] = [], after = this.overDisk(afterOverlay, norm);
         for (const abs of before.keys()) {

@@ -796,7 +796,7 @@ describe.each<[string, ("file" | "project")[]]>([["with a tsconfig at the root",
         fs.symlinkSync(path.join(root, "packages/b"), path.join(root, "node_modules/@x/b"), "junction");
         return root;
     };
-    const says = async (root: string, texts: Record<string, string>, usedBy: string[] = []): Promise<string[][]> => {
+    const says = async (root: string, texts: Record<string, string | null>, usedBy: string[] = []): Promise<string[][]> => {
         const said: string[][] = [];
         for (const mode of modes) {
             const answer = await start(root, mode).interceptAtomicBatch(Object.entries(texts).map(([targetFile, proposedContent]) => ({ targetFile, proposedContent })), usedBy);
@@ -811,6 +811,20 @@ describe.each<[string, ("file" | "project")[]]>([["with a tsconfig at the root",
     };
 
     it("is read with the edit when it keeps that name", () => isReadWithTheEdit(monorepo({ preserveSymlinks: true })));
+
+    it("goes by the package.json of the edit, and by the files that it adds or deletes", async () => {
+        const root = monorepo({}), MANIFEST = "packages/b/package.json", OTHER = "packages/b/src/other.ts";
+        write(root, { [OTHER]: STRING });
+        const sends = (exports: Record<string, string>): string => JSON.stringify({ name: "@x/b", type: "module", exports });
+        const other = { [MANIFEST]: sends({ ".": "./src/other.ts" }) };
+        expect(await says(root, { ...other, [A]: uses("string") })).toEqual(modes.map(() => []));
+        expect(await says(root, { ...other, [A]: `${uses("number")}export {};\n` })).toEqual(modes.map(() => [`${A} TS2322`]));
+        expect(await says(root, other, [A])).toEqual(modes.map(() => [`${A} TS2322`]));
+        expect(await says(root, { [MANIFEST]: sends({}) }, [A])).toEqual(modes.map(() => [`${A} TS2307`]));
+        const fresh = { "packages/b/src/fresh.ts": "export const fresh = 1;\n", [MANIFEST]: sends({ ".": "./src/index.ts", "./*": "./src/*.ts" }) };
+        expect(await says(root, { ...fresh, [A]: 'import { fresh } from "@x/b/fresh";\nexport const main: number = fresh;\n' })).toEqual(modes.map(() => []));
+        expect(await says(root, { [B]: null }, [A])).toEqual(modes.map(() => [`${A} TS2307`]));
+    });
 
     it("is read with the edit when the project is open through a link", async () => {
         const root = monorepo({}), link = `${root}-link`;

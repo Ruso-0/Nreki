@@ -20,6 +20,7 @@ export class LinkedFiles {
     private root = "";
     private realRoot = "";
     private isLink = false;
+    private movesImports = false;
 
     public open(root: string): void {
         this.root = root;
@@ -28,9 +29,13 @@ export class LinkedFiles {
         this.folders.clear();
     }
 
-    /** For another edit, or another look at the same one: they can have changed. */
-    public readAgain(): void {
+    /**
+     * For another edit, or another look at the same one: they can have changed. `edit`: what it has of each file, `null`
+     * for one that it deletes.
+     */
+    public readAgain(edit: ReadonlyMap<string, string | null> = new Map()): void {
         this.folders.clear();
+        this.movesImports = [...edit].some(([file, text]) => text === null || path.basename(file) === "package.json" || !ts.sys.fileExists(file));
     }
 
     /** Where a link leads, below the root of the project when it is there. */
@@ -39,11 +44,16 @@ export class LinkedFiles {
         return this.isLink && isInsidePath(this.realRoot, real) ? toPosix(path.join(this.root, path.relative(this.realRoot, real))) : real;
     }
 
-    /** With `preserveSymlinks` a file keeps the name that it has in `node_modules`: it is read by the other one. */
-    public follow(read: ReadHost): ReadHost {
+    /**
+     * Reads by its path below the root what is asked for by a link. TypeScript looks for an import by the link, and takes the
+     * file that it finds by the other name. So this only matters while the edit can lead an import elsewhere, or with
+     * `preserveSymlinks` (`keepsLinks`), that leaves the file the name that it has in `node_modules`.
+     */
+    public follow(read: ReadHost, keepsLinks: () => boolean | undefined): ReadHost {
+        const nameOf = (name: string): string => this.movesImports || keepsLinks() ? this.nameOf(name) : name;
         return {
-            readFile: file => read.readFile(this.nameOf(file)), fileExists: file => read.fileExists(this.nameOf(file)),
-            directoryExists: folder => read.directoryExists(this.nameOf(folder)),
+            readFile: file => read.readFile(nameOf(file)), fileExists: file => read.fileExists(nameOf(file)),
+            directoryExists: folder => read.directoryExists(nameOf(folder)),
         };
     }
 

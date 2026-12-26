@@ -475,6 +475,28 @@ it.each(["file", "project"] as const)("finds the data that a file waits for when
     expect(await errorsWith("src/waits.ts", `${waits}export const more: number = late.n;\n`)).toEqual(["src/waits.ts TS2322"]);
 });
 
+it.each(["file", "project"] as const)("looks for the imports again when a package.json changes, in %s mode", async mode => {
+    const manifest = (exports: Readonly<Record<string, string>>): string => JSON.stringify({ name: "b", type: "module", exports });
+    const all = manifest({ "./one": "./one.ts", "./two": "./two.ts" }), less = manifest({ "./one": "./one.ts" });
+    const reads = 'import { two } from "b/two";\nexport const read: number = two;\n';
+    const { root } = project({}, { "src/reads.ts": reads, "b/package.json": all, "b/one.ts": "export const one = 1;\n", "b/two.ts": "export const two = 2;\n" });
+    fs.mkdirSync(path.join(root, "node_modules"));
+    fs.symlinkSync(path.join(root, "b"), path.join(root, "node_modules/b"), "junction");
+    const kernel = start(root, mode), errorsWith = async (targetFile: string, proposedContent: string): Promise<string[]> => {
+        const result = await kernel.interceptAtomicBatch([{ targetFile, proposedContent }], ["src/reads.ts"]);
+        await kernel.rollbackAll();
+        return errorsOf(result);
+    };
+    expect(await errorsWith("b/package.json", less)).toEqual(["src/reads.ts TS2307"]);
+    expect(await errorsWith("src/reads.ts", `${reads}// The same.\n`)).toEqual([]);
+    // Written by another: its error is not of the next edit.
+    fs.writeFileSync(path.join(root, "b/package.json"), less);
+    await kernel.notifyExternalChange([path.join(root, "b/package.json")]);
+    expect(await errorsWith("src/reads.ts", `${reads}// The same.\n`)).toEqual([]);
+    expect(await errorsWith("src/reads.ts", reads.replace("b/two", "b/one"))).toEqual(["src/reads.ts TS2305"]);
+    expect(await errorsWith("b/package.json", all)).toEqual([]);
+});
+
 /** `texts`: what each file says now, over what the disk has. */
 function backendOf(root: string, texts: ReadonlyMap<string, string> = new Map()): TsCompilerWrapper {
     const backend = new TsCompilerWrapper(), textOf = (name: string): string | undefined => texts.get(path.basename(name)) ?? ts.sys.readFile(name);

@@ -210,9 +210,12 @@ export class NrekiKernel {
         return false;
     }
 
-    /** Whether somebody waits for one of these files, that is not code (`./data.json`). New code goes in as one more root. */
-    private isAwaited(files: Iterable<string>): boolean {
-        return [...files].some(file => !this.isTypeScriptFile(file) && this.tsBackend.waitsFor(file));
+    /**
+     * Whether an import can lead elsewhere now. A package.json says where, and somebody can wait for a file that is not code
+     * (`./data.json`). New code goes in as one more root.
+     */
+    private canMoveImports(files: Iterable<string>): boolean {
+        return [...files].some(file => !this.isTypeScriptFile(file) && (path.posix.basename(file) === "package.json" || this.tsBackend.waitsFor(file)));
     }
 
     /**
@@ -538,6 +541,8 @@ export class NrekiKernel {
         // VFS, hologram, JIT state stay in the kernel. Always.
         const self = this;
         const vfsAdapter: import("./backends/ts-compiler-wrapper.js").VfsAdapter = {
+            texts: this.vfs,
+
             readFile(fileName: string): string | undefined {
                 const posixPath = self.toPosix(path.resolve(self.projectRoot, fileName));
 
@@ -1223,7 +1228,7 @@ export class NrekiKernel {
             this.phase1_injectVfs(edits, rollbackState, transactionMutated, explicitlyEditedFiles);
 
             // PHASE 2: Rebuild incremental program
-            this.tsBackend.updateProgram(undefined, this.isAwaited(rollbackState.keys()));
+            this.tsBackend.updateProgram(undefined, this.canMoveImports(rollbackState.keys()));
 
             /** Notes again the errors from before the edit, and checks the edit with them. */
             const lookAgain = async (): Promise<NrekiInterceptResult> => {
@@ -2803,7 +2808,7 @@ export class NrekiKernel {
                 if (this.mode === "hologram") this.buildShadowLookups();
                 this.tsBackend.releaseMutatedDocuments(new Set(changed));
                 this.logicalTime += 1000;
-                this.tsBackend.updateProgram(this.takeCheckedBuild(), this.isAwaited(changed));
+                this.tsBackend.updateProgram(this.takeCheckedBuild(), this.canMoveImports(changed));
                 // Taken by the next edit that needs it. Taken here, it held the server 1 s after every native Edit
                 // of a 390-file project once the compiler had started, and the agent's next hook waited for it.
                 if (this.mode === "project") this.projectBaselineStale = true;
