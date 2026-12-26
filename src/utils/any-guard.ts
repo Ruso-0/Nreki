@@ -359,14 +359,6 @@ function jsDocAnyReferences(filePath: string, text: string, kind: ts.ScriptKind)
     return found.sort((a, b) => a.line - b.line || a.column - b.column);
 }
 
-/** TypeScript only (synchronous): a new `any` type keyword, or null. */
-export function findNewExplicitAny(filePath: string, original: string | null, proposed: string): AnyLocation | null {
-    const kind = tsScriptKindFor(filePath);
-    if (kind === null) return null;
-    const after = typeRisks(filePath, proposed, kind).explicit;
-    return after.length === 0 ? null : firstAddedAny(original ? typeRisks(filePath, original, kind).explicit : [], after);
-}
-
 export interface NewAny extends AnyLocation {
     language: "typescript" | "javascript" | "python";
     subject?: string;

@@ -22,7 +22,7 @@ import { AstSandbox } from "../src/ast-sandbox.js";
 import { TokenMonitor } from "../src/monitor.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { batchSemanticEdit, semanticEdit } from "../src/semantic-edit.js";
-import { findNewAny, findNewExplicitAny } from "../src/utils/any-guard.js";
+import { findNewAny } from "../src/utils/any-guard.js";
 import { detectSignatureRegression, extractRawSignatureLists } from "../src/kernel/ttrd.js";
 import { validateNativeEdit } from "../src/hooks/native-edit-validator.js";
 import type { NrekiInterceptResult } from "../src/kernel/types.js";
@@ -73,13 +73,13 @@ function kernelDeps(dir: string): RouterDependencies {
 // ─── The guard ──────────────────────────────────────────────────────
 
 describe("M1: the any guard shared by every edit path", () => {
-    it("TypeScript: only an any type keyword the edit adds counts", () => {
+    it("TypeScript: only an any type keyword the edit adds counts", async () => {
         const legacy = "export function a(x: any) { return x; }\n";
-        expect(findNewExplicitAny("a.ts", legacy, legacy + "export const b = 1;\n")).toBeNull();
-        expect(findNewExplicitAny("a.ts", legacy, legacy + "export const c = (1 as any) + 1;\n")).toMatchObject({ line: 2 });
-        expect(findNewExplicitAny("a.tsx", "", "export const Box = (p: { v: any }) => null;\n")).toMatchObject({ line: 1 });
+        expect(await findNewAny("a.ts", legacy, legacy + "export const b = 1;\n", sandbox)).toBeNull();
+        expect(await findNewAny("a.ts", legacy, legacy + "export const c = (1 as any) + 1;\n", sandbox)).toMatchObject({ line: 2 });
+        expect(await findNewAny("a.tsx", "", "export const Box = (p: { v: any }) => null;\n", sandbox)).toMatchObject({ line: 1 });
         // Moved, not added.
-        expect(findNewExplicitAny("a.ts", legacy + "export const k = 1;\n", "export const k = 1;\n" + legacy)).toBeNull();
+        expect(await findNewAny("a.ts", legacy + "export const k = 1;\n", "export const k = 1;\n" + legacy, sandbox)).toBeNull();
         const benign = [
             "export const p = Promise.any([Promise.resolve(1)]);",
             "export const s = \"any\";",
@@ -87,8 +87,8 @@ describe("M1: the any guard shared by every edit path", () => {
             "export const o = { any: 1 };",
             "export const z = { any: () => 1 }.any();",
         ].join("\n");
-        expect(findNewExplicitAny("a.ts", "", benign)).toBeNull();
-        expect(findNewExplicitAny("a.js", "", "/** @type {any} */\nexport const j = 1;\n")).toBeNull();
+        expect(await findNewAny("a.ts", "", benign, sandbox)).toBeNull();
+        expect(await findNewAny("a.js", "", "/** @type {any} */\nexport const j = 1;\n", sandbox)).toMatchObject({ language: "javascript", kind: "jsdoc" });
     });
 
     it("Python: a new Any counts, nested or qualified; imports, any(), strings and comments do not", async () => {
