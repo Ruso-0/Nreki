@@ -95,6 +95,11 @@ const CASES: Readonly<Record<string, Case>> = {
         shop: "export function Shop() { const open = (start = 1) => { interface Till { of: typeof start } return { of: start } as Till; }; return open(); }\n", was: "start = 1", is: 'start = "1"', uses: "Shop().of" },
     "a member that is added to a function": {
         shop: "function open() {}\nopen.size = 1;\nexport class Shop { private open = open; }\n", was: "size = 1", is: 'size = "1"', uses: 'new Shop()["open"].size' },
+    "a member that is added to a function in brackets": {
+        shop: 'function open() {}\nopen["size"] = 1;\nexport class Shop { private open = open; }\n', was: '"size"] = 1', is: '"size"] = "1"', uses: 'new Shop()["open"].size' },
+    "a call that never comes back, when two classes change which one has the type written": {
+        shop: `const stop = (why: string): never => ${STOP};\nexport class Till { stop = stop; }\nexport class Shop { static stop: (why: string) => never = stop; }\n`,
+        was: "Till { stop = stop; }\nexport class Shop { static stop: (why: string) => never = stop; }", is: "Till { stop: (why: string) => never = stop; }\nexport class Shop { static stop = stop; }", uses: ends('Shop.stop("no")') },
     "a call that never comes back, by the name of a type": {
         shop: `import type { Stop } from "./first.js";\nexport const Shop: Stop = why => ${STOP};\n`, was: `: Stop = why => ${STOP}`, is: ` = ((why: string) => ${STOP}) as Stop`, uses: ends('Shop("no")') },
     "a call that never comes back, out of an object": {
@@ -103,6 +108,16 @@ const CASES: Readonly<Record<string, Case>> = {
         shop: `const fail = (why: string): never => ${STOP};\nexport class Shop { constructor(public stop: (why: string) => never = fail) {} }\n`, was: ": (why: string) => never = fail", is: " = fail", uses: ends('shop.stop("no")', "declare const shop: Shop;\n") },
     "a call that never comes back, under a name with quotes": {
         shop: `export class Shop { static "stop": (why: string) => never = why => ${STOP}; }\n`, was: ": (why: string) => never = why =>", is: " = (why: string): never =>", uses: ends('Shop.stop("no")') },
+    "a call that never comes back, to a function without a written type": {
+        shop: "declare const leave: (code: number) => never;\nexport function Shop(why: string): never { return leave(why.length); }\n", was: "(why: string): never", is: "(why: string)", uses: ends('Shop("no")') },
+    "a private parameter of a constructor that shows another form": {
+        shop: "export class Shop { constructor(of: string); constructor(of: string, private size = 1) { void of; } }\n", was: "size = 1", is: 'size = "1"', uses: 'new Shop("")["size"]' },
+    "a private member by a constant that can hold only its text now": {
+        shop: 'const START = "a";\nexport class Shop { private readonly name = START; }\n', was: 'START = "a"', is: 'START: "a" = "a"', uses: 'import { Shop } from "./shop.js";\nexport let name = new Shop()["name"];\nname = "b";\n' },
+    "a constant that an enumeration of another file takes": {
+        shop: "const FIRST = 1 << 1;\nexport const Shop = FIRST << 1;\n", was: "1 << 1", is: "1 << 2", uses: 'import { Shop } from "./shop.js";\nenum Size { small = Shop }\nexport const size: 4 = Size.small;\n' },
+    "a namespace of another one that holds only types now": {
+        shop: "export namespace Shop { export const size = 1; export namespace Till { export interface One { size: number } const all = 1; void all; } }\n", was: " const all = 1; void all;", is: "", uses: 'import { Shop } from "./shop.js";\nexport const till = Shop.Till;\n' },
     "what a function of JavaScript builds": {
         shop: "/** @constructor */\nfunction Till() { /** @type {number} */ this.size = 1; }\nexport class Shop {\n    /** @private */\n    till = new Till();\n}\n", was: "{number} */ this.size = 1", is: '{string} */ this.size = "1"', uses: 'new Shop()["till"].size', ext: "js" },
 };
@@ -184,6 +199,10 @@ export class Shop {
     set size(to) { this.total = to; }
 }
 export const make = () => { const one = 1; return new Shop(); };
+export function close(of: Shop) { return of.size; }
+const all = { one: 1, two: 2 };
+export const one = all.one;
+export let last = 1 + 1;
 `;
 
     it.each<[string, string, string]>([
@@ -196,14 +215,25 @@ export const make = () => { const one = 1; return new Shop(); };
         ["the value of a private member of the same type", "total = 0", "total = 7"],
         ["the type of a # member when the class takes none", "#seen = 0", '#seen = "0"'],
         ["the value of a private member with its type written", "string[] = []", 'string[] = ["a"]'],
+        ["the written type of a function that gives the same", "close(of: Shop)", "close(of: Shop): number"],
         ["a function for inside that no type names", "export class Shop", "function count(of: string) { return of.length; }\nexport class Shop"],
         ["an import that no type names", 'import { sep } from "node:path";', 'import { sep, posix } from "node:path";'],
+        ["the rest of the object that a constant comes from", "two: 2", 'two: "2"'],
+        ["the value of a variable", "1 + 1", "1 + 2"], // an enumeration only takes constants
     ])("%s", (_name, was, is) => {
         expect(SHOP.split(was)).toHaveLength(2);
         expect(compared(SHOP.replace(was, is))).toBe(compared(SHOP));
     });
 
-    it("and what changes something for them does", () => {
-        expect(compared(SHOP.replace("return 1; } }", 'return "1"; } }'))).not.toBe(compared(SHOP));
+    it.each<[string, string, string]>([
+        ["what a method of a class for inside gives", "return 1; } }", 'return "1"; } }'],
+        ["a constant enumeration that is only declared", "export const enum Size", "export declare const enum Size"], // TS2748 with isolatedModules
+        ["one of a namespace that is only declared", "export namespace All", "export declare namespace All"],
+        ["the number of a constant", "-(1)", "-(2)"], ["the text of a constant", "}cm", "}km"], ["a constant by another one", 'Size["small"] + 1', 'Size["small"] + 2'],
+    ])("and this does: %s", (_name, was, is) => {
+        const text = `${SHOP}export const enum Size { small = 1 }\nexport namespace All { export const enum Length { short = 1 } }
+export const below = -(1), unit = \`\${START}cm\` + ".", next = Size["small"] + 1;\n`;
+        expect(text.split(was)).toHaveLength(2);
+        expect(compared(text.replace(was, is))).not.toBe(compared(text));
     });
 });
