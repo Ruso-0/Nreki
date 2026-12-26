@@ -79,8 +79,9 @@ interface EditedSession {
     turnHolds: number;
     /** The agent was told that silence means "checked, no new errors". */
     explained: boolean;
-    /** Files the agent was told are not type-checked: CLAUDE.md says the others are, and silence would mean it. */
-    saidUnchecked: Set<string>;
+    /** Files whose types nobody checked and that were already looked at: the agent was told, unless no config selects them.
+     *  CLAUDE.md says that the others are checked, and silence would mean it. */
+    askedUnchecked: Set<string>;
     /** An exported API changed: files that do not import the edited ones can break too. Stop checks the whole program. */
     whole: boolean;
 }
@@ -92,7 +93,7 @@ function sessionFor(deps: RouterDependencies, id: string): EditedSession {
     if (!sessions) sessionsOf.set(deps, sessions = new Map());
     let session = sessions.get(id);
     if (!session) {
-        session = { first: new Map(), previews: new Map(), pending: new Map(), deferred: false, open: new Map(), heldFor: "", holds: 0, turnHolds: 0, explained: false, saidUnchecked: new Set(), whole: false };
+        session = { first: new Map(), previews: new Map(), pending: new Map(), deferred: false, open: new Map(), heldFor: "", holds: 0, turnHolds: 0, explained: false, askedUnchecked: new Set(), whole: false };
         sessions.set(id, session);
         if (sessions.size > SESSIONS_MAX) dropOldest(sessions);
     }
@@ -382,17 +383,18 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
         lines.push("NREKI: the errors it reported are fixed.");
     }
     if (session.startupNotice) lines.push(session.startupNotice);
-    // JavaScript outside every config is intentionally syntax-only. This applies to importers too.
+    // JavaScript outside every config is intentionally syntax-only. This applies to importers too. Asking all the configs
+    // takes 0.2 s in a project with many folders: once per file, whatever they say.
     let selected: ((file: string) => boolean) | undefined;
-    const unsaid = review.unchecked.filter(rel => {
-        if (session.saidUnchecked.has(rel)) return false;
+    const unasked = review.unchecked.filter(rel => !session.askedUnchecked.has(rel));
+    for (const rel of unasked) session.askedUnchecked.add(rel);
+    const unsaid = unasked.filter(rel => {
         if (/\.[cm]?jsx?$/i.test(rel) === false) return true;
         const root = deps.engine.getProjectRoot();
         selected ??= new OtherConfigScanner(root).projectSelection();
         return selected(path.resolve(root, rel));
     });
     if (unsaid.length > 0) {
-        for (const rel of unsaid) session.saidUnchecked.add(rel);
         lines.push(`NREKI did not check the types of ${names(unsaid)}: files outside this project's root tsconfig (a package or the tests with their own), ` +
             "or without an active checker, need your own check.");
     }

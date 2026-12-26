@@ -5,6 +5,7 @@ import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleHostHook } from "../src/hooks/host-hooks.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import { OtherConfigScanner } from "../src/kernel/other-configs.js";
 import { jsonAt } from "../src/utils/json.js";
 import { defined } from "./defined.js";
 import { routerParts } from "./router-parts.js";
@@ -189,6 +190,19 @@ describe("JavaScript coverage notices", () => {
         const answer = await s.batch();
         expect(answer).toContain("also.js");
         expect(answer).not.toContain("skip.js");
+    });
+
+    it("asks the configs once for each file, not at every edit of it", async () => {
+        const s = fixture({ "tools/skip.js": js, "tools/other.js": js });
+        const asked = vi.spyOn(OtherConfigScanner.prototype, "projectSelection");
+        for (const text of [next, js, next]) {
+            await s.edit("tools/skip.js", text);
+            expect(await s.batch()).toBe("");
+        }
+        expect(asked).toHaveBeenCalledTimes(1);
+        await s.edit("tools/other.js", next);
+        expect(await s.batch()).toBe("");
+        expect(asked).toHaveBeenCalledTimes(2);
     });
 
     it("does not report a script outside the program even when checkJs is enabled", async () => {
