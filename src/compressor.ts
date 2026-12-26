@@ -643,17 +643,4 @@ export class Compressor {
         }
         return tier2;
     }
-
-    static estimateSavings(
-        fileContent: string,
-        tier: CompressionTier = 1
-    ): { estimatedRatio: number; estimatedTokensSaved: number } {
-        const tokens = estimateTokens(fileContent);
-        const ratioByTier: Record<CompressionTier, number> = { 1: 0.75, 2: 0.5, 3: 0.3 };
-        const ratio = ratioByTier[tier];
-        return {
-            estimatedRatio: ratio,
-            estimatedTokensSaved: Math.round(tokens * ratio),
-        };
-    }
 }
