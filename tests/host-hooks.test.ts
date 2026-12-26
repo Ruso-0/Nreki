@@ -60,6 +60,57 @@ async function session(files: Record<string, string>, mode: "file" | "project" |
 }
 
 describe("native edits are type-checked without a tool call", () => {
+    it("checks compiler-only callers and names consumers of another config in the same batch", async () => {
+        const s = await session({
+            "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART,
+            "other/receipt.ts": RECEIPT.replace("./price", "../src/price"),
+        });
+        vi.spyOn(s.engine, "findDependents").mockResolvedValue([]);
+        const kernel = defined(s.kernel);
+        vi.spyOn(kernel, "findOtherConfigImpact").mockResolvedValue({
+            configs: ["tsconfig.other.json"], importers: ["other/receipt.ts"], users: [], ofUsers: [], unsearched: [],
+        });
+        await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
+        const answer = await s.batch();
+        expect(answer).toContain("cart.ts:4:12 TS2554");
+        expect(answer).toContain("did not check the types of receipt.ts");
+    });
+
+    it("only advises skipping tsc after the compiler confirms that all configs were checked", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        const complete = vi.spyOn(defined(s.kernel), "isAllAsked").mockReturnValue(true);
+        await s.edit("src/price.ts", "return unit;", "return unit + 1;");
+        expect(await s.batch()).toContain("do not run tsc");
+        expect(complete).toHaveBeenCalledWith(["src/price.ts"], []);
+    });
+
+    it("reviews an isolated LSP edit once and reports when its server is offline", async () => {
+        const before = "def price():\n    return 1\n";
+        const s = await session({ "price.py": before, "pyproject.toml": "[project]\n" });
+        const kernel = defined(s.kernel);
+        vi.spyOn(kernel, "getSemanticCoverage").mockReturnValue({ backend: "lsp", languageId: "python" });
+        const review = vi.spyOn(kernel, "reviewAppliedEdits").mockResolvedValue({
+            safe: true, exitCode: 0, degradedLanguages: ["python"],
+        });
+        await s.edit("price.py", "return 1", "return 2");
+        const answer = await s.batch();
+        expect(review).toHaveBeenCalledExactlyOnceWith([{ targetFile: s.at("price.py"), before }]);
+        expect(answer).toContain("did not check the types of price.py");
+        expect(answer).not.toContain("no new errors");
+    });
+
+    it("an empty batch never schedules a warm-up for an already running kernel", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        defined(s.kernel).boot(s.root, "file");
+        vi.useFakeTimers();
+        try {
+            await s.batch();
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it("charges a native regression once and rewards a real restoration through edit", async () => {
         const rel = "src/limit.ts";
         const s = await session({ "tsconfig.json": TSCONFIG, [rel]: "export const limit = 3;\n" });
