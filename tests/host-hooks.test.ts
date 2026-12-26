@@ -1008,7 +1008,7 @@ describe("an edit that adds an any or a suppression is refused before it is writ
 
     it.runIf(process.platform === "win32")("reads the paths of Git Bash", async () => {
         const { OUT, IN, shell } = await besideAProject();
-        const msys = (p: string) => p.replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`);
+        const msys = (p: string) => p.replace(/^[A-Za-z]:/, drive => `/${drive.charAt(0).toLowerCase()}`);
         expect(await shell(doc(`"${msys(OUT)}/x.mjs"`))).toEqual({});
         expect(await shell(doc("/tmp/x.py", "print(1)"))).toEqual({});
         expect(await shell(`cd ${msys(OUT)} && ${doc("x.mjs")}`)).toEqual({});

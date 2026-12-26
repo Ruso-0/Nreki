@@ -66,6 +66,19 @@ export interface LspDependentsCoverage {
     skipped: number;
 }
 
+/** The errors of the whole project as `tsc` finds them, or why nobody counted them. */
+export type ProjectErrorCount = {
+    errors: number;
+    /** How many of them `tsc` does not show until others are fixed: the ones of types wait for the ones of syntax. */
+    hidden: number;
+    /** How many there would be without the edits of the session. Undefined when they changed the tsconfig. */
+    before: number | undefined;
+    /** How many files the config selects. */
+    files: number;
+    /** The config, by its path from the root of the project. */
+    config: string;
+} | { notCounted: string };
+
 export type NrekiMode = "auto" | "syntax" | "file" | "project" | "hologram";
 
 export interface PreEditContract {

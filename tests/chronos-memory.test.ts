@@ -248,17 +248,22 @@ describe("NREKI Chronos Memory", () => {
         expect(savedFiles(dir)["ghost.ts"]).toBeUndefined();
     });
 
-    it("13. syncTechDebt updates globalTechDebt correctly", () => {
-        const dir = createTempDir();
-        const chronos = new ChronosMemory(dir);
+    it("13. The debt of the project goes from the first count, over the sessions, and not from what older versions saved", () => {
+        const dir = createTempDir(), day = /since \d{4}-\d{2}-\d{2} \|/;
+        const debt = (memory: ChronosMemory, errors: number, before: number): string =>
+            memory.getHealthReport({ errors, hidden: 0, before, files: 5, config: "tsconfig.json" }).split("\n").find(line => line.includes("Global Tech Debt")) ?? "";
+        new ChronosMemory(dir);
+        editHistory(dir, state => { state.globalTechDebt = 40; });
 
-        // Initial: 10 errors. Current: 13 errors. Delta: +3
-        chronos.syncTechDebt(10, 13);
-        expect(readJson(historyOf(dir), "globalTechDebt")).toBe(3);
+        const first = new ChronosMemory(dir);
+        expect(debt(first, 13, 10)).toMatch(/ \+3 since/);
+        expect(debt(first, 13, 10)).toMatch(day);
+        first.forcePersist();
+        expect(readJson(historyOf(dir), "globalTechDebt")).toBeUndefined();
+        expect(numberIn(readJson(historyOf(dir), "firstErrors"), "count")).toBe(10);
 
-        // Next sync: lastKnownErrors is 13, current: 7. Delta: -6. Cumulative: 3 + (-6) = -3
-        chronos.syncTechDebt(10, 7);
-        expect(readJson(historyOf(dir), "globalTechDebt")).toBe(-3);
+        // Another session begins with 13: it pays six, and three of them were older.
+        expect(debt(new ChronosMemory(dir), 7, 13)).toMatch(/ -3 since/);
     });
 
     it("14. Persistence: JSON survives reload (new ChronosMemory on same dir)", () => {
@@ -284,23 +289,31 @@ describe("NREKI Chronos Memory", () => {
         expect(c2.isHighFriction(path.join(dir, "persist.ts"))).toBe(true);
     });
 
-    it("15. getHealthReport formats correctly with positive/negative/zero delta", () => {
-        const dir = createTempDir();
-        const chronos = new ChronosMemory(dir);
+    it("15. getHealthReport says how the errors go, and no number of what was not counted", () => {
+        const chronos = new ChronosMemory(createTempDir()), of = { hidden: 0, files: 5, config: "tsconfig.json" };
 
-        // Positive delta (degrading)
-        let report = chronos.getHealthReport(5, 8);
+        let report = chronos.getHealthReport({ errors: 8, before: 5, ...of });
         expect(report).toContain("DEGRADING");
         expect(report).toContain("+3");
+        // The rows are as wide as the box.
+        expect(new Set(report.split("\n").filter(line => /^[+|]/.test(line) && !line.includes("Trend")).map(line => line.length))).toEqual(new Set([52]));
 
-        // Negative delta (improving)
-        report = chronos.getHealthReport(10, 7);
+        report = chronos.getHealthReport({ errors: 7, before: 10, ...of });
         expect(report).toContain("IMPROVING");
         expect(report).toContain("-3");
 
-        // Zero delta (stable)
-        report = chronos.getHealthReport(5, 5);
+        report = chronos.getHealthReport({ errors: 5, before: 5, ...of });
         expect(report).toContain("STABLE");
+        expect(report).not.toContain("only when");
+        expect(chronos.getHealthReport({ errors: 5, before: 5, ...of, hidden: 4 })).toContain("It shows 4 of them only when the others are fixed.");
+
+        report = chronos.getHealthReport({ errors: 6, before: undefined, ...of });
+        expect(report).toContain("not compared");
+        expect(report).not.toMatch(/DEGRADING|IMPROVING|STABLE/);
+
+        report = chronos.getHealthReport({ notCounted: "there is no tsconfig.json" });
+        expect(report).toContain("Not counted: there is no tsconfig.json.");
+        expect(report).not.toMatch(/DEGRADING|IMPROVING|STABLE|Delta|Debt/);
     });
 
     it("16. Blast Radius: recordSemanticError tracks victim files, not edited file", () => {

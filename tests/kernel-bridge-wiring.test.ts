@@ -31,8 +31,9 @@ function workspace() {
         deps.sandbox.shutdown();
         fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
     });
-    vi.spyOn(kernel, "getInitialErrorCount").mockReturnValue(7);
-    vi.spyOn(kernel, "getCurrentErrorCount").mockReturnValue(3);
+    vi.spyOn(kernel, "countProjectErrors").mockResolvedValue({
+        before: 7, errors: 3, hidden: 0, files: 12, config: "tsconfig.json",
+    });
     vi.spyOn(kernel, "resolvePosixPath").mockImplementation(source => source.replaceAll("\\", "/"));
     return { root, file, kernel, deps, chronos };
 }
@@ -41,24 +42,22 @@ it("records both error counts in the guard report for a running kernel", async (
     const { kernel, deps } = workspace();
     vi.spyOn(kernel, "isBooted").mockReturnValue(true);
     const report = await handleReport(deps);
-    expect(report.content[0].text).toMatch(/Initial Boot Errors:\s+7/);
+    expect(report.content[0].text).toMatch(/Without Session Edits:\s+7/);
     expect(report.content[0].text).toMatch(/Current Project Errors:\s+3/);
 });
 
-it("synchronizes debt after a commit with or without extracted contracts", async () => {
+it("commits without recounting the whole project and assesses extracted contracts", async () => {
     const { kernel, deps, chronos, file } = workspace();
     vi.spyOn(kernel, "commitToDisk").mockResolvedValue(undefined);
-    const sync = vi.spyOn(chronos, "syncTechDebt");
     const assess = vi.spyOn(chronos, "assessDebtPayments");
     const contracts = new Map([["total", "number"]]);
     const postContracts = new Map([[kernel.resolvePosixPath(file), contracts]]);
     for (const current of [postContracts, undefined]) {
-        sync.mockClear();
         const result = await processKernelResult(kernel, {
             safe: true, exitCode: 0, postContracts: current,
         }, [file], deps, "");
         expect(result.committed).toBe(true);
-        expect(sync).toHaveBeenCalledExactlyOnceWith(7, 3);
+        expect(kernel.countProjectErrors).not.toHaveBeenCalled();
     }
     expect(assess).toHaveBeenCalledExactlyOnceWith(file, contracts);
 });

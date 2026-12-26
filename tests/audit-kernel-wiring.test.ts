@@ -14,8 +14,9 @@ it("deep audit reports measured type density, coupling and the local risk around
     };
     const kernel = new NrekiKernel();
     vi.spyOn(kernel, "isBooted").mockReturnValue(true);
-    vi.spyOn(kernel, "getCurrentErrorCount").mockReturnValue(2);
-    vi.spyOn(kernel, "getTrackedFiles").mockReturnValue(files.length);
+    vi.spyOn(kernel, "countProjectErrors").mockResolvedValue({
+        before: 3, errors: 2, hidden: 0, files: files.length, config: "tsconfig.json",
+    });
     const report = await computeAudit(graph, files, process.cwd(), kernel);
     expect(report.mode).toBe("deep");
     const details = report.components.map(component => component.detail);

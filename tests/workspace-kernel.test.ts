@@ -24,7 +24,7 @@ it("wires the workspace kernel to language servers, the watcher and graceful shu
         expect(child.status, child.stderr).toBe(0);
         const events = fs.readFileSync(path.join(root, "workspace-events.log"), "utf8").trim().split("\n");
         expect(events.slice(0, 3).sort()).toEqual(["register .go", "register .py", "register .pyi"]);
-        expect(events.slice(3)).toEqual(["changed first.ts second.ts", "errors 7 3", "shutdown"]);
+        expect(events.slice(3)).toEqual(["changed first.ts second.ts", "shutdown"]);
     } finally {
         fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }

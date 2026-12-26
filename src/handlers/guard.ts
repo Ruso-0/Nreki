@@ -340,10 +340,7 @@ export async function handleReport(
 
     let healthScoreStr = "";
     if (deps.kernel && deps.kernel.isBooted() && deps.chronos) {
-        healthScoreStr = deps.chronos.getHealthReport(
-            deps.kernel.getInitialErrorCount(),
-            deps.kernel.getCurrentErrorCount(),
-        ) + "\n\n";
+        healthScoreStr = deps.chronos.getHealthReport(await deps.kernel.countProjectErrors()) + "\n\n";
     }
 
     const hostUsage = burnRate.apiCalls > 0

@@ -3,7 +3,6 @@
 import fs from "node:fs";
 import { NrekiEngine } from "../dist/engine.js";
 import { NrekiKernel } from "../dist/kernel/nreki-kernel.js";
-import { ChronosMemory } from "../dist/chronos-memory.js";
 
 /** @param {string} line */
 function record(line) {
@@ -37,12 +36,7 @@ kernel.notifyExternalChange = async files => {
     record("changed " + files.join(" "));
 };
 kernel.isBooted = () => true;
-kernel.getInitialErrorCount = () => 7;
-kernel.getCurrentErrorCount = () => 3;
-/**
- * @param {number} initial
- * @param {number} current
- */
-ChronosMemory.prototype.syncTechDebt = (initial, current) => {
-    record("errors " + initial + " " + current);
+kernel.countProjectErrors = async () => {
+    record("unexpected count during shutdown");
+    return { errors: 3, hidden: 0, before: 7, files: 12, config: "tsconfig.json" };
 };

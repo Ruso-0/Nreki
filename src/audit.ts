@@ -423,20 +423,22 @@ export async function computeAudit(
     let typeSafetyAvailable = false;
     let typeSafetyDetail = "Kernel not booted. Run with Claude Code for type safety analysis.";
 
-    if (isDeep && kernel) {
+    const count = isDeep && kernel ? await kernel.countProjectErrors() : undefined;
+    if (count && "notCounted" in count) {
+        typeSafetyDetail = `Errors not counted: ${count.notCounted}.`;
+    } else if (count) {
         typeSafetyAvailable = true;
-        const errorCount = kernel.getCurrentErrorCount();
-        const trackedFiles = kernel.getTrackedFiles();
-        const errorDensity = trackedFiles > 0 ? errorCount / trackedFiles : 0;
+        const { errors: errorCount, files, config } = count;
+        const errorDensity = errorCount / files;
         typeSafetyScore = bucketScoreInverse(errorDensity, [0.0, 0.05, 0.15]);
-        typeSafetyDetail = `Error density: ${errorCount} errors / ${trackedFiles} files`;
+        typeSafetyDetail = `Error density: ${errorCount} errors / ${files} files`;
 
         if (errorCount > 0) {
             issues.push({
                 file: "project-wide",
                 severity: errorDensity > 0.15 ? "critical" : (errorDensity > 0.05 ? "high" : "medium"),
                 type: "type_errors",
-                detail: `${errorCount} type errors across ${trackedFiles} tracked files (density: ${errorDensity.toFixed(3)}).`,
+                detail: `${errorCount} type errors across the ${files} files of ${config} (density: ${errorDensity.toFixed(3)}).`,
                 action: "Fix type errors in core files first. Use nreki_code action:\"edit\" with NREKI validation.",
                 impactOnScore: 0,
             });
@@ -446,8 +448,8 @@ export async function computeAudit(
     components.push({
         name: "Type Safety",
         score: typeSafetyScore,
-        weight: isDeep ? 0.20 : 0.0,
-        label: typeSafetyAvailable ? scoreToLabel(typeSafetyScore) : "N/A (boot kernel for deep audit)",
+        weight: typeSafetyAvailable ? 0.20 : 0.0,
+        label: typeSafetyAvailable ? scoreToLabel(typeSafetyScore) : isDeep ? "N/A (errors not counted)" : "N/A (boot kernel for deep audit)",
         detail: typeSafetyDetail,
         available: typeSafetyAvailable,
     });
