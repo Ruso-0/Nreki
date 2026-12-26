@@ -428,10 +428,6 @@ export function findUnreferencedMediaAssets(
     };
 }
 
-function camelToKebab(s: string): string {
-    return s.replace(/[A-Z]/g, ch => `-${ch.toLowerCase()}`);
-}
-
 function kebabToCamel(s: string): string {
     return s.replace(/-[a-z0-9]/gi, pair => pair[1].toUpperCase());
 }
@@ -906,5 +902,3 @@ export function htmlDeclaresStylesheetLinks(absPath: string): boolean {
         return false;
     }
 }
-
-export { camelToKebab };
