@@ -15,7 +15,7 @@
  *                                                      once, together: the callers changed in the same message count.
  *   Stop                                  `stop`       errors the session's edits introduced and still leave hold the turn
  *                                                      until they are fixed. If an exported API changed, in the whole
- *                                                      program, as tsc would.
+ *                                                      program, as tsc would (not over 1,000 files: see holdsAll).
  *   SessionStart after a compaction       `compacted`  the plan, the notes and the pinned rules.
  *
  * A type error is not refused before the write: it can depend on the next edit of the same message (a signature and its
@@ -165,10 +165,17 @@ interface Review {
     reachesFurther: boolean;
 }
 
+/**
+ * Whether the compiler has every file of the project at once. Over 1,000 files it only reads the ones it is asked for, and
+ * a review of "the whole program" would look at the edited ones alone: the errors of who imports them went for fixed.
+ */
+const holdsAll = (deps: RouterDependencies): boolean => deps.nrekiMode !== "hologram";
+
 const NO_OTHERS: OtherConfigImpact = { configs: [], importers: [], users: [], ofUsers: [], unsearched: [] };
 
-/** New errors of `edits` (project-relative file, its earlier text) as they are on disk now; `whole`: in any file of the program. */
-async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readonly [string, string | null]>, whole = false): Promise<Review> {
+/** New errors of `edits` (project-relative file, its earlier text) as they are on disk now; `everywhere`: in any file of the program, if it holds all. */
+async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readonly [string, string | null]>, everywhere = false): Promise<Review> {
+    const whole = everywhere && holdsAll(deps);
     const root = deps.engine.getProjectRoot();
     const review: Review = { errors: [], checked: [], importers: 0, unchecked: [], ofOthers: false, reachesFurther: false };
     const typed: Array<{ targetFile: string; before: string | null }> = [];
@@ -305,7 +312,7 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
     const found = new Map(review.errors.map(e => [keyOf(e), e]));
     const fresh = [...found].filter(([key]) => !session.open.has(key)).map(([, e]) => e);
     session.open = found;
-    session.whole ||= review.reachesFurther;
+    session.whole ||= review.reachesFurther && holdsAll(deps);
     if (deps.editChecks) {
         deps.editChecks.reviewed = (deps.editChecks.reviewed ?? 0) + 1;
         if (fresh.length > 0) deps.editChecks.reviewedWithErrors = (deps.editChecks.reviewedWithErrors ?? 0) + 1;
@@ -322,7 +329,8 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
         // tsc cannot be skipped for part of a change: the advice only when nothing it was given went unchecked, or was
         // checked without the rules of its own package.
         if (!session.explained) lines.push("It does this after every Edit or Write and only speaks when one breaks something" +
-            (review.unchecked.length === 0 && !review.ofOthers ? ", so do not run tsc for them." : "."));
+            (!holdsAll(deps) ? ". With over 1,000 files it looks no further than who imports the edited ones: if you change what a file exports, run tsc once at the end."
+                : review.unchecked.length === 0 && !review.ofOthers ? ", so do not run tsc for them." : "."));
         session.explained = true;
     } else if (found.size === 0 && hadOpen) {
         lines.push("NREKI: the errors it reported are fixed.");
