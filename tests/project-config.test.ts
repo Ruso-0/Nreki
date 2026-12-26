@@ -172,7 +172,7 @@ describe("a file that is not of the config of the project", () => {
         });
 
     // Not to know `one` would hide the mistakes with all that comes from it. A file that the project does not have is only checked in file mode.
-    it.each<[string, object, string[]]>([
+    it.each<[string, { compilerOptions?: { noEmit: boolean }; include?: string[] }, string[]]>([
         ["says nothing", {}, ["TS2365"]], ["says nothing of types", { compilerOptions: { noEmit: true } }, ["TS2365"]],
         ["names it", { include: ["packages"] }, ["TS2365"]], ["names others", { include: ["src"] }, []],
     ])("sees what is wrong with what another file gets from a package of types, when the root %s", async (_what, rootConfig, inProject) => {

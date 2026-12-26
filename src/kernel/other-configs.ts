@@ -125,7 +125,7 @@ export function checksDifferently(main: ts.CompilerOptions, other: ts.CompilerOp
 
 /** The config is read again after each native edit, and says the same nearly always. */
 const sameOptions = (one: ts.CompilerOptions, other: ts.CompilerOptions): boolean => one === other || textOf(one) === textOf(other);
-const textOf = (options: ts.CompilerOptions): string => JSON.stringify(options, (key, value: ts.CompilerOptionsValue) => key === "configFile" ? undefined : value);
+const textOf = (options: ts.CompilerOptions): string => JSON.stringify({ ...options, configFile: undefined });
 
 interface ParsedConfig {
     mtimeMs: number;
