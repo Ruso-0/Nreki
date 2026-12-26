@@ -14,7 +14,11 @@ const objectOf = (value) => {
     return value;
 };
 /** @param {Json | undefined} value @returns {value is string[]} */
-const areTexts = (value) => Array.isArray(value) && value.every((text) => typeof text === "string");
+const areTexts = (value) => {
+    if (Array.isArray(value) === false) return false;
+    for (const text of value) if (typeof text !== "string") return false;
+    return true;
+};
 
 /**
  * The matches of one text, or null past 10 000 (an inventory that would be incomplete).

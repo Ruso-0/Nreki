@@ -24,6 +24,10 @@ afterEach(() => {
 });
 
 describe("persistent regex worker", () => {
+    it("refuses sparse text batches before the worker scans an absent value", async () => {
+        await expect(runRegexInWorker("x", "", new Array<string>(1))).rejects.toThrow(/without texts/);
+    });
+
     it("rejects incomplete replies instead of reporting a successful empty or partial search", async () => {
         const sent = watchMessages();
         const malformed: Json[] = [
