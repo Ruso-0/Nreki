@@ -531,7 +531,9 @@ describe("native edits are type-checked without a tool call", () => {
     it("checks syntax where there is no type checker, and says nothing about types there", async () => {
         const s = await session({ "app/util.py": "def add(a, b):\n    return a + b\n", "web/site.css": ".a { color: red }\n" }, "syntax");
         await s.edit("app/util.py", "return a + b", "return (a + b");
-        expect(await s.batch()).toContain("app/util.py:2");
+        const syntax = await s.batch();
+        expect(syntax).toContain("app/util.py:2");
+        expect(syntax).not.toContain("type-checked");
         await s.edit("app/util.py", "return (a + b", "return a - b");
         expect(await s.batch()).toBe("NREKI: the errors it reported are fixed.");
         await s.edit("app/util.py", "    return a - b", "    c = a\n      return c - b");
@@ -540,6 +542,12 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.batch()).toBe("NREKI: the errors it reported are fixed.");
         await s.edit("web/site.css", "color: red", "color: blue");
         expect(await s.batch()).toBe("");
+    });
+
+    it("identifies a missing language backend in a mixed project", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/app.py": "value = 1\n" });
+        await s.edit("src/app.py", "1", "2");
+        expect(await s.batch()).toContain("did not check the types of app.py");
     });
 
     it("packages that are not installed are not the edit's fault", async () => {

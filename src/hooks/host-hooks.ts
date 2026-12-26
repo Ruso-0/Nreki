@@ -203,7 +203,10 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
         }
         review.errors.push(...await lazinessIn(deps, file, rel, language, before, now));
         const coverage = kernel ? kernel.getSemanticCoverage(file, { treatAsExisting: before === null }) : { backend: null };
-        if (coverage.backend === null) continue;
+        if (coverage.backend === null) {
+            if (kernel && /\.(?:[cm]?[jt]sx?|pyi?|go)$/i.test(rel)) review.unchecked.push(rel);
+            continue;
+        }
         if (coverage.outsideProgram) {
             review.unchecked.push(rel);
             continue;
@@ -340,7 +343,8 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
     }
     const lines: string[] = [];
     if (fresh.length > 0) {
-        lines.push(`NREKI type-checked the edit: ${fresh.length} new error(s).\n${errorLines(fresh)}`);
+        const checked = review.checked.length > 0 ? "type-checked" : "checked the syntax of";
+        lines.push(`NREKI ${checked} the edit: ${fresh.length} new error(s).\n${errorLines(fresh)}`);
         if (fresh.some(e => NEVER.has(e.code))) lines.push(NEVER_RULE);
     } else if (found.size === 0 && review.checked.length > 0 && (hadOpen || !session.explained)) {
         const scope = names(review.checked) + (review.importers > 0 ? ` and ${review.importers} file(s) that import them` : "");
@@ -360,7 +364,7 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
     if (unsaid.length > 0) {
         for (const rel of unsaid) session.saidUnchecked.add(rel);
         lines.push(`NREKI did not check the types of ${names(unsaid)}: files outside this project's root tsconfig (a package or the tests with their own), ` +
-            "or of a checker that is offline, need your own check.");
+            "or without an active checker, need your own check.");
     }
     return lines.join("\n").replace(/\nIt does this/, " It does this").slice(0, CONTEXT_MAX_CHARS);
 }
