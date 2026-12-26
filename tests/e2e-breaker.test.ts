@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, onTestFinished } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -9,6 +9,7 @@ import { TokenMonitor } from "../src/monitor.js";
 import { handleCode } from "../src/router.js";
 import { wrapWithCircuitBreaker } from "../src/middleware/circuit-breaker.js";
 import type { RouterDependencies } from "../src/router.js";
+import { atAgentPace } from "./agent-pace.js";
 
 it("does not count compiler error strings in type_graph data as tool failures", async () => {
     const breaker = new CircuitBreaker();
@@ -56,6 +57,7 @@ describe("E2E: Creative Circuit Breaker Flow", () => {
     });
 
     it("simulates 3 failures → Level 1 redirect → grace period → recovery", async () => {
+        onTestFinished(atAgentPace());
         // Broken code: missing closing brace
         const badCall = async () => handleCode("edit", {
             action: "edit", path: testFile, symbol: "target",

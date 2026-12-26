@@ -3,7 +3,7 @@
  * the auto-heal defect found while verifying F-06. Each test failed on 12.1.0.
  * F-01 (writing through symbolic links) is in tests/hook-upgrade.test.ts.
  */
-import { describe, it, expect, afterEach, beforeAll, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeAll, onTestFinished, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -25,6 +25,7 @@ import type { RouterDependencies } from "../src/router.js";
 import type { McpToolResponse } from "../src/router.js";
 import { defined } from "./defined.js";
 import { editingParts, partsOf } from "./router-parts.js";
+import { atAgentPace } from "./agent-pace.js";
 import type { JsonObject } from "../src/utils/json.js";
 import { loadPackage } from "../src/utils/load-package.js";
 import { NrekiDB } from "../src/database.js";
@@ -295,6 +296,7 @@ describe("F-09: two classes with a method of the same name", () => {
 
 describe("F-11: the circuit breaker keeps the error that tripped it", () => {
     it("the redirect comes after the compiler's message, with the batch's file and symbol", async () => {
+        onTestFinished(atAgentPace());
         const cb = new CircuitBreaker();
         const failing = async (): Promise<McpToolResponse> => ({
             content: [{ type: "text" as const, text: "## Batch Edit: BLOCKED BY NREKI (Layer 2)\nsrc/a.ts (3,5): TS2322 - Type 'string' is not assignable to type 'number'." }],

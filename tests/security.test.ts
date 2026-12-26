@@ -21,6 +21,7 @@ import {
 import { sanitizePin } from "../src/pin-memory.js";
 import type { McpToolResponse } from "../src/router.js";
 import { routerParts } from "./router-parts.js";
+import { atAgentPace } from "./agent-pace.js";
 
 // ─── Fix 3A: Symlink Resolution + Sensitive File Blocklist ──────────
 
@@ -269,6 +270,7 @@ describe("CircuitBreaker Middleware - Bypass Prevention", () => {
     beforeEach(() => {
         cb = new CircuitBreaker();
         resetMiddlewareState();
+        return atAgentPace();
     });
 
     it("alternating edit/read on same file still trips per-file breaker", async () => {

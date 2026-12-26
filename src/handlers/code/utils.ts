@@ -6,7 +6,7 @@ import type { McpToolResponse, CodeParams, RouterDependencies } from "../../rout
 import { safePath } from "../../utils/path-jail.js";
 import { restoreBackupWithContent } from "../../undo.js";
 import { filterTerminalOutput, type FilterResult } from "../../terminal-filter.js";
-import { recordTerminalResponse } from "../../middleware/circuit-breaker.js";
+import { notStarted, recordTerminalResponse } from "../../middleware/circuit-breaker.js";
 import { estimateTokens } from "../../utils/token-estimator.js";
 import { acquireFileLock, releaseFileLock } from "../../middleware/file-lock.js";
 import { logger } from "../../utils/logger.js";
@@ -35,13 +35,7 @@ export async function handleUndo(
     // NREKI-INT-05: undo used to write behind the back of a concurrent edit.
     const lock = acquireFileLock(resolvedPath, "nreki_code:undo");
     if (!lock.acquired) {
-        return {
-            content: [{
-                type: "text" as const,
-                text: `## nreki_undo: BLOCKED\n\nFile is locked by a concurrent edit (${lock.heldBy}, ${lock.heldForMs}ms ago). Retry when it finishes.`,
-            }],
-            isError: true,
-        };
+        return notStarted(`## nreki_undo: BLOCKED\n\nFile is locked by a concurrent edit (${lock.heldBy}, ${lock.heldForMs}ms ago). Retry when it finishes.`);
     }
 
     try {

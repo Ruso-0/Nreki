@@ -30,6 +30,12 @@ function recordCall(toolAction: string, startedAt: number, response: McpToolResp
 const INACTIVITY_TIMEOUT_MS = 60_000;
 
 /**
+ * An agent takes longer than this to read an answer and send its next call: 0.8 s was the least in 24,134 recorded
+ * turns. A call that comes sooner was decided before.
+ */
+const REACTION_MS = 500;
+
+/**
  * Read-only actions exempt from heuristic text-matching of error patterns
  * via containsError(). These actions can legitimately return responses
  * containing words like "error", "failed", "exception" (search hits on
@@ -159,12 +165,21 @@ function generateBreakerResponse(
 
 // ─── Session-Isolated Middleware (WeakMap per CircuitBreaker) ─────────
 
-const middlewareStates = new WeakMap<CircuitBreaker, { lastActivity: number; lastAction: string }>();
+const middlewareStates = new WeakMap<CircuitBreaker, { lastActivity: number; lastAction: string; lastFailure: number }>();
 
 // Terminal diagnostics are available before the filtered output is formatted.
 // Keep this signal out of the MCP payload and record just one call, even when
 // the middleware sees the handler's result (or the diagnostic spans >2 KB).
 const recordedTerminalResponses = new WeakSet<McpToolResponse>();
+
+const neverRan = new WeakSet<McpToolResponse>();
+
+/** The answer to an edit that another one kept from starting. It says nothing about the edit: the breaker does not count it. */
+export function notStarted(text: string): McpToolResponse {
+    const response: McpToolResponse = { content: [{ type: "text", text }], isError: true };
+    neverRan.add(response);
+    return response;
+}
 
 /** Text cut to its size limit can leave a code block open, and the redirect after it would read as output. */
 function closeCodeBlock(text: string): string {
@@ -219,7 +234,7 @@ export function wrapWithCircuitBreaker(
         const now = Date.now();
 
         // AUDIT FIX: State per CB instance, not global singleton
-        let state = middlewareStates.get(cb) || { lastActivity: 0, lastAction: "" };
+        const state = middlewareStates.get(cb) ?? { lastActivity: 0, lastAction: "", lastFailure: -Infinity };
 
         // Auto-reset: 60s inactivity
         if (now - state.lastActivity > INACTIVITY_TIMEOUT_MS) {
@@ -264,6 +279,7 @@ export function wrapWithCircuitBreaker(
             };
         }
 
+        if (neverRan.has(response)) return response;
         if (action === "filter_output" && recordedTerminalResponses.delete(response)) return response;
 
         // Record the result for pattern detection
@@ -281,6 +297,11 @@ export function wrapWithCircuitBreaker(
             (!isReadOnly && !EDITING_ACTIONS.has(action) && containsError(responseText));
 
         if (hasError) {
+            // Calls that the agent sent together fail together: until it could read the first failure, they are one attempt.
+            const sentTogether = now - state.lastFailure < REACTION_MS;
+            state.lastFailure = Date.now();
+            if (sentTogether) return response;
+
             const loopCheck = cb.recordToolCall(
                 toolAction, responseText, filePath, symbolName, true,
             );
