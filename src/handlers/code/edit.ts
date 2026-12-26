@@ -5,12 +5,13 @@
 import path from "path";
 import { TOP_LEVEL } from "../../patch-target.js";
 import type { McpToolResponse, CodeParams, RouterDependencies } from "../../router.js";
-import type { NrekiInterceptResult } from "../../kernel/nreki-kernel.js";
+import type { NrekiEngine } from "../../engine.js";
+import type { NrekiInterceptResult, NrekiKernel } from "../../kernel/nreki-kernel.js";
 import { estimateTokens } from "../../utils/token-estimator.js";
 import { safePath } from "../../utils/path-jail.js";
 import { validatePath } from "../../utils/path-guard.js";
 import { checkGeneratedEdit } from "../../utils/generated-guard.js";
-import { semanticEdit, batchSemanticEdit, detectSignatureChange, type EditMode, type BatchEditOp } from "../../semantic-edit.js";
+import { semanticEdit, batchSemanticEdit, detectSignatureChange, EDIT_MODES, type BatchEditOp } from "../../semantic-edit.js";
 import { acquireFileLock, releaseFileLock } from "../../middleware/file-lock.js";
 import { logger } from "../../utils/logger.js";
 import { ensureKernelBooted, processKernelResult } from "./kernel-bridge.js";
@@ -28,6 +29,9 @@ import {
     PageStyleCoverage,
     type WebSelectorHit,
 } from "../../utils/web-graph.js";
+import { asError, messageOf } from "../../utils/errors.js";
+import { oneOf } from "../../utils/one-of.js";
+import { present } from "../../utils/present.js";
 
 const WEB_MARKUP_OR_STYLE_EXTS = new Set([".css", ".scss", ".less", ".html", ".htm", ".json", ".md"]);
 function isWebMarkupOrStyleFile(filePath: string): boolean {
@@ -37,7 +41,7 @@ function isWebMarkupOrStyleFile(filePath: string): boolean {
 /** HTML documents that load the given CSS or JS file(s), through `<link>`, `<script>`, `@import` or JS imports. */
 async function htmlPagesLoading(
     engine: RouterDependencies["engine"],
-    cssRelPaths: Iterable<string>,
+    cssRelPaths: Iterable<string, void, void>,
 ): Promise<Set<string>> {
     const htmlConsumers = new Set<string>();
     const visited = new Set<string>();
@@ -133,7 +137,7 @@ async function collectWebEditWarnings(
     }
 
     const pagesCache = new Map<string, Set<string>>();
-    const pagesLoading = async (files: Iterable<string>): Promise<Set<string>> => {
+    const pagesLoading = async (files: Iterable<string, void, void>): Promise<Set<string>> => {
         const list = [...files];
         const key = [...list].sort().join("\0");
         let pages = pagesCache.get(key);
@@ -213,7 +217,7 @@ async function collectEditedEngramNotices(
                 ? `[Engram ASSERT on ${qualified}]: ${insight}`
                 : `[Engram stale on ${qualified}]: "${insight}" — code changed; re-anchor with nreki_guard action:"engram" if still applicable.`);
     } catch (err) {
-        logger.warn(`[ENGRAM] Could not compare edits for ${file}: ${(err as Error).message}`);
+        logger.warn(`[ENGRAM] Could not compare edits for ${file}: ${messageOf(err)}`);
         return ["[Engram] Could not verify anchored notes for this edit."];
     }
 }
@@ -221,7 +225,7 @@ async function collectEditedEngramNotices(
 /** Max importers type-checked per edit in file/hologram mode (unveil/check cost bound). */
 const DEPENDENT_CHECK_CAP = 50;
 
-const isConflictError = (err: unknown): boolean => (err as Error)?.name === "NrekiConflictError";
+const isConflictError = (err: Error): boolean => err.name === "NrekiConflictError";
 
 /** True when the file's semantic checker is an LSP sidecar (Go, Python). A failing lookup means "no". */
 function isLspCovered(kernel: NonNullable<RouterDependencies["kernel"]>, file: string): boolean {
@@ -257,11 +261,11 @@ type OutsideScope = Pick<DependentsScope, "notInProgram" | "otherConfigs" | "uns
  * and the configs to compile too. An alias only tsconfig.test.json defined hid
  * a broken consumer, and the footer called tsc redundant (audit 2026-12-03 F6).
  */
-async function outsideProgramScope(deps: RouterDependencies, codeFiles: string[], outsideFromGraph: Iterable<string>): Promise<OutsideScope> {
+async function outsideProgramScope(kernel: NrekiKernel, codeFiles: string[], outsideFromGraph: Iterable<string, void, void>): Promise<OutsideScope> {
     const outside = new Set<string>(outsideFromGraph);
     if (codeFiles.length === 0) return { notInProgram: outside.size };
-    const impact = typeof deps.kernel?.findOtherConfigImpact === "function"
-        ? await deps.kernel.findOtherConfigImpact(codeFiles)
+    const impact = typeof kernel.findOtherConfigImpact === "function"
+        ? await kernel.findOtherConfigImpact(codeFiles)
         : { configs: [], importers: [], users: [], ofUsers: [], unsearched: [] };
     if (!impact) return { notInProgram: outside.size, unsearchedConfigs: ["this project (the search failed)"] };
     for (const f of impact.importers) outside.add(f);
@@ -270,36 +274,36 @@ async function outsideProgramScope(deps: RouterDependencies, codeFiles: string[]
 }
 
 async function typeScriptImporters(
-    deps: RouterDependencies, files: string[], graphImporters: Iterable<string>,
+    kernel: NrekiKernel, files: string[], graphImporters: Iterable<string, void, void>,
 ): Promise<{ inside: string[]; scope: OutsideScope }> {
     const codeFiles = files.filter(f => !isWebMarkupOrStyleFile(f));
     if (codeFiles.length === 0) return { inside: [], scope: { notInProgram: 0 } };
     const found = new Set<string>([...graphImporters].filter(d => !isWebMarkupOrStyleFile(d)));
-    const tsImporters = typeof deps.kernel?.findTypeScriptImporters === "function"
-        ? await deps.kernel.findTypeScriptImporters(codeFiles)
+    const tsImporters = typeof kernel.findTypeScriptImporters === "function"
+        ? await kernel.findTypeScriptImporters(codeFiles)
         : undefined;
     for (const d of tsImporters ?? []) {
         if (!isWebMarkupOrStyleFile(d)) found.add(d);
     }
     for (const f of files) found.delete(f.replace(/\\/g, "/"));
-    const inside = [...found].filter(d => inTypeScriptProgram(deps.kernel!, d));
+    const inside = [...found].filter(d => inTypeScriptProgram(kernel, d));
     const outside = [...found].filter(d => !inside.includes(d));
-    return { inside, scope: await outsideProgramScope(deps, codeFiles, outside) };
+    return { inside, scope: await outsideProgramScope(kernel, codeFiles, outside) };
 }
 
 /** Project and hologram modes, TypeScript: importers of `files` the program does not check (graph + other tsconfigs). */
-async function importersOutsideProgram(deps: RouterDependencies, files: string[], fromGraph = true): Promise<OutsideScope> {
+async function importersOutsideProgram(kernel: NrekiKernel, engine: NrekiEngine, files: string[], fromGraph = true): Promise<OutsideScope> {
     const codeFiles = files.filter(f => !isWebMarkupOrStyleFile(f));
     const found = new Set<string>();
     if (fromGraph) {
         for (const f of codeFiles) {
-            for (const d of await deps.engine.findDependents(f)) {
+            for (const d of await engine.findDependents(f)) {
                 if (!isWebMarkupOrStyleFile(d)) found.add(d);
             }
         }
     }
     for (const f of files) found.delete(f.replace(/\\/g, "/"));
-    return outsideProgramScope(deps, codeFiles, [...found].filter(d => !inTypeScriptProgram(deps.kernel!, d)));
+    return outsideProgramScope(kernel, codeFiles, [...found].filter(d => !inTypeScriptProgram(kernel, d)));
 }
 
 /** Files auto-heal patched beyond the ones edited: their importers were not checked. */
@@ -326,19 +330,17 @@ export async function handleEdit(
     params: CodeParams,
     deps: RouterDependencies,
 ): Promise<McpToolResponse> {
-    const { engine, sandbox } = deps;
+    const { engine, sandbox, kernel } = deps;
     await engine.initialize();
 
     const file = params.path ?? "";
     const symbol = typeof params.symbol === "string" ? params.symbol : "";
     const hasNewCode = typeof params.new_code === "string";
-    const new_code = hasNewCode ? params.new_code! : "";
+    const new_code = params.new_code ?? "";
     const search_text = typeof params.search_text === "string" ? params.search_text : undefined;
     const replace_text = typeof params.replace_text === "string" ? params.replace_text : undefined;
 
-    const mode = (typeof params.mode === "string" && ["replace", "insert_before", "insert_after", "patch"].includes(params.mode))
-        ? params.mode as EditMode
-        : "replace";
+    const mode = oneOf(EDIT_MODES, params.mode) ?? "replace";
 
     // A patch without a symbol, or a <top-level> one, is located by its text: the batch path
     // resolves it (one engine for both, so the two never disagree).
@@ -371,7 +373,7 @@ export async function handleEdit(
         return {
             content: [{
                 type: "text" as const,
-                text: `Security error: ${(err as Error).message}`,
+                text: `Security error: ${messageOf(err)}`,
             }],
             isError: true,
         };
@@ -453,7 +455,7 @@ export async function handleEdit(
             };
         }
 
-        const kernelTracksStaged = useKernel && typeof deps.kernel?.getStagedWrites === "function";
+        const kernelTracksStaged = useKernel && typeof kernel?.getStagedWrites === "function";
         if (result.newContent !== undefined && !kernelTracksStaged) {
             engine.expectInternalEdit(resolvedPath, result.newContent);
         }
@@ -466,9 +468,9 @@ export async function handleEdit(
         // type-checked, Go/Python ones are opened in their LSP sidecar.
         let dependentsToInject: string[] = [];
         let lspImportersUnknown = false;
-        if (useKernel && deps.kernel) {
+        if (useKernel && kernel) {
             const relPath = path.relative(engine.getProjectRoot(), resolvedPath).replace(/\\/g, "/");
-            if (isLspCovered(deps.kernel, resolvedPath)) {
+            if (isLspCovered(kernel, resolvedPath)) {
                 // Go/Python, in every mode: gopls/pyright only report OPEN documents,
                 // so the kernel opens the importers (plus the files of the same Go
                 // package) before it measures the edit. It caps them and reports
@@ -482,7 +484,7 @@ export async function handleEdit(
                 // NREKI-INT-06: file mode used to type-check ONLY the edited file, so a
                 // signature change breaking every importer was committed as [OK].
                 try {
-                    const { inside, scope } = await typeScriptImporters(deps, [relPath], await engine.findDependents(relPath));
+                    const { inside, scope } = await typeScriptImporters(kernel, [relPath], await engine.findDependents(relPath));
                     dependentsToInject = inside.slice(0, DEPENDENT_CHECK_CAP);
                     Object.assign(depScope, { lookedUp: true, total: inside.length, ...scope });
                 } catch {
@@ -490,7 +492,7 @@ export async function handleEdit(
                 }
             } else if (deps.nrekiMode === "hologram" && !isWebMarkupOrStyleFile(resolvedPath)) {
                 try {
-                    const { inside, scope } = await typeScriptImporters(deps, [relPath], await engine.findDependents(relPath));
+                    const { inside, scope } = await typeScriptImporters(kernel, [relPath], await engine.findDependents(relPath));
                     Object.assign(depScope, { lookedUp: true, total: inside.length, ...scope });
                     if (inside.length <= DEPENDENT_CHECK_CAP) {
                         dependentsToInject = inside;
@@ -533,21 +535,22 @@ export async function handleEdit(
                 // The program checks every file it has; the footer must not imply it
                 // checked tests under another tsconfig, or plain JS.
                 try {
-                    Object.assign(depScope, await importersOutsideProgram(deps, [relPath]));
+                    Object.assign(depScope, await importersOutsideProgram(kernel, engine, [relPath]));
                 } catch { /* graph unavailable: none known */ }
             }
             depScope.checked = dependentsToInject.length;
 
             try {
-                kernelResult = await deps.kernel.interceptAtomicBatch([
-                    { targetFile: resolvedPath, proposedContent: result.newContent!, baseContent: result.baseContent },
+                kernelResult = await kernel.interceptAtomicBatch([
+                    { targetFile: resolvedPath, proposedContent: present(result.newContent, "The edit has no text"), baseContent: result.baseContent },
                 ], dependentsToInject, params.compute_diff === true);
                 if (kernelResult.evaluatedDependents) {
-                    const tsSet = new Set(dependentsToInject.filter(d => !isLspCovered(deps.kernel!, d)));
+                    const tsSet = new Set(dependentsToInject.filter(d => !isLspCovered(kernel, d)));
                     depScope.checked = kernelResult.evaluatedDependents.filter(d => tsSet.has(d)).length;
                 }
 
                 const verifyResult = await processKernelResult(
+                    kernel,
                     kernelResult,
                     [resolvedPath],
                     deps,
@@ -564,12 +567,12 @@ export async function handleEdit(
             } catch (kernelError) {
                 if (!kernelTracksStaged && result.newContent !== undefined) engine.cancelInternalEdit(resolvedPath, result.newContent);
                 logger.error(`Kernel error during edit verification: ${kernelError}`);
-                try { await deps.kernel.rollbackAll(); } catch (e) {
+                try { await kernel.rollbackAll(); } catch (e) {
                     logger.error(`Rollback after kernel crash also failed: ${e}`);
                 }
-                if (isConflictError(kernelError)) {
+                if (isConflictError(asError(kernelError))) {
                     return {
-                        content: [{ type: "text" as const, text: `## Edit: CONFLICT\n\n${(kernelError as Error).message}` }],
+                        content: [{ type: "text" as const, text: `## Edit: CONFLICT\n\n${messageOf(kernelError)}` }],
                         isError: true,
                     };
                 }
@@ -619,7 +622,7 @@ export async function handleEdit(
                             dependents,
                             verifiedImporters(dependents, {
                                 kernelRan: useKernel && !!kernelResult,
-                                kernel: deps.kernel,
+                                kernel,
                                 mode: deps.nrekiMode,
                                 injected: dependentsToInject,
                                 evaluatedDependents: kernelResult?.evaluatedDependents,
@@ -668,11 +671,11 @@ export async function handleEdit(
         if (engramNotices.length > 0) feedback += `\n${engramNotices.join("\n")}`;
         feedback += "\n" + buildValidationBanner({
             sessionOutput: deps.sessionOutput,
-            kernelRan: useKernel && !!deps.kernel,
-            reasonNoKernel: describeKernelUnavailable(!!deps.kernel, deps.nrekiMode),
+            kernelRan: useKernel && !!kernel,
+            reasonNoKernel: describeKernelUnavailable(!!kernel, deps.nrekiMode),
             mode: deps.nrekiMode,
             files: [resolvedPath],
-            coverage: deps.kernel ? (f) => deps.kernel!.getSemanticCoverage(f) : undefined,
+            coverage: kernel ? f => kernel.getSemanticCoverage(f) : undefined,
             degradedLanguages: kernelResult?.degradedLanguages,
             dependents: depScope,
             lspCoverage: kernelResult?.lspCoverage,
@@ -681,7 +684,7 @@ export async function handleEdit(
             declaresGlobals: kernelResult?.declaresGlobals,
             programChanged: kernelResult?.programChanged,
             healedOthers: healedOthers(kernelResult, [resolvedPath]),
-            validatedConfig: deps.kernel?.getValidatedConfigName(),
+            validatedConfig: kernel?.getValidatedConfigName(),
         });
 
         return {
@@ -701,7 +704,7 @@ export async function handleBatchEdit(
     params: CodeParams,
     deps: RouterDependencies,
 ): Promise<McpToolResponse> {
-    const { engine, sandbox } = deps;
+    const { engine, sandbox, kernel } = deps;
     await engine.initialize();
 
     const edits = params.edits;
@@ -776,7 +779,7 @@ export async function handleBatchEdit(
             editsByPath.set(resolved, fileEdits);
         } catch (err) {
             return {
-                content: [{ type: "text" as const, text: `Security error in edit path "${e.path}": ${(err as Error).message}` }],
+                content: [{ type: "text" as const, text: `Security error in edit path "${e.path}": ${messageOf(err)}` }],
                 isError: true,
             };
         }
@@ -835,9 +838,7 @@ export async function handleBatchEdit(
             path: e.path,
             symbol: e.symbol ?? "",
             new_code: e.new_code,
-            mode: (e.mode && ["replace", "insert_before", "insert_after", "patch"].includes(e.mode))
-                ? e.mode as EditMode
-                : "replace",
+            mode: oneOf(EDIT_MODES, e.mode) ?? "replace",
             search_text: e.search_text,
             replace_text: e.replace_text,
         }));
@@ -862,7 +863,7 @@ export async function handleBatchEdit(
             };
         }
 
-        const kernelTracksBatchStaged = useKernel && typeof deps.kernel?.getStagedWrites === "function";
+        const kernelTracksBatchStaged = useKernel && typeof kernel?.getStagedWrites === "function";
         if (result.vfs && !kernelTracksBatchStaged) {
             for (const [vfsPath, virtualContent] of result.vfs.entries()) {
                 engine.expectInternalEdit(vfsPath, virtualContent);
@@ -876,16 +877,17 @@ export async function handleBatchEdit(
         // Importers handed to the kernel with the batch (TS: type-checked; Go/Python: opened in the LSP).
         let batchInjected: string[] = [];
         let batchLspImportersUnknown = false;
-        if (useKernel && deps.kernel) {
+        if (useKernel && kernel) {
             try {
+                const vfs = present(result.vfs, "The batch has no text");
                 const kernelEdits: Array<{ targetFile: string; proposedContent: string | null; baseContent?: string }> = [];
-                for (const [filePath, content] of result.vfs!.entries()) {
+                for (const [filePath, content] of vfs) {
                     kernelEdits.push({ targetFile: filePath, proposedContent: content, baseContent: result.baseContents?.get(filePath) });
                 }
 
                 // result.files are OS-relative (backslashes on Windows); the graph is POSIX.
                 const batchFiles = new Set(result.files.map(f => f.replace(/\\/g, "/")));
-                const isLspFile = (rel: string): boolean => isLspCovered(deps.kernel!, rel);
+                const isLspFile = (rel: string): boolean => isLspCovered(kernel, rel);
 
                 // Go/Python files, in every mode: their importers are opened in the
                 // LSP sidecar with the edit (it only reports open documents).
@@ -926,7 +928,7 @@ export async function handleBatchEdit(
                         }
                         for (const fp of batchFiles) allDepSet.delete(fp);
                         const tsFiles = [...batchFiles].filter(fp => !isLspFile(fp));
-                        const { inside, scope: outsideScope } = await typeScriptImporters(deps, tsFiles, allDepSet);
+                        const { inside, scope: outsideScope } = await typeScriptImporters(kernel, tsFiles, allDepSet);
                         allDepSet = new Set(inside.filter(d => !batchFiles.has(d)));
                         Object.assign(batchDepScope, { lookedUp: true, total: allDepSet.size, ...outsideScope });
                     } catch { /* graph unavailable — reported in the banner */ }
@@ -941,7 +943,7 @@ export async function handleBatchEdit(
                             // through with ZERO dependents and commit, leaving every caller
                             // outside the batch unvalidated.
                             if (!kernelTracksBatchStaged) {
-                                for (const [vfsPath, virtualContent] of result.vfs!.entries()) {
+                                for (const [vfsPath, virtualContent] of vfs) {
                                     engine.cancelInternalEdit(vfsPath, virtualContent);
                                 }
                             }
@@ -962,21 +964,22 @@ export async function handleBatchEdit(
                 } else if (deps.nrekiMode === "project") {
                     // As in handleEdit: importers the program never checks are reported.
                     try {
-                        Object.assign(batchDepScope, await importersOutsideProgram(deps, [...batchFiles].filter(fp => !isLspFile(fp))));
+                        Object.assign(batchDepScope, await importersOutsideProgram(kernel, engine, [...batchFiles].filter(fp => !isLspFile(fp))));
                     } catch { /* graph unavailable: none known */ }
                 }
                 batchDepScope.checked = batchDependents.length;
                 batchInjected = [...batchDependents, ...lspDependents];
 
                 if (kernelEdits.length > 0) {
-                    batchKernelResult = await deps.kernel.interceptAtomicBatch(kernelEdits, batchInjected, params.compute_diff === true);
+                    batchKernelResult = await kernel.interceptAtomicBatch(kernelEdits, batchInjected, params.compute_diff === true);
                     if (batchKernelResult.evaluatedDependents) {
                         const batchTsSet = new Set(batchDependents);
                         batchDepScope.checked = batchKernelResult.evaluatedDependents.filter(d => batchTsSet.has(d)).length;
                     }
-                    const committedFiles = Array.from(result.vfs!.keys());
+                    const committedFiles = [...vfs.keys()];
 
                     const verifyResult = await processKernelResult(
+                        kernel,
                         batchKernelResult,
                         committedFiles,
                         deps,
@@ -1001,13 +1004,13 @@ export async function handleBatchEdit(
                     }
                 }
                 logger.error(`Kernel error during batch verification: ${kernelError}`);
-                try { await deps.kernel.rollbackAll(); } catch (e) {
+                try { await kernel.rollbackAll(); } catch (e) {
                     logger.error(`Rollback after kernel crash also failed: ${e}`);
                 }
                 for (const rp of acquiredLocks) releaseFileLock(rp);
-                if (isConflictError(kernelError)) {
+                if (isConflictError(asError(kernelError))) {
                     return {
-                        content: [{ type: "text" as const, text: `## Batch Edit: CONFLICT\n\n${(kernelError as Error).message}` }],
+                        content: [{ type: "text" as const, text: `## Batch Edit: CONFLICT\n\n${messageOf(kernelError)}` }],
                         isError: true,
                     };
                 }
@@ -1076,7 +1079,7 @@ export async function handleBatchEdit(
                         importers,
                         verifiedImporters(importers, {
                             kernelRan: useKernel && !!batchKernelResult,
-                            kernel: deps.kernel,
+                            kernel,
                             mode: deps.nrekiMode,
                             injected: batchInjected,
                             evaluatedDependents: batchKernelResult?.evaluatedDependents,
@@ -1114,11 +1117,11 @@ export async function handleBatchEdit(
         if (batchEngramNotices.length > 0) feedback += `\n${batchEngramNotices.join("\n")}`;
         feedback += "\n" + buildValidationBanner({
             sessionOutput: deps.sessionOutput,
-            kernelRan: useKernel && !!deps.kernel,
-            reasonNoKernel: describeKernelUnavailable(!!deps.kernel, deps.nrekiMode),
+            kernelRan: useKernel && !!kernel,
+            reasonNoKernel: describeKernelUnavailable(!!kernel, deps.nrekiMode),
             mode: deps.nrekiMode,
             files: result.vfs ? [...result.vfs.keys()] : result.files,
-            coverage: deps.kernel ? (f) => deps.kernel!.getSemanticCoverage(f) : undefined,
+            coverage: kernel ? f => kernel.getSemanticCoverage(f) : undefined,
             degradedLanguages: batchKernelResult?.degradedLanguages,
             dependents: batchDepScope,
             lspCoverage: batchKernelResult?.lspCoverage,
@@ -1127,7 +1130,7 @@ export async function handleBatchEdit(
             declaresGlobals: batchKernelResult?.declaresGlobals,
             programChanged: batchKernelResult?.programChanged,
             healedOthers: healedOthers(batchKernelResult, result.vfs ? [...result.vfs.keys()] : result.files),
-            validatedConfig: deps.kernel?.getValidatedConfigName(),
+            validatedConfig: kernel?.getValidatedConfigName(),
         });
 
         const finalBatchText = feedback.trim();

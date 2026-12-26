@@ -2,7 +2,7 @@
  * Regression tests for the v12.0.0 audit — edit pipeline, undo, LSP URIs
  * and the Claude Code enforcer hook.
  */
-import { describe, it, expect, beforeAll, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -13,6 +13,8 @@ import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { saveBackup, getBackupPath, restoreBackupWithContent } from "../src/undo.js";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
+import { codeOf } from "../src/utils/errors.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isWin = process.platform === "win32";
@@ -25,8 +27,8 @@ function mkTmp(prefix: string): string {
     return d;
 }
 afterEach(() => {
-    while (tmpDirs.length > 0) {
-        try { fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true }); } catch { /* best effort */ }
+    for (let dir = tmpDirs.pop(); dir; dir = tmpDirs.pop()) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
 });
 
@@ -39,20 +41,14 @@ beforeAll(async () => {
     await sandbox.initialize();
 });
 
-/** Sandbox that runs `sideEffect` the first time validation happens (simulates a concurrent writer). */
+/** The sandbox, running `sideEffect` the next time that it validates something (simulates a concurrent writer). */
 function sandboxWithSideEffect(sideEffect: () => void): AstSandbox {
-    let fired = false;
-    return new Proxy(sandbox, {
-        get(target, prop, receiver) {
-            if (prop === "validateCode") {
-                return async (...args: unknown[]) => {
-                    if (!fired) { fired = true; sideEffect(); }
-                    return (target.validateCode as (...a: unknown[]) => unknown).apply(target, args);
-                };
-            }
-            return Reflect.get(target, prop, receiver);
-        },
-    }) as AstSandbox;
+    const validate = sandbox.validateCode.bind(sandbox);
+    vi.spyOn(sandbox, "validateCode").mockImplementationOnce((...args) => {
+        sideEffect();
+        return validate(...args);
+    });
+    return sandbox;
 }
 
 // ─── NREKI-INT-07: line endings ─────────────────────────────────────
@@ -252,13 +248,13 @@ describe("INT-04: LSP works in paths with spaces and non-ASCII characters", () =
         const root = path.join(mkTmp("nreki-uri2-"), "My Project");
         sidecar = new MockLspSidecar(root, "clean");
         const file = path.join(root, "src", "a b.py");
-        const key = (sidecar as any).pathKey(file);
-        const encoded = (sidecar as any).toUri(file) as string;
+        const key = sidecar["pathKey"](file);
+        const encoded = sidecar["toUri"](file);
         expect(encoded).toContain("%20");
-        expect((sidecar as any).uriKey(encoded)).toBe(key);
+        expect(sidecar["uriKey"](encoded)).toBe(key);
         if (isWin) {
-            const drive = encoded.replace(/^file:\/\/\/([A-Za-z]):/, (_m, d: string) => `file:///${d.toLowerCase()}%3A`);
-            expect((sidecar as any).uriKey(drive)).toBe(key);
+            const drive = encoded.replace(/^file:\/\/\/[A-Za-z]:/, start => `${start.slice(0, -1).toLowerCase()}%3A`);
+            expect(sidecar["uriKey"](drive)).toBe(key);
         }
         sidecar = undefined;
     });
@@ -277,7 +273,7 @@ describe("SEC-04: Claude Code enforcer hook v3", () => {
         `}`,
     ].join("\n")).join("\n");
 
-    function runHook(projectDir: string, tool: string, input: Record<string, unknown>, env: Record<string, string> = {}) {
+    function runHook(projectDir: string, tool: string, input: JsonObject, env: Record<string, string> = {}) {
         const res = spawnSync(process.execPath, [hook], {
             input: JSON.stringify({ tool_name: tool, tool_input: input }),
             env: { ...process.env, NREKI_ENFORCE_EDITS: "", NREKI_READ_MAX_TOKENS: "", CLAUDE_PROJECT_DIR: projectDir, ...env },
@@ -369,7 +365,7 @@ describe("SEC-04: Claude Code enforcer hook v3", () => {
         try {
             fs.symlinkSync(outside, path.join(dir, "linked"), "junction");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") {
+            if (codeOf(err) === "EPERM") {
                 ctx.skip("cannot create a junction/symlink here (EPERM)");
                 return;
             }

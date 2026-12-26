@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { SpectralMath, SpectralTopologist, SparseEdge } from "../src/kernel/spectral-topology.js";
+import { defined } from "./defined.js";
 
 /** λ₂, which analyzeTopology only omits above 25,000 nodes (the graphs here are tiny). */
 function lambda2(r: { fiedler?: number }): number {
@@ -114,13 +115,13 @@ describe("SpectralMath.analyzeTopology", () => {
         const result = SpectralMath.analyzeTopology(4, edges);
 
         expect(result.v2).toBeDefined();
-        expect(result.v2!.length).toBe(4);
+        expect(defined(result.v2).length).toBe(4);
         expect(result.lambda3).toBeDefined();
-        expect(result.lambda3!).toBeGreaterThanOrEqual(lambda2(result));
+        expect(defined(result.lambda3)).toBeGreaterThanOrEqual(lambda2(result));
         expect(result.v3).toBeDefined();
-        expect(result.v3!.length).toBe(4);
+        expect(defined(result.v3).length).toBe(4);
 
-        const v2Sum = result.v2!.reduce((a, b) => a + Math.abs(b), 0);
+        const v2Sum = defined(result.v2).reduce((a, b) => a + Math.abs(b), 0);
         expect(v2Sum).toBeGreaterThan(0);
     });
 
@@ -143,7 +144,7 @@ describe("SpectralMath.analyzeTopology", () => {
         expect(r1.v2).toBeDefined();
         expect(r2.v2).toBeDefined();
         for (let i = 0; i < 3; i++) {
-            expect(r1.v2![i]).toBe(r2.v2![i]);
+            expect(defined(r1.v2)[i]).toBe(defined(r2.v2)[i]);
         }
 
         // v3 only defined for non-degenerate spectra (>= 2 distinct eigenvalues).
@@ -151,7 +152,7 @@ describe("SpectralMath.analyzeTopology", () => {
             expect(r1.v3).toBeDefined();
             expect(r2.v3).toBeDefined();
             for (let i = 0; i < 3; i++) {
-                expect(r1.v3![i]).toBe(r2.v3![i]);
+                expect(r1.v3[i]).toBe(r2.v3[i]);
             }
         }
     });
@@ -174,8 +175,8 @@ describe("SpectralMath.analyzeTopology", () => {
         expect(r2.v3).toBeDefined();
 
         for (let i = 0; i < 5; i++) {
-            expect(r1.v2![i]).toBe(r2.v2![i]);
-            expect(r1.v3![i]).toBe(r2.v3![i]);
+            expect(defined(r1.v2)[i]).toBe(defined(r2.v2)[i]);
+            expect(defined(r1.v3)[i]).toBe(defined(r2.v3)[i]);
         }
     });
 
@@ -190,10 +191,10 @@ describe("SpectralMath.analyzeTopology", () => {
 
         let maxAbs = -1;
         let maxVal = 0;
-        for (let i = 0; i < result.v2!.length; i++) {
-            if (Math.abs(result.v2![i]) > maxAbs) {
-                maxAbs = Math.abs(result.v2![i]);
-                maxVal = result.v2![i];
+        for (let i = 0; i < defined(result.v2).length; i++) {
+            if (Math.abs(defined(result.v2)[i]) > maxAbs) {
+                maxAbs = Math.abs(defined(result.v2)[i]);
+                maxVal = defined(result.v2)[i];
             }
         }
         expect(maxVal).toBeGreaterThan(0);
@@ -396,9 +397,9 @@ describe("SpectralTopologist integration", () => {
 
         if (result.nodeCount > 1) {
             expect(result.nodeIndex).toBeDefined();
-            expect(result.nodeIndex!.size).toBe(result.nodeCount);
+            expect(defined(result.nodeIndex).size).toBe(result.nodeCount);
             expect(result.v2).toBeDefined();
-            expect(result.v2!.length).toBe(result.nodeCount);
+            expect(defined(result.v2).length).toBe(result.nodeCount);
         }
     });
 });

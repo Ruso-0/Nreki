@@ -165,10 +165,10 @@ export function rustImportResolver(files: readonly string[], crates: readonly Ru
             while (parts[0] === "super") { if (base === src) return; base = posix.dirname(base); parts.shift(); }
         } else {
             const alias = parts[0];
-            const dependency = byDir.get(crate?.paths.get(alias) ?? "");
-            if (dependency || alias === crate?.name) {
+            const named = byDir.get(crate?.paths.get(alias) ?? "") ?? (alias === crate?.name ? crate : undefined);
+            if (named) {
                 parts.shift();
-                rootFile = (dependency ?? crate)!.lib;
+                rootFile = named.lib;
                 base = posix.dirname(rootFile);
             }
         }

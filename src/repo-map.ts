@@ -20,9 +20,11 @@ import { rustCharLiteralClose, rustRawStringClose } from "./utils/rust-lexer.js"
 import { readSource } from "./utils/read-source.js";
 import { readAdmittedSource } from "./utils/safe-read.js";
 import { escapeRegExp } from "./utils/imports.js";
+import { isJsonObject, type Json, type JsonObject, withoutPrototypeKeys } from "./utils/json.js";
 import { signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
 import { logger } from "./utils/logger.js";
+import { messageOf } from "./utils/errors.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
@@ -220,7 +222,7 @@ export function extractExports(content: string, ext: string): string[] {
     if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].includes(ext)) {
         // export function/class/interface/type/enum/const name
         const declRe = /export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var)\s+(\w+)/g;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = declRe.exec(content)) !== null) {
             exports.add(m[1]);
         }
@@ -228,7 +230,7 @@ export function extractExports(content: string, ext: string): string[] {
         const namedRe = /export\s*\{([^}]+)\}/g;
         while ((m = namedRe.exec(content)) !== null) {
             for (const name of m[1].split(",")) {
-                const clean = name.trim().split(/\s+as\s+/).pop()!.trim();
+                const names = name.trim().split(/\s+as\s+/), clean = names[names.length - 1].trim();
                 if (clean && /^\w+$/.test(clean)) exports.add(clean);
             }
         }
@@ -254,7 +256,7 @@ export function extractExports(content: string, ext: string): string[] {
     } else if (ext === ".py" || ext === ".pyi") {
         // Python: top-level def/class, `type Name = ...`, and typed module declarations (`Name: TypeAlias = ...`, `X: Final[int]`)
         const pyRe = /^(?:(?:async\s+)?(?:def|class)|type)\s+([A-Za-z]\w*)|^([A-Za-z]\w*)\s*:/gm;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = pyRe.exec(content)) !== null) {
             const sym = m[1] ?? m[2];
             if (sym && !sym.startsWith("_")) exports.add(sym);
@@ -262,7 +264,7 @@ export function extractExports(content: string, ext: string): string[] {
     } else if (ext === ".go") {
         // Go: capitalized names are exported
         const goRe = /^(?:func|type)\s+(?:\([^)]*\)\s+)?([A-Z]\w*)/gm;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = goRe.exec(content)) !== null) {
             exports.add(m[1]);
         }
@@ -278,7 +280,7 @@ export function extractImports(content: string, ext: string): string[] {
 
     if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].includes(ext)) {
         const fromRe = /from\s+["']([^"']+)["']/g;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = fromRe.exec(content)) !== null) {
             imports.add(m[1]);
         }
@@ -292,7 +294,7 @@ export function extractImports(content: string, ext: string): string[] {
         while ((m = sideRe.exec(content)) !== null) imports.add(m[1]);
     } else if (ext === ".py" || ext === ".pyi") {
         const pyFromRe = /^from\s+(\S+)\s+import/gm;
-        let m;
+        let m: RegExpExecArray | null;
         while ((m = pyFromRe.exec(content)) !== null) {
             imports.add(m[1]);
         }
@@ -305,7 +307,7 @@ export function extractImports(content: string, ext: string): string[] {
         if (importBlocks) {
             const goRe = /"([^"]+)"/g;
             for (const block of importBlocks) {
-                let m;
+                let m: RegExpExecArray | null;
                 while ((m = goRe.exec(block)) !== null) {
                     imports.add(m[1]);
                 }
@@ -414,7 +416,7 @@ export function computePageRank(
 
 function* pageRankSteps(
     files: string[], importedBy: Map<string, Set<string>>,
-): Generator<void, Map<string, number>> {
+): Generator<void, Map<string, number>, void> {
     const N = files.length;
     let pr = new Map<string, number>();
     if (N === 0) return pr;
@@ -442,7 +444,7 @@ function* pageRankSteps(
         // Sink nodes: files that don't import anything (rank leaks without redistribution)
         let sinkSum = 0;
         for (const f of files) {
-            if (outDegree.get(f) === 0) sinkSum += pr.get(f)!;
+            if (outDegree.get(f) === 0) sinkSum += pr.get(f) ?? 0;
         }
 
         for (const target of files) {
@@ -450,7 +452,7 @@ function* pageRankSteps(
             const consumers = importedBy.get(target);
             if (consumers) {
                 for (const consumer of consumers) {
-                    rankSum += pr.get(consumer)! / (outDegree.get(consumer) || 1);
+                    rankSum += (pr.get(consumer) ?? 0) / (outDegree.get(consumer) || 1);
                 }
             }
             nextPr.set(target, ((1 - d) / N) + d * (rankSum + sinkSum / N));
@@ -966,28 +968,54 @@ function serializeGraph(graph: DependencyGraph): DependencyGraphData {
     return { importedBy, inDegree, tiers, clusters, v2Score, fiedler: graph.fiedler };
 }
 
+type Is<T extends Json> = (value: Json | undefined) => value is T;
+const isText: Is<string> = value => typeof value === "string";
+const isNumber: Is<number> = value => typeof value === "number";
+const isList: Is<Json[]> = value => Array.isArray(value);
+const isTier: Is<"core" | "logic" | "leaf"> = value => value === "core" || value === "logic" || value === "leaf";
+const isCluster: Is<"cluster_a" | "cluster_b" | "bridge" | "orphan"> = value =>
+    value === "cluster_a" || value === "cluster_b" || value === "bridge" || value === "orphan";
+
+/** What an object of the cache says of each file. */
+function perFile<T extends Json>(value: Json | undefined, is: Is<T>): Map<string, T> {
+    const found = new Map<string, T>();
+    for (const [file, one] of Object.entries(isJsonObject(value) ? value : {})) if (is(one)) found.set(file, one);
+    return found;
+}
+
 /** Deserialize DependencyGraphData back to DependencyGraph. */
-function deserializeGraph(data: DependencyGraphData): DependencyGraph {
+function deserializeGraph(data: JsonObject): DependencyGraph {
     const importedBy = new Map<string, Set<string>>();
-    for (const [k, v] of Object.entries(data.importedBy)) {
-        importedBy.set(k, new Set(v));
-    }
-    const inDegree = new Map<string, number>(Object.entries(data.inDegree));
-    const tiers = new Map<string, "core" | "logic" | "leaf">(
-        Object.entries(data.tiers) as [string, "core" | "logic" | "leaf"][],
-    );
+    for (const [file, users] of perFile(data.importedBy, isList)) importedBy.set(file, new Set(users.filter(isText)));
+    return {
+        importedBy,
+        inDegree: perFile(data.inDegree, isNumber),
+        tiers: perFile(data.tiers, isTier),
+        clusters: data.clusters === undefined ? undefined : perFile(data.clusters, isCluster),
+        v2Score: data.v2Score === undefined ? undefined : perFile(data.v2Score, isNumber),
+        fiedler: isNumber(data.fiedler) ? data.fiedler : undefined,
+    };
+}
 
-    let clusters: Map<string, "cluster_a" | "cluster_b" | "bridge" | "orphan"> | undefined;
-    if (data.clusters) {
-        clusters = new Map(Object.entries(data.clusters)) as Map<string, "cluster_a" | "cluster_b" | "bridge" | "orphan">;
-    }
+function cachedEntry(value: Json): RepoMapEntry | null {
+    if (!isJsonObject(value)) return null;
+    const { filePath, exports, signatures, imports, lineCount, purpose, graphImports } = value;
+    if (!isText(filePath) || !isList(exports) || !isList(signatures) || !isList(imports) || !isNumber(lineCount)) return null;
+    return {
+        filePath, exports: exports.filter(isText), signatures: signatures.filter(isText), imports: imports.filter(isText), lineCount,
+        ...(isText(purpose) ? { purpose } : {}), ...(isList(graphImports) ? { graphImports: graphImports.filter(isText) } : {}),
+    };
+}
 
-    let v2Score: Map<string, number> | undefined;
-    if (data.v2Score) {
-        v2Score = new Map(Object.entries(data.v2Score).map(([k, v]) => [k, Number(v)]));
-    }
-
-    return { importedBy, inDegree, tiers, clusters, v2Score, fiedler: data.fiedler };
+/** The map and its text, from a cache signed on this machine; null when it is of other files or of another version of NREKI. */
+function cachedRepoMap(cached: JsonObject, digest: string): { map: RepoMap; text: string } | null {
+    const { map, text, graph } = cached;
+    if (cached.digest !== digest || cached.formatVersion !== CACHE_FORMAT_VERSION || !isText(text) || !isJsonObject(map)) return null;
+    const { version, generatedAt, totalFiles, totalLines } = map;
+    if (!isText(version) || !isText(generatedAt) || !isNumber(totalFiles) || !isNumber(totalLines) || !isList(map.entries)) return null;
+    const entries = map.entries.map(cachedEntry).filter(entry => entry !== null);
+    if (entries.length !== map.entries.length) return null;
+    return { map: { version, generatedAt, totalFiles, totalLines, entries, ...(isJsonObject(graph) ? { graph: deserializeGraph(graph) } : {}) }, text };
 }
 
 // ─── Repo Map Generation ────────────────────────────────────────────
@@ -1210,7 +1238,8 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
     // Static header (prefix cache safe — no volatile data)
     lines.push(`=== NREKI STATIC REPO MAP ===\n`);
 
-    if (!map.graph || !map.graph.clusters) {
+    const { graph } = map;
+    if (!graph || !graph.clusters) {
         // Fallback for pre-v7.5 caches — render flat list
         for (const entry of map.entries) {
             const purposeSuffix = entry.purpose ? ` — ${entry.purpose}` : "";
@@ -1230,16 +1259,17 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
     const dirs = new Map<string, { leafs: number; cores: RepoMapEntry[] }>();
     for (const entry of map.entries) {
         const dir = path.dirname(entry.filePath);
-        if (!dirs.has(dir)) dirs.set(dir, { leafs: 0, cores: [] });
+        let inDir = dirs.get(dir);
+        if (!inDir) dirs.set(dir, inDir = { leafs: 0, cores: [] });
 
-        const tier = map.graph.tiers.get(entry.filePath);
-        const cluster = map.graph.clusters.get(entry.filePath);
+        const tier = graph.tiers.get(entry.filePath);
+        const cluster = graph.clusters.get(entry.filePath);
         const isCritical = tier === "core" || cluster === "bridge";
 
         if (isSkeleton && !isCritical) {
-            dirs.get(dir)!.leafs++;
+            inDir.leafs++;
         } else {
-            dirs.get(dir)!.cores.push(entry);
+            inDir.cores.push(entry);
         }
     }
 
@@ -1261,14 +1291,14 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
         data.cores.sort((a, b) => stableCompare(a.filePath, b.filePath));
 
         for (const core of data.cores) {
-            const tier = map.graph!.tiers.get(core.filePath) || "leaf";
+            const tier = graph.tiers.get(core.filePath) || "leaf";
             const relPath = path.relative(dir, core.filePath).replace(/\\/g, "/");
             const cleanName = relPath.startsWith("../") ? path.basename(core.filePath) : relPath;
 
             if (isSkeleton) {
                 // SKELETON: Zero volatile metrics. Cache safe.
                 let exportStr = "";
-                const isCrit = tier === "core" || map.graph!.clusters?.get(core.filePath) === "bridge";
+                const isCrit = tier === "core" || graph.clusters.get(core.filePath) === "bridge";
                 if (isCrit && core.exports.length > 0 && pressure <= 0.7) {
                     const topExports = core.exports.slice(0, 3).join(", ");
                     const more = core.exports.length > 3 ? ", ..." : "";
@@ -1278,9 +1308,9 @@ export function repoMapToText(map: RepoMap, depth: "skeleton" | "full" = "skelet
                 lines.push(`  [${tier.toUpperCase()}] ${cleanName} (${core.lineCount}L)${exportStr}${purposeStr}`);
             } else {
                 // FULL: All topology metadata
-                const inDeg = map.graph!.inDegree.get(core.filePath) || 0;
-                const v2 = map.graph!.v2Score?.get(core.filePath)?.toFixed(3) || "0";
-                const cluster = map.graph!.clusters?.get(core.filePath) || "orphan";
+                const inDeg = graph.inDegree.get(core.filePath) || 0;
+                const v2 = graph.v2Score?.get(core.filePath)?.toFixed(3) || "0";
+                const cluster = graph.clusters.get(core.filePath) || "orphan";
                 const purposeStr = core.purpose ? ` — ${core.purpose}` : "";
                 lines.push(`  [${tier.toUpperCase()}] ${cleanName} (${core.lineCount}L) (In:${inDeg}, v2:${v2}, ${cluster})${purposeStr}`);
                 // Token cost: a JSON/CSS/HTML file has no signatures (its keys were
@@ -1400,21 +1430,14 @@ export async function getOrGenerateRepoMap(
     // Check cache
     if (!forceRefresh && fs.existsSync(cachePath)) {
         try {
-            const { tag, ...cached } = JSON.parse(
-                fs.readFileSync(cachePath, "utf-8"),
-                (k, v) => (k === "__proto__" || k === "constructor" || k === "prototype" ? undefined : v),
-            ) as CachedRepoMap & { tag?: unknown };
+            const parsed = JSON.parse(fs.readFileSync(cachePath, "utf-8"), withoutPrototypeKeys);
+            const signed: JsonObject = isJsonObject(parsed) ? parsed : {};
+            const { tag, ...cached } = signed;
             // Its text goes straight into `map` output: a cache shipped with the
             // project (archives keep mtimes, so the digest can match) must not be
             // served. Only a cache signed on this machine is (NREKI-SEC-06).
-            if (verifyState("repo-map", JSON.stringify(cached), tag) &&
-                cached.digest === currentDigest && (cached.formatVersion ?? 0) === CACHE_FORMAT_VERSION) {
-                // Restore graph from cached serialized form
-                if (cached.graph) {
-                    cached.map.graph = deserializeGraph(cached.graph);
-                }
-                return { map: cached.map, text: cached.text, fromCache: true };
-            }
+            const hit = verifyState("repo-map", JSON.stringify(cached), tag) ? cachedRepoMap(cached, currentDigest) : null;
+            if (hit) return { ...hit, fromCache: true };
         } catch {
             // Cache corrupted, regenerate
         }
@@ -1433,7 +1456,7 @@ export async function getOrGenerateRepoMap(
         // Never through a `.nreki` link shipped with the repository (writeStateFile).
         writeStateFile(projectRoot, cachePath, JSON.stringify({ ...cacheData, tag: signState("repo-map", JSON.stringify(cacheData)) }));
     } catch (err) {
-        logger.warn(`[NREKI] repo map not cached: ${(err as Error).message}`);
+        logger.warn(`[NREKI] repo map not cached: ${messageOf(err)}`);
     }
 
     return { map, text, fromCache: false };

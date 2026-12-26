@@ -12,6 +12,7 @@
 
 import { beforeAll, describe, expect, it } from "vitest";
 import { ASTParser } from "../src/parser.js";
+import { defined } from "./defined.js";
 
 describe("C grammar activation", () => {
     let parser: ASTParser;
@@ -31,7 +32,7 @@ describe("C grammar activation", () => {
         const fn = result.chunks.find(c => c.symbolName === "hello");
 
         expect(fn).toBeDefined();
-        expect(fn!.nodeType).toBe("func");
+        expect(defined(fn).nodeType).toBe("func");
     });
 
     it("indexes C functions returning pointers (pointer_declarator)", async () => {
@@ -40,7 +41,7 @@ describe("C grammar activation", () => {
         const fn = result.chunks.find(c => c.symbolName === "strdup");
 
         expect(fn).toBeDefined();
-        expect(fn!.nodeType).toBe("func");
+        expect(defined(fn).nodeType).toBe("func");
     });
 
     it("indexes C functions returning double pointers", async () => {
@@ -49,7 +50,7 @@ describe("C grammar activation", () => {
         const fn = result.chunks.find(c => c.symbolName === "matrix_alloc");
 
         expect(fn).toBeDefined();
-        expect(fn!.nodeType).toBe("func");
+        expect(defined(fn).nodeType).toBe("func");
     });
 
     it("indexes C typedefs", async () => {
@@ -58,7 +59,7 @@ describe("C grammar activation", () => {
         const typeChunk = result.chunks.find(c => c.symbolName === "Point");
 
         expect(typeChunk).toBeDefined();
-        expect(typeChunk!.nodeType).toBe("type");
+        expect(defined(typeChunk).nodeType).toBe("type");
     });
 
     it("indexes C structs", async () => {
@@ -67,7 +68,7 @@ describe("C grammar activation", () => {
         const klass = result.chunks.find(c => c.symbolName === "Data");
 
         expect(klass).toBeDefined();
-        expect(klass!.nodeType).toBe("class");
+        expect(defined(klass).nodeType).toBe("class");
     });
 
     it("captures typedef forward declarations", async () => {
@@ -113,7 +114,7 @@ describe("C grammar activation", () => {
         const fn = result.chunks.find(c => c.symbolName === "add");
 
         expect(fn).toBeDefined();
-        expect(fn!.consumes).toBeUndefined();
-        expect(fn!.produces).toBeUndefined();
+        expect(defined(fn).consumes).toBeUndefined();
+        expect(defined(fn).produces).toBeUndefined();
     });
 });

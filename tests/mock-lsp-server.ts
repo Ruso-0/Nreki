@@ -13,6 +13,8 @@
  *   destructive    — 1 code action with title "Remove unused function"
  *   multi_error    — 2 diagnostics: 1 fixable + 1 unfixable
  *   slow_response  — same as missing_import but 500ms delay on diagnostics
+ *   odd_answers    — 1 error without its place or text, and three code actions
+ *                    of which only the last one can be read whole
  *   empty_is_error — 1 error for each open document whose text is empty, like
  *                    gopls v0.24 ("expected ';', found 'EOF'")
  *   marker_errors  — the document text decides its errors, so a test controls
@@ -23,11 +25,16 @@
  *                                  IMPORT(name); fix: "Add import 'name'"
  */
 
+import { type Json, jsonAt, type JsonObject } from "../src/utils/json.js";
+
 const scenario = process.env.MOCK_LSP_SCENARIO || "clean";
 // MOCK_LSP_PUSH=1: a push-only server. textDocument/diagnostic is refused
 // ("method not found") and the diagnostics of every open document are
 // published after each change.
 const pushMode = process.env.MOCK_LSP_PUSH === "1";
+// MOCK_LSP_NULL_LIST=1: an empty list goes out as null, as servers written in
+// Go do with a slice that nobody filled.
+const nullLists = process.env.MOCK_LSP_NULL_LIST === "1";
 // MOCK_LSP_UNADVERTISED_PULL=1: pulls are answered but `initialize` does not
 // advertise them and nothing is published (gopls without its setting and
 // pyright behave like this towards NREKI's handshake).
@@ -45,16 +52,20 @@ const files = new Map<string, string>();
 
 // ─── Scenario-Based Diagnostics ────────────────────────────────────
 
-interface Diagnostic {
-    range: { start: { line: number; character: number }; end: { line: number; character: number } };
+type Range = { start: { line: number; character: number }; end: { line: number; character: number } };
+
+type Diagnostic = {
+    range: Range;
     severity: number;
     code?: string;
     source?: string;
     message: string;
-}
+};
 
-function getDiagnostics(uri: string): Diagnostic[] {
+function getDiagnostics(uri: string): Array<Diagnostic | Pick<Diagnostic, "severity">> {
     switch (scenario) {
+        case "odd_answers":
+            return [{ severity: 1 }];
         case "missing_import":
             return [{
                 range: { start: { line: 0, character: 0 }, end: { line: 0, character: 10 } },
@@ -143,8 +154,24 @@ function getDiagnostics(uri: string): Diagnostic[] {
     }
 }
 
-function getCodeActions(uri: string, diagnostics: Diagnostic[]): any[] {
+type CodeAction = {
+    title: string;
+    kind: string;
+    edit: { changes: Record<string, Array<{ range: Range; newText: string }>> };
+};
+
+const START: Range = { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
+const oddCodeActions = (uri: string): JsonObject[] => [
+    { title: "Add import 'no file'", edit: { documentChanges: [{ textDocument: {}, edits: [{ range: START, newText: "a\n" }] }] } },
+    { title: "Add import 'no text'", edit: { changes: { [uri]: [{ range: START, newText: "b\n" }, { range: START }] } } },
+    { title: "Add import 'c'", edit: { changes: { [uri]: [{ range: START, newText: "c\n" }] } } },
+];
+
+/** `diagnostic` is the first of those that the client asks about. */
+function getCodeActions(uri: string, diagnostic: Json | undefined): CodeAction[] | JsonObject[] {
     switch (scenario) {
+        case "odd_answers":
+            return oddCodeActions(uri);
         case "missing_import":
             return [{
                 title: "Add import 'os'",
@@ -173,7 +200,7 @@ function getCodeActions(uri: string, diagnostics: Diagnostic[]): any[] {
             }];
         case "multi_error":
             // Only the first diagnostic (import-error) has a fix
-            if (diagnostics.length > 0 && diagnostics[0].code === "import-error") {
+            if (jsonAt(diagnostic, "code") === "import-error") {
                 return [{
                     title: "Add import 'os'",
                     kind: "quickfix",
@@ -189,7 +216,7 @@ function getCodeActions(uri: string, diagnostics: Diagnostic[]): any[] {
             }
             return [];
         case "marker_errors": {
-            const m = /^mock unimported (\w+)$/.exec(diagnostics[0]?.message ?? "");
+            const m = /^mock unimported (\w+)$/.exec(String(jsonAt(diagnostic, "message")));
             return m
                 ? [{
                     title: `Add import '${m[1]}'`,
@@ -214,17 +241,17 @@ function getCodeActions(uri: string, diagnostics: Diagnostic[]): any[] {
 
 // ─── JSON-RPC 2.0 Framing ─────────────────────────────────────────
 
-function sendMessage(msg: object): void {
+function sendMessage(msg: JsonObject): void {
     const body = JSON.stringify(msg);
     const header = `Content-Length: ${Buffer.byteLength(body, "utf-8")}\r\n\r\n`;
     process.stdout.write(header + body);
 }
 
-function sendResponse(id: number, result: unknown): void {
+function sendResponse(id: number, result: Json): void {
     sendMessage({ jsonrpc: "2.0", id, result });
 }
 
-function sendConcatenated(messages: object[]): void {
+function sendConcatenated(messages: JsonObject[]): void {
     let combined = "";
     for (const msg of messages) {
         const body = JSON.stringify(msg);
@@ -237,10 +264,11 @@ function sendConcatenated(messages: object[]): void {
 function publishAll(): void {
     if (!pushMode) return;
     for (const uri of files.keys()) {
+        const found = getDiagnostics(uri);
         sendMessage({
             jsonrpc: "2.0",
             method: "textDocument/publishDiagnostics",
-            params: { uri, diagnostics: getDiagnostics(uri) },
+            params: { uri, diagnostics: nullLists && found.length === 0 ? null : found },
         });
     }
 }
@@ -255,18 +283,20 @@ function requestRefresh(): void {
 
 let concatTestDone = false;
 
-function handleMessage(msg: any): void {
+function handleMessage(msg: Json): void {
+    const id = jsonAt(msg, "id"), method = jsonAt(msg, "method");
+    const named = jsonAt(msg, "params", "textDocument", "uri"), uri = typeof named === "string" ? named : "";
     // The client's answer to one of OUR requests (an id, no method).
-    if (msg.method === undefined) {
+    if (method === undefined) {
         clientReplies++;
         return;
     }
     // Request (has id)
-    if (typeof msg.id === "number") {
-        lastClientRequestId = msg.id;
-        switch (msg.method) {
+    if (typeof id === "number") {
+        lastClientRequestId = id;
+        switch (method) {
             case "initialize":
-                sendResponse(msg.id, {
+                sendResponse(id, {
                     capabilities: {
                         textDocumentSync: 1,
                         ...(advertisePull ? {
@@ -282,25 +312,24 @@ function handleMessage(msg: any): void {
 
             // Test hook: how many of the server's requests the client answered.
             case "mock/clientReplies":
-                sendResponse(msg.id, clientReplies);
+                sendResponse(id, clientReplies);
                 break;
 
             case "textDocument/diagnostic": {
                 if (pushMode) {
-                    sendMessage({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Unhandled method textDocument/diagnostic" } });
+                    sendMessage({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unhandled method textDocument/diagnostic" } });
                     break;
                 }
-                const uri = msg.params?.textDocument?.uri || "";
                 const items = getDiagnostics(uri);
                 const result = { kind: "full", items };
 
                 if (scenario === "slow_response") {
-                    setTimeout(() => sendResponse(msg.id, result), 500);
+                    setTimeout(() => sendResponse(id, result), 500);
                 } else if (!concatTestDone) {
                     // First diagnostic request: send response + a publishDiagnostics
                     // notification concatenated in one write to test parser robustness
                     concatTestDone = true;
-                    const response = { jsonrpc: "2.0", id: msg.id, result };
+                    const response = { jsonrpc: "2.0", id, result };
                     const notification = {
                         jsonrpc: "2.0",
                         method: "window/logMessage",
@@ -308,60 +337,54 @@ function handleMessage(msg: any): void {
                     };
                     sendConcatenated([response, notification]);
                 } else {
-                    sendResponse(msg.id, result);
+                    sendResponse(id, result);
                 }
                 break;
             }
 
-            case "textDocument/codeAction": {
-                const uri = msg.params?.textDocument?.uri || "";
-                const diagnostics = msg.params?.context?.diagnostics || [];
-                sendResponse(msg.id, getCodeActions(uri, diagnostics));
+            case "textDocument/codeAction":
+                sendResponse(id, getCodeActions(uri, jsonAt(msg, "params", "context", "diagnostics", 0)));
                 break;
-            }
 
             case "shutdown":
-                sendResponse(msg.id, null);
+                sendResponse(id, null);
                 break;
 
             default:
                 // Unknown request — respond with method not found
                 sendMessage({
                     jsonrpc: "2.0",
-                    id: msg.id,
-                    error: { code: -32601, message: `Method not found: ${msg.method}` },
+                    id,
+                    error: { code: -32601, message: `Method not found: ${String(method)}` },
                 });
                 break;
         }
     }
     // Notification (no id)
     else {
-        switch (msg.method) {
+        switch (method) {
             case "initialized":
                 // noop
                 break;
 
             case "textDocument/didOpen": {
-                const td = msg.params?.textDocument;
-                if (td) files.set(td.uri, td.text);
+                const text = jsonAt(msg, "params", "textDocument", "text");
+                if (uri && typeof text === "string") files.set(uri, text);
                 publishAll();
                 requestRefresh();
                 break;
             }
 
             case "textDocument/didChange": {
-                const uri = msg.params?.textDocument?.uri;
-                const changes = msg.params?.contentChanges;
-                if (uri && changes?.length > 0) {
-                    files.set(uri, changes[changes.length - 1].text);
-                }
+                const changes = jsonAt(msg, "params", "contentChanges");
+                const text = Array.isArray(changes) ? jsonAt(changes.at(-1), "text") : undefined;
+                if (uri && typeof text === "string") files.set(uri, text);
                 publishAll();
                 requestRefresh();
                 break;
             }
 
             case "textDocument/didClose": {
-                const uri = msg.params?.textDocument?.uri;
                 if (uri) files.delete(uri);
                 // Real servers clear the diagnostics of a closed document.
                 if (pushMode && uri) {

@@ -13,9 +13,10 @@
 import path from "node:path";
 import type { NrekiEngine } from "../engine.js";
 import type { ChunkRecord } from "../database.js";
-import type { McpToolResponse, RouterDependencies } from "../router.js";
+import type { ContextDependencies, McpToolResponse } from "../router.js";
 import { FEW_FILES, splitPassages } from "../search/keyword-index.js";
 import { visibleEngramsForFile } from "../utils/engram-identity.js";
+import type { Json } from "../utils/json.js";
 import { auxiliaryStage, navigationScope, TEXT_FILES } from "../utils/navigation-timing.js";
 import { buildContextList, orderContextList, type PathTraits } from "./context-list.js";
 import { prioritize } from "./context-precision.js";
@@ -140,9 +141,9 @@ async function textRows(
 }
 
 /** Terms arrive as an array, or as one string with `|` or line breaks from clients without the schema. */
-export function searchTerms(value: unknown): string[] {
+export function searchTerms(value: Json | undefined): string[] {
     const list = Array.isArray(value) ? value : typeof value === "string" ? value.split(/[|\n]/) : [];
-    const terms = list.filter((t): t is string => typeof t === "string").map(t => t.trim()).filter(t => t.length >= 3 && t.length <= 120);
+    const terms = list.filter(t => typeof t === "string").map(t => t.trim()).filter(t => t.length >= 3 && t.length <= 120);
     return [...new Set(terms)].slice(0, MAX_TERMS);
 }
 
@@ -233,7 +234,7 @@ async function rankExcerpts(
         const hits = cut(row).flatMap((part, i) => matches(part.text) ? at(row, i) ?? [] : []);
         for (const excerpt of hits) {
             excerpt.exact += weight;
-            if (precision) (excerpt.hits ??= new Map()).set(term, weight);
+            if (precision) (excerpt.hits ??= new Map<string, number>()).set(term, weight);
         }
         return hits.length > 0;
     };
@@ -284,7 +285,7 @@ async function rankExcerpts(
             const start = at(row, 0);
             if (start) {
                 start.exact += weight;
-                if (precision) (start.hits ??= new Map()).set(term, weight);
+                if (precision) (start.hits ??= new Map<string, number>()).set(term, weight);
                 creditedText = true;
             }
         }
@@ -458,7 +459,7 @@ function placeName(e: Excerpt): string {
 }
 
 export async function contextForTerms(
-    deps: RouterDependencies, task: string, issues: string[], terms: string[], accepts: (file: string) => boolean,
+    deps: ContextDependencies, task: string, issues: string[], terms: string[], accepts: (file: string) => boolean,
     readCode: (rel: string) => string | null, editHint: string, tokenBudget?: number,
 ): Promise<McpToolResponse | { fallbackNotice: string }> {
     const { engine } = deps;

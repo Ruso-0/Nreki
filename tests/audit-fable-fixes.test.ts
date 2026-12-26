@@ -2,7 +2,7 @@
  * Regressions for the external audit of the v12.1.0 working tree (Fable 5.2).
  * Each test reproduces the audit's scenario and failed before its fix.
  */
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -17,10 +17,13 @@ import { buildValidationBanner } from "../src/handlers/code/validation-banner.js
 import { adoptPins, listPins } from "../src/pin-memory.js";
 import { adoptQuarantine, showUntrusted } from "../src/init/trust-db.js";
 import { getBackupPath, saveBackup, snapshotBackups } from "../src/undo.js";
-import type { RouterDependencies } from "../src/router.js";
+import { codeOf } from "../src/utils/errors.js";
+import { partsOf } from "./router-parts.js";
+import { QuietSidecar } from "./quiet-sidecar.js";
+import type { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 function tmp(prefix: string, files: Record<string, string> = {}): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -48,7 +51,7 @@ describe("S-01: the index applies the read tools' jail", () => {
         try {
             fs.symlinkSync(path.join(outside, "secret.ts"), path.join(dir, "src", "innocent.ts"), "file");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("file symlinks need privileges here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("file symlinks need privileges here"); return; }
             throw err;
         }
         const engine = await engineFor(dir);
@@ -62,7 +65,7 @@ describe("S-01: the index applies the read tools' jail", () => {
         try {
             fs.symlinkSync(outside, path.join(dir, "src", "linked"), "junction");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("cannot create a junction/symlink here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("cannot create a junction/symlink here"); return; }
             throw err;
         }
         const engine = await engineFor(dir);
@@ -193,7 +196,7 @@ describe("C-01 / T-01: reading is never blocked, and code the agent saw is not '
         const dir = tmp("nreki-c01b-", { "mod.ts": medium });
         const engine = await engineFor(dir);
         const enforcer = new CognitiveEnforcer(dir);
-        const res = await handleRead({ action: "read", path: "mod.ts" } as never, { engine, enforcer } as unknown as RouterDependencies);
+        const res = await handleRead({ action: "read", path: "mod.ts" }, partsOf(engine, { enforcer }));
         expect(text(res)).toContain("export function fn0");
         expect(enforcer.evaluate("nreki_code", "edit", { path: "mod.ts", symbol: "fn3", mode: "replace" }).blocked).toBe(false);
     });
@@ -207,7 +210,7 @@ describe("C-01 / T-01: reading is never blocked, and code the agent saw is not '
         const engine = await engineFor(dir);
         await engine.indexDirectory(dir);
         const enforcer = new CognitiveEnforcer(dir);
-        const out = text(await handleOutline({ action: "outline", path: "risky.ts" } as never, { engine, enforcer } as unknown as RouterDependencies));
+        const out = text(await handleOutline({ action: "outline", path: "risky.ts" }, partsOf(engine, { enforcer })));
         expect(out).toContain("AUTO-EXPANDED HIGH-RISK CODE");
         expect(enforcer.evaluate("nreki_code", "edit", { path: "risky.ts", symbol: "calculateBalance", mode: "replace" }).blocked).toBe(false);
     });
@@ -221,7 +224,7 @@ describe("C-03: fast_grep spends its limit on production code first", () => {
         await engine.indexDirectory(dir);
         fs.writeFileSync(path.join(dir, "src", "auth.ts"), "export function check() { return 'NEEDLE_77 v2'; }\n");
         await engine.indexFile(path.join(dir, "src", "auth.ts")); // moves its slots to the cache tail
-        const out = text(await handleFastGrep({ action: "fast_grep", query: "NEEDLE_77", limit: 5 } as never, { engine } as unknown as RouterDependencies));
+        const out = text(await handleFastGrep({ action: "fast_grep", query: "NEEDLE_77", limit: 5 }, partsOf(engine)));
         expect(out).toContain("src/auth.ts");
     });
 });
@@ -232,17 +235,11 @@ describe("I-01: an aborted commit puts the LSP sidecar back on disk content", ()
         fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noEmit: true }, include: ["./**/*.ts"] }));
         const py = path.join(dir, "svc.py");
         const sent: Array<{ filePath: string; content: string | null }> = [];
-        const fake = {
-            languageId: "python", command: ["fake-pyright"], isDead: false,
-            isHealthy: () => true, boot: async () => {}, shutdown: async () => {},
-            hasOpenDocument: () => true,
-            companionFiles: () => [],
-            baselineErrors: async () => [],
-            validateEdits: async (edits: Array<{ filePath: string; content: string | null }>) => { sent.push(...edits); return []; },
-        };
+        const sidecar = new QuietSidecar(dir);
+        vi.spyOn<LspSidecarBase, "validateEdits">(sidecar, "validateEdits").mockImplementation(async edits => { sent.push(...edits); return []; });
         const kernel = new NrekiKernel();
         kernel.boot(dir, "project");
-        kernel.registerSidecar(".py", fake as never);
+        kernel.registerSidecar(".py", sidecar);
 
         const r = await kernel.interceptAtomicBatch([{ targetFile: py, proposedContent: "def f() -> str:\n    return 'x'\n" }]);
         expect(r.safe).toBe(true);

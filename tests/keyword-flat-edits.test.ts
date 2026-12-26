@@ -6,6 +6,7 @@ import { expect, it } from "vitest";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
 import { FEW_FILES, KeywordIndex } from "../src/search/keyword-index.js";
+import { defined } from "./defined.js";
 
 // Fresh postings in SQL discovery order. Never restore a snapshot on the reference side.
 function rebuild(db: NrekiDB): KeywordIndex {
@@ -32,7 +33,7 @@ it("collects permitted file maxima before cutting passages, without changing the
     const fresh = new KeywordIndex();
     for (let i = 1; i <= 330; i++) fresh.insert(i, "apple", `a/${i}.ts`, ["apple"]);
     fresh.insert(331, "apple", "a/1.ts", ["pear", "apple pear"]);
-    for (const index of [fresh, KeywordIndex.restore(fresh.freeze()!)]) {
+    for (const index of [fresh, KeywordIndex.restore(fresh.freeze())]) {
         const query = "apple pear", accepts = (id: number) => id !== 3;
         const all = index.searchPassages(query, 1000, accepts);
         const best = new Map<string, number>();
@@ -41,7 +42,7 @@ it("collects permitted file maxima before cutting passages, without changing the
         expect(rows).toStrictEqual(all.slice(0, 320));
         expect(best.size).toBe(329);
         expect(best.has("a/3.ts")).toBe(false);
-        expect(best.get("a/330.ts")).toBe(all.at(-1)!.score);
+        expect(best.get("a/330.ts")).toBe(defined(all.at(-1)).score);
         expect(best.get("a/1.ts")).toBe(all[0].score);
         index.searchPassages("pear", 1);
         expect(index.searchPassages(query, 0, accepts, new Map())).toEqual([]);
@@ -77,7 +78,7 @@ function compare(db: NrekiDB, queries: string[], step: string, limit = 320): voi
         const passages = fresh.searchPassages(query, 10_000);
         const rows = fresh.search(query, 10_000);
         for (const filter of [undefined, scope]) {
-            const keep = ({ rowid }: { rowid: number }) => !filter || admitted(fresh.pathOf(rowid)!);
+            const keep = ({ rowid }: { rowid: number }) => !filter || admitted(defined(fresh.pathOf(rowid)));
             const label = `${step}: ${query} (${filter ? "filtered" : "all"})`;
             expect(live.searchPassages(query, limit, filter), label).toStrictEqual(passages.filter(keep).slice(0, limit));
             expect(live.search(query, limit, filter), label).toStrictEqual(rows.filter(keep).slice(0, limit));
@@ -175,22 +176,8 @@ it("keeps the merged process's new ids, scores, permissions and order across res
         await db.prepareKeywordIndex();
         roundTrip(db);
         compare(db, queries, "before merge");
-        const peer = `
-            import fs from "node:fs";
-            import path from "node:path";
-            import { NrekiEngine } from "./src/engine.ts";
-            const root = process.argv[1];
-            const other = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, "shared.db") });
-            try {
-                await other.ensureIndexed();
-                for (const [name, body] of [["peer.ts", "amber"], ["denied.ts", "restricted"]]) {
-                    const file = path.join(root, name);
-                    fs.writeFileSync(file, "export const " + body + " = 'settle invoice';\\n");
-                    await other.indexFile(file);
-                }
-            } finally { other.shutdown(); }
-        `;
-        execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", peer, root], {
+        execFileSync(process.execPath, ["--import", "tsx", "tests/programs/index-from-another-process.ts", root,
+            "peer.ts", "export const amber = 'settle invoice';\n", "denied.ts", "export const restricted = 'settle invoice';\n"], {
             cwd: new URL("../", import.meta.url), stdio: "pipe",
             env: { ...process.env, NREKI_SEMANTIC: "off", NREKI_VOYAGE_API_KEY: "", VOYAGE_API_KEY: "" },
         });

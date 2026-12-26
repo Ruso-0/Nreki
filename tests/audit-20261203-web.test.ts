@@ -65,7 +65,7 @@ async function renameLabel(sheet = "css/home.css"): Promise<string> {
     const deps = await openEngine();
     const res = await handleEdit({
         action: "edit", path: sheet, symbol: ".label", mode: "replace", new_code: ".tag { color: red; }",
-    } as never, deps as never);
+    }, deps);
     expect(res.isError, res.content[0].text).not.toBe(true);
     return res.content[0].text;
 }
@@ -114,7 +114,7 @@ describe("F12: a page keeps a selector only through what it loads", () => {
                 { path: "css/home.css", symbol: ".label", mode: "replace", new_code: ".tag { color: red; }" },
                 { path: "css/base.css", symbol: ".title", mode: "replace", new_code: ".title { margin: 0; }\n.label { color: red; }" },
             ],
-        } as never, deps as never);
+        }, deps);
         expect(moved.isError, moved.content[0].text).not.toBe(true);
         expect(moved.content[0].text).not.toContain("[WEB BLAST RADIUS]");
 
@@ -125,7 +125,7 @@ describe("F12: a page keeps a selector only through what it loads", () => {
                 { path: "css/base.css", symbol: ".label", mode: "replace", new_code: ".chip { color: red; }" },
                 { path: "css/admin.css", symbol: ".x", mode: "replace", new_code: ".x { color: blue; }\n.label { color: red; }" },
             ],
-        } as never, deps as never);
+        }, deps);
         expect(elsewhere.isError, elsewhere.content[0].text).not.toBe(true);
         expect(elsewhere.content[0].text).toContain('[WEB BLAST RADIUS] Selector ".label"');
         expect(elsewhere.content[0].text).toContain("home.html:L5");
@@ -237,7 +237,7 @@ describe("F15: visible text is not a selector reference", () => {
 
         const res = await handleEdit({
             action: "edit", path: "css/ui.css", symbol: ".badge", mode: "replace", new_code: ".pill { color: red; }",
-        } as never, deps as never);
+        }, deps);
         expect(res.isError, res.content[0].text).not.toBe(true);
         expect(res.content[0].text).not.toContain("[WEB BLAST RADIUS]");
         const hits = await findWebSelectorReferences(deps.engine, root, ".badge");

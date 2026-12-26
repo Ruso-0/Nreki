@@ -20,6 +20,7 @@ import {
 } from "../src/middleware/circuit-breaker.js";
 import { sanitizePin } from "../src/pin-memory.js";
 import type { McpToolResponse } from "../src/router.js";
+import { routerParts } from "./router-parts.js";
 
 // ─── Fix 3A: Symlink Resolution + Sensitive File Blocklist ──────────
 
@@ -322,14 +323,8 @@ describe("CircuitBreaker Middleware - Bypass Prevention", () => {
 describe("Terminal → filter_output Rename", () => {
     it("dispatching 'terminal' returns an error with the rename hint", async () => {
         const { handleCode } = await import("../src/router.js");
-        const deps = {
-            engine: { initialize: vi.fn() },
-            monitor: {},
-            sandbox: {},
-            circuitBreaker: new CircuitBreaker(),
-        } as any;
-
-        const result = await handleCode("terminal", { action: "terminal" }, deps);
+        // An unknown action is answered before the engine is asked for anything: the folder is never read.
+        const result = await handleCode("terminal", { action: "terminal" }, routerParts(path.join(os.tmpdir(), "nreki-no-such-folder")));
         expect(result.isError).toBe(true);
         expect(result.content[0].text).toContain("filter_output");
         expect(result.content[0].text).toContain("renamed");

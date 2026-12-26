@@ -4,7 +4,7 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
-import initSqlJs from "sql.js";
+import initSqlJs, { type SqlValue } from "sql.js";
 import { NrekiDB } from "../src/database.js";
 import { signState } from "../src/utils/trust.js";
 
@@ -33,7 +33,7 @@ export async function writeLegacyImage(dbPath: string, root: string | undefined,
 }
 
 /** The image's own memory rows, as a NREKI 13.5 process would load them. */
-export async function legacyMemoryIn(dbPath: string): Promise<{ engrams: unknown[]; notes: unknown[] }> {
+export async function legacyMemoryIn(dbPath: string): Promise<{ engrams: SqlValue[][]; notes: SqlValue[][] }> {
     const SQL = await initSqlJs();
     const image = new SQL.Database(fs.readFileSync(dbPath));
     try {

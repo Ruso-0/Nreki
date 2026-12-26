@@ -12,7 +12,10 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { detectAgent } from "../src/init/agent-detect.js";
+import { isNrekiHookCommand, ODD_CLAUDE_HOOKS, registerGlobalAgent, removeClaudeHooks } from "../src/init/global-register.js";
 import { parseInitArgs, runInit } from "../src/init/init-runner.js";
+import { jsonAt } from "../src/utils/json.js";
+import { listIn, objectIn, readJson } from "./json-file.js";
 import { LEGACY_AGENTS_BLOCK } from "./legacy-nreki-blocks.js";
 
 let tmpDir: string;
@@ -202,9 +205,8 @@ describe("runInit — claude", () => {
         expect(fs.existsSync(path.join(tmpDir, "SKILL.md"))).toBe(false);
         expect(fs.existsSync(path.join(tmpDir, ".claude", "hooks", "nreki-enforcer.mjs"))).toBe(true);
         expect(fs.existsSync(path.join(tmpDir, ".claude", "settings.json"))).toBe(true);
-        const settings = JSON.parse(fs.readFileSync(path.join(tmpDir, ".claude", "settings.json"), "utf-8"));
-        expect(settings.hooks.PreToolUse.length).toBeGreaterThan(0);
-        expect(settings.hooks.PreToolUse.some((h: { matcher: string }) => h.matcher === "Read")).toBe(true);
+        const entries = listIn(readJson(path.join(tmpDir, ".claude", "settings.json")), "hooks", "PreToolUse");
+        expect(entries.some(entry => jsonAt(entry, "matcher") === "Read")).toBe(true);
     });
 
     it("does not duplicate matchers in an existing settings.json", () => {
@@ -223,11 +225,45 @@ describe("runInit — claude", () => {
         const settingsAction = result.actions.find(a => a.path.endsWith("settings.json"));
         // 8 of 9 matchers still need to be added; "Read" already exists.
         expect(settingsAction?.op).toBe("merged");
-        const final = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
-        const readEntries = final.hooks.PreToolUse.filter((h: { matcher: string }) => h.matcher === "Read");
+        const readEntries = listIn(readJson(settingsPath), "hooks", "PreToolUse").filter(entry => jsonAt(entry, "matcher") === "Read");
         expect(readEntries).toHaveLength(1);
         // The relative command failed on every call once the agent's shell left the project root (A/B of 2026-12-17).
-        expect(readEntries[0].hooks).toEqual([{ type: "command", command: 'node "${CLAUDE_PROJECT_DIR}/.claude/hooks/nreki-enforcer.mjs"' }]);
+        expect(jsonAt(readEntries[0], "hooks")).toEqual([{ type: "command", command: 'node "${CLAUDE_PROJECT_DIR}/.claude/hooks/nreki-enforcer.mjs"' }]);
+    });
+
+    const NOT_AN_OBJECT = "settings.json is not a JSON object";
+    it.each([
+        ["[]", NOT_AN_OBJECT], ["null", NOT_AN_OBJECT], ["\"text\"", NOT_AN_OBJECT], ["7", NOT_AN_OBJECT],
+        ["{\"hooks\":[]}", ODD_CLAUDE_HOOKS], ["{\"hooks\":\"none\"}", ODD_CLAUDE_HOOKS],
+        ["{\"hooks\":{\"PreToolUse\":{\"matcher\":\"Read\"}}}", ODD_CLAUDE_HOOKS], ["{\"hooks\":{\"Stop\":\"x\"}}", ODD_CLAUDE_HOOKS],
+    ])("does not touch a settings.json that holds %s, in the project or in the home folder", (text, note) => {
+        for (const root of [tmpDir, homeDir]) {
+            const settingsPath = path.join(root, ".claude", "settings.json");
+            fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+            fs.writeFileSync(settingsPath, text);
+            const actions = root === tmpDir ? runInit({ cwd: root, agent: "claude" }).actions : registerGlobalAgent("claude", { home: root, version: "14.4.0" });
+            expect(actions.find(a => a.path.endsWith("settings.json"))).toMatchObject({ op: "skipped", note });
+            expect(fs.readFileSync(settingsPath, "utf-8")).toBe(text);
+        }
+    });
+
+    it("installs beside entries that it does not understand, and takes only its own away", () => {
+        const settingsPath = path.join(tmpDir, ".claude", "settings.json");
+        const strange = [null, "text", 3, { matcher: "Read" }, { matcher: "Bash", hooks: [] }];
+        fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+        fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { PreToolUse: strange } }));
+
+        expect(runInit({ cwd: tmpDir, agent: "claude" }).actions.find(a => a.path.endsWith("settings.json"))?.op).toBe("merged");
+        const settings = objectIn(readJson(settingsPath));
+        expect(listIn(settings, "hooks", "PreToolUse").slice(0, 4)).toEqual(strange.slice(0, 4));
+        expect(listIn(settings, "hooks", "PreToolUse", 4, "hooks").map(isNrekiHookCommand)).toEqual([true]);
+
+        expect(removeClaudeHooks(settings)).toBeGreaterThan(1);
+        // An entry that only held NREKI's hook goes with it; the empty one of the user became such an entry.
+        expect(settings).toEqual({ hooks: { PreToolUse: strange.slice(0, 4) } });
+        const own = { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [] }] } };
+        expect(removeClaudeHooks(own)).toBe(0);
+        expect(own).toEqual({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [] }] } });
     });
 
     it("upgrades legacy enforcer hook (no cwdPosix marker)", () => {
@@ -239,7 +275,7 @@ describe("runInit — claude", () => {
         const hookAction = result.actions.find(a => a.path.endsWith("nreki-enforcer.mjs"));
         expect(hookAction?.op).toBe("rewritten");
         const final = fs.readFileSync(hookPath, "utf-8");
-        expect(final).toContain("nreki-enforcer:v11");
+        expect(final).toContain("nreki-enforcer:v12");
         expect(final).toContain("cwdPosix"); // older servers' auto-patch must not mistake the current hook for a legacy one
     });
 });

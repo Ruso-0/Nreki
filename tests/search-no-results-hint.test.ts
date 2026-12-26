@@ -15,37 +15,22 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { handleNavigate, type RouterDependencies } from "../src/router.js";
-import { CircuitBreaker } from "../src/circuit-breaker.js";
-import { AstSandbox } from "../src/ast-sandbox.js";
-import { TokenMonitor } from "../src/monitor.js";
+import { routerParts } from "./router-parts.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
 
 function depsWithEmptySearch(tmpDir: string, hasIndexed: boolean): RouterDependencies {
-    const engine = {
-        initialize: vi.fn().mockResolvedValue(undefined),
-        getProjectRoot: vi.fn().mockReturnValue(tmpDir),
-        hasIndexedFiles: vi.fn().mockReturnValue(hasIndexed),
-        hasFreshIndex: vi.fn().mockReturnValue(hasIndexed),
-        ensureIndexedBackground: vi.fn().mockReturnValue(false),
-        search: vi.fn().mockResolvedValue([]),
-        getStats: vi.fn().mockReturnValue({
-            filesIndexed: 42, totalChunks: 1234, compressionRatio: 0.6, watchedPaths: [tmpDir],
-        }),
-        getParser: vi.fn().mockReturnValue({
-            initialize: vi.fn().mockResolvedValue(undefined),
-            isSupported: vi.fn().mockReturnValue(true),
-        }),
-        logUsage: vi.fn(),
-    } as any;
-
-    return {
-        engine,
-        monitor: new TokenMonitor(),
-        sandbox: new AstSandbox(),
-        circuitBreaker: new CircuitBreaker(),
-    };
+    const deps = routerParts(tmpDir);
+    vi.spyOn(deps.engine, "hasIndexedFiles").mockReturnValue(hasIndexed);
+    vi.spyOn(deps.engine, "hasFreshIndex").mockReturnValue(hasIndexed);
+    vi.spyOn(deps.engine, "ensureIndexedBackground").mockReturnValue(false);
+    vi.spyOn(deps.engine, "search").mockResolvedValue([]);
+    vi.spyOn(deps.engine, "getStats").mockReturnValue({
+        filesIndexed: 42, totalChunks: 1234, totalRawChars: 5000, totalShorthandChars: 2000, compressionRatio: 0.6, watchedPaths: [tmpDir],
+    });
+    vi.spyOn(deps.engine, "logUsage").mockReturnValue(undefined);
+    return deps;
 }
 
 describe("v11.4.2 — search 'No results' fallback hint", () => {
@@ -65,7 +50,7 @@ describe("v11.4.2 — search 'No results' fallback hint", () => {
             query: "nonexistent-symbol-xyz",
         }, deps);
 
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
 
         // Header retained
         expect(text).toMatch(/No semantic results found/i);
@@ -79,16 +64,18 @@ describe("v11.4.2 — search 'No results' fallback hint", () => {
         expect(text).not.toMatch(/hybrid_search/);
     });
 
-    it("does NOT regress 'Index pending' branch when index is warming", async () => {
+    it("does NOT regress 'Index pending' branch when the index goes stale while the answer is prepared", async () => {
         const deps = depsWithEmptySearch(tmpDir, /* hasIndexed */ false);
-        (deps.engine.ensureIndexedBackground as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        vi.spyOn(deps.engine, "ensureIndexedBackground").mockReturnValue(true);
+        // Fresh for the two looks of boundedNavigation, and no longer when the search itself starts.
+        vi.spyOn(deps.engine, "hasFreshIndex").mockReturnValueOnce(true).mockReturnValueOnce(true);
 
         const result = await handleNavigate("search", {
             action: "search",
             query: "anything",
         }, deps);
 
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Index pending/i);
         expect(text).toMatch(/fast_grep/);
         // v12.0.0 anti-regression: hybrid_search must NOT appear here either.

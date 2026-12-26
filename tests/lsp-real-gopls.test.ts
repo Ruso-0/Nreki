@@ -34,7 +34,7 @@ const MAIN = "package main\n\nfunc main() {\n\tprintln(helper())\n}\n";
 const UTIL = "package main\n\nfunc helper() int {\n\treturn undefinedThing\n}\n";
 
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!(); });
+afterEach(async () => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) await clean(); });
 
 function goProject(): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-real-gopls-"));

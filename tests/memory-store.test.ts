@@ -10,12 +10,14 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
 import { MemoryStore, stateFileFor } from "../src/memory-store.js";
 import { adoptQuarantine, inspectQuarantine } from "../src/init/trust-db.js";
 import { resetTrustKeyCache } from "../src/utils/trust.js";
 import { legacyMemoryIn, writeLegacyImage } from "./legacy-image.js";
+import { codeOf } from "../src/utils/errors.js";
 
 describe("memory in .nreki/memory.sqlite", () => {
     let root: string;
@@ -181,11 +183,7 @@ describe("memory in .nreki/memory.sqlite", () => {
         const store = open();
         try {
             expect(store.write({ notes: [["nreki_scratchpad", "durable note"]] })).toEqual({ state: "saved" });
-            const reader = spawnSync(process.execPath, ["-e", [
-                "const { DatabaseSync } = require('node:sqlite');",
-                "const db = new DatabaseSync(process.argv[1], { readOnly: true });",
-                "process.stdout.write(String(db.prepare(\"SELECT value FROM notes WHERE key = 'nreki_scratchpad'\").get().value));",
-            ].join("\n"), memoryFile], { encoding: "utf8", timeout: 30_000 });
+            const reader = spawnSync(process.execPath, [fileURLToPath(new URL("./programs/print-note.cjs", import.meta.url)), memoryFile], { encoding: "utf8", timeout: 30_000 });
             expect(reader.stdout, reader.stderr).toBe("durable note");
         } finally {
             store.close();
@@ -277,7 +275,7 @@ describe("memory in .nreki/memory.sqlite", () => {
         try {
             fs.symlinkSync(outside, path.join(root, ".nreki"), process.platform === "win32" ? "junction" : "dir");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") { ctx.skip("cannot create a junction or symlink here"); return; }
+            if (codeOf(err) === "EPERM") { ctx.skip("cannot create a junction or symlink here"); return; }
             throw err;
         }
         const db = new NrekiDB(dbPath, root);

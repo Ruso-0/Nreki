@@ -3,8 +3,10 @@ import type { HybridSearchResult } from "../database.js";
 import { isSensitivePath } from "../utils/path-jail.js";
 import { escapeRegExp, redactSecrets } from "../utils/imports.js";
 import { codeTokenize } from "../utils/code-tokenizer.js";
+import { jsonAt } from "../utils/json.js";
 import { expandSpanishContextQuery } from "../utils/spanish-query.js";
 import { parseRateLimits, type RateLimits } from "./voyage.js";
+import { dropOldest } from "../utils/drop-oldest.js";
 
 const WORDS = /[\p{L}_$][\p{L}\p{M}\p{N}_$]*/gu;
 const WINDOW_STOPWORDS = new Set((
@@ -66,7 +68,7 @@ function selectExcerpt(body: string, length: number, focus: ExcerptFocus): strin
             }
             while (left < hits.length && at - hits[left].at > length - lead - 1) {
                 const term = hits[left++].term;
-                const remaining = counts.get(term)! - 1;
+                const remaining = (counts.get(term) ?? 1) - 1;
                 if (remaining) counts.set(term, remaining);
                 else counts.delete(term);
             }
@@ -146,7 +148,7 @@ export class VoyageReranker {
 
         const result = this.request(safeQuery, documents, pool.map(c => c.row.id)).then(items => {
             if (typeof items !== "string") {
-                if (this.cache.size >= 128) this.cache.delete(this.cache.keys().next().value!);
+                if (this.cache.size >= 128) dropOldest(this.cache);
                 this.cache.set(key, items);
             }
             return items;
@@ -173,17 +175,18 @@ export class VoyageReranker {
                 }
                 return `HTTP ${response.status}`;
             }
-            const body = await response.json() as { data?: Array<{ index: number; relevance_score: number }> };
-            if (!Array.isArray(body?.data) || body.data.length !== ids.length) return "invalid response";
+            const data = jsonAt(await response.json(), "data");
+            if (!Array.isArray(data) || data.length !== ids.length) return "invalid response";
             const seen = new Set<number>();
             const ranked: RankedCandidate[] = [];
-            for (const item of body.data) {
-                if (!item || !Number.isInteger(item.index) || item.index < 0 || item.index >= ids.length ||
-                    !Number.isFinite(item.relevance_score)) return "invalid response";
-                const id = ids[item.index];
+            for (const item of data) {
+                const index = jsonAt(item, "index"), score = jsonAt(item, "relevance_score");
+                if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= ids.length ||
+                    typeof score !== "number" || !Number.isFinite(score)) return "invalid response";
+                const id = ids[index];
                 if (seen.has(id)) return "invalid response";
                 seen.add(id);
-                ranked.push({ id, score: item.relevance_score });
+                ranked.push({ id, score });
             }
             return ranked.length === ids.length ? ranked : "invalid response";
         } catch (err) {

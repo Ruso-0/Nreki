@@ -3,40 +3,32 @@
  * /clear (a fresh client session on the same server) the agent no longer had
  * them, and they came back only with the drift heartbeat, 50 000 tokens later.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CircuitBreaker } from "../src/circuit-breaker.js";
+import type { NrekiEngine } from "../src/engine.js";
 import { applyContextHeartbeat, type McpToolResponse, type RouterDependencies } from "../src/router.js";
 import { addPin } from "../src/pin-memory.js";
 import { SessionOutput } from "../src/session-output.js";
+import { partsOf, routerParts } from "./router-parts.js";
 
 const RULE = "Always answer in Spanish";
 const roots: string[] = [];
 
 afterEach(() => {
-    while (roots.length > 0) fs.rmSync(roots.pop()!, { recursive: true, force: true });
+    for (let root = roots.pop(); root; root = roots.pop()) fs.rmSync(root, { recursive: true, force: true });
 });
 
-function engineFor(root: string): RouterDependencies["engine"] {
-    return {
-        getProjectRoot: () => root,
-        getMetadata: () => null,
-        setMetadata: () => undefined,
-        getUsageStats: () => ({ total_input: 0, total_output: 0, total_saved: 0, tool_calls: 0 }),
-    } as unknown as RouterDependencies["engine"];
+function engineFor(root: string): NrekiEngine {
+    const { engine } = routerParts(root);
+    vi.spyOn(engine, "getMetadata").mockReturnValue(null);
+    vi.spyOn(engine, "setMetadata").mockReturnValue(undefined);
+    vi.spyOn(engine, "getUsageStats").mockReturnValue({ total_input: 0, total_output: 0, total_saved: 0, tool_calls: 0 });
+    return engine;
 }
 
-function depsFor(engine: RouterDependencies["engine"], sessionOutput?: SessionOutput): RouterDependencies {
-    return {
-        engine,
-        monitor: {} as RouterDependencies["monitor"],
-        sandbox: {} as RouterDependencies["sandbox"],
-        circuitBreaker: new CircuitBreaker(),
-        sessionOutput,
-    };
-}
+const depsFor = (engine: NrekiEngine, sessionOutput?: SessionOutput): RouterDependencies => partsOf(engine, { sessionOutput });
 
 const read = (deps: RouterDependencies): string => {
     const response: McpToolResponse = { content: [{ type: "text", text: "export const a = 1;" }] };

@@ -12,7 +12,7 @@
  * portable to any platform without native compilation.
  */
 
-import initSqlJs, { type Database as SqlJsDatabase, type Statement as SqlJsStatement } from "sql.js";
+import initSqlJs, { type Database as SqlJsDatabase, type SqlValue, type Statement as SqlJsStatement } from "sql.js";
 import crypto from "crypto";
 import fs from "fs";
 import { DatabaseSync } from "node:sqlite";
@@ -32,9 +32,12 @@ import type { FastGrepRAMCache } from "./search/fastgrep-cache.js";
 import { FlatKeywords } from "./search/keyword-flat.js";
 import { MAX_KEYWORD_ROWS, readKeywords, writeKeywords, type KeywordIdentity } from "./search/keyword-snapshot.js";
 import { embeddingHash, embeddingInput } from "./search/embedding-input.js";
-import { isPermissionError, ProjectFilter } from "./utils/project-filter.js";
+import { ProjectFilter } from "./utils/project-filter.js";
 import { readSource } from "./utils/read-source.js";
 import { statKeyOf } from "./engine/indexer.js";
+import { asError, isPermissionError, messageOf, SQLITE_BUSY, sqliteCodeOf } from "./utils/errors.js";
+import { bytesCell, numberCell, textCell } from "./utils/sql-cells.js";
+import { present } from "./utils/present.js";
 
 /** Chunks read per keyword-index page: one query per page, the page held in memory. */
 const KEYWORD_PAGE_ROWS = 256;
@@ -63,9 +66,25 @@ type QuarantineOutcome =
 /** Image metadata: this image's own memory (NREKI 13.5 and earlier) was imported into a memory file. */
 const MEMORY_MIGRATED_KEY = "memory_file_migrated";
 
-/** SQLITE_BUSY: another connection holds the lock (errcode carries extended codes in its high bits). */
-function sqliteBusy(error: unknown): boolean {
-    return error instanceof Error && "errcode" in error && typeof error.errcode === "number" && (error.errcode & 0xff) === 5;
+/** The columns that a ChunkRecord is read from, in the order of chunkRecord(). */
+const CHUNK_COLUMNS = "id, path, shorthand, raw_code, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name";
+
+/** `verified` has the code of the chunks whose row came without it. */
+function chunkRecord(row: SqlValue[], verified?: ReadonlyMap<number, string>): ChunkRecord {
+    const [rowId, file, shorthand, code, type, start, end, from, to, symbol, qualified] = row, id = numberCell(rowId);
+    return {
+        id, path: textCell(file), shorthand: textCell(shorthand), raw_code: verified?.get(id) ?? textCell(code),
+        node_type: textCell(type), start_line: numberCell(start), end_line: numberCell(end),
+        start_index: numberCell(from ?? 0), end_index: numberCell(to ?? 0),
+        symbol_name: textCell(symbol ?? ""), qualified_name: textCell(qualified ?? ""),
+    };
+}
+
+/** The same for the rows that fast_grep keeps in memory. */
+const CACHE_COLUMNS = "id, path, COALESCE(NULLIF(qualified_name, ''), symbol_name), start_line, raw_code, start_index, end_index";
+
+function cacheRow([id, file, name, line, code, from, to]: SqlValue[]): FastGrepCacheRow {
+    return [numberCell(id), textCell(file), textCell(name ?? ""), numberCell(line), textCell(code), numberCell(from), numberCell(to)];
 }
 
 /** An ISO time ("…T…Z") in the text form SQLite's datetime('now') writes ("YYYY-MM-DD HH:MM:SS", UTC). */
@@ -160,7 +179,11 @@ export interface TokenStats {
 // ─── Database Manager ────────────────────────────────────────────────
 
 export class NrekiDB {
-    private db!: SqlJsDatabase;
+    private image: SqlJsDatabase | null = null;
+    /** The image, that initialize() opens. */
+    private get db(): SqlJsDatabase {
+        return present(this.image, "The index is used before initialize()");
+    }
     private kwIndex = new KeywordIndex();
     /**
      * The BM25 index is built lazily on the first keyword search: tokenizing
@@ -175,7 +198,7 @@ export class NrekiDB {
     private oversizedGeneration: string | null = null;
     private keywordTimer?: NodeJS.Timeout;
     private keywordTurn?: NodeJS.Immediate;
-    private keywordWriter?: Generator<void>;
+    private keywordWriter?: Generator<void, void, void>;
     private keywordBuild: Promise<void> | null = null;
     /** Absolute project root; path boosts are computed relative to it. */
     private projectRoot: string | null;
@@ -246,20 +269,24 @@ export class NrekiDB {
     /** Async initialization - must be called before any DB operation. */
     async initialize(): Promise<void> {
         if (this._ready) return;
-        if (!this.initPromise) {
-            this.initPromise = this._init().catch(error => {
-                this.initPromise = null;
-                this._ready = false;
-                this.closed = true;
-                this.releaseCachedStatements();
-                this.db?.close();
-                this.memoryStore?.close();
-                this.memoryStore = null;
-                throw error;
-            });
-        }
+        this.initPromise ??= this.initOrClose();
         await this.initPromise;
         this.closed = false;
+    }
+
+    private async initOrClose(): Promise<void> {
+        try {
+            await this._init();
+        } catch (error) {
+            this.initPromise = null;
+            this._ready = false;
+            this.closed = true;
+            this.releaseCachedStatements();
+            this.image?.close();
+            this.memoryStore?.close();
+            this.memoryStore = null;
+            throw error;
+        }
     }
 
     private async _init(): Promise<void> {
@@ -287,16 +314,16 @@ export class NrekiDB {
             } catch (err) {
                 // Unreadable is not damaged (a held or failing disk): the file stays as it is, this
                 // session neither imports from it nor saves over it, and a later one reads it.
-                this.stopSaving(`${this.dbPath} could not be read (${err instanceof Error ? err.message : String(err)}); it is left as it is`);
+                this.stopSaving(`${this.dbPath} could not be read (${messageOf(err)}); it is left as it is`);
             }
         }
         const loaded = image ? new SQL.Database(image) : null;
         if (loaded && NrekiDB.readable(loaded)) {
-            this.db = loaded;
+            this.image = loaded;
             loadedFromDisk = true;
         } else {
             loaded?.close();
-            this.db = new SQL.Database();
+            this.image = new SQL.Database();
             if (loaded) {
                 const outcome = this.quarantineExamined(examined);
                 logger.error(`[NREKI] ${this.dbPath} is not a database NREKI can read. ${NrekiDB.describeQuarantine(outcome)}The index is rebuilt.`);
@@ -318,7 +345,7 @@ export class NrekiDB {
             if (keyProblem) {
                 if (loadedFromDisk) {
                     this.db.close();
-                    this.db = new SQL.Database();
+                    this.image = new SQL.Database();
                     this.setupSchema();
                     loadedFromDisk = false;
                 }
@@ -503,7 +530,7 @@ export class NrekiDB {
                 // and never changes the image's. The disk's copy is adopted as it is, so notes a 13.5
                 // process saves on this project are not lost to this save.
                 this.db.run("DELETE FROM engrams");
-                for (const row of theirs) this.db.run(insert, row as Array<string | number | null>);
+                for (const row of theirs) this.db.run(insert, row);
                 for (const key of NrekiDB.MEMORY_META_KEYS) {
                     const v = other.exec("SELECT value FROM metadata WHERE key = ?", [key])[0]?.values[0]?.[0];
                     if (v === undefined) this.db.run("DELETE FROM metadata WHERE key = ?", [key]);
@@ -512,7 +539,7 @@ export class NrekiDB {
                 inventory = this.mergeEmbeddingInventory(other);
                 const { dead } = inventory;
                 // Copy only the peer's vectors this image lacks; their blobs are read one by one.
-                const key = (hash: unknown, model: unknown) => `${String(hash)}\n${String(model)}`;
+                const key = (hash: SqlValue, model: SqlValue) => `${String(hash)}\n${String(model)}`;
                 const have = new Set((this.db.exec("SELECT text_hash, model FROM embeddings")[0]?.values ?? [])
                     .map(([hash, model]) => key(hash, model)));
                 const missing = (other.exec("SELECT text_hash, model FROM embeddings")[0]?.values ?? [])
@@ -571,7 +598,7 @@ export class NrekiDB {
         const hasNotes = this.getMetadata("nreki_scratchpad") !== null;
         this.db.close();
         const outcome = this.quarantineExamined(examined);
-        this.db = new SQL.Database();
+        this.image = new SQL.Database();
         this.setupSchema();
         logger.warn(
             `[NREKI] ${this.dbPath} has no valid owner signature (written by NREKI <= 12.0.0, on another machine, ` +
@@ -797,7 +824,7 @@ export class NrekiDB {
 
     /** One length-framed stream, including NULL vs empty and bytes following a NUL.
      * Do not retain SQL statements across yields: a concurrent export finalizes them. */
-    private *keywordIdentity(): Generator<void, KeywordIdentity | null> {
+    private *keywordIdentity(): Generator<void, KeywordIdentity | null, void> {
         const identity = this.keywordOwner();
         if (!identity) return null;
         const count = this.chunkCount();
@@ -850,7 +877,7 @@ export class NrekiDB {
         return { ...identity, rows: hash.update(buf.subarray(0, at)).digest("hex") };
     }
 
-    private *restoreKeywords(): Generator<void, boolean> {
+    private *restoreKeywords(): Generator<void, boolean, void> {
         if (!this.projectRoot || this.dbPath === ":memory:" || this.closed) return false;
         const generation = this.chunkGeneration;
         const stale = () => this.closed || this.kwIndexLoaded || generation !== this.chunkGeneration;
@@ -935,7 +962,7 @@ export class NrekiDB {
         try { this.kwIndex.deleteBulk(ids); } catch { this.forgetKeywords(); }
     }
 
-    private *saveKeywords(): Generator<void> {
+    private *saveKeywords(): Generator<void, void, void> {
         const index = this.kwIndex, revision = this.chunkGeneration;
         const current = () => !this.closed && !this.closing && this.noSaveReason === null && this.peerSchema === null &&
             revision === this.chunkGeneration && this.savedChunkGeneration === revision && this.kwIndex === index;
@@ -975,7 +1002,7 @@ export class NrekiDB {
         }
     }
 
-    private *keywordPages(mode: KeywordPreparation = "lookup"): Generator<void> {
+    private *keywordPages(mode: KeywordPreparation = "lookup"): Generator<void, void, void> {
         const generation = this.chunkGeneration;
         // The background scan already tried the snapshot before checking files.
         // Avoid a second pass over the same rows on a miss.
@@ -1066,10 +1093,10 @@ export class NrekiDB {
         const stmt = this.db.prepare("SELECT path, raw_code FROM chunks");
         try {
             while (stmt.step()) {
-                const row = stmt.getAsObject() as { path: string; raw_code: string };
-                let idents = this.rawIdentsByFile.get(row.path);
-                if (!idents) { idents = new Set(); this.rawIdentsByFile.set(row.path, idents); }
-                const matches = row.raw_code.match(/[a-zA-Z_$][a-zA-Z0-9_$]*/g);
+                const [file, code] = stmt.get().map(textCell);
+                let idents = this.rawIdentsByFile.get(file);
+                if (!idents) { idents = new Set(); this.rawIdentsByFile.set(file, idents); }
+                const matches = code.match(/[a-zA-Z_$][a-zA-Z0-9_$]*/g);
                 if (matches) for (const m of matches) idents.add(m);
             }
         } finally {
@@ -1095,7 +1122,7 @@ export class NrekiDB {
         try {
             stmt.bind([key]);
             if (stmt.step()) {
-                return (stmt.getAsObject() as { value: string }).value;
+                return textCell(stmt.get()[0]);
             }
             return null;
         } finally {
@@ -1209,7 +1236,7 @@ export class NrekiDB {
      * to `onFailure`, which logs it by default.
      */
     saveSoon(onFailure: (error: Error) => void = error => logger.warn(`Deferred DB save failed: ${error.message}`)): void {
-        this.saveAsync().catch((error: unknown) => onFailure(error instanceof Error ? error : new Error(String(error))));
+        this.saveAsync().catch(error => onFailure(asError(error)));
     }
 
     /** Longest a save blocks the event loop waiting for the index lock (close, CLI). */
@@ -1242,7 +1269,7 @@ export class NrekiDB {
             return lock;
         } catch (error) {
             lock.close();
-            if (sqliteBusy(error)) return null;
+            if (sqliteCodeOf(error) === SQLITE_BUSY) return null;
             throw error;
         }
     }
@@ -1269,7 +1296,7 @@ export class NrekiDB {
      * for it below. A failure is a rejection.
      */
     saveAsync(): Promise<void> {
-        if (!this.db || this.closed || this.closing || this.dbPath === ":memory:" || this.noSaveReason !== null) return Promise.resolve();
+        if (!this.image || this.closed || this.closing || this.dbPath === ":memory:" || this.noSaveReason !== null) return Promise.resolve();
         try {
             fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
             const lock = this.lockIndex(0);
@@ -1281,7 +1308,7 @@ export class NrekiDB {
             return Promise.reject(error instanceof Error ? error : new Error(String(error)));
         }
         const next = this.asyncSaveChain.then(async () => {
-            if (!this.db || this.closed || this.closing || this.dbPath === ":memory:") return;
+            if (!this.image || this.closed || this.closing || this.dbPath === ":memory:") return;
             fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
             // Waiting here blocks nothing. A save holds the lock for seconds at most: a holder still
             // there after this long is suspended or stuck, and this save is retried later.
@@ -1294,7 +1321,7 @@ export class NrekiDB {
                 }
                 if (Date.now() >= until) throw new Error(`Database is busy (index lock: ${this.indexLockFile()}).`);
                 await new Promise<void>(resolve => setTimeout(resolve, 20));
-                if (!this.db || this.closed || this.closing) return;
+                if (!this.image || this.closed || this.closing) return;
             }
         });
         this.asyncSaveChain = next.catch(() => {});
@@ -1303,7 +1330,7 @@ export class NrekiDB {
 
     /** Persist database and vector index to disk, waiting up to LOCK_WAIT_MS for the index lock. */
     save(): void {
-        if (!this.db || this.dbPath === ":memory:" || this.noSaveReason !== null) return;
+        if (!this.image || this.dbPath === ":memory:" || this.noSaveReason !== null) return;
         fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
         // sql.js exports a whole image: one process at a time stamps, merges, exports and
         // renames, including two first writers with no DB on disk yet.
@@ -1486,8 +1513,8 @@ export class NrekiDB {
         try {
             stmt.bind([filePath]);
             if (stmt.step()) {
-                const row = stmt.getAsObject() as { hash: string; mtime_ms: number; size: number; stat_key: string };
-                return Boolean(row.hash) && row.stat_key === statKey && row.size === size && row.mtime_ms > 0 && Math.abs(row.mtime_ms - mtimeMs) < 1;
+                const [hash, savedMtime, savedSize, savedKey] = stmt.get(), mtime = numberCell(savedMtime);
+                return Boolean(hash) && savedKey === statKey && savedSize === size && mtime > 0 && Math.abs(mtime - mtimeMs) < 1;
             }
             return false;
         } finally {
@@ -1514,8 +1541,7 @@ export class NrekiDB {
         try {
             stmt.bind([filePath]);
             if (stmt.step()) {
-                const row = stmt.getAsObject() as { hash: string };
-                return row.hash !== newHash;
+                return stmt.get()[0] !== newHash;
             }
             return true;
         } finally {
@@ -1555,10 +1581,7 @@ export class NrekiDB {
         const ids: number[] = [];
         try {
             stmt.bind([filePath]);
-            while (stmt.step()) {
-                const row = stmt.getAsObject() as { id: number };
-                ids.push(row.id);
-            }
+            while (stmt.step()) ids.push(numberCell(stmt.get()[0]));
         } finally {
             stmt.free();
         }
@@ -1651,7 +1674,7 @@ export class NrekiDB {
         const ridStmt = this.lastInsertRowidStmt;
         ridStmt.reset();
         ridStmt.step();
-        const rowid = (ridStmt.getAsObject() as { id: number }).id;
+        const rowid = numberCell(ridStmt.get()[0]);
         this._chunkGeneration++;
 
         if (this.kwIndexLoaded) {
@@ -1738,7 +1761,13 @@ export class NrekiDB {
             "SELECT id, path, raw_code, node_type, symbol_name, context_comment FROM chunks ORDER BY id",
         );
         try {
-            while (stmt.step()) out.push(stmt.getAsObject() as unknown as EmbeddingSource);
+            while (stmt.step()) {
+                const [id, file, code, type, symbol, comment] = stmt.get();
+                out.push({
+                    id: numberCell(id), path: textCell(file), raw_code: textCell(code),
+                    node_type: textCell(type), symbol_name: textCell(symbol), context_comment: textCell(comment),
+                });
+            }
         } finally {
             stmt.free();
         }
@@ -1829,7 +1858,7 @@ export class NrekiDB {
     private mergeEmbeddingInventory(other: SqlJsDatabase): InventoryMerge {
         const id = other.exec("SELECT value FROM metadata WHERE key = 'index_prune_id'")[0]?.values[0]?.[0];
         const peerId = typeof id === "string" ? id : null;
-        const text = (value: unknown) => (value === null || value === undefined ? "" : String(value));
+        const text = (value: SqlValue) => (value === null ? "" : String(value));
         const files = (db: SqlJsDatabase) => new Map<string, FileRevision>(
             (db.exec("SELECT path,hash,mtime_ms,size,stat_key,indexed_at FROM files")[0]?.values ?? [])
                 .map(([file, hash, mtime, size, statKey, at]) => [String(file),
@@ -1955,7 +1984,7 @@ export class NrekiDB {
         const stmt = this.db.prepare("SELECT text_hash FROM embeddings WHERE model = ?");
         try {
             stmt.bind([model]);
-            while (stmt.step()) out.add((stmt.getAsObject() as { text_hash: string }).text_hash);
+            while (stmt.step()) out.add(textCell(stmt.get()[0]));
         } finally {
             stmt.free();
         }
@@ -1968,8 +1997,8 @@ export class NrekiDB {
         try {
             stmt.bind([model]);
             while (stmt.step()) {
-                const row = stmt.getAsObject() as { text_hash: string; vec: Uint8Array };
-                out.set(row.text_hash, new Int8Array(row.vec.buffer, row.vec.byteOffset, row.vec.byteLength));
+                const [hash, blob] = stmt.get(), vec = bytesCell(blob);
+                out.set(textCell(hash), new Int8Array(vec.buffer, vec.byteOffset, vec.byteLength));
             }
         } finally {
             stmt.free();
@@ -2088,23 +2117,14 @@ export class NrekiDB {
         // Keep SQLite's row selection and order. Skip only the body when every
         // requested id has already been verified against this revision.
         const bodies = verified && ids.every(id => verified.has(id)) ? verified : undefined;
-        const codeColumn = bodies ? "NULL AS raw_code" : "raw_code";
-        const stmt = this.db.prepare(
-            `SELECT id, path, shorthand, ${codeColumn}, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name
-             FROM chunks WHERE id IN (${placeholders})`,
-        );
+        const columns = bodies ? CHUNK_COLUMNS.replace("raw_code", "NULL AS raw_code") : CHUNK_COLUMNS;
+        const stmt = this.db.prepare(`SELECT ${columns} FROM chunks WHERE id IN (${placeholders})`);
         try {
             stmt.bind(ids);
             while (stmt.step()) {
-                // sql.js getAsObject decodes all column names on every row.
-                const [id, file, shorthand, code, type, start, end, from, to, symbol, qualified] = stmt.get();
-                result.set(id as number, {
-                    id: id as number, path: file as string, shorthand: shorthand as string,
-                    raw_code: bodies?.get(id as number) ?? (code as string),
-                    node_type: type as string, start_line: start as number, end_line: end as number,
-                    start_index: (from as number) ?? 0, end_index: (to as number) ?? 0,
-                    symbol_name: (symbol as string) ?? "", qualified_name: (qualified as string) ?? "",
-                });
+                // get() and not getAsObject(), which decodes all the column names on every row.
+                const chunk = chunkRecord(stmt.get(), bodies);
+                result.set(chunk.id, chunk);
             }
         } finally {
             stmt.free();
@@ -2245,7 +2265,7 @@ export class NrekiDB {
      * Collect NUL slots so SQLite searches the full value even when a binding
      * exposes only the prefix. The JS matcher still sees the same body as SQL.
      */
-    *matchesChunkSlots(cache: FastGrepRAMCache, nulIds: number[]): Generator<void, boolean> {
+    *matchesChunkSlots(cache: FastGrepRAMCache, nulIds: number[]): Generator<void, boolean, void> {
         this.verifiedSlots = undefined;
         const { chunkIds: ids, rawCodes: texts, version } = cache;
         const generation = this.chunkGeneration;
@@ -2392,13 +2412,8 @@ export class NrekiDB {
 
             let result = { total_input: 0, total_output: 0, total_saved: 0, tool_calls: 0 };
             if (stmt.step()) {
-                const row = stmt.getAsObject() as Record<string, number>;
-                result = {
-                    total_input: row.total_input ?? 0,
-                    total_output: row.total_output ?? 0,
-                    total_saved: row.total_saved ?? 0,
-                    tool_calls: row.tool_calls ?? 0,
-                };
+                const [total_input, total_output, total_saved, tool_calls] = stmt.get().map(numberCell);
+                result = { total_input, total_output, total_saved, tool_calls };
             }
             return result;
         } finally {
@@ -2426,11 +2441,8 @@ export class NrekiDB {
 
             const results: Array<{ path: string; estimated_tokens: number }> = [];
             while (stmt.step()) {
-                const row = stmt.getAsObject() as { path: string; bytes: number };
-                results.push({
-                    path: row.path,
-                    estimated_tokens: Math.ceil(row.bytes / 3.5),
-                });
+                const [file, bytes] = stmt.get();
+                results.push({ path: textCell(file), estimated_tokens: Math.ceil(numberCell(bytes) / 3.5) });
             }
             return results;
         } finally {
@@ -2460,8 +2472,7 @@ export class NrekiDB {
             };
         }
 
-        const [total_chunks, total_files, total_raw_tokens, total_shorthand_tokens] =
-            rows[0].values[0] as number[];
+        const [total_chunks, total_files, total_raw_tokens, total_shorthand_tokens] = rows[0].values[0].map(numberCell);
 
         return {
             total_chunks,
@@ -2478,7 +2489,7 @@ export class NrekiDB {
     getFileCount(): number {
         const rows = this.db.exec("SELECT COUNT(*) AS count FROM files");
         if (rows.length === 0) return 0;
-        return rows[0].values[0][0] as number;
+        return numberCell(rows[0].values[0][0]);
     }
 
     /**
@@ -2521,8 +2532,7 @@ export class NrekiDB {
     getChunksBySymbolExact(symbolName: string, exact: boolean = true): ChunkRecord[] {
         if (!this._ready) return [];
         const match = exact ? "= ?1" : "= ?1 COLLATE NOCASE";
-        const sql = `SELECT id, path, shorthand, raw_code, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name
-            FROM chunks WHERE id IN (
+        const sql = `SELECT ${CHUNK_COLUMNS} FROM chunks WHERE id IN (
                 SELECT id FROM chunks WHERE symbol_name ${match}
                 UNION SELECT id FROM chunks WHERE qualified_name = ?1 COLLATE NOCASE ${exact ? "AND qualified_name = ?1" : ""}
                 UNION SELECT chunk_id FROM chunk_aliases WHERE alias ${match}
@@ -2531,22 +2541,7 @@ export class NrekiDB {
         const results: ChunkRecord[] = [];
         try {
             stmt.bind([symbolName]);
-            while (stmt.step()) {
-                const row = stmt.getAsObject() as Record<string, unknown>;
-                results.push({
-                    id: row.id as number,
-                    path: row.path as string,
-                    shorthand: row.shorthand as string,
-                    raw_code: row.raw_code as string,
-                    node_type: row.node_type as string,
-                    start_line: row.start_line as number,
-                    end_line: row.end_line as number,
-                    start_index: (row.start_index as number) ?? 0,
-                    end_index: (row.end_index as number) ?? 0,
-                    symbol_name: (row.symbol_name as string) ?? "",
-                    qualified_name: (row.qualified_name as string) ?? "",
-                });
-            }
+            while (stmt.step()) results.push(chunkRecord(stmt.get()));
         } finally {
             stmt.free();
         }
@@ -2555,28 +2550,11 @@ export class NrekiDB {
 
     getChunksByPath(filePath: string): ChunkRecord[] {
         if (!this._ready) return [];
-        const stmt = this.db.prepare(
-            "SELECT id, path, shorthand, raw_code, node_type, start_line, end_line, start_index, end_index, symbol_name, qualified_name FROM chunks WHERE path = ? ORDER BY start_line ASC, id ASC",
-        );
+        const stmt = this.db.prepare(`SELECT ${CHUNK_COLUMNS} FROM chunks WHERE path = ? ORDER BY start_line ASC, id ASC`);
         const results: ChunkRecord[] = [];
         try {
             stmt.bind([filePath]);
-            while (stmt.step()) {
-                const row = stmt.getAsObject() as Record<string, unknown>;
-                results.push({
-                    id: row.id as number,
-                    path: row.path as string,
-                    shorthand: row.shorthand as string,
-                    raw_code: row.raw_code as string,
-                    node_type: row.node_type as string,
-                    start_line: row.start_line as number,
-                    end_line: row.end_line as number,
-                    start_index: (row.start_index as number) ?? 0,
-                    end_index: (row.end_index as number) ?? 0,
-                    symbol_name: (row.symbol_name as string) ?? "",
-                    qualified_name: (row.qualified_name as string) ?? "",
-                });
-            }
+            while (stmt.step()) results.push(chunkRecord(stmt.get()));
         } finally {
             stmt.free();
         }
@@ -2626,9 +2604,9 @@ export class NrekiDB {
         try {
             stmt.bind([chunkId]);
             while (stmt.step()) {
-                const row = stmt.getAsObject() as { io_type: string; type_name: string };
-                if (row.io_type === "consumes") consumes.push(row.type_name);
-                else if (row.io_type === "produces") produces.push(row.type_name);
+                const [io, type] = stmt.get().map(textCell);
+                if (io === "consumes") consumes.push(type);
+                else if (io === "produces") produces.push(type);
             }
         } finally {
             stmt.free();
@@ -2652,8 +2630,7 @@ export class NrekiDB {
         try {
             stmt.bind([path, symbolName]);
             if (stmt.step()) {
-                const row = stmt.getAsObject() as { id: number };
-                return row.id;
+                return numberCell(stmt.get()[0]);
             }
             return null;
         } finally {
@@ -2670,10 +2647,7 @@ export class NrekiDB {
         const stmt = this.db.prepare("SELECT DISTINCT type_name FROM symbol_io");
         const out: string[] = [];
         try {
-            while (stmt.step()) {
-                const row = stmt.getAsObject() as { type_name: string };
-                out.push(row.type_name);
-            }
+            while (stmt.step()) out.push(textCell(stmt.get()[0]));
         } finally {
             stmt.free();
         }
@@ -2702,10 +2676,7 @@ export class NrekiDB {
         const results: number[] = [];
         try {
             stmt.bind([typeName]);
-            while (stmt.step()) {
-                const row = stmt.getAsObject() as { chunk_id: number };
-                results.push(row.chunk_id);
-            }
+            while (stmt.step()) results.push(numberCell(stmt.get()[0]));
         } finally {
             stmt.free();
         }
@@ -2719,10 +2690,7 @@ export class NrekiDB {
         const results: number[] = [];
         try {
             stmt.bind([typeName]);
-            while (stmt.step()) {
-                const row = stmt.getAsObject() as { chunk_id: number };
-                results.push(row.chunk_id);
-            }
+            while (stmt.step()) results.push(numberCell(stmt.get()[0]));
         } finally {
             stmt.free();
         }
@@ -2744,23 +2712,10 @@ export class NrekiDB {
 
     exportAllChunksForCache(): FastGrepCacheRow[] {
         if (!this._ready) return [];
-        const stmt = this.db.prepare(
-            "SELECT id, path, COALESCE(NULLIF(qualified_name, ''), symbol_name), start_line, raw_code, start_index, end_index FROM chunks ORDER BY id ASC"
-        );
+        const stmt = this.db.prepare(`SELECT ${CACHE_COLUMNS} FROM chunks ORDER BY id ASC`);
         const results: FastGrepCacheRow[] = [];
         try {
-            while (stmt.step()) {
-                const row = stmt.get() as Array<string | number | null>;
-                results.push([
-                    row[0] as number,
-                    row[1] as string,
-                    (row[2] as string | null) ?? "",
-                    row[3] as number,
-                    row[4] as string,
-                    row[5] as number,
-                    row[6] as number,
-                ]);
-            }
+            while (stmt.step()) results.push(cacheRow(stmt.get()));
         } finally {
             stmt.free();
         }
@@ -2775,24 +2730,11 @@ export class NrekiDB {
      */
     exportChunksByPath(filePath: string): FastGrepCacheRow[] {
         if (!this._ready) return [];
-        const stmt = this.db.prepare(
-            "SELECT id, path, COALESCE(NULLIF(qualified_name, ''), symbol_name), start_line, raw_code, start_index, end_index FROM chunks WHERE path = ? ORDER BY id ASC"
-        );
+        const stmt = this.db.prepare(`SELECT ${CACHE_COLUMNS} FROM chunks WHERE path = ? ORDER BY id ASC`);
         const results: FastGrepCacheRow[] = [];
         try {
             stmt.bind([filePath]);
-            while (stmt.step()) {
-                const row = stmt.get() as Array<string | number | null>;
-                results.push([
-                    row[0] as number,
-                    row[1] as string,
-                    (row[2] as string | null) ?? "",
-                    row[3] as number,
-                    row[4] as string,
-                    row[5] as number,
-                    row[6] as number,
-                ]);
-            }
+            while (stmt.step()) results.push(cacheRow(stmt.get()));
         } finally {
             stmt.free();
         }
@@ -2800,7 +2742,7 @@ export class NrekiDB {
     }
 
     close(): void {
-        if (this.closed || !this.db) return;
+        if (this.closed || !this.image) return;
         this.closing = true;
         this.cancelKeywords();
         try {

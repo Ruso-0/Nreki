@@ -17,7 +17,7 @@ POINTS = [
 ]
 
 
-def render():
+def render() -> None:
     sns.set_theme(style="whitegrid", context="paper")
     fig, ax = plt.subplots(figsize=(8.6, 5.8))
 

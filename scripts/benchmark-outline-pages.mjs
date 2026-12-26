@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { get_encoding } from "tiktoken";
 import { getFileSymbols } from "../dist/ast-navigator.js";
 import { ASTParser } from "../dist/parser.js";
@@ -34,7 +35,7 @@ const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "nreki-outline-audit-"
 const corpus = path.join(temporary, "corpus");
 
 async function prepareCorpus() {
-    const gitText = args => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
+    const gitText = (/** @type {string[]} */ args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
     const paths = gitText(["ls-tree", "-r", "-z", "--name-only", commit, "--", "src", "templates", "package.json", "tsconfig.json"]);
     for (const file of paths.split("\0").filter(Boolean)) {
         const target = path.join(corpus, file);
@@ -46,7 +47,9 @@ async function prepareCorpus() {
 
 // Only count declaration rows. A name appearing in a signature or an expanded
 // body would otherwise mask a missing declaration. v14 groups low-risk names.
+/** @param {string} text @param {Set<string>} expected */
 function listedNames(text, expected) {
+    /** @type {string[]} */
     const found = [];
     let body = false;
     let lowRiskGroup = false;
@@ -67,6 +70,9 @@ function listedNames(text, expected) {
     return found;
 }
 
+/** @typedef {Map<string, { names: string[], ranges: string[] }>} Inventories */
+
+/** @param {string} server @param {number} index @param {Inventories} inventories @param {boolean} compact */
 async function measureServer(server, index, inventories, compact) {
     const view = compact ? "names-and-ranges" : "default";
     const cwd = path.join(temporary, `project-${index}-${view}`);
@@ -75,8 +81,8 @@ async function measureServer(server, index, inventories, compact) {
     try {
         await client.connect(new StdioClientTransport({ command: process.execPath, args: [server], cwd,
             env: { NREKI_PROJECT_ROOT: cwd, NREKI_TRUST_DIR: path.join(temporary, "trust"), NREKI_SEMANTIC: "off" }, stderr: "ignore" }));
-        const call = async args => {
-            const result = await client.callTool({ name: "nreki_navigate", arguments: args });
+        const call = async (/** @type {import("../src/utils/json.js").JsonObject} */ args) => {
+            const result = CallToolResultSchema.parse(await client.callTool({ name: "nreki_navigate", arguments: args }));
             assert.ok(!result.isError, JSON.stringify(result.content).slice(0, 400));
             return result.content.map(part => { assert.equal(part.type, "text"); return part.text; }).join("\n");
         };
@@ -84,9 +90,12 @@ async function measureServer(server, index, inventories, compact) {
         let calls = 0, tokens = 0, replay = 0, bytes = 0, verifiedRows = 0;
         for (const [file, { names, ranges }] of inventories) {
             const expected = new Set(names);
+            /** @type {string[]} */
             const found = [];
+            /** @type {number[]} */
             const sizes = [];
             let offset = 0;
+            /** @type {string | undefined} */
             let revision;
             for (;;) {
                 const text = await call({ action: "outline", path: file, ...(offset ? { offset, revision } : {}), ...(compact ? { include_raw: false } : {}) });
@@ -122,6 +131,7 @@ async function measureServer(server, index, inventories, compact) {
 const parser = new ASTParser();
 try {
     await prepareCorpus();
+    /** @type {Inventories} */
     const inventories = new Map();
     let symbolsTotal = 0, namesTokens = 0, rangeTokens = 0;
     for (const file of files) {

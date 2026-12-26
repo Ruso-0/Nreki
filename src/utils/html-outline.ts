@@ -15,8 +15,8 @@ async function htmlOutline(file: string, source: string, parser: ASTParser) {
         }
         let elements = 0;
         const stack = [{ node: tree.rootNode, inSection: false }];
-        while (stack.length) {
-            const { node, inSection } = stack.pop()!;
+        for (let next = stack.pop(); next; next = stack.pop()) {
+            const { node, inSection } = next;
             if (node.type === "comment") {
                 lines.push(node.text);
                 continue;

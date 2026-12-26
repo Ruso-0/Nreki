@@ -10,7 +10,9 @@ import { newReactViolations } from "../eslint-sidecar.js";
 import { standaloneContractError } from "../kernel/backends/ts-compiler-wrapper.js";
 import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
 import { errorText } from "../ast-sandbox.js";
+import { isJsonObject, type JsonObject } from "../utils/json.js";
 import type { NativeEditRequest, NativeEditResponse } from "./native-edit-ipc.js";
+import { codeOf } from "../utils/errors.js";
 
 const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
 /** One line at a wrong level leaves out of place all those of its block. */
@@ -18,7 +20,7 @@ const ERRORS_SHOWN = 10;
 
 const deny = (error: string): NativeEditResponse => ({ status: "deny", error });
 
-function replaceExact(source: string, input: Record<string, unknown>): string {
+function replaceExact(source: string, input: JsonObject): string {
     const { old_string: oldText, new_string: newText, replace_all: all } = input;
     if (typeof oldText !== "string" || typeof newText !== "string" || oldText.length === 0
         || (all !== undefined && typeof all !== "boolean")) {
@@ -68,7 +70,7 @@ export function nativeEditContent(request: NativeEditRequest, original: string |
         }
         let content = original ?? "";
         for (const edit of input.edits) {
-            if (typeof edit !== "object" || edit === null || Array.isArray(edit)) throw new Error("NREKI: invalid MultiEdit entry.");
+            if (!isJsonObject(edit)) throw new Error("NREKI: invalid MultiEdit entry.");
             content = replaceExact(content, edit);
         }
         return content;
@@ -101,7 +103,7 @@ function diskText(file: string): string | null {
         if (fs.statSync(file).size > MAX_SOURCE_BYTES) throw new Error("NREKI: native edit target exceeds 4 MiB. Use batch_edit.");
         return fs.readFileSync(file, "utf8");
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        if (codeOf(err) === "ENOENT") return null;
         throw err;
     }
 }
@@ -139,9 +141,10 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
         const lintErrors = await newReactViolations(file, original, proposed);
         if (lintErrors) return deny(`React/JSX Rule Violation in ${relative}:\n${lintErrors}`);
         let checkedByKernel = false;
-        if (deps.kernel && deps.nrekiMode !== "syntax") {
+        const { kernel } = deps;
+        if (kernel && deps.nrekiMode !== "syntax") {
             if (!await ensureKernelBooted(deps)) return deny("NREKI: semantic kernel unavailable. Use batch_edit to retry.");
-            const coverage = deps.kernel.getSemanticCoverage(file, { treatAsExisting: original === null });
+            const coverage = kernel.getSemanticCoverage(file, { treatAsExisting: original === null });
             // Match batch_edit's language coverage: Java/C/etc. and unchecked JS are syntax-only.
             if (coverage.backend !== null) {
                 if (coverage.outsideProgram) {
@@ -158,7 +161,7 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
                     await deps.engine.initialize();
                     const graphDependents = await deps.engine.findDependents(relative);
                     const compilerDependents = coverage.backend === "typescript"
-                        ? await deps.kernel.findTypeScriptImporters([file]) ?? [] : [];
+                        ? await kernel.findTypeScriptImporters([file]) ?? [] : [];
                     const allDependents = [...new Set([...graphDependents, ...compilerDependents])];
                     if (coverage.backend === "lsp" && coverage.languageId === "python" && original === null && allDependents.length > 0) {
                         const hasCompanionPy = file.toLowerCase().endsWith(".pyi") && fs.existsSync(file.slice(0, -1));
@@ -170,13 +173,13 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
                     let hasOutsideDependents = false;
                     if (coverage.backend === "typescript") {
                         checkedDependents = allDependents.filter(dependent => {
-                            const c = deps.kernel!.getSemanticCoverage(dependent);
+                            const c = kernel.getSemanticCoverage(dependent);
                             const inside = c.backend === "typescript" && !c.outsideProgram;
                             if (!inside) hasOutsideDependents = true;
                             return inside;
                         });
                     }
-                    const result = await deps.kernel.previewAtomicBatch([{
+                    const result = await kernel.previewAtomicBatch([{
                         targetFile: file,
                         proposedContent: proposed.replace(/^\uFEFF/, ""),
                         baseContent: original?.replace(/^\uFEFF/, "") ?? null,

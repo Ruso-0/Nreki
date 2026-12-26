@@ -7,10 +7,13 @@ import path from "path";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { nativeEditEndpoint, startNativeEditServer, type NativeEditRequest, type NativeEditResponse } from "../src/hooks/native-edit-ipc.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { objectIn } from "./json-file.js";
+import { onText } from "../src/utils/chunks.js";
 
 const hook = fileURLToPath(new URL("../templates/hooks/nreki-enforcer.mjs", import.meta.url));
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 function project(): string {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-native-ipc-"));
@@ -20,7 +23,7 @@ function project(): string {
     return root;
 }
 
-function marker(root: string, token: string, extra: object = {}): void {
+function marker(root: string, token: string, extra: JsonObject = {}): void {
     fs.writeFileSync(path.join(root, ".nreki", "sessions", String(process.pid)), JSON.stringify({ token, ...extra }));
 }
 
@@ -31,27 +34,26 @@ async function running(root: string, validate: (request: NativeEditRequest) => P
     return server;
 }
 
-function invoke(root: string, tool_name = "Edit", tool_input: object = { file_path: "a.ts", old_string: "= 1", new_string: "= 2" }, env: NodeJS.ProcessEnv = {}) {
+function invoke(root: string, tool_name = "Edit", tool_input: JsonObject = { file_path: "a.ts", old_string: "= 1", new_string: "= 2" }, env: NodeJS.ProcessEnv = {}) {
     return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
         const child = spawn(process.execPath, [hook], { cwd: root, env: { ...process.env, CLAUDE_PROJECT_DIR: root, NREKI_ENFORCE_EDITS: "", ...env }, stdio: "pipe" });
         let stdout = "", stderr = "";
-        child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
-        child.stderr.setEncoding("utf8").on("data", chunk => stderr += chunk);
+        onText(child.stdout, text => { stdout += text; });
+        onText(child.stderr, text => { stderr += text; });
         child.once("error", reject);
         child.once("close", code => resolve({ code, stdout, stderr }));
         child.stdin.end(JSON.stringify({ tool_name, tool_input }));
     });
 }
 
-function send(endpoint: string, payload: string): Promise<NativeEditResponse> {
+function send(endpoint: string, payload: string): Promise<JsonObject> {
     return new Promise((resolve, reject) => {
         const socket = net.createConnection(endpoint);
         let response = "";
-        socket.setEncoding("utf8");
         socket.once("connect", () => socket.write(payload + "\n"));
-        socket.on("data", chunk => response += chunk);
+        onText(socket, text => { response += text; });
         socket.once("error", reject);
-        socket.once("end", () => { socket.destroy(); resolve(JSON.parse(response)); });
+        socket.once("end", () => { socket.destroy(); resolve(objectIn(JSON.parse(response))); });
     });
 }
 
@@ -80,6 +82,19 @@ describe("native-edit local IPC", () => {
         expect((await invoke(root, "MultiEdit", { file_path: "a.ts", edits: [{ old_string: "1", new_string: "2" }] })).code).toBe(2);
         expect(names).toEqual(["Write", "MultiEdit"]);
         expect(fs.existsSync(path.join(root, "new.ts"))).toBe(false);
+    });
+
+    it("passes on whatever the text of a tool input can hold", async () => {
+        const root = project();
+        const seen: NativeEditRequest[] = [];
+        const { endpoint, token } = await running(root, async request => { seen.push(request); return { status: "allow" }; });
+        const input = `{"file_path":"a.ts","size":1e999,"lists":${"[".repeat(3000)}${"]".repeat(3000)}}`;
+        expect(await send(endpoint, `{"token":"${token}","tool_name":"Edit","tool_input":${input}}`)).toEqual({ status: "allow" });
+        expect(seen.map(request => [request.tool_input.file_path, request.tool_input.size])).toEqual([["a.ts", Infinity]]);
+        for (const wrong of ["null", "[]", '"a.ts"']) {
+            expect((await send(endpoint, `{"token":"${token}","tool_name":"Edit","tool_input":${wrong}}`)).status).toBe("deny");
+        }
+        expect(seen).toHaveLength(1);
     });
 
     it("keeps old empty markers and unreachable servers compatible", async () => {

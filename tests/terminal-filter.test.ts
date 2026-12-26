@@ -54,7 +54,7 @@ describe("stripAnsiCodes", () => {
 describe("deduplicateLines", () => {
     it("should collapse line repeated 50 times", () => {
         const line = "Error: Cannot find module 'foo'";
-        const lines = Array(50).fill(line);
+        const lines = new Array<string>(50).fill(line);
         const result = deduplicateLines(lines);
 
         expect(result.length).toBe(2);
@@ -340,7 +340,7 @@ describe("filterTerminalOutput", () => {
 
     it("should calculate token savings correctly", () => {
         const line = "Error: something broke in the application handler";
-        const raw = Array(100).fill(line).join("\n");
+        const raw = new Array<string>(100).fill(line).join("\n");
         const result = filterTerminalOutput(raw);
 
         expect(result.original_tokens).toBeGreaterThan(0);

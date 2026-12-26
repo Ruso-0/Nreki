@@ -19,6 +19,7 @@ import { handleCompress } from "../src/handlers/code/read.js";
 import { handleDefinition, handleReferences } from "../src/handlers/navigate.js";
 import { splitQualifiedName, memberName } from "../src/utils/qualified-name.js";
 import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 const RECOVERY = [
     "export class RecoveryCodes {",
@@ -147,7 +148,7 @@ describe("read, navigate and the blind-edit guard accept Class.method", () => {
         engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki.db"), watchPaths: [dir] });
         await engine.initialize();
         await engine.indexDirectory(dir);
-        deps = { engine } as unknown as RouterDependencies;
+        deps = partsOf(engine);
     });
     afterAll(() => {
         engine.shutdown();

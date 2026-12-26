@@ -12,7 +12,7 @@ import { normalizeRust2024 } from "../src/utils/rust-lexer.js";
 import { discoverRustCrates, rustModuleFacts } from "../src/utils/rust-modules.js";
 import { buildDependencyGraph, cleanSignature, extractSignature } from "../src/repo-map.js";
 import { handlePrepareRefactor } from "../src/handlers/navigate.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 const parser = new ASTParser(), sandbox = new AstSandbox();
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-rust-"));
@@ -125,7 +125,7 @@ describe("Rust AST support", () => {
             await rawEngine.ensureIndexed();
             const res = await handlePrepareRefactor(
                 { action: "prepare_refactor", symbol: "raw" },
-                { engine: rawEngine } as RouterDependencies,
+                partsOf(rawEngine),
             );
             const text = res.content[0].text;
             for (const line of ["lib.rs:L1", "lib.rs:L2", "lib.rs:L3"]) expect(text).toContain(line);
@@ -300,7 +300,7 @@ describe("Rust AST support", () => {
             await rawEngine.ensureIndexed();
             const res = await handlePrepareRefactor(
                 { action: "prepare_refactor", symbol: "raw" },
-                { engine: rawEngine } as RouterDependencies,
+                partsOf(rawEngine),
             );
             const text = res.content[0].text;
             expect(text).toContain("lib.rs:L1");

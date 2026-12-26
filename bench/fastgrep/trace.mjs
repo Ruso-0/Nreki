@@ -4,6 +4,11 @@ import { pathToFileURL } from "node:url";
 const main = pathToFileURL(process.argv[1]).href;
 const modules = new Map(["engine.js", "utils/token-estimator.js", "middleware/circuit-breaker.js"]
     .map(name => [new URL(name, main).href, name]));
+/**
+ * @typedef {{ read: number, scan: number, token: number, search: number, response: number,
+ *     indexUsedBytes?: number, indexLimitBytes?: number, rssBytes?: number }} Trace
+ */
+/** @returns {Trace} */
 const start = () => ({ read: 0, scan: 0, token: 0, search: 0, response: 0 });
 globalThis.fgTrace = start();
 globalThis.fgEnd = () => {
@@ -21,7 +26,8 @@ registerHooks({
         const r = next(url, context);
         const name = modules.get(url);
         if (!name) return r;
-        let s = r.source.toString();
+        let s = String(r.source);
+        /** @param {string} marker @param {string} code */
         function before(marker, code) {
             if (!s.includes(marker)) throw Error("Trace point missing in " + name + ": " + marker);
             s = s.replace(marker, code + "\n" + marker);

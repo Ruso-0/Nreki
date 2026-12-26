@@ -4,13 +4,17 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { dir, groups, root, verify } from "./semillas.mjs";
 
-const ts = JSON.parse(fs.readFileSync(path.resolve(dir, "../fgv2/public.fixture.json")));
+const Fixture = z.object({ hash: z.string(), files: z.array(z.string()) });
+const ts = Fixture.parse(JSON.parse(fs.readFileSync(path.resolve(dir, "../fgv2/public.fixture.json"), "utf8")));
 let total = 0;
 for (const { name, hash, files } of groups) {
     const base = root(name);
+    /** @type {string[]} */
     const list = [];
+    /** @param {string} folder */
     function scan(folder) {
         for (const item of fs.readdirSync(folder, { withFileTypes: true })) {
             if (folder === base && [".nreki", ".nreki.db"].includes(item.name)) continue;

@@ -20,6 +20,7 @@ import { pathToFileURL, fileURLToPath } from "url";
 import type { NrekiStructuredError } from "../nreki-kernel.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { contentDigest } from "../../utils/file-traits.js";
+import { isJsonObject, type Json, jsonAt, type JsonObject } from "../../utils/json.js";
 import { readSource } from "../../utils/read-source.js";
 import { logger } from "../../utils/logger.js";
 import { resolveExecutable, buildSafeChildEnv, spawnResolved, killProcessTree } from "../../utils/safe-exec.js";
@@ -45,70 +46,23 @@ const SAFE_ENV_KEYS = [
     "NODE_PATH", "NODE_OPTIONS",
 ];
 
-// ─── JSON-RPC 2.0 Types (strict, zero any) ─────────────────────────
+// ─── JSON-RPC 2.0 Types ─────────────────────────────────────────────
 
-// Patch 5 (v10.5.9): public output shape imports.
-import type { LspCodeAction, LspTextEdit } from "../types.js";
-
-// ─── LSP JSON-RPC Protocol Shapes (internal) ──────────────────
-// What the wire carries. Explicit instead of `any` so the cast on the
-// JSON-RPC response is a single documented assertion about the LSP
-// protocol contract, not a scattered permissive type.
-// Patch 7 (v10.6.1): typed JSON-RPC responses for initialize & pull diagnostics.
-interface LspProtocolInitializeResult {
-    capabilities?: {
-        diagnosticProvider?: boolean | {
-            interFileDependencies?: boolean;
-            workspaceDiagnostics?: boolean;
-        };
-    };
-    serverInfo?: {
-        name?: string;
-        version?: string;
-    };
-}
-
-interface LspProtocolDiagnosticResult {
-    items?: LspDiagnostic[];
-}
-
-interface LspProtocolRange {
-    start: { line: number; character: number };
-    end: { line: number; character: number };
-}
-
-interface LspProtocolTextEdit {
-    range: LspProtocolRange;
-    newText: string;
-}
-
-interface LspProtocolTextDocumentEdit {
-    textDocument?: { uri: string };
-    edits?: LspProtocolTextEdit[];
-}
-
-interface LspProtocolWorkspaceEdit {
-    changes?: { [uri: string]: LspProtocolTextEdit[] };
-    documentChanges?: LspProtocolTextDocumentEdit[];
-}
-
-interface LspProtocolCodeAction {
-    title?: string;
-    kind?: string;
-    edit?: LspProtocolWorkspaceEdit;
-}
+import type { LspCodeAction, LspDiagnostic, LspRange, LspTextEdit } from "../types.js";
+import { asError, messageOf } from "../../utils/errors.js";
+import { type Chunks, onText } from "../../utils/chunks.js";
 
 interface RpcRequest {
     jsonrpc: "2.0";
     id: number;
     method: string;
-    params?: unknown;
+    params?: Json;
 }
 
 interface RpcNotification {
     jsonrpc: "2.0";
     method: string;
-    params?: unknown;
+    params?: Json;
 }
 
 interface RpcResponseError {
@@ -120,16 +74,7 @@ interface RpcResponseError {
 interface RpcResponse {
     jsonrpc: "2.0";
     id: number | string;
-    result?: unknown;
-    error?: RpcResponseError;
-}
-
-/** What can arrive from the server: a response, a request (method + id) or a notification. */
-interface RpcIncoming {
-    id?: number | string | null;
-    method?: string;
-    params?: unknown;
-    result?: unknown;
+    result?: Json;
     error?: RpcResponseError;
 }
 
@@ -150,30 +95,33 @@ const ACKNOWLEDGED_SERVER_REQUESTS = new Set([
     "window/workDoneProgress/create",
 ]);
 
-// ─── LSP Diagnostic Types ───────────────────────────────────────────
+// ─── What the server says, field by field ───────────────────────────
 
-export interface LspPosition {
-    line: number;
-    character: number;
+/** severity: 1=Error, 2=Warning, 3=Info, 4=Hint */
+type ServerDiagnostic = Pick<LspDiagnostic, "range" | "message" | "source"> & { severity?: number };
+
+function rangeIn(value: Json | undefined): LspRange | null {
+    const line = jsonAt(value, "start", "line"), character = jsonAt(value, "start", "character");
+    const endLine = jsonAt(value, "end", "line"), endCharacter = jsonAt(value, "end", "character");
+    return typeof line === "number" && typeof character === "number" && typeof endLine === "number" && typeof endCharacter === "number"
+        ? { start: { line, character }, end: { line: endLine, character: endCharacter } } : null;
 }
 
-export interface LspRange {
-    start: LspPosition;
-    end: LspPosition;
-}
-
-interface LspDiagnostic {
-    range: LspRange;
-    severity?: number; // 1=Error, 2=Warning, 3=Info, 4=Hint
-    code?: number | string;
-    source?: string;
-    message: string;
+/** A field that the server left out never hides an error: it is told at the start of the file, or with all that came. */
+export function diagnosticIn(value: Json): ServerDiagnostic {
+    const severity = jsonAt(value, "severity"), source = jsonAt(value, "source"), message = jsonAt(value, "message");
+    return {
+        range: rangeIn(jsonAt(value, "range")) ?? { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+        message: typeof message === "string" ? message : JSON.stringify(value),
+        ...(typeof severity === "number" ? { severity } : {}),
+        ...(typeof source === "string" ? { source } : {}),
+    };
 }
 
 // ─── Pending Request Tracker ────────────────────────────────────────
 
 interface PendingRequest {
-    resolve: (value: unknown) => void;
+    resolve: (value: Json | undefined) => void;
     reject: (error: Error) => void;
     timer: NodeJS.Timeout;
 }
@@ -194,7 +142,7 @@ export abstract class LspSidecarBase {
     // by raw URI: servers echo URIs back percent-encoded and normalized
     // (`My%20Project`, `d%3A`), which never string-matched NREKI's own URIs
     // and silently dropped every diagnostic (NREKI-INT-04).
-    private diagnostics = new Map<string, LspDiagnostic[]>();
+    private diagnostics = new Map<string, ServerDiagnostic[]>();
     private openedFiles = new Map<string, { uri: string; filePath: string }>();
     private docVersions = new Map<string, number>();
     /** Digest of the text last sent for each open document (see isInSync). */
@@ -364,66 +312,64 @@ export abstract class LspSidecarBase {
                 });
 
                 // Capture stderr for debugging
-                if (this.proc.stderr) {
-                    this.proc.stderr.on("data", (chunk: Buffer) => {
-                        const msg = chunk.toString("utf-8").trim();
-                        if (msg) logger.debug(`[${this.languageId}] ${msg}`);
-                    });
-                }
+                onText(this.proc.stderr, text => {
+                    const msg = text.trim();
+                    if (msg) logger.debug(`[${this.languageId}] ${msg}`);
+                });
 
                 // JSON-RPC frame parser
-                if (this.proc.stdout) {
-                    this.proc.stdout.on("data", (chunk: Buffer) => this.handleData(chunk));
-                }
+                const answers: Chunks | null = this.proc.stdout;
+                answers?.on("data", chunk => this.handleData(typeof chunk === "string" ? Buffer.from(chunk) : chunk));
 
                 // Clean exit: no redundant kill, prevent Windows ESRCH crash
                 this.proc.on("exit", () => {
                     this.cleanupState(`[NREKI] ${this.command[0]} process exited unexpectedly`);
                 });
 
-                // LSP initialize handshake (10s timeout)
-                const initializationOptions = this.initializationOptions();
-                this.request("initialize", {
-                    processId: process.pid,
-                    rootUri: this.workspaceUri,
-                    capabilities: {
-                        textDocument: {
-                            publishDiagnostics: { relatedInformation: true },
-                            // dynamicRegistration: pyright only serves pull diagnostics
-                            // to clients that accept client/registerCapability.
-                            diagnostic: { dynamicRegistration: true },
-                        },
-                    },
-                    workspaceFolders: [
-                        { uri: this.workspaceUri, name: path.basename(this.realProjectRoot) },
-                    ],
-                    ...(initializationOptions ? { initializationOptions } : {}),
-                }, 10_000)
-                    .then((initResult) => {
-                        // Detect pull diagnostics support from server capabilities
-                        const serverCaps = initResult as LspProtocolInitializeResult;
-                        if (serverCaps?.capabilities?.diagnosticProvider) {
-                            this.supportsPullDiagnostics = true;
-                            logger.info(`${this.command[0]} supports pull diagnostics (deterministic mode).`);
-                        }
-                        this.notifyLsp("initialized", {});
-                        logger.info(`${this.command[0]} sidecar booted successfully.`);
-                        resolve();
-                    })
-                    .catch((e) => {
-                        this.forceKill();
-                        reject(e);
-                    });
+                this.handshake().then(resolve, error => reject(asError(error)));
             } catch (e) {
-                const errMsg = e instanceof Error ? e.message : String(e);
+                const errMsg = messageOf(e);
                 this.cleanupState(`[NREKI] Synchronous boot failure for ${this.command[0]}: ${errMsg}`);
-                reject(e);
+                reject(asError(e));
             }
         });
     }
 
+    /** LSP initialize handshake (10s timeout). */
+    private async handshake(): Promise<void> {
+        try {
+            const initializationOptions = this.initializationOptions();
+            const initResult = await this.request("initialize", {
+                processId: process.pid,
+                rootUri: this.workspaceUri,
+                capabilities: {
+                    textDocument: {
+                        publishDiagnostics: { relatedInformation: true },
+                        // dynamicRegistration: pyright only serves pull diagnostics
+                        // to clients that accept client/registerCapability.
+                        diagnostic: { dynamicRegistration: true },
+                    },
+                },
+                workspaceFolders: [
+                    { uri: this.workspaceUri, name: path.basename(this.realProjectRoot) },
+                ],
+                ...(initializationOptions ? { initializationOptions } : {}),
+            }, 10_000);
+            // Detect pull diagnostics support from server capabilities
+            if (jsonAt(initResult, "capabilities", "diagnosticProvider")) {
+                this.supportsPullDiagnostics = true;
+                logger.info(`${this.command[0]} supports pull diagnostics (deterministic mode).`);
+            }
+            this.notifyLsp("initialized", {});
+            logger.info(`${this.command[0]} sidecar booted successfully.`);
+        } catch (e) {
+            this.forceKill();
+            throw e;
+        }
+    }
+
     /** Server-specific settings sent with `initialize` (none by default). */
-    protected initializationOptions(): Record<string, unknown> | undefined {
+    protected initializationOptions(): JsonObject | undefined {
         return undefined;
     }
 
@@ -579,7 +525,7 @@ export abstract class LspSidecarBase {
         return changed;
     }
 
-    private touch(keys: Iterable<string>): void {
+    private touch(keys: Iterable<string, void, void>): void {
         for (const key of keys) this.lastUse.set(key, ++this.useClock);
     }
 
@@ -632,8 +578,8 @@ export abstract class LspSidecarBase {
             .sort((a, b) => (this.lastUse.get(a) ?? 0) - (this.lastUse.get(b) ?? 0))
             .slice(0, excess);
         for (const key of idle) {
-            const opened = this.openedFiles.get(key)!;
-            this.notifyLsp("textDocument/didClose", { textDocument: { uri: opened.uri } });
+            const opened = this.openedFiles.get(key);
+            if (opened) this.notifyLsp("textDocument/didClose", { textDocument: { uri: opened.uri } });
             this.forgetDocument(key);
         }
     }
@@ -787,10 +733,11 @@ export abstract class LspSidecarBase {
         // mode (see handleData), so there is no fallback to "fall through" to.
         const result = await this.request("textDocument/diagnostic", {
             textDocument: { uri },
-        }, 10_000) as LspProtocolDiagnosticResult;
+        }, 10_000);
 
         // Pull response contains items directly (not via notification)
-        this.diagnostics.set(key, result?.items && Array.isArray(result.items) ? result.items : []);
+        const items = jsonAt(result, "items");
+        this.diagnostics.set(key, Array.isArray(items) ? items.map(diagnosticIn) : []);
     }
 
     /**
@@ -807,8 +754,6 @@ export abstract class LspSidecarBase {
         const uri = this.openedFiles.get(this.pathKey(filePath))?.uri ?? this.toUri(filePath);
 
         try {
-            // AUDIT FIX (Patch 5 / v10.5.9): JSON-RPC response is unknown at
-            // the type layer; cast to explicit LspProtocolCodeAction[] shape.
             const result = await this.request("textDocument/codeAction", {
                 textDocument: { uri },
                 range: diagnostic.range,
@@ -821,48 +766,45 @@ export abstract class LspSidecarBase {
                     }],
                     only: ["quickfix"],
                 },
-            }, 5_000) as LspProtocolCodeAction[] | null;
+            }, 5_000);
 
-            if (!result || !Array.isArray(result)) return [];
+            if (!Array.isArray(result)) return [];
 
             const actions: LspCodeAction[] = [];
 
             for (const action of result) {
-                if (!action.edit?.documentChanges && !action.edit?.changes) continue;
-                const edits: LspTextEdit[] = [];
-                // Decode every target URI to a real absolute path (handles %20,
-                // %3A drive colons, UTF-8). An undecodable URI poisons the whole
-                // action — a partially applied CodeAction is worse than none.
-                let undecodable = false;
-
-                const changes = action.edit?.changes || {};
-                for (const [changeUri, textEdits] of Object.entries(changes)) {
-                    const filePathFromUri = this.uriToPath(changeUri);
-                    if (filePathFromUri === null) { undecodable = true; break; }
-                    for (const te of textEdits) {
-                        edits.push({ filePath: filePathFromUri, range: te.range, newText: te.newText });
-                    }
-                }
-
-                for (const dc of action.edit?.documentChanges || []) {
-                    if (undecodable) break;
-                    if (!dc.edits) continue;
-                    const filePathFromUri = this.uriToPath(dc.textDocument?.uri || "");
-                    if (filePathFromUri === null) { undecodable = true; break; }
-                    for (const te of dc.edits) {
-                        edits.push({ filePath: filePathFromUri, range: te.range, newText: te.newText });
-                    }
-                }
-
-                if (!undecodable && edits.length > 0) {
-                    actions.push({ title: action.title || "LSP Auto-Fix", edits });
-                }
+                const edits = this.editsOf(jsonAt(action, "edit"));
+                const title = jsonAt(action, "title");
+                if (edits?.length) actions.push({ title: typeof title === "string" && title ? title : "LSP Auto-Fix", edits });
             }
 
             return actions;
         } catch {
             return [];
         }
+    }
+
+    /** The edits of a CodeAction, or null when one cannot be read: a partially applied CodeAction is worse than none. */
+    private editsOf(edit: Json | undefined): LspTextEdit[] | null {
+        const changes = jsonAt(edit, "changes"), documentChanges = jsonAt(edit, "documentChanges");
+        const byUri: Array<[uri: Json | undefined, textEdits: Json | undefined]> = isJsonObject(changes) ? Object.entries(changes) : [];
+        for (const change of Array.isArray(documentChanges) ? documentChanges : []) {
+            // Without edits it creates, renames or deletes a file.
+            const textEdits = jsonAt(change, "edits");
+            if (textEdits) byUri.push([jsonAt(change, "textDocument", "uri"), textEdits]);
+        }
+        const edits: LspTextEdit[] = [];
+        for (const [uri, textEdits] of byUri) {
+            // A real absolute path (handles %20, %3A drive colons, UTF-8).
+            const filePath = typeof uri === "string" ? this.uriToPath(uri) : null;
+            if (filePath === null || !Array.isArray(textEdits)) return null;
+            for (const textEdit of textEdits) {
+                const range = rangeIn(jsonAt(textEdit, "range")), newText = jsonAt(textEdit, "newText");
+                if (!range || typeof newText !== "string") return null;
+                edits.push({ filePath, range, newText });
+            }
+        }
+        return edits;
     }
 
     // ─── JSON-RPC Engine ────────────────────────────────────────────
@@ -902,7 +844,8 @@ export abstract class LspSidecarBase {
             this.buffer = this.buffer.subarray(bodyStart + bodyLen);
 
             try {
-                const msg = JSON.parse(bodyBuf.toString("utf-8")) as RpcIncoming;
+                const msg = JSON.parse(bodyBuf.toString("utf-8"));
+                if (!isJsonObject(msg)) continue;
 
                 if (typeof msg.method === "string") {
                     // A message WITH a method is never a response. With an id it is a
@@ -910,28 +853,32 @@ export abstract class LspSidecarBase {
                     // small integers, so treating "id we are waiting on" as "our
                     // response" resolved a pending pull with `undefined` — zero
                     // diagnostics, a silent pass (pyright sends ids 0, 1, 2…).
-                    if (msg.id !== undefined && msg.id !== null) {
+                    if (typeof msg.id === "number" || typeof msg.id === "string") {
                         this.answerServerRequest(msg.id, msg.method, msg.params);
                     } else if (msg.method === "textDocument/publishDiagnostics") {
                         // RACE CONDITION GUARD: In pull mode, ignore async push notifications.
                         // The LSP may send stale pushes after we've already received the
                         // authoritative pull response, overwriting fresh data with old data.
-                        if (!this.supportsPullDiagnostics) {
-                            const params = msg.params as { uri: string; diagnostics: LspDiagnostic[] };
-                            this.diagnostics.set(this.uriKey(params.uri), params.diagnostics);
+                        const uri = jsonAt(msg.params, "uri"), found = jsonAt(msg.params, "diagnostics");
+                        if (!this.supportsPullDiagnostics && typeof uri === "string") {
+                            // A server written in Go publishes null for a file without errors.
+                            this.diagnostics.set(this.uriKey(uri), Array.isArray(found) ? found.map(diagnosticIn) : []);
                             this.triggerSettle();
                         }
                     }
                     // Other notifications (window/logMessage, etc.) — ignore
-                } else if (typeof msg.id === "number" && this.pendingRequests.has(msg.id)) {
+                } else if (typeof msg.id === "number") {
                     // Response to a request we sent
-                    const pending = this.pendingRequests.get(msg.id)!;
+                    const pending = this.pendingRequests.get(msg.id);
+                    if (!pending) continue;
                     this.pendingRequests.delete(msg.id);
 
                     clearTimeout(pending.timer);
 
                     if (msg.error) {
-                        pending.reject(new LspRequestError(msg.error.message, msg.error.code));
+                        const message = jsonAt(msg.error, "message"), code = jsonAt(msg.error, "code");
+                        pending.reject(new LspRequestError(typeof message === "string" ? message : JSON.stringify(msg.error),
+                            typeof code === "number" ? code : undefined));
                     } else {
                         pending.resolve(msg.result);
                     }
@@ -943,12 +890,12 @@ export abstract class LspSidecarBase {
     }
 
     /** Send a JSON-RPC request and wait for response. Rejects on timeout. */
-    protected request(method: string, params: unknown, timeoutMs = 15_000): Promise<unknown> {
+    protected request(method: string, params: Json, timeoutMs = 15_000): Promise<Json | undefined> {
         if (!this.proc || this.isDead) {
             return Promise.reject(new Error(`[NREKI] ${this.command[0]} is not running`));
         }
         const id = ++this.requestId;
-        return new Promise<unknown>((resolve, reject) => {
+        return new Promise<Json | undefined>((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.pendingRequests.delete(id);
                 reject(new Error(`[NREKI] LSP request '${method}' timed out after ${timeoutMs}ms`));
@@ -962,7 +909,7 @@ export abstract class LspSidecarBase {
     }
 
     /** Send a JSON-RPC notification (no response expected). */
-    private notifyLsp(method: string, params: unknown): void {
+    private notifyLsp(method: string, params: Json): void {
         const msg: RpcNotification = { jsonrpc: "2.0", method, params };
         this.sendRaw(msg);
     }
@@ -971,10 +918,10 @@ export abstract class LspSidecarBase {
      * Answer a request the server sent. An unanswered request can stall the
      * server (pyright awaits client/registerCapability before it serves pulls).
      */
-    private answerServerRequest(id: number | string, method: string, params: unknown): void {
+    private answerServerRequest(id: number | string, method: string, params: Json | undefined): void {
         if (method === "workspace/configuration") {
             // One entry per requested section; null = "use your default".
-            const items = (params as { items?: unknown[] } | undefined)?.items;
+            const items = jsonAt(params, "items");
             this.sendRaw({ jsonrpc: "2.0", id, result: Array.isArray(items) ? items.map(() => null) : [] });
         } else if (ACKNOWLEDGED_SERVER_REQUESTS.has(method)) {
             this.sendRaw({ jsonrpc: "2.0", id, result: null });

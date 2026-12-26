@@ -6,10 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { NrekiDB } from "../src/database.js";
 import { detectMode, detectModeAsync } from "../src/detect-mode.js";
-import { isPermissionError, ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
+import { isPermissionError } from "../src/utils/errors.js";
+import { ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 const user = os.userInfo().username;
 const denied: Array<{ target: string; mode: number }> = [];
@@ -81,7 +82,7 @@ describe("subtrees and files the process cannot read", () => {
         finally { db.close(); }
     };
     const answers = async (engine: NrekiEngine, query: string) => {
-        const deps = { engine } as RouterDependencies;
+        const deps = partsOf(engine);
         return [
             (await handleContext({ action: "context", query }, deps)).content[0].text,
             (await handleSearch({ action: "search", query }, deps)).content[0].text,

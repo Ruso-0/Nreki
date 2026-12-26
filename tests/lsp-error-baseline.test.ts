@@ -8,7 +8,7 @@
  * The mock server's "marker_errors" scenario derives errors from the text
  * (ERR / NEEDS+DEF / USES+IMPORT, see tests/mock-lsp-server.ts).
  */
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -17,13 +17,14 @@ import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
 import { countErrors, errorsBeyondBaseline } from "../src/kernel/error-baseline.js";
 import { buildValidationBanner } from "../src/handlers/code/validation-banner.js";
+import type { Json } from "../src/utils/json.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mockServerPath = path.resolve(__dirname, "mock-lsp-server.ts");
 const tsxCli = path.resolve(__dirname, "..", "node_modules", "tsx", "dist", "cli.mjs");
 
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!(); });
+afterEach(async () => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) await clean(); });
 
 function tmp(files: Record<string, string>): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-lsp-baseline-"));
@@ -33,6 +34,16 @@ function tmp(files: Record<string, string>): string {
 }
 
 class MockLspSidecar extends LspSidecarBase {
+    /** The methods it asked the server for, and what the next request fails with. */
+    readonly asked: string[] = [];
+    failure?: Error;
+    protected override async request(method: string, params: Json, timeoutMs?: number): Promise<Json | undefined> {
+        this.asked.push(method);
+        const { failure } = this;
+        this.failure = undefined;
+        if (failure) throw failure;
+        return super.request(method, params, timeoutMs);
+    }
     /** push = a server that refuses pulls and publishes diagnostics after each change. */
     constructor(projectRoot: string, push = false) {
         super(projectRoot, [process.execPath, tsxCli, mockServerPath], "mock", {
@@ -63,12 +74,12 @@ describe("LspSidecarBase.baselineErrors", () => {
         const sidecar = new MockLspSidecar(dir);
         cleanups.push(() => sidecar.shutdown());
         await sidecar.boot();
-        const spy = vi.spyOn(sidecar as unknown as { request: (method: string) => Promise<unknown> }, "request");
+        const before = sidecar.asked.length;
         return {
             sidecar,
             file: path.join(dir, "a.py"),
-            pulls: () => spy.mock.calls.filter(c => c[0] === "textDocument/diagnostic").length,
-            failNextRequest: () => { spy.mockRejectedValueOnce(new Error("pull timed out")); },
+            pulls: () => sidecar.asked.slice(before).filter(method => method === "textDocument/diagnostic").length,
+            failNextRequest: () => { sidecar.failure = new Error("pull timed out"); },
         };
     }
 

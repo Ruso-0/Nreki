@@ -24,6 +24,7 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { isJsonObject, type Json, type JsonObject } from "../utils/json.js";
 import { unsafeWriteTarget } from "../utils/path-jail.js";
 
 export const RECEIPT_TTL_MS = 2 * 60 * 60 * 1000;
@@ -38,8 +39,8 @@ const TOKEN = /^[a-f0-9]{64}$/;
 const HEX_MAC = /^[a-f0-9]{64}$/;
 
 /** A Claude Code session id as the hook payload and CLAUDE_CODE_SESSION_ID spell it. */
-export const isClientSessionId = (value: unknown): value is string => typeof value === "string" && SESSION_ID.test(value);
-export const isToolUseId = (value: unknown): value is string => typeof value === "string" && TOOL_USE_ID.test(value);
+export const isClientSessionId = (value: Json | undefined): value is string => typeof value === "string" && SESSION_ID.test(value);
+export const isToolUseId = (value: Json | undefined): value is string => typeof value === "string" && TOOL_USE_ID.test(value);
 
 const sha256 = (text: string): string => crypto.createHash("sha256").update(text).digest("hex");
 
@@ -52,18 +53,18 @@ export const receiptFileKey = (key: string): string => sha256(`nreki-file:${key}
 export const bindingFileName = (toolUseId: string): string => `${sha256(`nreki-binding:${toolUseId}`).slice(0, 32)}.json`;
 
 /** HMAC of a record's fields under one server's read token; the hook computes the same. */
-export function recordMac(token: string, purpose: "receipt" | "binding", fields: readonly unknown[]): string {
+export function recordMac(token: string, purpose: "receipt" | "binding", fields: readonly (Json | undefined)[]): string {
     return crypto.createHmac("sha256", Buffer.from(token, "hex"))
         .update(`nreki:${purpose}:v1\n`)
         .update(JSON.stringify(fields))
         .digest("hex");
 }
 
-function macVerifies(token: string, purpose: "receipt" | "binding", fields: readonly unknown[], macs: unknown): boolean {
-    if (!macs || typeof macs !== "object" || Array.isArray(macs)) return false;
+function macVerifies(token: string, purpose: "receipt" | "binding", fields: readonly (Json | undefined)[], macs: Json | undefined): boolean {
+    if (!isJsonObject(macs)) return false;
     const id = tokenId(token);
-    if (!Object.prototype.hasOwnProperty.call(macs, id)) return false;
-    const got = (macs as Record<string, unknown>)[id];
+    if (!Object.hasOwn(macs, id)) return false;
+    const got = macs[id];
     if (typeof got !== "string" || !HEX_MAC.test(got)) return false;
     const a = Buffer.from(got, "hex");
     const b = Buffer.from(recordMac(token, purpose, fields), "hex");
@@ -71,25 +72,25 @@ function macVerifies(token: string, purpose: "receipt" | "binding", fields: read
 }
 
 /** A small regular file's JSON object; null for anything else (a link, a folder, a big or broken file). */
-function readRecord(file: string): Record<string, unknown> | null {
+function readRecord(file: string): JsonObject | null {
     try {
         const st = fs.lstatSync(file);
         if (!st.isFile() || st.size > MAX_RECORD_BYTES) return null;
-        const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        return isJsonObject(parsed) ? parsed : null;
     } catch {
         return null;
     }
 }
 
-const fresh = (at: unknown, ttl: number, now: number): at is number =>
+const fresh = (at: Json | undefined, ttl: number, now: number): at is number =>
     typeof at === "number" && Number.isFinite(at) && at <= now + CLOCK_SKEW_MS && now - at <= ttl;
 
-function lineRange(value: unknown): [number, number] | null {
+function lineRange(value: Json | undefined): [number, number] | null {
     if (!Array.isArray(value) || value.length !== 2) return null;
-    const [s, e] = value as unknown[];
-    return Number.isSafeInteger(s) && Number.isSafeInteger(e) && (s as number) >= 1 && (e as number) >= (s as number)
-        ? [s as number, e as number] : null;
+    const [s, e] = value;
+    return typeof s === "number" && typeof e === "number" && Number.isSafeInteger(s) && Number.isSafeInteger(e) && s >= 1 && e >= s
+        ? [s, e] : null;
 }
 
 export function mergeRanges(ranges: ReadonlyArray<[number, number]>): Array<[number, number]> {
@@ -153,10 +154,10 @@ export function consumeToolUseBinding(root: string, toolUseId: string, token: st
     const rec = readRecord(file);
     if (!rec) return null;
     try { fs.unlinkSync(file); } catch { /* another reader got it, or it is gone */ }
-    const ok = rec.v === 1 && rec.toolUseId === toolUseId && isClientSessionId(rec.session)
+    const { session } = rec;
+    return rec.v === 1 && rec.toolUseId === toolUseId && isClientSessionId(session)
         && fresh(rec.at, BINDING_TTL_MS, now)
-        && macVerifies(token, "binding", [toolUseId, rec.session, rec.at], rec.macs);
-    return ok ? rec.session as string : null;
+        && macVerifies(token, "binding", [toolUseId, session, rec.at], rec.macs) ? session : null;
 }
 
 /**

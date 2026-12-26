@@ -12,6 +12,21 @@ import { spawn } from "child_process";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
+import { z } from "zod";
+import { onText } from "../dist/utils/chunks.js";
+import { messageOf } from "../dist/utils/errors.js";
+
+/** @typedef {import("../src/utils/json.js").Json} Json */
+/** @typedef {import("../src/utils/json.js").JsonObject} JsonObject */
+/** @typedef {"PASS" | "FAIL" | "SKIP"} Status */
+/** @typedef {{ timeMs?: number, note?: string }} Details */
+
+// What is read of the server's replies.
+const Reply = z.object({ id: z.union([z.number(), z.string()]).optional(), result: z.json().optional(),
+    error: z.object({ code: z.number(), message: z.string() }).optional() });
+const InitResult = z.object({ serverInfo: z.object({ name: z.string(), version: z.string() }).optional() });
+const ToolList = z.object({ tools: z.array(z.object({ name: z.string() })).optional() });
+const ToolResult = z.object({ content: z.array(z.object({ text: z.string().optional() })).optional() });
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const NREKI_ROOT = path.resolve(__dirname, "..");
@@ -27,12 +42,17 @@ const C = {
 // ─── MCP Client (NDJSON over stdio) ─────────────────────────────────
 class McpTestClient {
     constructor() {
+        /** @type {import("child_process").ChildProcessWithoutNullStreams | null} */
         this.proc = null;
+        /** @type {string} */
         this.buffer = "";
+        /** @type {number} */
         this.requestId = 0;
+        /** @type {Map<string | number, { resolve: (result: Json | undefined) => void, reject: (error: Error) => void }>} */
         this.pending = new Map();
     }
 
+    /** @returns {Promise<z.infer<typeof InitResult>>} */
     async start() {
         return new Promise((resolve, reject) => {
             this.proc = spawn("node", [path.join(NREKI_ROOT, "dist", "index.js")], {
@@ -43,13 +63,13 @@ class McpTestClient {
 
             this.proc.stderr.on("data", () => { }); // suppress stderr
 
-            this.proc.stdout.on("data", (data) => {
-                this.buffer += data.toString("utf-8");
+            onText(this.proc.stdout, text => {
+                this.buffer += text;
                 this._processBuffer();
             });
 
-            this.proc.on("error", (err) => reject(err));
-            this.proc.on("exit", (code) => {
+            this.proc.on("error", (/** @type {Error} */ err) => reject(err));
+            this.proc.on("exit", (/** @type {number | null} */ code) => {
                 for (const [, { reject: r }] of this.pending) {
                     r(new Error(`Process exited with code ${code}`));
                 }
@@ -66,21 +86,24 @@ class McpTestClient {
                     });
                     // Send initialized notification (no id = notification)
                     this._write({ jsonrpc: "2.0", method: "notifications/initialized" });
-                    resolve(initResult);
+                    resolve(InitResult.parse(initResult));
                 } catch (err) {
-                    reject(err);
+                    reject(err instanceof Error ? err : new Error(String(err)));
                 }
             }, 1000);
         });
     }
 
+    /** @param {JsonObject} obj */
     _write(obj) {
         // MCP SDK uses NDJSON: JSON line followed by \n
         const line = JSON.stringify(obj) + "\n";
+        if (!this.proc) throw new Error("The MCP server is not running");
         this.proc.stdin.write(line);
     }
 
     _processBuffer() {
+        /** @type {number} */
         let newlineIdx;
         while ((newlineIdx = this.buffer.indexOf("\n")) !== -1) {
             const line = this.buffer.slice(0, newlineIdx).replace(/\r$/, "");
@@ -89,9 +112,10 @@ class McpTestClient {
             if (!line.trim()) continue;
 
             try {
-                const msg = JSON.parse(line);
-                if (msg.id !== undefined && this.pending.has(msg.id)) {
-                    const { resolve, reject } = this.pending.get(msg.id);
+                const msg = Reply.parse(JSON.parse(line));
+                const waiting = msg.id !== undefined ? this.pending.get(msg.id) : undefined;
+                if (msg.id !== undefined && waiting) {
+                    const { resolve, reject } = waiting;
                     this.pending.delete(msg.id);
                     if (msg.error) {
                         reject(new Error(`MCP error ${msg.error.code}: ${msg.error.message}`));
@@ -105,6 +129,7 @@ class McpTestClient {
         }
     }
 
+    /** @param {string} method @param {JsonObject} params @returns {Promise<Json | undefined>} */
     send(method, params, timeoutMs = 180000) {
         return new Promise((resolve, reject) => {
             const id = ++this.requestId;
@@ -119,12 +144,13 @@ class McpTestClient {
         });
     }
 
+    /** @param {string} name @param {JsonObject} args */
     async callTool(name, args = {}) {
-        return this.send("tools/call", { name, arguments: args });
+        return ToolResult.parse(await this.send("tools/call", { name, arguments: args }));
     }
 
     async listTools() {
-        return this.send("tools/list", {});
+        return ToolList.parse(await this.send("tools/list", {}));
     }
 
     stop() {
@@ -136,9 +162,11 @@ class McpTestClient {
 }
 
 // ─── Test Runner ────────────────────────────────────────────────────
+/** @type {(Details & { phase: string, name: string, status: Status })[]} */
 const allResults = [];
 let totalTests = 0, passed = 0, failed = 0, skipped = 0;
 
+/** @param {string} phase @param {string} name @param {Status} status @param {Details} details */
 function record(phase, name, status, details = {}) {
     totalTests++;
     allResults.push({ phase, name, status, ...details });
@@ -154,6 +182,7 @@ function record(phase, name, status, details = {}) {
     console.log(`  ${icon} ${name}${t}${n}`);
 }
 
+/** @param {McpTestClient} client @param {string} tool @param {JsonObject} args */
 async function call(client, tool, args = {}) {
     const start = Date.now();
     const result = await client.callTool(tool, args);
@@ -579,8 +608,8 @@ async function main() {
         try { fs.rmSync(path.join(SICAEP_ROOT, ".nreki"), { recursive: true, force: true }); } catch { /* ignore */ }
 
     } catch (err) {
-        console.error(`\n${C.red}FATAL ERROR: ${err.message}${C.reset}`);
-        console.error(err.stack);
+        console.error(`\n${C.red}FATAL ERROR: ${messageOf(err)}${C.reset}`);
+        console.error(err instanceof Error ? err.stack : undefined);
         client.stop();
     }
 
@@ -589,6 +618,7 @@ async function main() {
     console.log(`${C.bold}${C.cyan}║                    TEST SUMMARY                       ║${C.reset}`);
     console.log(`${C.bold}${C.cyan}╚═══════════════════════════════════════════════════════╝${C.reset}\n`);
 
+    /** @type {Record<string, { pass: number, fail: number, skip: number, total: number }>} */
     const phaseMap = {};
     for (const r of allResults) {
         if (!phaseMap[r.phase]) phaseMap[r.phase] = { pass: 0, fail: 0, skip: 0, total: 0 };

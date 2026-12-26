@@ -16,6 +16,7 @@ import type { McpToolResponse } from "../router.js";
 import { filterTerminalOutput } from "../terminal-filter.js";
 import { latencyTracker } from "../utils/latency-tracker.js";
 import { estimateTokens } from "../utils/token-estimator.js";
+import { messageOf } from "../utils/errors.js";
 
 /** Time and size of every tool call, for nreki_guard status (never throws). */
 function recordCall(toolAction: string, startedAt: number, response: McpToolResponse): void {
@@ -257,7 +258,7 @@ export function wrapWithCircuitBreaker(
             response = {
                 content: [{
                     type: "text" as const,
-                    text: `Fatal tool error: ${(err as Error).message}`,
+                    text: `Fatal tool error: ${messageOf(err)}`,
                 }],
                 isError: true,
             };

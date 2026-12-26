@@ -76,6 +76,9 @@ function emitOrDiscard(s: string): string | null {
     return s;
 }
 
+/** `Name` of `ns.Name`. */
+const lastPart = (name: string): string => name.slice(name.lastIndexOf(".") + 1).trim();
+
 /**
  * Unwrap a type expression string applying the conservative whitelist.
  * Operates on a single type token (no unions, no intersections).
@@ -97,12 +100,9 @@ export function unwrapHeuristic(typeStr: string, depth: number = 0): string | nu
 
     const ltIdx = s.indexOf("<");
     if (ltIdx === -1) {
-        let head = s;
-        if (head.includes(".")) head = head.split(".").pop()!.trim();
-        return emitOrDiscard(head);
+        return emitOrDiscard(lastPart(s));
     }
-    let head = s.slice(0, ltIdx).trim();
-    if (head.includes(".")) head = head.split(".").pop()!.trim();
+    const head = lastPart(s.slice(0, ltIdx).trim());
     const rgIdx = s.lastIndexOf(">");
     if (rgIdx === -1) {
         return emitOrDiscard(head);
@@ -203,7 +203,7 @@ export function splitSignatureIO(rawCode: string): {
         }
         if (ch === '"' || ch === "'" || ch === "`") {
             append(ch);
-            inString = ch as ('"' | "'" | "`");
+            inString = ch;
             i++;
             continue;
         }

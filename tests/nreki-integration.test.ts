@@ -5,6 +5,7 @@ import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { semanticEdit, batchSemanticEdit } from "../src/semantic-edit.js";
+import { defined } from "./defined.js";
 
 function createTempProject(files: Record<string, string>): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-integ-"));
@@ -103,7 +104,7 @@ describe("NREKI Integration - Full Zero-Disk-Touch Path", () => {
 
         expect(result.safe).toBe(false);
         expect(result.structured).toBeDefined();
-        expect(result.structured!.length).toBeGreaterThan(0);
+        expect(defined(result.structured).length).toBeGreaterThan(0);
 
         await kernel.rollbackAll();
 
@@ -130,7 +131,7 @@ describe("NREKI Integration - Full Zero-Disk-Touch Path", () => {
 
         expect(result.success).toBe(true);
         expect(result.vfs).toBeDefined();
-        expect(result.vfs!.size).toBeGreaterThan(0);
+        expect(defined(result.vfs).size).toBeGreaterThan(0);
 
         // Disk unchanged
         expect(fs.readFileSync(path.join(dir, "auth.ts"), "utf-8")).toBe(authOriginal);

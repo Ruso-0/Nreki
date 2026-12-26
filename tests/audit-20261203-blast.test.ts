@@ -5,7 +5,7 @@
  * POSIX paths, so a changed signature lost its importer warning. It now uses
  * the same resolution as the batch's own file list.
  */
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -13,9 +13,10 @@ import { handleBatchEdit } from "../src/handlers/code/edit.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import type { RouterDependencies } from "../src/router.js";
+import { editingParts } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 let parser: ASTParser;
 let sandbox: AstSandbox;
@@ -37,22 +38,7 @@ function project(): string {
 
 /** The engine side of the dependency graph: keyed by project-relative POSIX paths. */
 function deps(dir: string): RouterDependencies {
-    const importedBy: Record<string, string[]> = { "src/models.ts": ["src/use.ts"] };
-    return {
-        engine: {
-            initialize: async () => {},
-            getProjectRoot: () => dir,
-            getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
-            findDependents: async (rel: string) => importedBy[rel.replace(/\\/g, "/")] ?? [],
-            getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
-        },
-        sandbox,
-        nrekiMode: "syntax",
-    } as unknown as RouterDependencies;
+    return editingParts(dir, { parser, sandbox }, { "src/models.ts": ["src/use.ts"] }, { nrekiMode: "syntax" });
 }
 
 const textOf = (r: { content: Array<{ text?: string }> }) => r.content.map(c => c.text ?? "").join("\n");

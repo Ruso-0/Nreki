@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 // The file changes on disk while the index still holds the old bytes (no watcher runs here),
 // so context re-indexes it and must find the asked symbol in the new version.
@@ -25,7 +25,7 @@ export class ${betaClass} {
 }
 `;
     const context = async (query: string) =>
-        (await handleContext({ action: "context", query }, { engine } as RouterDependencies)).content[0].text;
+        (await handleContext({ action: "context", query }, partsOf(engine))).content[0].text;
 
     beforeEach(() => {
         root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-remap-"));

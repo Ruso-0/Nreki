@@ -5,7 +5,7 @@
 // Uso:
 //   npx tsx scripts/autopsy-extract.ts <suspects.json> <N> [--counts-only]
 
-import { readFileSync } from "node:fs";
+import { readSuspects, type Suspect } from "./suspects-file.js";
 
 const RESERVED_INITIAL = new Set([
     "typeof", "asserts", "keyof", "infer", "extends",
@@ -31,30 +31,11 @@ function classify(t: string, oracleEmpty: boolean): Cat {
     return "F";
 }
 
-interface Suspect {
-    file: string;
-    symbol: string;
-    line: number;
-    tsx_consumes: string[];
-    tsx_produces: string[];
-    tsc_consumes: string[];
-    tsc_produces: string[];
-    spurious_consumes: string[];
-    spurious_produces: string[];
-}
-
-interface SuspectsFile {
-    corpus: string;
-    zone: string;
-    total_suspects: number;
-    suspects: Suspect[];
-}
-
 const path = process.argv[2];
 const n = parseInt(process.argv[3] ?? "15");
 const countsOnly = process.argv.includes("--counts-only");
 
-const data = JSON.parse(readFileSync(path, "utf-8")) as SuspectsFile;
+const data = readSuspects(path);
 
 const buckets: Record<Cat, Suspect[]> = { A: [], B: [], C: [], D: [], E: [], F: [] };
 

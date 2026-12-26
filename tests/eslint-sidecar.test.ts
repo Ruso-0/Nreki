@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import { ReactEslintSidecar } from "../src/eslint-sidecar.js";
 
 describe("React ESLint Sidecar — v10.12.0", () => {
@@ -130,15 +130,14 @@ export function Good({ items }: Props) {
     it("writes nothing to stdout (it would corrupt the MCP JSON-RPC stream)", async () => {
         const fresh = new ReactEslintSidecar();
         const writes: string[] = [];
-        const original = process.stdout.write.bind(process.stdout);
-        process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+        const stdout = vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
             writes.push(String(chunk));
             return true;
-        }) as typeof process.stdout.write;
+        });
         try {
             await fresh.validate(`export const L = ({ items }) => <ul>{items.map(i => <li>{i}</li>)}</ul>;`, "stdout.tsx");
         } finally {
-            process.stdout.write = original;
+            stdout.mockRestore();
         }
         expect(writes).toEqual([]);
     });

@@ -28,6 +28,8 @@ import { isTestFile } from "../ground-truth.js";
 import { computeTokenCost, payloadTokens } from "../utils/tokenizer.js";
 import { logger } from "../../../src/utils/logger.js";
 import { lineAtOffset } from "../utils/chunks.js";
+import { z } from "zod";
+import { messageOf } from "../../../src/utils/errors.js";
 
 export const VOYAGE_MODEL = "voyage-code-3";
 export const VOYAGE_API_URL = "https://api.voyageai.com/v1/embeddings";
@@ -113,12 +115,13 @@ const BACKOFF_SCHEDULE_MS = [2000, 4000, 8000];
 
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx"]);
 
-interface VoyageEmbedResponse {
-    object: string;
-    data: Array<{ object: string; embedding: number[]; index: number }>;
-    model: string;
-    usage: { total_tokens: number };
-}
+const embedResponse = z.object({
+    object: z.string(),
+    data: z.array(z.object({ object: z.string(), embedding: z.array(z.number()), index: z.number() })),
+    model: z.string(),
+    usage: z.object({ total_tokens: z.number() }),
+});
+type VoyageEmbedResponse = z.infer<typeof embedResponse>;
 
 function sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -243,7 +246,7 @@ async function embedBatchWithRetry(
         });
 
         if (res.ok) {
-            return (await res.json()) as VoyageEmbedResponse;
+            return embedResponse.parse(await res.json());
         }
 
         if (res.status === 401 || res.status === 403) {
@@ -511,7 +514,7 @@ export async function runVoyage(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: emptyTokenCost,
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     }
 }

@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../src/search/embedding-input.js", async importOriginal => {
-    const actual = await importOriginal<typeof import("../src/search/embedding-input.js")>();
+vi.mock(import("../src/search/embedding-input.js"), async importOriginal => {
+    const actual = await importOriginal();
     return { ...actual, embeddingHash: vi.fn(actual.embeddingHash) };
 });
 

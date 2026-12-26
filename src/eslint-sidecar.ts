@@ -11,11 +11,14 @@
  * same REACT-* codes.
  */
 
+import type { ESLint } from "eslint";
 import path from "path";
 import * as ts from "typescript";
 import { logger } from "./utils/logger.js";
+import { readJson } from "./kernel/project-config.js";
 import type { NrekiStructuredError } from "./kernel/types.js";
 import { nrekiA11yPlugin } from "./eslint-alt-text.js";
+import { messageOf } from "./utils/errors.js";
 
 // Anti-Sweep for the rules below lives in utils/suppression-guard.ts (it checks
 // what an edit ADDS, so legacy suppressions never block unrelated edits).
@@ -40,6 +43,24 @@ function nearestJsxConfig(dir: string): string | undefined {
         if (parent === dir) return undefined;
         dir = parent;
     }
+}
+
+const fieldsOf = (node: ts.Expression | undefined): Array<[name: string, value: ts.Expression]> =>
+    node && ts.isObjectLiteralExpression(node) ? node.properties.filter(ts.isPropertyAssignment).flatMap(
+        ({ name, initializer }): Array<[string, ts.Expression]> => {
+            const label = ts.isComputedPropertyName(name) && ts.isStringLiteral(name.expression) ? name.expression : name;
+            return ts.isStringLiteralLike(label) || ts.isIdentifier(label) ? [[label.text, initializer]] : [];
+        }) : [];
+
+/**
+ * The packages that a package.json lists, as TypeScript reads JSON: neither a comment nor a merge still to be solved
+ * hides them. With characters too many around its object, TypeScript gives a list that holds it.
+ */
+function packagesListedIn(manifest: string): string[] {
+    const root = readJson(manifest);
+    const written = new Map(fieldsOf(root && ts.isArrayLiteralExpression(root) ? root.elements.find(ts.isObjectLiteralExpression) : root));
+    return ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
+        .flatMap(list => fieldsOf(written.get(list)).map(([name]) => name));
 }
 
 function usesReactJsx(content: string, file: string): boolean {
@@ -87,9 +108,7 @@ function usesReactJsx(content: string, file: string): boolean {
     if (otherImport) return false;
     const manifest = ts.findConfigFile(dir, ts.sys.fileExists, "package.json");
     if (!manifest) return true;
-    const pkg = ts.readConfigFile(manifest, ts.sys.readFile).config;
-    const packages = Object.keys({ ...pkg?.dependencies, ...pkg?.devDependencies, ...pkg?.peerDependencies,
-        ...pkg?.optionalDependencies });
+    const packages = packagesListedIn(manifest);
     return packages.some(isReactModule) || !packages.some(name => name === "hono" || isOtherJsxModule(name));
 }
 
@@ -143,7 +162,7 @@ const SUPPORTED_EXTS = new Set([
 const MAX_FILE_SIZE = 150_000;
 
 export class ReactEslintSidecar {
-    private eslint: any = null;
+    private eslint: ESLint | null = null;
     private initPromise: Promise<void> | null = null;
     private initialized = false;
 
@@ -158,8 +177,7 @@ export class ReactEslintSidecar {
 
             const pluginReactX = (await import("eslint-plugin-react-x")).default;
             // CommonJS interop: react-hooks exposes .default
-            const reqHooks = await import("eslint-plugin-react-hooks");
-            const pluginReactHooks = (reqHooks as any).default || reqHooks;
+            const { meta, rules } = (await import("eslint-plugin-react-hooks")).default;
 
             this.eslint = new ESLint({
                 // useEslintrc fue removido en ESLint 9. NO incluir.
@@ -171,7 +189,7 @@ export class ReactEslintSidecar {
                     ],
                     languageOptions: {
                         // Sin tsParser, TSX con interface/genéricos tira fatal parse error
-                        parser: tsParserModule as any,
+                        parser: tsParserModule,
                         parserOptions: {
                             ecmaFeatures: { jsx: true },
                             sourceType: "module",
@@ -180,7 +198,7 @@ export class ReactEslintSidecar {
                     },
                     plugins: {
                         "react-x": pluginReactX,
-                        "react-hooks": pluginReactHooks,
+                        "react-hooks": { meta, rules },
                         "nreki-a11y": nrekiA11yPlugin
                     },
                     // A fixed version: no detection from the user's node_modules,
@@ -203,7 +221,7 @@ export class ReactEslintSidecar {
         } catch (err) {
             // Reset para permitir retry si fue I/O transitorio
             this.initPromise = null;
-            logger.error(`ESLint shield failed to initialize: ${(err as Error).message}`);
+            logger.error(`ESLint shield failed to initialize: ${messageOf(err)}`);
             throw err;
         }
     }
@@ -234,7 +252,7 @@ export class ReactEslintSidecar {
             // The fixed config only needs the extension. ESLint ignores absolute files outside its cwd.
             const posixFilePath = 'nreki-lint' + ext;
 
-            let timeoutId: NodeJS.Timeout;
+            let timeoutId: NodeJS.Timeout | undefined;
             const lintTask = this.eslint.lintText(content, { filePath: posixFilePath });
 
             // Previene UnhandledPromiseRejection si lintTask falla después del timeout
@@ -244,15 +262,15 @@ export class ReactEslintSidecar {
                 timeoutId = setTimeout(() => reject(new Error("ESLint timeout (>3s)")), 3000);
             });
 
-            let results: any;
+            let results: ESLint.LintResult[];
             try {
                 results = await Promise.race([lintTask, timeoutTask]);
             } finally {
                 // Cleanup del timer para no contaminar event loop en batch de 50+ edits
-                clearTimeout(timeoutId!);
+                clearTimeout(timeoutId);
             }
 
-            if (!results || results.length === 0) return [];
+            if (results.length === 0) return [];
 
             const errors: NrekiStructuredError[] = [];
             for (const msg of results[0].messages) {
@@ -273,7 +291,7 @@ export class ReactEslintSidecar {
             return errors;
 
         } catch (err) {
-            logger.warn(`ESLint validation bypassed on ${path.basename(filePath)}: ${(err as Error).message}`);
+            logger.warn(`ESLint validation bypassed on ${path.basename(filePath)}: ${messageOf(err)}`);
             return [];  // Fail-open: no bloqueamos si el linter colapsa
         }
     }

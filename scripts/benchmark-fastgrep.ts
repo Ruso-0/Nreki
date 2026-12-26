@@ -151,4 +151,4 @@ async function main() {
     try { fs.unlinkSync(path.join(ROOT, ".nreki-benchmark-fg.vec")); } catch {}
 }
 
-main().catch(e => { console.error(e); process.exit(1); });
+try { await main(); } catch (e) { console.error(e); process.exit(1); }

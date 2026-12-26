@@ -12,6 +12,8 @@ import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { classifyAndGenerateShadow } from "../src/hologram/shadow-generator.js";
 import { signState } from "../src/utils/trust.js";
 import * as crypto from "crypto";
+import { codeOf } from "../src/utils/errors.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const toPosix = (p: string) => path.normalize(p).replace(/\\/g, "/");
@@ -31,7 +33,7 @@ function writeFiles(dir: string, files: Record<string, string>): void {
     }
 }
 
-function makeProject(files: Record<string, string>, compilerOptions: Record<string, unknown> = {}, dir?: string): string {
+function makeProject(files: Record<string, string>, compilerOptions: JsonObject = {}, dir?: string): string {
     const root = dir ?? mkTmp("nreki-audit-");
     fs.mkdirSync(root, { recursive: true });
     writeFiles(root, files);
@@ -59,8 +61,7 @@ function signedWal(root: string, pid: number | undefined, files: Array<{ target:
 }
 
 afterEach(() => {
-    while (tmpDirs.length > 0) {
-        const d = tmpDirs.pop()!;
+    for (let d = tmpDirs.pop(); d; d = tmpDirs.pop()) {
         try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
     }
 });
@@ -170,7 +171,7 @@ describe("SEC-02: auto-heal write targets are jailed", () => {
         const dir = makeProject({ "src/a.ts": "export const a = 1;\n" }, {}, path.join(base, "project"));
         const kernel = new NrekiKernel();
         kernel.boot(dir);
-        const can = (p: string): boolean => (kernel as any).isHealWritable(toPosix(p));
+        const can = (p: string): boolean => kernel["isHealWritable"](toPosix(p));
 
         expect(can(path.join(dir, "src", "a.ts"))).toBe(true);
         expect(can(path.join(dir, "src", "new-file.ts"))).toBe(true);
@@ -186,7 +187,7 @@ describe("SEC-02: auto-heal write targets are jailed", () => {
             fs.symlinkSync(outside, path.join(dir, "linked"), "junction");
             expect(can(path.join(dir, "linked", "x.ts"))).toBe(false);
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+            if (codeOf(err) !== "EPERM") throw err;
             // Reported as skipped, not green: the symlink half did not run.
             ctx.skip("cannot create a junction/symlink here (EPERM)");
         }
@@ -367,7 +368,7 @@ describe("kernel helpers hardened by the audit", () => {
         const dir = makeProject({ "a.ts": "export const a = 1;\n" });
         const kernel = new NrekiKernel();
         kernel.boot(dir);
-        const off = (c: string, l: number, ch: number): number => (kernel as any).getLspOffset(c, l, ch);
+        const off = (c: string, l: number, ch: number): number => kernel["getLspOffset"](c, l, ch);
 
         const text = "ab\r\ncdef\r\nlast";
         expect(off(text, 0, 99)).toBe(2);          // never past "ab", never splits \r\n
@@ -382,11 +383,13 @@ describe("kernel helpers hardened by the audit", () => {
         const kernel = new NrekiKernel();
         kernel.boot(dir, "project");
         const a = toPosix(path.join(dir, "a.ts"));
-        const version = (): string => (kernel as any).tsBackend.vfsAdapter.getScriptVersion(a);
+        const version = (): string | undefined => kernel["tsBackend"]["vfsAdapter"]?.getScriptVersion(a);
 
         const before = version();
+        expect(before).toBeDefined();
         await kernel.interceptAtomicBatch([{ targetFile: a, proposedContent: "export const a = 2;\n" }]);
         await kernel.commitToDisk();
+        expect(version()).toBeDefined();
         expect(version()).not.toBe(before);
     });
 
@@ -395,9 +398,10 @@ describe("kernel helpers hardened by the audit", () => {
         const kernel = new NrekiKernel();
         kernel.boot(dir);
         const secret = toPosix(path.join(dir, "config.env.ts"));
-        const adapter = (kernel as any).tsBackend.vfsAdapter;
+        const adapter = kernel["tsBackend"]["vfsAdapter"];
         expect(kernel.host.fileExists(secret)).toBe(false);
-        expect(adapter.getScriptSnapshot(secret)).toBeUndefined();
+        expect(adapter).toBeDefined();
+        expect(adapter?.getScriptSnapshot(secret)).toBeUndefined();
     });
 
     it("reports which semantic checker covers a file (GAR-01)", () => {

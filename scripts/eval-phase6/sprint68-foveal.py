@@ -25,8 +25,12 @@ Outputs:
 import json
 import sys
 from pathlib import Path
+from statistics import mean, median
+from typing import TypedDict
 
 import tiktoken
+
+from recorded_runs import first_rank, read_tasks
 
 ROOT = Path(__file__).resolve().parents[2]
 FULL = ROOT / "results-c4b-full.json"
@@ -35,6 +39,20 @@ OUT_JSON = ROOT / "scripts" / "eval-phase6" / "sprint68-foveal.json"
 OUT_MD = ROOT / "scripts" / "eval-phase6" / "sprint68-foveal.md"
 
 ENC = tiktoken.get_encoding("cl100k_base")
+
+
+class Foveal(TypedDict):
+    compressed_tokens_total: float
+    raw_tokens_total: int
+    ideal_compression_ratio_global: float
+    ideal_savings_pct_global: float
+    ratio_per_task_mean: float
+    ratio_per_task_median: float
+    recall_at_5: float
+    effective_savings_pct: float
+    n_tasks_in_ratio: int
+    n_files_measured: int
+    n_files_missing_on_disk: int
 
 
 def slug_to_task_dir(repo: str, pull_number: int) -> Path:
@@ -53,40 +71,33 @@ def read_raw_tokens(path: Path) -> int | None:
     return len(ENC.encode(text))
 
 
-def analyze():
-    with open(FULL, encoding="utf-8") as f:
-        full = json.load(f)
-    tasks = full["per_task"]
+def analyze() -> None:
+    tasks = read_tasks(FULL)
 
     # Only nreki-mbf-on is the pure foveal isolation. hybrid-rrf mixes
     # foveal-on-NREKI-half with raw-file slices from the BM25 half and is
     # not a clean foveal measurement; reported separately if needed.
     runners_under_test = ["nreki-mbf-on"]
-    per_runner_ideal = {}
+    per_runner_ideal: dict[str, Foveal] = {}
 
     for runner in runners_under_test:
-        compressed_total = 0  # tokens delivered by runner across all tasks
+        compressed_total: float = 0  # tokens delivered by runner across all tasks
         raw_total = 0  # tokens of unique files NREKI surfaced, weighted by surfacings
         n_files_measured = 0
         n_files_missing = 0
-        per_task_ratios = []
-        per_task_hit5 = []
+        per_task_ratios: list[float] = []
+        per_task_hit5: list[int] = []
 
         for task in tasks:
-            body = task["runners"].get(runner)
-            if body is None:
+            cell = task.runners.get(runner)
+            if cell is None or cell.error:
                 continue
-            res = body.get("result", {}) or {}
-            if res.get("error"):
-                continue
-            compressed = body["metrics"]["token_cost"]
-            files = res.get("retrieved_files", [])
+            compressed = cell.token_cost
+            files = cell.retrieved_files
             if not files:
                 continue
-            instance_id = task["instance_id"]
-            repo = task["repo"]
-            pull = int(instance_id.rsplit("-", 1)[-1])
-            workspace = slug_to_task_dir(repo, pull)
+            pull = int(task.instance_id.rsplit("-", 1)[-1])
+            workspace = slug_to_task_dir(task.repo, pull)
             if not workspace.is_dir():
                 n_files_missing += len(files)
                 continue
@@ -109,8 +120,7 @@ def analyze():
             if raw_for_task > 0:
                 per_task_ratios.append(compressed / raw_for_task)
                 # need hit5
-                gt = set(task["ground_truth"]["strict_src"])
-                rank = next((i + 1 for i, f in enumerate(files) if f in gt), None)
+                rank = first_rank(files, set(task.strict_src))
                 hit5 = 1 if (rank is not None and rank <= 5) else 0
                 per_task_hit5.append(hit5)
             compressed_total += compressed
@@ -123,7 +133,6 @@ def analyze():
         effective_savings_pct = ideal_savings_pct * recall_5
 
         # Also compute per-task ratio statistics (mean / median / p95)
-        from statistics import mean, median
         ratio_mean = mean(per_task_ratios) if per_task_ratios else float("nan")
         ratio_median = median(per_task_ratios) if per_task_ratios else float("nan")
 

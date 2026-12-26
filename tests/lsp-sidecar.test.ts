@@ -4,6 +4,8 @@ import * as fs from "fs";
 import * as os from "os";
 import { fileURLToPath } from "url";
 import { LspSidecarBase } from "../src/kernel/backends/lsp-sidecar-base.js";
+import type { Json } from "../src/utils/json.js";
+import { defined } from "./defined.js";
 
 // ─── Paths ──────────────────────────────────────────────────────────
 
@@ -31,13 +33,13 @@ class MockLspSidecar extends LspSidecarBase {
         return this.supportsPullDiagnostics;
     }
 
-    protected override request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
+    protected override request(method: string, params: Json, timeoutMs?: number): Promise<Json | undefined> {
         this.sent.push(method);
         return super.request(method, params, timeoutMs);
     }
 
     /** A raw request to the mock server (test hooks). */
-    public ask(method: string): Promise<unknown> {
+    public ask(method: string): Promise<Json | undefined> {
         return this.request(method, null);
     }
 }
@@ -170,6 +172,20 @@ describe("LspSidecarBase (mock LSP server)", () => {
         expect(fixes[0].title.toLowerCase()).toContain("remove");
     });
 
+    it("reports an error that lacks its place and text, and drops whole a fix that it cannot read", async () => {
+        tmpDir = createTempDir();
+        sidecar = new MockLspSidecar(tmpDir, "odd_answers");
+        await sidecar.boot();
+
+        const testFile = path.join(tmpDir, "test.py");
+        const errors = await sidecar.validateEdits([{ filePath: testFile, content: "x = 1" }]);
+        expect(errors.map(e => [e.line, e.column, e.message])).toEqual([[1, 1, "{\"severity\":1}"]]);
+
+        const place = { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
+        const fixes = await sidecar.requestCodeActions(testFile, { range: place, message: errors[0].message });
+        expect(fixes.map(fix => [fix.title, fix.edits.map(edit => edit.newText)])).toEqual([["Add import 'c'", ["c\n"]]]);
+    });
+
     // ─── Test 6: pull diagnostics works when supported ──────────────
 
     it("pull diagnostics works when supported", async () => {
@@ -248,7 +264,7 @@ describe("LspSidecarBase (mock LSP server)", () => {
         sidecar = new MockLspSidecar(tmpDir, "unfixable", { MOCK_LSP_PUSH: "1" });
         await sidecar.boot();
         const testFile = path.join(tmpDir, "test.py");
-        const pulls = () => sidecar!.sent.filter(m => m === "textDocument/diagnostic").length;
+        const pulls = () => defined(sidecar).sent.filter(m => m === "textDocument/diagnostic").length;
 
         expect(await sidecar.validateEdits([{ filePath: testFile, content: "x" }])).toHaveLength(1);
         expect(sidecar.hasPullDiagnostics()).toBe(false);
@@ -256,5 +272,14 @@ describe("LspSidecarBase (mock LSP server)", () => {
 
         expect(await sidecar.validateEdits([{ filePath: testFile, content: "y" }])).toHaveLength(1);
         expect(pulls()).toBe(1); // not asked again
+    });
+
+    it("forgets the errors of a file when the server publishes null for it", async () => {
+        tmpDir = createTempDir();
+        sidecar = new MockLspSidecar(tmpDir, "marker_errors", { MOCK_LSP_PUSH: "1", MOCK_LSP_NULL_LIST: "1" });
+        await sidecar.boot();
+        const testFile = path.join(tmpDir, "test.py");
+        expect(await sidecar.validateEdits([{ filePath: testFile, content: "ERR(a)" }])).toHaveLength(1);
+        expect(await sidecar.validateEdits([{ filePath: testFile, content: "a = 1" }])).toEqual([]);
     });
 });

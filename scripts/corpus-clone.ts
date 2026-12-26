@@ -13,30 +13,18 @@
  */
 
 import { execSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, rmSync, readdirSync } from "node:fs";
+import { existsSync, statSync, rmSync, readdirSync, type Stats } from "node:fs";
 import { join, resolve } from "node:path";
 import { argv, exit } from "node:process";
+import { z } from "zod";
+import { readJsonAs } from "./checked-json.js";
+import { messageOf } from "../src/utils/errors.js";
 
-interface RepoEntry {
-  name: string;
-  priority: "ALTA" | "MEDIA" | "BAJA";
-  language: string;
-  tag: string;
-  tag_type: "lightweight" | "annotated";
-  commit_sha: string;
-  published: string;
-  note?: string;
-}
+/** What this script uses of each repository; corpus.json says more about them. */
+const repoEntry = z.object({ name: z.string(), commit_sha: z.string() });
+type RepoEntry = z.infer<typeof repoEntry>;
 
-interface CorpusJson {
-  version: string;
-  description: string;
-  strategy: string;
-  criterion: string;
-  resolved_at: string;
-  resolved_by: string;
-  repositories: RepoEntry[];
-}
+const corpusJson = z.object({ repositories: z.array(repoEntry) });
 
 type CloneStatus =
   | "cache_hit"
@@ -66,8 +54,7 @@ function slugify(repoName: string): string {
 function dirSizeMb(dir: string): number {
   let total = 0;
   const stack: string[] = [dir];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
+  for (let cur = stack.pop(); cur !== undefined; cur = stack.pop()) {
     let entries: string[];
     try {
       entries = readdirSync(cur);
@@ -76,7 +63,7 @@ function dirSizeMb(dir: string): number {
     }
     for (const entry of entries) {
       const full = join(cur, entry);
-      let st;
+      let st: Stats;
       try {
         st = statSync(full);
       } catch {
@@ -133,7 +120,7 @@ function cloneOne(repo: RepoEntry): CloneResult {
         sha_actual: null,
         size_mb: null,
         status: "error",
-        error: `cache invalidation failed: ${(err as Error).message}`,
+        error: `cache invalidation failed: ${messageOf(err)}`,
       };
     }
   }
@@ -222,8 +209,7 @@ function main(): void {
     exit(1);
   }
 
-  const raw = readFileSync(CORPUS_JSON, "utf-8");
-  const corpus: CorpusJson = JSON.parse(raw) as CorpusJson;
+  const corpus = readJsonAs(CORPUS_JSON, corpusJson);
 
   const filterName = argv[2];
   const targets: RepoEntry[] = filterName

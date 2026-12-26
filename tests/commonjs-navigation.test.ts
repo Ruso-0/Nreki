@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { findDefinition } from "../src/ast-navigator.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 describe("qualified CommonJS navigation", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-qualified-js-"));
@@ -31,7 +31,7 @@ describe("qualified CommonJS navigation", () => {
     it("answers an explicit qualified name in one context call without a semantic search", async () => {
         const search = vi.spyOn(engine, "search");
         try {
-            const reply = await handleContext({ action: "context", query: "Inspect req.header" }, { engine } as RouterDependencies);
+            const reply = await handleContext({ action: "context", query: "Inspect req.header" }, partsOf(engine));
             const text = reply.content.map(c => c.text).join("\n");
             expect(text).toContain("return this.headers[name]");
             expect(text).not.toContain("return 'unrelated'");

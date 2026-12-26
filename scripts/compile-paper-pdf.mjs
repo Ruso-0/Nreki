@@ -33,6 +33,7 @@ const SOURCE = process.argv[2] || "docs/paper-phase5/draft-v0.4-arxiv-restored.m
 const OUTPUT = process.argv[3] || "docs/paper-phase5/draft-v0.4-arxiv.pdf";
 const CSS = "docs/paper-phase5/paper-style.css";
 
+/** @param {string} msg @returns {never} */
 function fail(msg) {
     console.error(`compile-paper-pdf: ${msg}`);
     process.exit(1);
@@ -41,6 +42,7 @@ function fail(msg) {
 if (!existsSync(SOURCE)) fail(`source markdown not found: ${SOURCE}`);
 if (!existsSync(CSS)) fail(`stylesheet not found: ${CSS}`);
 
+/** @type {typeof import("marked").marked} */
 let marked;
 try {
     ({ marked } = await import("marked"));

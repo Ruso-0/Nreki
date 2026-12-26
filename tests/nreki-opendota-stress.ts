@@ -11,6 +11,7 @@
 import * as path from "path";
 import * as fs from "fs";
 import { NrekiKernel, type NrekiInterceptResult } from "../src/kernel/nreki-kernel.js";
+import { defined } from "./defined.js";
 
 const OPENDOTA_PROJECT = path.join(
     process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Local"),
@@ -39,8 +40,8 @@ async function main() {
 
     try {
         kernel.boot(OPENDOTA_PROJECT);
-    } catch (err: any) {
-        console.error(`Boot failed: ${err.message}`);
+    } catch (err) {
+        console.error("Boot failed:", err);
         process.exit(1);
     }
 
@@ -160,7 +161,7 @@ async function main() {
     console.log(`Files tracked:    ${kernel.getTrackedFiles()}`);
     console.log(`Baseline errors:  ${kernel.getBaselineErrorCount()}`);
     console.log(`Test 2 (valid):   ${validResult.safe ? "PASS" : "FAIL"} (${validResult.latencyMs}ms)`);
-    console.log(`Test 3 (types):   ${breakableFile ? (breakResult!.safe ? "MISSED" : "CAUGHT") : "SKIP"}`);
+    console.log(`Test 3 (types):   ${breakableFile ? (defined(breakResult).safe ? "MISSED" : "CAUGHT") : "SKIP"}`);
     console.log(`Test 4 (syntax):  ${syntaxResult.safe ? "MISSED" : "CAUGHT"} (${syntaxResult.latencyMs}ms)`);
     console.log(`Test 5 (delete):  ${deleteResult.safe ? "PASS" : "BLOCKED"} (${deleteResult.latencyMs}ms)`);
     console.log(`Test 6 (non-TS):  ${readmeResult.safe ? "PASS" : "BLOCKED"} (${readmeResult.latencyMs}ms)`);

@@ -1,13 +1,13 @@
 // Extra diagnostics, deliberately not a score. A line range may be very short.
 import fs from "node:fs";
 import assert from "node:assert/strict";
-import { shown } from "./report.mjs";
+import { Gold, Row, shown } from "./report.mjs";
 const prefix = "D:/Nreki/.nreki/plan/context-precision-v2/main";
-const read = tail => fs.readFileSync(prefix + tail, "utf8");
-const labels = JSON.parse(read("-gold.json"));
-const rows = read(".ndjson").trim().split("\n").map(JSON.parse);
+const read = (/** @type {string} */ tail) => fs.readFileSync(prefix + tail, "utf8");
+const labels = Gold.parse(JSON.parse(read("-gold.json")));
+const rows = read(".ndjson").trim().split("\n").map(line => Row.parse(JSON.parse(line)));
 assert.equal(rows.length, 92);
-const hits = (text, paths) => shown(text).filter(r => paths.includes(r.file));
+const hits = (/** @type {string} */ text, /** @type {string[]} */ paths) => shown(text).filter(r => paths.includes(r.file));
 const measures = rows.map(r => {
     const targets = labels[r.id];
     const a = hits(r.A.text, targets), b = hits(r.B.text, targets);
@@ -18,13 +18,13 @@ const measures = rows.map(r => {
         const body = source.slice(at + 1, at + 2 + place.last - place.first).filter(s => s.trim());
         return at >= 0 && body.length > 0 && body.every(s => s.trim().startsWith("# "));
     });
-    const lines = blocks => Math.max(0, ...blocks.map(x => x.last - x.first + 1));
+    const lines = (/** @type {ReturnType<typeof shown>} */ blocks) => Math.max(0, ...blocks.map(x => x.last - x.first + 1));
     return { id: r.id, lang: r.lang, commentsOnly, A: lines(a), B: lines(b), filesA: new Set(a.map(p => p.file)),
         filesB: new Set(b.map(p => p.file)) };
 });
 const gained = measures.filter(r => !r.A && r.B), lost = measures.filter(r => r.A && !r.B);
 const moved = measures.filter(r => r.A && r.B && ![...r.filesA].some(p => r.filesB.has(p)));
-const counts = key => [1, 2, 3, 5, 10].map(lines => [lines, measures.filter(r => r[key] >= lines).length]);
+const counts = (/** @type {"A" | "B"} */ key) => [1, 2, 3, 5, 10].map(lines => [lines, measures.filter(r => r[key] >= lines).length]);
 console.log(JSON.stringify({
     minimumLines: { A: counts("A"), B: counts("B") },
     gained: gained.map(({ id, lang, B }) => ({ id, lang, B })),

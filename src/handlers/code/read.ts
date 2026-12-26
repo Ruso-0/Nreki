@@ -5,7 +5,7 @@
 import fs from "fs";
 import path from "path";
 import type { McpToolResponse, CodeParams, RouterDependencies } from "../../router.js";
-import type { CompressionLevel, AdvancedCompressionResult } from "../../compressor.js";
+import { COMPRESSION_LEVELS, type AdvancedCompressionResult } from "../../compressor.js";
 import { estimateTokens } from "../../utils/token-estimator.js";
 import { safePath } from "../../utils/path-jail.js";
 import { shouldProcess } from "../../utils/file-filter.js";
@@ -15,6 +15,8 @@ import { tfcCompress } from "../../compressor-foveal.js";
 import { validatePath } from "../../utils/path-guard.js";
 import { visibleEngramsForFile } from "../../utils/engram-identity.js";
 import { inspectGeneratedFileOnRead } from "../../utils/generated-guard.js";
+import { messageOf } from "../../utils/errors.js";
+import { oneOf } from "../../utils/one-of.js";
 
 async function readNotes(deps: RouterDependencies, file: string, content: string, focused?: ReadonlySet<string>): Promise<string> {
     const notes = await visibleEngramsForFile(deps.engine, file, content, focused);
@@ -169,7 +171,7 @@ export async function handleRead(
         return {
             content: [{
                 type: "text" as const,
-                text: `Security error: ${(err as Error).message}`,
+                text: `Security error: ${messageOf(err)}`,
             }],
             isError: true,
         };
@@ -262,10 +264,7 @@ export async function handleRead(
         // v12.1.0: verbatim by default. A skeleton is opt-in (compress:true or an
         // explicit level); files >12k tokens still get the AUTO-SHIELD below.
         const compress = params.compress === true || typeof params.level === "string";
-        const level: CompressionLevel = (typeof params.level === "string" &&
-            ["light", "medium", "aggressive"].includes(params.level))
-            ? params.level as CompressionLevel
-            : "medium";
+        const level = oneOf(COMPRESSION_LEVELS, params.level) ?? "medium";
 
         if (!compress || fullTokens > AUTO_SHIELD_TOKENS) {
             const forceRaw = !compress && params._nreki_bypass === "chronos_recovery";
@@ -323,7 +322,7 @@ export async function handleRead(
         return {
             content: [{
                 type: "text" as const,
-                text: `Error reading ${file_path}: ${(err as Error).message}`,
+                text: `Error reading ${file_path}: ${messageOf(err)}`,
             }],
             // READ_ONLY_ACTIONS skip the text heuristic in the circuit breaker;
             // without the explicit flag ENOENT loops were recorded as successes.
@@ -352,7 +351,7 @@ export async function handleCompress(
         return {
             content: [{
                 type: "text" as const,
-                text: `Security error: ${(err as Error).message}`,
+                text: `Security error: ${messageOf(err)}`,
             }],
             isError: true,
         };
@@ -372,10 +371,7 @@ export async function handleCompress(
             };
         }
 
-        const compression_level = typeof params.level === "string" &&
-            ["light", "medium", "aggressive"].includes(params.level)
-            ? params.level as CompressionLevel
-            : undefined;
+        const compression_level = oneOf(COMPRESSION_LEVELS, params.level);
 
         const focus = typeof params.focus === "string" ? params.focus : undefined;
 
@@ -567,9 +563,8 @@ export async function handleCompress(
             };
         }
 
-        const tier = typeof params.tier === "number"
-            ? Math.min(3, Math.max(1, params.tier)) as 1 | 2 | 3
-            : 1;
+        const asked = params.tier ?? 1;
+        const tier = asked >= 3 ? 3 : asked >= 2 ? 2 : 1;
 
         const result = await engine.compressFile(resolvedPath, tier, focus);
         engine.markFileRead(resolvedPath);
@@ -591,7 +586,7 @@ export async function handleCompress(
         return {
             content: [{
                 type: "text" as const,
-                text: `Error compressing ${file_path}: ${(err as Error).message}`,
+                text: `Error compressing ${file_path}: ${messageOf(err)}`,
             }],
             isError: true,
         };

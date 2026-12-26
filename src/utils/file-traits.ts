@@ -12,6 +12,7 @@
 
 import fs from "fs";
 import { createHash } from "crypto";
+import { codeOf } from "./errors.js";
 
 /** An interrupted write can leave a partial file. Only clean a temp we actually created. */
 export function writeExclusiveTemp(tmp: string, data: string | Uint8Array, mode?: number): void {
@@ -40,7 +41,7 @@ export function renameOverOrDiscard(tmp: string, target: string): void {
             fs.renameSync(tmp, target);
             return;
         } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code;
+            const code = codeOf(err);
             const transient = process.platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES");
             if (transient && attempt < 5) {
                 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);

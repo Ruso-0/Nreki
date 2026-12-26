@@ -6,8 +6,9 @@
  * `import("x").T | null`, `in out T`, `export type * from`. And 13% of 603 stylesheets: nesting (`.dark & {`),
  * `@layer`, `:has(+ x)`. Each of those files refused every batch_edit.
  */
-import { createRequire } from "node:module";
 import ts from "typescript";
+import { placeOf } from "./errors.js";
+import { loadPackage } from "./load-package.js";
 
 export interface SyntaxError { line: number; column: number; nodeType: string; context: string }
 
@@ -31,52 +32,44 @@ export const isFlowSource = (code: string): boolean => /^\s*(?:\/\/|\/?\*+)\s*@f
  * The two parsers that read Flow. Hermes is Flow's own and knows its newest types; Babel knows decorators, static
  * blocks and `with { type: "json" }`, which Hermes does not. Of 1,223 real Flow files at least one reads 1,222.
  */
-const FLOW_PARSERS: ReadonlyArray<readonly [module: string, options: object]> = [
-    ["hermes-parser", { flow: "all", sourceType: "unambiguous", allowReturnOutsideFunction: true }],
-    ["@babel/parser", {
-        sourceType: "unambiguous", allowReturnOutsideFunction: true, allowUndeclaredExports: true,
-        plugins: [["flow", { all: true, enums: true }], "jsx", "decorators-legacy"],
-    }],
+const FLOW_PARSERS: ReadonlyArray<() => Parse> = [
+    () => {
+        const { parse } = loadPackage("hermes-parser");
+        return code => parse(code, { flow: "all", sourceType: "unambiguous", allowReturnOutsideFunction: true });
+    },
+    () => {
+        const { parse } = loadPackage("@babel/parser");
+        return code => parse(code, {
+            sourceType: "unambiguous", allowReturnOutsideFunction: true, allowUndeclaredExports: true,
+            plugins: [["flow", { all: true }], "jsx", "decorators-legacy"],
+        });
+    },
 ];
-type Parse = (code: string, options: object) => unknown;
-const loadedParsers = new Map<string, Parse | null>();
+/** Throws where the code does not read. */
+type Parse = (code: string) => void;
+const loadedParsers = new Map<() => Parse, Parse | null>();
 
 /** Loaded with the first Flow file (10 ms each); null when the package is not there. */
-function flowParser(module: string): Parse | null {
-    let parse = loadedParsers.get(module);
+function flowParser(load: () => Parse): Parse | null {
+    let parse = loadedParsers.get(load);
     if (parse === undefined) {
-        parse = null;
-        try {
-            const loaded: unknown = createRequire(import.meta.url)(module);
-            if (typeof loaded === "object" && loaded !== null && "parse" in loaded && typeof loaded.parse === "function") {
-                const run = loaded.parse;
-                parse = (code, options) => run(code, options);
-            }
-        } catch { /* no opinion */ }
-        loadedParsers.set(module, parse);
+        try { parse = load(); } catch { parse = null; }
+        loadedParsers.set(load, parse);
     }
     return parse;
-}
-
-/** The place a parser gives for a syntax error. Any other failure (its own, the call stack) says nothing of the code. */
-function errorPlace(error: unknown): { line: number; column: number } | null {
-    if (!(error instanceof Error) || !("loc" in error) || typeof error.loc !== "object" || error.loc === null) return null;
-    const { loc } = error;
-    return "line" in loc && typeof loc.line === "number" && "column" in loc && typeof loc.column === "number"
-        ? { line: loc.line, column: loc.column } : null;
 }
 
 /** The first error of Flow code that no parser reads: none when one of them does, null when none can say. */
 function flowSyntaxErrors(code: string): SyntaxError[] | null {
     let first: SyntaxError | null = null;
-    for (const [module, options] of FLOW_PARSERS) {
-        const parse = flowParser(module);
+    for (const load of FLOW_PARSERS) {
+        const parse = flowParser(load);
         if (!parse) continue;
         try {
-            parse(code, { ...options });
+            parse(code);
             return [];
         } catch (error) {
-            const place = errorPlace(error);
+            const place = placeOf(error);
             if (place) first ??= { line: place.line, column: place.column + 1, nodeType: "ERROR", context: code.split("\n")[place.line - 1] ?? "" };
         }
     }

@@ -21,6 +21,7 @@ import {
     type TypeRegression,
 } from "../src/kernel/nreki-kernel.js";
 import { detectMode } from "../src/index.js";
+import { messageOf } from "../src/utils/errors.js";
 
 // ─── Config ────────────────────────────────────────────────────────
 
@@ -162,9 +163,9 @@ async function main() {
                 scanResult.prunable, scanResult.unprunable, scanResult.ambientFiles,
             );
         }
-        kernel.boot(VSCODE_SRC, bootMode as any);
-    } catch (err: any) {
-        console.error(`Boot failed: ${err.message}`);
+        kernel.boot(VSCODE_SRC, bootMode);
+    } catch (err) {
+        console.error("Boot failed:", err);
         process.exit(1);
     }
 
@@ -587,8 +588,8 @@ async function main() {
             timeout: 10_000,
         });
         modifiedFileCount = gitStatusOutput.trim().split("\n").filter(l => l.trim().length > 0).length;
-    } catch (err: any) {
-        gitStatusOutput = `ERROR: ${err.message}`;
+    } catch (err) {
+        gitStatusOutput = `ERROR: ${messageOf(err)}`;
     }
 
     console.log(`Modified files: ${modifiedFileCount}`);
@@ -727,8 +728,9 @@ async function main() {
     console.log(`\nReport saved to: ${REPORT_PATH}`);
 }
 
-main().catch(err => {
-    console.error(`\nFATAL: ${err.message}`);
-    console.error(err.stack);
+try {
+    await main();
+} catch (err) {
+    console.error("\nFATAL:", err);
     process.exit(1);
-});
+}

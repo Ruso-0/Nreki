@@ -12,8 +12,19 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { readCorpus } from "./extract.mjs";
 import { builds } from "./candidate-builds.mjs";
-import { isolatedEnv, reserveMachine } from "./candidate-session.mjs";
+import { isolatedEnv, Reply, reserveMachine } from "./candidate-session.mjs";
 import { checkPower } from "./candidate-windows.mjs";
+import { isJsonObject } from "../../dist/utils/json.js";
+
+/**
+ * @typedef {import("../../src/utils/json.js").JsonObject} JsonObject
+ * @typedef {{ source: string, ms: number, equal: boolean, regex: boolean, error: boolean, partial: boolean,
+ *     searched: boolean }} Row
+ * @typedef {{ calls: number, excluded: number, mismatch: number, errors: number, partial: number,
+ *     regex: ReturnType<typeof stats>, literal: ReturnType<typeof stats> }} Totals
+ * @typedef {Totals & { semantic?: import("../../src/utils/json.js").Json, networkAttempts?: import("../../src/utils/json.js").Json,
+ *     backend?: import("../../src/utils/json.js").Json, bySource: Record<"claude" | "codex", Totals> }} Verdict
+ */
 
 const local = fs.realpathSync(".nreki/fgv2");
 const { values: { reference, legacy, g5 } } = parseArgs({ options: {
@@ -37,13 +48,17 @@ assert(queries.length > 0, "No compatible requests to compare");
 // servers exactly the same path and empty history. Never move a user's tree.
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "fgv2-mcp-")));
 const root = path.join(scratch, "work");
+/** @type {Buffer[]} */
 const expected = [];
+/** @type {Record<string, Verdict>} */
 const report = {};
+/** @param {Row[]} rows */
 function stats(rows) {
     const times = rows.map(r => r.ms).sort((a, b) => a - b);
-    const pct = p => times.length ? +times[Math.ceil(times.length * p) - 1].toFixed(3) : null;
+    const pct = (/** @type {number} */ p) => times.length ? +times[Math.ceil(times.length * p) - 1].toFixed(3) : null;
     return { count: times.length, p50: pct(0.5), p95: pct(0.95) };
 }
+/** @param {Row[]} rows @param {string} [origin] @returns {Totals} */
 function summarize(rows, origin) {
     return { calls: rows.length, excluded: excluded.filter(q => !origin || q.source === origin).length,
         mismatch: rows.filter(r => !r.equal).length,
@@ -63,44 +78,49 @@ for (const mode of ["base", "final"]) {
         cwd: root, command: process.execPath, args: ["--import", preload, entry], stderr: "ignore",
         env: { ...isolatedEnv(local, root), NREKI_NATIVE: "0" },
     });
+    /** @type {Row[]} */
     const rows = [];
-    const grep = args => client.callTool({ name: "nreki_navigate", arguments: args });
+    const grep = (/** @type {JsonObject} */ args) => client.callTool({ name: "nreki_navigate", arguments: args });
     const checkIsolation = async () => {
-        const response = await client.callTool({ name: "latency_control", arguments: { op: "ready" } });
+        const response = Reply.parse(await client.callTool({ name: "latency_control", arguments: { op: "ready" } }));
         assert(!response.isError, "Cannot verify server isolation");
-        const { semantic, networkAttempts, backend } = JSON.parse(response.content[0].text);
+        const info = JSON.parse(response.content[0]?.text ?? "");
+        assert(isJsonObject(info), "Cannot verify server isolation");
+        const { semantic, networkAttempts, backend } = info;
         assert.equal(semantic, "off");
         assert.equal(networkAttempts, 0);
         assert.equal(backend, "js-fallback");
         return { semantic, networkAttempts, backend };
     };
+    /** @type {Pick<Verdict, "semantic" | "networkAttempts" | "backend"> | undefined} */
     let isolation;
     try {
         await client.connect(transport);
         await checkIsolation();
         for (let retry = 0; retry < 15; retry++) {
-            const probe = await grep({ action: "fast_grep", query: "handleFastGrep", regex: true });
-            if (probe.content[0].text.includes("Semantic Fast Grep")) {
-                assert(probe.content[0].text.includes(":: handleFastGrep (L"), "TypeScript symbols missing");
+            const probe = Reply.parse(await grep({ action: "fast_grep", query: "handleFastGrep", regex: true })).content[0]?.text ?? "";
+            if (probe.includes("Semantic Fast Grep")) {
+                assert(probe.includes(":: handleFastGrep (L"), "TypeScript symbols missing");
                 break;
             }
             assert(retry < 14, "Unable to warm up");
-            await new Promise(resolve => setTimeout(resolve, 250));
+            await new Promise((/** @type {(value: void) => void} */ resolve) => setTimeout(resolve, 250));
         }
         for (const [i, { args, source }] of queries.entries()) {
             const start = performance.now();
-            const response = await grep(args).catch(() => { throw Error("MCP exception at row " + (i + 1)); });
+            const raw = await grep(args).catch(() => { throw Error("MCP exception at row " + (i + 1)); });
             const ms = performance.now() - start;
-            const bytes = Buffer.from(JSON.stringify(response));
+            const bytes = Buffer.from(JSON.stringify(raw));
             if (mode === "base") expected.push(bytes);
+            const response = Reply.parse(raw);
             const text = response.content[0]?.text ?? "";
             rows.push({ source, ms, equal: bytes.equals(expected[i]), regex: args.regex === true,
                 error: !!response.isError, partial: text.includes("partial coverage"),
                 searched: /## Semantic Fast Grep|No matches found/.test(text) });
         }
         if (mode === "final") {
-            const result = await grep({ action: "fast_grep", query: "fastGrepRegexOnFiles", symbol_ranges: true });
-            assert.match(result.content[0].text, /\[L\d+-L\d+\]/, "Range was not routed");
+            const result = Reply.parse(await grep({ action: "fast_grep", query: "fastGrepRegexOnFiles", symbol_ranges: true }));
+            assert.match(result.content[0]?.text ?? "", /\[L\d+-L\d+\]/, "Range was not routed");
         }
         isolation = await checkIsolation();
     } finally {

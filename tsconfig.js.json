@@ -1,0 +1,22 @@
+{
+    "extends": "./tsconfig.test.json",
+    "compilerOptions": {
+        "allowJs": true,
+        "checkJs": true,
+        "declaration": false,
+        "declarationMap": false
+    },
+    "include": [
+        "src/types/*.d.ts",
+        "scripts/**/*.js",
+        "scripts/**/*.mjs",
+        "scripts/**/*.cjs",
+        "bench/**/*.mjs",
+        "bin/*.cjs",
+        "templates/**/*.mjs",
+        "templates/**/*.cjs",
+        "templates/**/*.js",
+        "tests/**/*.mjs",
+        "tests/**/*.cjs"
+    ]
+}

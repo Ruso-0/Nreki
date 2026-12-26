@@ -3,14 +3,16 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { registerHooks } from 'node:module'
 import assert from 'node:assert/strict'
+import { load } from './comun.mjs'
 const dir = import.meta.dirname, root=path.join(dir, 'corpus')
-const fromRepo=f=>import(new URL(f,process.argv[2]))
+/** @typedef {import("./study.mjs").Study} Study */
 const main=new URL('engine.js',process.argv[2]).href
-globalThis.study={mode:'disk',subset:null}
+/** @type {Study} */
+globalThis.study={mode:'disk',subset:new Set(),texts:new Map()}
 registerHooks({ load(url,context,next){
   let r=next(url,context)
   if(url===new URL('utils/regex-worker.js',process.argv[2]).href && process.env.BENCH_VARIANT==='pool'){
-   const s=r.source.toString()
+   const s=String(r.source)
    const start=s.indexOf('const multiline = workerData.multiline;')
    const end=s.indexOf('/** The matches of one text',start)
    assert(start>0&&end>start)
@@ -24,8 +26,8 @@ registerHooks({ load(url,context,next){
    assert(result.includes('good=false')&&result.includes('info:workerData'))
    return {...r,source:result}
  }
- if (url===new URL('handlers/navigate.js',process.argv[2]).href) return {...r,source:r.source.toString().replace('const grepTok = estimateTokens(finalText);', 'const tStartBench=performance.now(); const grepTok = estimateTokens(finalText); console.error("BPEMS=",performance.now()-tStartBench);')}; if(url!==main) return r
-  const s=r.source.toString()
+ if (url===new URL('handlers/navigate.js',process.argv[2]).href) return {...r,source:String(r.source).replace('const grepTok = estimateTokens(finalText);', 'const tStartBench=performance.now(); const grepTok = estimateTokens(finalText); console.error("BPEMS=",performance.now()-tStartBench);')}; if(url!==main) return r
+  const s=String(r.source)
   let a=s.indexOf('const slotsByFile = new Map();',s.indexOf('async fastGrepRegexOnFiles(')),b=s.indexOf('// Files go to the worker',a)
   assert(a>0&&b>a)
   const orig=s.slice(a,b).replace('const slotsByFile =','slotsByFile =').replace('const files =','files =')
@@ -36,29 +38,36 @@ registerHooks({ load(url,context,next){
   return {...r,source:changed}
 }})
 assert.equal(path.resolve(process.cwd()),root)
-const {NrekiEngine}=await fromRepo('engine.js')
-const {nativeBackend}=await fromRepo('native/accelerator.js')
-const {ReadChecks}=await fromRepo('utils/safe-read.js')
-const build=async engine=>{
+const {NrekiEngine}=await load(process.argv[2],'engine.js')
+const {nativeBackend}=await load(process.argv[2],'native/accelerator.js')
+const {ReadChecks}=await load(process.argv[2],'utils/safe-read.js')
+const build=async (/** @type {import("../../../src/engine.js").NrekiEngine} */ engine)=>{
  const cache=engine.fgCache
- const texts=study.texts=new Map([...cache.slotsByFile().keys()].flatMap(f=>cache.textOf(f)?[[f,cache.textOf(f).text]]:[]))
- await engine.textFiles.eachText(await engine.textFiles.list(),new ReadChecks(),(f,s)=>{if(s!==null)texts.set(f,s);return false})
+ const texts=study.texts=new Map([...cache.slotsByFile().keys()].flatMap(f=>cache.textOf(f)?[[f,cache.textOf(f)?.text??'']]:[]))
+ await engine['textFiles'].eachText(await engine['textFiles'].list(),new ReadChecks(),(f,s)=>{if(s!==null)texts.set(f,s);return false})
+ /** @type {number} */
  let start
  const time=()=>performance.now()
- const tri=new Map(),files=[...texts.keys()]
- const code=(s,i)=>s.charCodeAt(i)*4294967296+s.charCodeAt(i+1)*65536+s.charCodeAt(i+2)
+ /** @type {Map<number,{bits: Uint32Array, n: number}>} */
+ const tri=new Map()
+ const files=[...texts.keys()]
+ const code=(/** @type {string} */ s,/** @type {number} */ i)=>s.charCodeAt(i)*4294967296+s.charCodeAt(i+1)*65536+s.charCodeAt(i+2)
  start=time()
  for(let k=0;k<files.length;k++){
-    const s=texts.get(files[k])
+    const s=texts.get(files[k])??''
     for(let i=0;i<s.length-2;i++){
        const key=code(s,i)
        let e=tri.get(key);if(!e){e={bits:new Uint32Array(Math.ceil(files.length/32)),n:0};tri.set(key,e)}
        const m=1<<(k&31);if(!(e.bits[k>>5]&m)){e.bits[k>>5]|=m;e.n++}
     }
  }
+ /** @param {string} q @returns {Set<string>} */
  function subset(q){
+   /** @type {{bits: Uint32Array, n: number}[]} */
    const es=[];for(let i=0;i<q.length-2;i++){const e=tri.get(code(q,i));if(!e)return new Set(); es.push(e)}
-   es.sort((x,y)=>x.n-y.n);const set=new Set()
+   es.sort((x,y)=>x.n-y.n)
+   /** @type {Set<string>} */
+   const set=new Set()
    for(let i=0;i<es[0].bits.length;i++){
      let bits=es[0].bits[i];for(let j=1;j<Math.min(es.length,3);j++)bits&=es[j].bits[i]
      while(bits){let bit=31-Math.clz32(bits&-bits);set.add(files[i*32+bit]);bits&=bits-1}
@@ -70,7 +79,13 @@ const build=async engine=>{
  return subset
 }
 const fn=NrekiEngine.prototype.fastGrep
-NrekiEngine.prototype.fastGrep=async function(q,n,opts){
+/**
+ * @this {import("../../../src/engine.js").NrekiEngine}
+ * @param {string} q
+ * @param {number} [n]
+ * @param {Parameters<typeof fn>[2]} [opts]
+ */
+const measured=async function(q,n,opts){
   if (q==='bench_grep_827401' && !opts?.onlyFiles) {
     const res=await fn.call(this,q,n,opts)
     if(!study.filter) study.filter=await build(this)
@@ -85,4 +100,5 @@ NrekiEngine.prototype.fastGrep=async function(q,n,opts){
   }
   return await fn.call(this,q,n,opts)
 }
-await import(process.argv[2])
+NrekiEngine.prototype.fastGrep=measured
+await load(process.argv[2],'index.js')

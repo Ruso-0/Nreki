@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { RouterDependencies } from "../router.js";
+import type { ContextDependencies } from "../router.js";
 import { focusExcerpts } from "../focus-excerpts.js";
 import { MAX_FILE_SIZE } from "../utils/file-filter.js";
 import { parseNavigationSource } from "../utils/navigation-parse-cache.js";
@@ -14,7 +14,7 @@ const cExtension = /\.(?:c|h|cc|cpp|cxx|hh|hpp|hxx)$/i;
 
 /** Only after an index miss, inspect one explicitly named, ordinary project source. */
 export async function namedExportContext(task: string, scopePath: string | undefined, names: ReadonlySet<string>,
-    inScope: (file: string) => boolean, budget: number, deps: RouterDependencies): Promise<string | null> {
+    inScope: (file: string) => boolean, budget: number, deps: ContextDependencies): Promise<string | null> {
     const paths = scopePath && cExtension.test(scopePath) ? [scopePath] : [...new Set(
         Array.from(task.matchAll(/(?:^|[\s(`"'])([\w./\\-]+\.(?:cpp|cxx|cc|hpp|hxx|hh|c|h))(?=$|[\s)`"',;:!?]|\.(?:\s|$))/gi), m => m[1]),
     )];

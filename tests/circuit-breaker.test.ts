@@ -532,12 +532,9 @@ describe("CircuitBreaker", () => {
 
         it("LoopCheckResult includes correct level on trip", () => {
             const cb = new CircuitBreaker();
-            let result;
-            for (let i = 0; i < 3; i++) {
-                result = cb.recordToolCall("nreki_code:edit", "TypeError: fail", "src/foo.ts");
-            }
-            expect(result!.tripped).toBe(true);
-            expect(result!.level).toBe(1);
+            const results = [1, 2, 3].map(() => cb.recordToolCall("nreki_code:edit", "TypeError: fail", "src/foo.ts"));
+            expect(results.at(-1)?.tripped).toBe(true);
+            expect(results.at(-1)?.level).toBe(1);
         });
 
         it("LoopCheckResult level is 0 when not tripped", () => {

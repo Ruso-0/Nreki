@@ -5,17 +5,31 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+
+/** @typedef {import("../src/utils/json.js").JsonObject} JsonObject */
+/** @typedef {(unit: number, count: number) => number} Total */
+/** @typedef {{ quoteCents: Total, cartTotal: Total, makeItem: (unit: number, count: number) => { unit: number, count: number }, itemTotal: (item: { unit: number, count: number }) => number }} Compiled */
+// The reply of nreki_hook. Keys that are not named are kept, so that an empty reply is still told apart.
+const HookOutput = z.object({
+    decision: z.string().optional(),
+    hookSpecificOutput: z.object({ additionalContext: z.string().optional(), permissionDecision: z.string().optional(),
+        permissionDecisionReason: z.string().optional() }).catchall(z.json()).optional(),
+}).catchall(z.json());
+const Action = z.object({ enum: z.array(z.string()).optional() }).optional();
 
 const server = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 assert.ok(fs.existsSync(server), "Missing dist/index.js. Run npm run build first.");
-const require = createRequire(import.meta.url);
-const tsc = require.resolve("typescript/bin/tsc");
+const { onText } = await import("../dist/utils/chunks.js");
+const tsc = fileURLToPath(import.meta.resolve("typescript/bin/tsc"));
+/** @param {string} file @returns {Promise<Compiled>} */
+const compiled = file => import(pathToFileURL(file).href);
 const temp = fs.realpathSync(os.tmpdir());
 const scratch = fs.mkdtempSync(path.join(temp, "nreki-mcp-workflow-"));
 const cwd = path.join(scratch, "project");
@@ -29,7 +43,8 @@ const env = {
 const client = new Client({ name: "verify-mcp-workflow", version: "1" });
 const transport = new StdioClientTransport({ command: process.execPath, args: [server], cwd, env, stderr: "pipe" });
 let stderr = "";
-transport.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-2000); });
+if (!transport.stderr) throw new Error("The server has no stderr pipe");
+onText(transport.stderr, text => { stderr = (stderr + text).slice(-2000); });
 
 const price = "src/price.ts";
 const cart = "src/cart.ts";
@@ -45,21 +60,25 @@ const source = {
         "export function itemTotal(item: LineItem): number { return cartTotal(item.unit, item.count); }\n",
     [archive]: "export function legacyFee(): number {\n    return 10;\n}\n",
 };
-const read = file => fs.readFileSync(path.join(cwd, file), "utf8");
+const read = (/** @type {string} */ file) => fs.readFileSync(path.join(cwd, file), "utf8");
 const snapshot = () => Object.keys(source).map(file => {
     const { mtimeNs, ino } = fs.statSync(path.join(cwd, file), { bigint: true });
     return { file, content: read(file), mtimeNs, ino };
 });
+/** @type {Map<string, number>} */
 const counts = new Map();
+/** @type {Set<string>} */
 const actions = new Set();
+/** @type {Set<string>} */
 const inventory = new Set();
 let rejected = 0;
+/** @param {string} router @param {JsonObject} args @param {RegExp[]} expected */
 async function check(router, args, expected, reject = false) {
     const name = "nreki_" + router;
     const label = name + "." + args.action;
     assert.ok(inventory.has(label), "Action not advertised by server: " + label);
-    const result = await client.callTool({ name, arguments: args });
-    const text = result.content.map(part => part.text).join("\n");
+    const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: args }));
+    const text = result.content.map(part => part.type === "text" ? part.text : "").join("\n");
     const diagnostic = label + " returned " + text.slice(0, 1500);
     assert.equal(Boolean(result.isError), reject, diagnostic);
     for (const pattern of expected) assert.match(text, pattern, diagnostic);
@@ -69,6 +88,7 @@ async function check(router, args, expected, reject = false) {
     return text;
 }
 
+/** @param {string} outDir */
 function compile(outDir) {
     execFileSync(process.execPath, [tsc, "-p", ".", "--outDir", outDir, "--pretty", "false"], {
         cwd, env, windowsHide: true, timeout: 30_000, stdio: ["ignore", "inherit", "inherit"],
@@ -95,15 +115,21 @@ function checkPreflight() {
 }
 
 // What Claude Code's hooks do on their own: a native edit is on disk already, and the server says whom it breaks.
+/** @param {{ name: string }[]} tools */
 async function checkHostHooks(tools) {
     assert.ok(!tools.some(tool => tool.name === "nreki_hook"), "The hook tool must stay out of tools/list");
-    const hook = async args => JSON.parse((await client.callTool({ name: "nreki_hook", arguments: { session: "verify", ...args } })).content[0].text);
+    const hook = async (/** @type {JsonObject} */ args) => {
+        const [first] = CallToolResultSchema.parse(await client.callTool({ name: "nreki_hook", arguments: { session: "verify", ...args } })).content;
+        if (first?.type !== "text") throw new Error("nreki_hook answered without text");
+        return HookOutput.parse(JSON.parse(first.text));
+    };
+    /** @param {string} file @param {string} from @param {string} to */
     const nativeEdit = async (file, from, to) => {
         const before = read(file);
         fs.writeFileSync(path.join(cwd, file), before.replace(from, () => to));
         assert.deepEqual(await hook({ event: "edited", file: path.join(cwd, file), before, old: from, new: to, all: "false", kind: "" }), {});
     };
-    const said = output => output.hookSpecificOutput?.additionalContext ?? "";
+    const said = (/** @type {z.infer<typeof HookOutput>} */ output) => output.hookSpecificOutput?.additionalContext ?? "";
     assert.deepEqual(await hook({ event: "batch" }), {});
     await nativeEdit(price, "unit: number)", "unit: number, count: number)");
     assert.match(said(await hook({ event: "batch" })), /cart\.ts:4:12 TS2554/);
@@ -115,7 +141,7 @@ async function checkHostHooks(tools) {
     assert.deepEqual(await hook({ event: "stop", active: "true" }), {});
     assert.equal(read(price), source[price]);
     // Zero any: refused before it is written, and so is a shell script that would write the file.
-    const denied = output => output.hookSpecificOutput?.permissionDecision === "deny" ? output.hookSpecificOutput.permissionDecisionReason : "";
+    const denied = (/** @type {z.infer<typeof HookOutput>} */ output) => output.hookSpecificOutput?.permissionDecision === "deny" ? output.hookSpecificOutput.permissionDecisionReason ?? "" : "";
     assert.match(denied(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: any)", all: "" })), / any /);
     assert.match(denied(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: number) /* x */ // @ts-ignore", all: "" })), /@ts-ignore/);
     assert.match(denied(await hook({ event: "pre", tool: "Edit", file: price, old: "unit: number)", new: "unit: unknown)", all: "" })), /unknown/);
@@ -144,7 +170,7 @@ async function verify() {
     const { tools } = await client.listTools();
     for (const name of ["nreki_navigate", "nreki_code", "nreki_guard"]) {
         const tool = tools.find(tool => tool.name === name);
-        const exposed = tool?.inputSchema.properties?.action?.enum;
+        const exposed = Action.parse(tool?.inputSchema.properties?.action)?.enum;
         assert.ok(exposed?.length, "Missing MCP action inventory for " + name);
         for (const action of exposed) inventory.add(name + "." + action);
     }
@@ -200,7 +226,7 @@ async function verify() {
     await check("code", { action: "batch_edit", edits: [change, caller] }, [/price\.ts/, /cart\.ts/]);
     assert.equal(read(price).trim(), change.new_code);
     assert.equal(read(cart), source[cart].replace(caller.search_text, caller.replace_text));
-    const output = Array.from({ length: 150 }, (_, i) => `  ✓ tests/unit-${i}.test.ts (3 tests) 9ms`).join("\n")
+    const output = Array.from({ length: 150 }, (/** @type {undefined} */ _, i) => `  ✓ tests/unit-${i}.test.ts (3 tests) 9ms`).join("\n")
         + "\nsrc/cart.ts(4,12): error TS2554: Expected 2 arguments, but got 1.";
     const filtered = await check("code", { action: "filter_output", output, max_lines: 10 }, [/cart\.ts/, /TS2554/]);
     assert.ok(filtered.length < output.length, "filter_output did not shrink the generated log");
@@ -218,9 +244,9 @@ async function verify() {
     await check("guard", { action: "reset" }, [/circuit breaker/i]);
     const out = path.join(scratch, "compiled");
     compile(out);
-    const { quoteCents } = require(path.join(out, "price.js"));
-    const { cartTotal } = require(path.join(out, "cart.js"));
-    const { makeItem, itemTotal } = require(path.join(out, "main.js"));
+    const { quoteCents } = await compiled(path.join(out, "price.js"));
+    const { cartTotal } = await compiled(path.join(out, "cart.js"));
+    const { makeItem, itemTotal } = await compiled(path.join(out, "main.js"));
     const examples = [[125, 3, 375], [799, 0, 0], [0, 5, 0]];
     for (const [unit, count, total] of examples) {
         assert.equal(quoteCents(unit, count), total);

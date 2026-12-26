@@ -32,6 +32,7 @@ import {
     rootUriToDir,
 } from "../src/project-root.js";
 import {
+    isNrekiHookCommand,
     registerGlobalAgent,
     unregisterGlobalAll,
     unsafeHomeTarget,
@@ -40,6 +41,10 @@ import {
 import { parseInitArgs, runInit } from "../src/init/init-runner.js";
 import { askViaBrowserSetupUi, createSetupUiController } from "../src/init/setup-ui.js";
 import { dialogTexts, initTerminalDefaults, isHumanInteractiveSession } from "../src/init/voyage-prompt.js";
+import { listIn, objectIn, readJson } from "./json-file.js";
+import { jsonAt, type JsonObject } from "../src/utils/json.js";
+import { codeOf } from "../src/utils/errors.js";
+import { toolText } from "./tool-text.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 
@@ -53,7 +58,7 @@ async function removeDir(dir: string): Promise<void> {
             fs.rmSync(dir, { recursive: true, force: true });
             return;
         } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code ?? "";
+            const code = codeOf(err) ?? "";
             if (attempt >= 60 || !["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"].includes(code)) throw err;
             await new Promise((resolve) => setTimeout(resolve, 250));
         }
@@ -126,7 +131,7 @@ describe("project-root helpers for global MCP", () => {
         try {
             fs.symlinkSync(home, link, process.platform === "win32" ? "junction" : "dir");
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") ctx.skip("environment blocks directory junctions");
+            if (codeOf(err) === "EPERM") ctx.skip("environment blocks directory junctions");
             throw err;
         }
         expect(isNonProjectLaunchDir(path.join(link, ".gemini", "config", "plugins", "nreki"), home)).toBe(true);
@@ -182,45 +187,43 @@ describe("global user-scope registration (zero per-project approval)", () => {
         expect(res.agents).toEqual(["claude", "codex", "antigravity", "cursor", "copilot"]);
 
         // 1. Claude Code: ~/.claude.json user scope + global CLAUDE.md + skill + hook
-        const claudeJson = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf-8"));
+        const claudeJson = objectIn(readJson(path.join(home, ".claude.json")));
         expect(claudeJson.numStartups).toBe(7);
-        expect(claudeJson.mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
-        expect(claudeJson.mcpServers.nreki).not.toHaveProperty("alwaysLoad");
+        expect(objectIn(claudeJson, "mcpServers", "nreki").env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(objectIn(claudeJson, "mcpServers", "nreki")).not.toHaveProperty("alwaysLoad");
         expect(fs.existsSync(path.join(home, ".claude", "CLAUDE.md"))).toBe(true);
         expect(fs.existsSync(path.join(home, ".claude", "skills", "nreki-optimizer", "SKILL.md"))).toBe(true);
         expect(fs.existsSync(path.join(home, ".claude", "hooks", "nreki-enforcer.mjs"))).toBe(true);
 
         // The project's files are only reported (field report 2026-11-30): the stale pin is named.
-        const kept = JSON.parse(fs.readFileSync(path.join(projectA, ".mcp.json"), "utf-8"));
-        expect(kept.mcpServers.nreki.args).toEqual(["-y", "nreki@12.4.1"]);
+        expect(readJson(path.join(projectA, ".mcp.json"), "mcpServers", "nreki", "args")).toEqual(["-y", "nreki@12.4.1"]);
         expect(res.notes.some(n => n.includes(".mcp.json entry (nreki@12.4.1)"))).toBe(true);
         expect(res.notes.some(n => n.includes("--migrate-project"))).toBe(true);
 
         // --migrate-project moves the stale repo .mcp.json nreki entry away; supabase preserved!
         runInit({ cwd: projectA, home, global: true, migrateProject: true, agents: ["claude"], voyage: true, version: "12.5.0" });
-        const repoMcp = JSON.parse(fs.readFileSync(path.join(projectA, ".mcp.json"), "utf-8"));
-        expect(repoMcp.mcpServers.nreki).toBeUndefined();
-        expect(repoMcp.mcpServers.supabase).toEqual({ type: "http", url: "https://mcp.supabase.com/mcp" });
+        const repoServers = objectIn(readJson(path.join(projectA, ".mcp.json")), "mcpServers");
+        expect(repoServers.nreki).toBeUndefined();
+        expect(repoServers.supabase).toEqual({ type: "http", url: "https://mcp.supabase.com/mcp" });
 
         // 2. Antigravity: global plugin bundle at ~/.gemini/config/plugins/nreki/
         const agyDir = path.join(home, ".gemini", "config", "plugins", "nreki");
-        const pluginManifest = JSON.parse(fs.readFileSync(path.join(agyDir, "plugin.json"), "utf-8"));
-        expect(pluginManifest.name).toBe("nreki");
-        const agyMcp = JSON.parse(fs.readFileSync(path.join(agyDir, "mcp_config.json"), "utf-8"));
-        expect(agyMcp.mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
-        expect(agyMcp.mcpServers.nreki).not.toHaveProperty("alwaysLoad"); // a Claude Code field
+        expect(readJson(path.join(agyDir, "plugin.json"), "name")).toBe("nreki");
+        const agyEntry = objectIn(readJson(path.join(agyDir, "mcp_config.json")), "mcpServers", "nreki");
+        expect(agyEntry.env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(agyEntry).not.toHaveProperty("alwaysLoad"); // a Claude Code field
         // Lazy on purpose: agy called call_mcp_tool at its first step; eager cost +1,195 tokens per request.
-        expect(agyMcp.mcpServers.nreki).not.toHaveProperty("tools");
+        expect(agyEntry).not.toHaveProperty("tools");
         expect(fs.readFileSync(path.join(agyDir, "rules", "AGENTS.md"), "utf-8")).toContain("project_root");
         expect(fs.readFileSync(path.join(agyDir, "rules", "AGENTS.md"), "utf-8")).not.toContain("patch 80 lines");
         expect(fs.existsSync(path.join(agyDir, "skills", "nreki-optimizer", "SKILL.md"))).toBe(true);
         expect(fs.existsSync(path.join(agyDir, "assets", "logo.svg"))).toBe(true);
 
         // 3. Cursor: ~/.cursor/mcp.json + ~/.cursor/rules/nreki.mdc
-        const cursorMcp = JSON.parse(fs.readFileSync(path.join(home, ".cursor", "mcp.json"), "utf-8"));
-        expect(cursorMcp.mcpServers.nreki.env).toEqual({ NREKI_SEMANTIC: "voyage" });
-        expect(cursorMcp.mcpServers.nreki).not.toHaveProperty("alwaysLoad");
-        expect(cursorMcp.mcpServers.nreki.type).toBe("stdio");
+        const cursorEntry = objectIn(readJson(path.join(home, ".cursor", "mcp.json")), "mcpServers", "nreki");
+        expect(cursorEntry.env).toEqual({ NREKI_SEMANTIC: "voyage" });
+        expect(cursorEntry).not.toHaveProperty("alwaysLoad");
+        expect(cursorEntry.type).toBe("stdio");
         expect(fs.existsSync(path.join(home, ".cursor", "rules", "nreki.mdc"))).toBe(true);
 
         // 4. Codex: ~/.codex/config.toml (no hardcoded cwd) + ~/.codex/AGENTS.md
@@ -231,8 +234,7 @@ describe("global user-scope registration (zero per-project approval)", () => {
         expect(fs.existsSync(path.join(home, ".codex", "AGENTS.md"))).toBe(true);
 
         // 5. VS Code Copilot: Code/User/mcp.json
-        const vscodeMcp = JSON.parse(fs.readFileSync(path.join(vscodeUserDir(home), "mcp.json"), "utf-8"));
-        expect(vscodeMcp.servers.nreki.env).toEqual({
+        expect(readJson(path.join(vscodeUserDir(home), "mcp.json"), "servers", "nreki", "env")).toEqual({
             NREKI_PROJECT_ROOT: "${workspaceFolder}",
             NREKI_SEMANTIC: "voyage",
         });
@@ -240,7 +242,7 @@ describe("global user-scope registration (zero per-project approval)", () => {
         // Clean global uninstall preserves user data in ~/.claude.json
         const removed = unregisterGlobalAll(home);
         expect(removed.some((r) => r.op === "removed")).toBe(true);
-        const cleanedClaudeJson = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf-8"));
+        const cleanedClaudeJson = objectIn(readJson(path.join(home, ".claude.json")));
         expect(cleanedClaudeJson.numStartups).toBe(7);
         expect(cleanedClaudeJson.mcpServers).toBeUndefined();
         expect(fs.existsSync(agyDir)).toBe(false);
@@ -253,7 +255,7 @@ describe("global user-scope registration (zero per-project approval)", () => {
             try {
                 fs.symlinkSync(outside, path.join(home, ".cursor"), process.platform === "win32" ? "junction" : "dir");
             } catch (err) {
-                if ((err as NodeJS.ErrnoException).code === "EPERM") {
+                if (codeOf(err) === "EPERM") {
                     ctx.skip("environment blocks directory junctions");
                 }
                 throw err;
@@ -270,12 +272,12 @@ describe("global user-scope registration (zero per-project approval)", () => {
     it.each([true, false])("Claude Code user scope preserves an explicit alwaysLoad:%s on update", (preference) => {
         const file = path.join(home, ".claude.json");
         registerGlobalAgent("claude", { home, version: "12.5.0" });
-        const doc = JSON.parse(fs.readFileSync(file, "utf-8"));
-        expect(doc.mcpServers.nreki).not.toHaveProperty("alwaysLoad");
-        doc.mcpServers.nreki.alwaysLoad = preference;
+        const doc = readJson(file), written = objectIn(doc, "mcpServers", "nreki");
+        expect(written).not.toHaveProperty("alwaysLoad");
+        written.alwaysLoad = preference;
         fs.writeFileSync(file, JSON.stringify(doc, null, 2));
         registerGlobalAgent("claude", { home, version: "12.5.1" });
-        const entry = JSON.parse(fs.readFileSync(file, "utf-8")).mcpServers.nreki;
+        const entry = objectIn(readJson(file), "mcpServers", "nreki");
         expect(entry.alwaysLoad).toBe(preference);
         expect(JSON.stringify(entry.args)).toContain("nreki@12.5.1");
     });
@@ -291,14 +293,11 @@ describe("global user-scope registration (zero per-project approval)", () => {
         }, null, 2));
 
         registerGlobalAgent("claude", { home, version: "12.5.1" });
-        const wired = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as {
-            hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }> };
-        };
-        const editEntry = wired.hooks.PreToolUse.find((h) => h.matcher === "Edit");
-        expect(editEntry?.hooks.map((h) => h.command.includes("nreki-enforcer.mjs"))).toEqual([false, true]);
+        const editEntry = listIn(readJson(settingsPath), "hooks", "PreToolUse").find(entry => jsonAt(entry, "matcher") === "Edit");
+        expect(listIn(editEntry, "hooks").map(isNrekiHookCommand)).toEqual([false, true]);
 
         unregisterGlobalAll(home);
-        const after = JSON.parse(fs.readFileSync(settingsPath, "utf-8")) as Record<string, unknown>;
+        const after = objectIn(readJson(settingsPath));
         expect(after.model).toBe("opus");
         expect(after.hooks).toEqual({ PreToolUse: [{ matcher: "Edit", hooks: [userHook] }] });
     });
@@ -340,6 +339,10 @@ describe("local browser Voyage API Key setup box", () => {
         const page = await ctrl.dispatch({ method: "GET", pathname: "/", queryToken: ctrl.token });
         expect(page.status).toBe(200);
         expect(page.body).toContain("Voyage API Key");
+        // Its program goes in whole: nothing in it ends the script of the page.
+        const program = fs.readFileSync(new URL("../templates/voyage-setup.js", import.meta.url), "utf8");
+        const scripts = [...page.body.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+        expect(scripts.map(([, text]) => text.startsWith(`\n${program}\nstartSetupPage({`))).toEqual([true]);
         const icon = fs.readFileSync(path.join(repoRoot, "templates", "nreki-icono.svg")).toString("base64");
         expect(page.body).toContain(`data:image/svg+xml;base64,${icon}`);
         // The always-dark card pins the wordmark's dark-scheme palette (tests/audit-20261207.test.ts).
@@ -364,7 +367,7 @@ describe("local browser Voyage API Key setup box", () => {
             headerToken: ctrl.token,
             rawBody: JSON.stringify({ action: "key", key: "pa-bad_key_0000" }),
         });
-        const badJson = JSON.parse(badRes.body) as { ok: boolean; error?: string };
+        const badJson = objectIn(JSON.parse(badRes.body));
         expect(badJson.ok).toBe(false);
         expect(badJson.error).toContain("401");
         expect(ctrl.outcome).toBeNull();
@@ -376,11 +379,18 @@ describe("local browser Voyage API Key setup box", () => {
             headerToken: ctrl.token,
             rawBody: JSON.stringify({ action: "key", key: "pa-valid_voyage_key_12345" }),
         });
-        expect((JSON.parse(okRes.body) as { ok: boolean }).ok).toBe(true);
+        expect(jsonAt(JSON.parse(okRes.body), "ok")).toBe(true);
         expect(ctrl.outcome).toEqual({
             choice: { kind: "key", key: "pa-valid_voyage_key_12345" },
             verified: { status: "valid" },
         });
+    });
+
+    it.each(["null", "[]", "3", "{\"action\":\"other\"}", "{\"action\":\"key\",\"key\":7}"])("does nothing with an order that it does not know: %s", async rawBody => {
+        const controller = createSetupUiController({ texts: dialogTexts(false, undefined, "en-US"), locale: "en-US", check: async () => ({ status: "valid" }) });
+        const response = await controller.dispatch({ method: "POST", pathname: "/api/submit", headerToken: controller.token, rawBody });
+        expect(response.status).toBe(404);
+        expect(controller.outcome).toBeNull();
     });
 
     it.each([
@@ -396,7 +406,7 @@ describe("local browser Voyage API Key setup box", () => {
             method: "POST", pathname: "/api/submit", headerToken: controller.token,
             rawBody: JSON.stringify({ action: "key", key: "pa-fixture-only" }),
         });
-        const result: { ok: boolean; message: string } = JSON.parse(response.body);
+        const result = objectIn(JSON.parse(response.body));
         expect(result.ok).toBe(true);
         expect(result.message).toContain(pending);
         expect(result.message).not.toContain(saved);
@@ -470,15 +480,12 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
         };
     }
 
-    async function navigate(client: Client, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+    async function navigate(client: Client, args: JsonObject): Promise<{ text: string; isError: boolean }> {
         const r = await client.callTool({ name: "nreki_navigate", arguments: args });
-        return {
-            text: (r.content as Array<{ text: string }>).map((c) => c.text).join("\n"),
-            isError: r.isError === true,
-        };
+        return { text: toolText(r), isError: r.isError === true };
     }
 
-    async function navigateUntil(client: Client, args: Record<string, unknown>, needle: string): Promise<string> {
+    async function navigateUntil(client: Client, args: JsonObject, needle: string): Promise<string> {
         let text = "";
         for (let i = 0; i < 40; i++) {
             text = (await navigate(client, args)).text;
@@ -556,23 +563,10 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
         fs.writeFileSync(path.join(projectA, "alpha.ts"), ALPHA);
         fs.writeFileSync(path.join(projectB, "beta.ts"), BETA);
         // Preload before the built CLI starts. This process has no network transport.
-        const preload = path.join(home, "voyage-fixture.cjs");
-        fs.writeFileSync(preload, `globalThis.fetch = async (url, options) => {
-            const body = JSON.parse(options.body);
-            if (url === "https://api.voyageai.com/v1/embeddings" && body.model === "fixture-embed") {
-                if (body.input_type === "query" && body.input[0].includes("rate limited")) {
-                    return new Response("", {status: 429});
-                }
-                return Response.json({data: body.input.map((_, index) => ({index, embedding: [1, 0]}))});
-            }
-            throw new Error("unexpected fixture request");
-        };`);
+        const preload = path.join(repoRoot, "tests", "programs", "voyage-fixture.cjs");
         const byRoots = binding === "roots/list";
         const server = await startBuiltServer(launch, byRoots ? [projectA] : null, preload);
-        const status = async () => {
-            const r = await server.client.callTool({ name: "nreki_guard", arguments: { action: "status" } });
-            return (r.content as Array<{ text: string }>).map(c => c.text).join("\n");
-        };
+        const status = async () => toolText(await server.client.callTool({ name: "nreki_guard", arguments: { action: "status" } }));
         try {
             for (const [root, marker, old] of [[projectA, "alphaCondorBeacon", "betaJaguarBeacon"],
                 [projectB, "betaJaguarBeacon", "alphaCondorBeacon"]]) {

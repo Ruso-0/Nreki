@@ -21,13 +21,14 @@
  */
 
 import type Parser from "web-tree-sitter";
-import { ASTParser } from "./parser.js";
+import { ASTParser, type ParseResult } from "./parser.js";
 import { compressHtml } from "./utils/html-outline.js";
 import { estimateTokens } from "./utils/token-estimator.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
-export type CompressionLevel = "light" | "medium" | "aggressive";
+export const COMPRESSION_LEVELS = ["light", "medium", "aggressive"] as const;
+export type CompressionLevel = typeof COMPRESSION_LEVELS[number];
 
 export interface AdvancedCompressionResult {
     htmlView?: "source" | "outline";
@@ -139,8 +140,7 @@ export async function findNoiseRanges(content: string, filePath: string, parser:
         const found = await parser.parseRaw(filePath, content, (tree) => {
             const out: NoiseRange[] = [];
             const stack: Parser.SyntaxNode[] = [tree.rootNode];
-            while (stack.length > 0) {
-                const node = stack.pop()!;
+            for (let node = stack.pop(); node; node = stack.pop()) {
                 if (COMMENT_NODE.test(node.type) || node.type === "debugger_statement") {
                     out.push({ start: node.startIndex, end: node.endIndex });
                     continue;
@@ -275,7 +275,7 @@ async function structuralCompress(
     if (lang === "unknown") return text;
 
     // Parse the ORIGINAL content to get accurate AST positions
-    let parseResult;
+    let parseResult: ParseResult;
     try {
         parseResult = await parser.parse(filePath, originalContent);
     } catch {

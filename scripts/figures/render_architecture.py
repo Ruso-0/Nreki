@@ -2,6 +2,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import seaborn as sns
+from matplotlib.axes import Axes
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
 
@@ -11,7 +12,10 @@ OUT.mkdir(parents=True, exist_ok=True)
 COLORBLIND = sns.color_palette("colorblind").as_hex()
 
 
-def box(ax, xy, w, h, text, face="#eef4ff", edge="#234a7a", fontsize=10):
+def box(
+    ax: Axes, xy: tuple[float, float], w: float, h: float, text: str,
+    face: str = "#eef4ff", edge: str = "#234a7a", fontsize: float = 10,
+) -> FancyBboxPatch:
     patch = FancyBboxPatch(
         xy,
         w,
@@ -35,7 +39,7 @@ def box(ax, xy, w, h, text, face="#eef4ff", edge="#234a7a", fontsize=10):
     return patch
 
 
-def arrow(ax, start, end, color="#34495e", rad=0.0):
+def arrow(ax: Axes, start: tuple[float, float], end: tuple[float, float], color: str = "#34495e", rad: float = 0.0) -> None:
     ax.add_patch(
         FancyArrowPatch(
             start,
@@ -49,7 +53,7 @@ def arrow(ax, start, end, color="#34495e", rad=0.0):
     )
 
 
-def render():
+def render() -> None:
     fig, ax = plt.subplots(figsize=(12, 6.8))
     ax.set_xlim(0, 12)
     ax.set_ylim(0, 7)

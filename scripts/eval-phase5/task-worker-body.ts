@@ -31,6 +31,7 @@ import { runNREKI } from "./runners/nreki-runner.js";
 import { runHybrid } from "./runners/hybrid-runner.js";
 import type { PolyBenchTask, GroundTruth } from "./types.js";
 import type { RetrievalResult, RetrieverName } from "./types-runners.js";
+import { messageOf } from "../../src/utils/errors.js";
 
 /** Runner identifier surfaced in reports (extends RetrieverName with NREKI ablation cells). */
 export type ReportRunnerName =
@@ -127,7 +128,7 @@ export function computeMetrics(
 export function canonicalRetrieverName(name: ReportRunnerName): RetrieverName {
     if (name === "nreki-mbf-off" || name === "nreki-mbf-on") return "nreki";
     if (name === "hybrid-rrf") return "hybrid-rrf";
-    return name as RetrieverName;
+    return name;
 }
 
 /**
@@ -198,7 +199,7 @@ export async function executeTaskBody(input: TaskBodyInput): Promise<TaskBodyOut
                 task_category: task.task_category,
                 ground_truth: computeGroundTruth(task),
                 runners: {},
-                error: `clone failed: ${(e as Error).message}`,
+                error: `clone failed: ${messageOf(e)}`,
             },
             taskDir: null,
         };
@@ -229,7 +230,7 @@ export async function executeTaskBody(input: TaskBodyInput): Promise<TaskBodyOut
                 retrieved_files: [], retrieved_chunks: [],
                 latency_ms: Date.now() - cellStart,
                 token_cost: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-                error: `uncaught: ${(e as Error).message}`,
+                error: `uncaught: ${messageOf(e)}`,
             };
         }
         const metrics = computeMetrics(result, task, ground_truth, topK);

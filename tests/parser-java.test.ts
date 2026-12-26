@@ -14,6 +14,7 @@
 
 import { beforeAll, describe, expect, it } from "vitest";
 import { ASTParser } from "../src/parser.js";
+import { defined } from "./defined.js";
 
 describe("Java grammar activation", () => {
     let parser: ASTParser;
@@ -40,7 +41,7 @@ describe("Java grammar activation", () => {
         const method = result.chunks.find(c => c.symbolName === "helloWorld");
 
         expect(method).toBeDefined();
-        expect(method!.nodeType).toBe("method");
+        expect(defined(method).nodeType).toBe("method");
     });
 
     it("indexes Java classes", async () => {
@@ -53,7 +54,7 @@ describe("Java grammar activation", () => {
         const klass = result.chunks.find(c => c.symbolName === "Greeter");
 
         expect(klass).toBeDefined();
-        expect(klass!.nodeType).toBe("class");
+        expect(defined(klass).nodeType).toBe("class");
     });
 
     it("does not crash on malformed Java", async () => {
@@ -74,7 +75,7 @@ describe("Java grammar activation", () => {
         const method = result.chunks.find(c => c.symbolName === "greet");
 
         expect(method).toBeDefined();
-        expect(method!.consumes).toBeUndefined();
-        expect(method!.produces).toBeUndefined();
+        expect(defined(method).consumes).toBeUndefined();
+        expect(defined(method).produces).toBeUndefined();
     });
 });

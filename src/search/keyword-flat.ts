@@ -36,10 +36,10 @@ export class FlatKeywords {
         this.removed = new Uint8Array(data.docs.length);
     }
 
-    *prepare(): Generator<void> {
+    *prepare(): Generator<void, void, void> {
         const d = this.data;
         const check = (ok: boolean) => { if (!ok) throw new Error("Invalid keyword columns"); };
-        const directory = function* (keys: string[], ids: Map<string, number>, offsets: Uint32Array, end: number) {
+        const directory = function* (keys: string[], ids: Map<string, number>, offsets: Uint32Array, end: number): Generator<void, void, void> {
             check(offsets[0] === 0 && offsets[keys.length] === end);
             for (let i = 0; i < keys.length; i++) {
                 check(offsets[i] <= offsets[i + 1]);
@@ -102,10 +102,19 @@ interface Packing {
     docCount: number;
 }
 
+/** Words or pairs, with the slots of each: how `FrozenKeywords` keeps them. */
+interface PackedTable {
+    keys: string[];
+    offsets: Uint32Array;
+    postings: Uint32Array;
+    counts: Uint32Array;
+    freq: Uint32Array;
+}
+
 /** Repack the surviving slots followed by additions, in traversal order.
  * Never derive the snapshot from just the lists touched since restoring it.
  * The caller discards this generator on a DB revision change. */
-export function* packKeywords({ base, live, frequency, rowCount, docCount }: Packing): Generator<void, FrozenKeywords> {
+export function* packKeywords({ base, live, frequency, rowCount, docCount }: Packing): Generator<void, FrozenKeywords, void> {
     const old = base?.data;
     const docs = new Float64Array(docCount), lengths = new Uint32Array(docCount), fileIds = new Uint32Array(docCount);
     const files: string[] = [], fileMap = new Map<string, number>();
@@ -138,7 +147,7 @@ export function* packKeywords({ base, live, frequency, rowCount, docCount }: Pac
 
     const reverseOffsets = new Uint32Array(docCount + 1);
     // Upper bounds include discarded slots. Only the populated prefixes go to disk.
-    function* table(words: boolean) {
+    function* table(words: boolean): Generator<void, PackedTable, void> {
         const packed = old && base && (words
             ? { ids: base.words, names: old.words, starts: old.wordOffsets, slots: old.wordDocs }
             : { ids: base.pairs, names: old.pairs, starts: old.pairOffsets, slots: old.pairDocs });
@@ -199,7 +208,7 @@ export function* packKeywords({ base, live, frequency, rowCount, docCount }: Pac
             if (due()) yield;
         }
         // A subarray alone retains the entire pre-deletion allocation.
-        function* trim(column: Uint32Array, used: number): Generator<void, Uint32Array> {
+        function* trim(column: Uint32Array, used: number): Generator<void, Uint32Array, void> {
             if (column.length <= used * 1.25) return column.subarray(0, used);
             const compact = new Uint32Array(used);
             for (let i = 0; i < used; i += 131072) {

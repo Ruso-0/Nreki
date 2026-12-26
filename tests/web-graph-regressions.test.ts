@@ -4,8 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { handlePrepareRefactor, handleReferences } from "../src/handlers/navigate.js";
-import type { RouterDependencies } from "../src/router.js";
 import { findUnreferencedMediaAssets, findWebSelectorReferences } from "../src/utils/web-graph.js";
+import { partsOf } from "./router-parts.js";
 
 const engines: NrekiEngine[] = [];
 const roots: string[] = [];
@@ -99,7 +99,7 @@ describe("web graph regressions", () => {
         expect(hits.map(hit => [hit.line, hit.confidence])).toEqual([[2, "review"], [3, "high"], [4, "high"], [5, "high"]]);
 
         // The same split reaches the tools: a rename list must not carry plain data.
-        const deps = { engine } as unknown as RouterDependencies;
+        const deps = partsOf(engine);
         const prep = (await handlePrepareRefactor({ action: "prepare_refactor", symbol: ".active" }, deps)).content[0].text;
         const [high, review = ""] = prep.split("### REVIEW MANUALLY");
         expect(high).toContain("tier.js:L5");

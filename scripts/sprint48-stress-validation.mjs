@@ -17,6 +17,7 @@
 import { loadPolyBenchVerified, DEFAULT_CSV_PATH } from "./eval-phase5/polybench-loader.js";
 import { cloneTaskRepo } from "./eval-phase5/repo-cloner.js";
 import { NrekiEngine } from "../src/engine.js";
+import { messageOf } from "../src/utils/errors.js";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
@@ -37,9 +38,11 @@ const TARGETS = [
 const ENGINES_PER_TASK = 3;
 const WORKSPACE = ".eval-phase5-cache";
 
+/** @type {string[]} */
 const overflowWarnings = [];
 const originalStdoutWrite = process.stdout.write.bind(process.stdout);
 const originalStderrWrite = process.stderr.write.bind(process.stderr);
+/** @param {(chunk: string | Uint8Array) => boolean} orig @returns {(chunk: string | Uint8Array) => boolean} */
 function makeSpy(orig) {
     return (chunk) => {
         const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8");
@@ -52,7 +55,9 @@ function makeSpy(orig) {
 process.stdout.write = makeSpy(originalStdoutWrite);
 process.stderr.write = makeSpy(originalStderrWrite);
 
+/** @param {number} n */
 function mb(n) { return (n / 1024 / 1024).toFixed(1); }
+/** @param {string} label */
 function snap(label) {
     if (global.gc) global.gc();
     const m = process.memoryUsage();
@@ -62,7 +67,9 @@ function snap(label) {
 
 const all = await loadPolyBenchVerified(DEFAULT_CSV_PATH);
 const baseline = snap("baseline");
+/** @type {{ task: string, engine: number, message: string } | null} */
 let crashed = null;
+/** @type {{ task: string, rss: number, external: number }[]} */
 const perTaskMem = [];
 
 for (let ti = 0; ti < TARGETS.length; ti++) {
@@ -88,12 +95,12 @@ for (let ti = 0; ti < TARGETS.length; ti++) {
             const hits = await engine.search(task.problem_statement, 30);
             console.log(`  engine ${ei + 1}/${ENGINES_PER_TASK}: indexed=${stats.indexed} hits=${hits.length}`);
         } catch (err) {
-            console.error(`  engine ${ei + 1}/${ENGINES_PER_TASK}: CRASH ${err.message}`);
-            crashed = { task: id, engine: ei + 1, message: err.message };
+            console.error(`  engine ${ei + 1}/${ENGINES_PER_TASK}: CRASH ${messageOf(err)}`);
+            crashed = { task: id, engine: ei + 1, message: messageOf(err) };
             break;
         } finally {
             try { engine.shutdown(); } catch (err) {
-                console.error(`  shutdown error: ${err.message}`);
+                console.error(`  shutdown error: ${messageOf(err)}`);
             }
         }
     }

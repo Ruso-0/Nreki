@@ -13,6 +13,7 @@ import { logger, setTxId, clearTxId } from "../utils/logger.js";
 import { latencyTracker } from "../utils/latency-tracker.js";
 import { TsCompilerWrapper, isAdditiveDeclarationChange, type PackageCheck } from "./backends/ts-compiler-wrapper.js";
 import type { LspSidecarBase } from "./backends/lsp-sidecar-base.js";
+import { isJsonObject, jsonAt, type Json } from "../utils/json.js";
 import { AsyncMutex } from "./mutex.js";
 import type { OtherConfigImpact } from "./other-configs.js";
 import { jsonProperty, readJson } from "./project-config.js";
@@ -27,6 +28,9 @@ import { isFlowSource } from "../utils/syntax-second-opinion.js";
 import { attemptAutoHealing, attemptLspAutoHealing } from "./healer.js";
 import { countErrors, errorsBeyondBaseline, type ErrorBaseline } from "./error-baseline.js";
 import { formatErrorList } from "./error-format.js";
+import { codeOf, messageOf } from "../utils/errors.js";
+import { present } from "../utils/present.js";
+import { dropOldest } from "../utils/drop-oldest.js";
 
 export { AsyncMutex } from "./mutex.js";
 export type {
@@ -82,13 +86,13 @@ function samePathLoose(a: string, b: string): boolean {
 }
 
 /** True when `pid` names a live process other than this one. */
-function isLiveForeignPid(pid: unknown): boolean {
+function isLiveForeignPid(pid: Json | undefined): boolean {
     if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
     try {
         process.kill(pid, 0);
         return true;
     } catch (err) {
-        return (err as NodeJS.ErrnoException).code === "EPERM";
+        return codeOf(err) === "EPERM";
     }
 }
 
@@ -109,7 +113,10 @@ class LineMap {
 }
 
 export class NrekiKernel {
-    private projectRoot!: string;
+    private bootedRoot?: string;
+    private get projectRoot(): string {
+        return present(this.bootedRoot, "The kernel is used before boot()");
+    }
     private vfs = new Map<string, string | null>();
     private vfsDirectories = new Set<string>();
     private vfsClock = new Map<string, Date>();
@@ -117,10 +124,12 @@ export class NrekiKernel {
     private logicalTime = Date.now();
 
     private mutex = new AsyncMutex();
-    private compilerOptions!: ts.CompilerOptions;
-    private rootNames!: Set<string>;
-    // Exposed for test access (JIT holography tests use (kernel as any).host)
-    public host!: ts.CompilerHost;
+    // The config and the host are the backend's.
+    private get compilerOptions(): ts.CompilerOptions { return this.tsBackend.compilerOptions; }
+    private get rootNames(): Set<string> { return this.tsBackend.rootNames; }
+    private get tsBuildInfoPath(): string { return this.tsBackend.tsBuildInfoPath; }
+    /** For the tests: the JIT holography ones ask it for files, as the compiler does. */
+    public get host(): ts.CompilerHost { return this.tsBackend.host; }
     private booted = false;
     private _healingStats = { applied: 0, failed: 0 };
 
@@ -154,7 +163,6 @@ export class NrekiKernel {
     private lspSidecars = new Map<string, LspSidecarBase>();
     /** Dependents (same package + importers) a sidecar opens per edit, at most. */
     public static readonly LSP_DEPENDENT_CAP = 50;
-    private tsBuildInfoPath!: string;
 
     // ─── TypeScript Compiler Wrapper ──────────────────────────
     // Direct composition. No polymorphic interface. The kernel
@@ -287,7 +295,7 @@ export class NrekiKernel {
     }
 
     /** Files whose disk content no longer matches what the edit was computed from. */
-    private findDiskConflicts(files: Iterable<string>): string[] {
+    private findDiskConflicts(files: Iterable<string, void, void>): string[] {
         const conflicts: string[] = [];
         for (const posixPath of files) {
             const expected = this.diskExpectations.get(posixPath);
@@ -335,10 +343,8 @@ export class NrekiKernel {
         for (const name of walFiles) {
             const walPath = path.join(txDir, name);
             try {
-                const wal = JSON.parse(fs.readFileSync(walPath, "utf-8")) as {
-                    status?: unknown; pid?: unknown; files?: unknown; root?: unknown; tag?: unknown;
-                };
-                if (wal && wal.status === "pending" && Array.isArray(wal.files)) {
+                const wal = JSON.parse(fs.readFileSync(walPath, "utf-8"));
+                if (isJsonObject(wal) && wal.status === "pending" && Array.isArray(wal.files)) {
                     if (isLiveForeignPid(wal.pid)) {
                         keepTxDir = true;
                         logger.warn(`WAL ${name} belongs to live process ${String(wal.pid)} (another NREKI is committing). Recovery skipped.`);
@@ -350,7 +356,7 @@ export class NrekiKernel {
                     const { tag, ...body } = wal;
                     if (!verifyState("wal", JSON.stringify(body), tag) ||
                         typeof body.root !== "string" || !samePathLoose(body.root, this.projectRoot)) {
-                        const kept = this.quarantineWal(walPath, wal.files as Array<{ backup?: unknown }>, txDir);
+                        const kept = this.quarantineWal(walPath, wal.files, txDir);
                         if (!kept) keepTxDir = true;
                         logger.warn(`WAL ${name} is not signed for this project: NOT replayed. ` +
                             (kept ? `Moved with its backups to ${path.relative(this.projectRoot, kept).replace(/\\/g, "/")} ` +
@@ -359,12 +365,12 @@ export class NrekiKernel {
                         continue;
                     }
                     logger.warn(`WAL recovery: restoring ${wal.files.length} file(s) from crashed transaction`);
-                    for (const entry of wal.files as Array<{ target?: unknown; backup?: unknown; sha256?: unknown }>) {
+                    for (const entry of wal.files) {
                         // Per-entry try-catch: one failed restore must not abort the rest.
                         try {
                             this.recoverWalEntry(entry, txDir);
                         } catch (entryErr) {
-                            logger.error(`WAL recovery failed for ${String(entry?.target)}: ${entryErr}`);
+                            logger.error(`WAL recovery failed for ${String(jsonAt(entry, "target"))}: ${entryErr}`);
                         }
                     }
                 }
@@ -383,7 +389,7 @@ export class NrekiKernel {
      * files directly inside the transactions dir) to .nreki/quarantine.
      * Returns the folder, or null if anything could not be moved.
      */
-    private quarantineWal(walPath: string, files: Array<{ backup?: unknown }>, txDir: string): string | null {
+    private quarantineWal(walPath: string, files: Json[], txDir: string): string | null {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
         const dest = path.join(this.projectRoot, ".nreki", "quarantine", `${path.basename(walPath, ".json")}-${stamp}`);
         if (unsafeWriteTarget(this.projectRoot, dest)) return null;
@@ -393,8 +399,9 @@ export class NrekiKernel {
             try { fs.renameSync(file, path.join(dest, path.basename(file))); } catch { complete = false; }
         };
         for (const entry of files) {
-            if (typeof entry?.backup !== "string") continue;
-            const bak = path.resolve(entry.backup);
+            const backup = jsonAt(entry, "backup");
+            if (typeof backup !== "string") continue;
+            const bak = path.resolve(backup);
             if (!samePathLoose(path.dirname(bak), txDir) || !WAL_BACKUP_NAME.test(path.basename(bak))) continue;
             try { if (!fs.lstatSync(bak).isFile()) continue; } catch { continue; }
             move(bak);
@@ -403,8 +410,8 @@ export class NrekiKernel {
         return complete ? dest : null;
     }
 
-    private recoverWalEntry(entry: { target?: unknown; backup?: unknown; sha256?: unknown }, txDir: string): void {
-        if (!entry || typeof entry.target !== "string" || entry.target.length === 0) {
+    private recoverWalEntry(entry: Json, txDir: string): void {
+        if (!isJsonObject(entry) || typeof entry.target !== "string" || entry.target.length === 0) {
             throw new Error("malformed entry");
         }
         // Throws on traversal, symlink escape and sensitive targets.
@@ -444,13 +451,8 @@ export class NrekiKernel {
      * Bracket Balancer para parsear el interior.
      */
     // DRY: Config loading delegated to backend (Strangler Fig Phase 2A).
-    // Kernel copies references after the call. All 32 usages of this.rootNames
-    // and 13 usages of this.compilerOptions continue working unchanged.
     private initConfig(): void {
         this.tsBackend.initConfig(this.projectRoot);
-        this.compilerOptions = this.tsBackend.compilerOptions;
-        this.rootNames = this.tsBackend.rootNames;
-        this.tsBuildInfoPath = this.tsBackend.tsBuildInfoPath;
     }
 
     /**
@@ -461,14 +463,14 @@ export class NrekiKernel {
     private applyHologramProgramShape(): void {
         if (this.jitMode) {
             // Keep only .d.ts/.d.mts/.d.cts from rootNames.
-            this.rootNames = new Set(
+            this.tsBackend.rootNames = new Set(
                 [...this.rootNames].filter(f => /\.d\.[mc]?ts$/i.test(f)),
             );
         } else {
             const ambientSet = new Set(
                 this.ambientFiles.map(f => this.toPosix(path.resolve(this.projectRoot, f))),
             );
-            this.rootNames = new Set(
+            this.tsBackend.rootNames = new Set(
                 [...this.rootNames].filter(f => ambientSet.has(f)),
             );
         }
@@ -477,8 +479,6 @@ export class NrekiKernel {
         this.compilerOptions.declaration = true;
         this.compilerOptions.emitDeclarationOnly = true;
         this.compilerOptions.isolatedModules = false;
-        // Sync filtered rootNames back to backend (hologram creates new Set)
-        this.tsBackend.rootNames = this.rootNames;
     }
 
     /** Validate cache against current TS version. Returns true if cache is usable. */
@@ -520,7 +520,7 @@ export class NrekiKernel {
         if (this.booted) throw new Error("[NREKI] Kernel already booted");
         if (mode) this.mode = mode;
         logger.info(`Booting VFS-LSP Kernel (${this.mode} mode). Applying CompilerHost overrides...`);
-        this.projectRoot = this.toPosix(path.resolve(workspacePath));
+        this.bootedRoot = this.toPosix(path.resolve(workspacePath));
         // D2: WAL-aware crash recovery. Runs FIRST so tsconfig, the program and
         // the baseline are all built from the recovered disk state.
         this.recoverFromWal();
@@ -591,7 +591,7 @@ export class NrekiKernel {
                     return undefined;
                 }
                 // Fallback to disk via backend's original readFile
-                return self.tsBackend.originalReadFile.call(self.tsBackend.host, fileName);
+                return self.tsBackend.originalReadFile(fileName);
             },
 
             fileExists(fileName: string): boolean {
@@ -603,21 +603,21 @@ export class NrekiKernel {
                     const isUnveiled = (p: string): boolean => self.currentEditTargets.has(p) || self.vfs.has(p);
                     if (isUnveiled(posixPath)) {
                         if (self.vfs.has(posixPath)) return self.vfs.get(posixPath) !== null;
-                        return self.tsBackend.originalFileExists.call(self.tsBackend.host, fileName);
+                        return self.tsBackend.originalFileExists(fileName);
                     }
                     if (self.prunedTsLookup.has(posixPath)) return false;
                     if (/\.d\.[mc]?ts$/i.test(fileName)) {
                         const tsPath = posixPath.replace(/\.d\.([mc]?)ts$/i, ".$1ts");
                         const tsxPath = posixPath.replace(/\.d\.([mc]?)ts$/i, ".$1tsx");
                         if (isUnveiled(tsPath) || isUnveiled(tsxPath)) {
-                            return self.tsBackend.originalFileExists.call(self.tsBackend.host, fileName);
+                            return self.tsBackend.originalFileExists(fileName);
                         }
                     }
                     if (self.shadowDtsLookup.has(posixPath)) return true;
 
                     if (self.jitMode) {
                         if (/\.tsx?$/.test(fileName) && !/\.d\.[mc]?ts$/i.test(fileName)) {
-                            if (self.tsBackend.originalFileExists.call(self.tsBackend.host, fileName)) {
+                            if (self.tsBackend.originalFileExists(fileName)) {
                                 self.jitClassifyFile(posixPath);
                                 if (self.prunedTsLookup.has(posixPath)) return false;
                             }
@@ -625,10 +625,10 @@ export class NrekiKernel {
                         if (/\.d\.[mc]?ts$/i.test(fileName)) {
                             const tsPath = posixPath.replace(/\.d\.([mc]?)ts$/i, ".$1ts");
                             const tsxPath = posixPath.replace(/\.d\.([mc]?)ts$/i, ".$1tsx");
-                            if (!self.jitClassifiedCache.has(tsPath) && self.tsBackend.originalFileExists.call(self.tsBackend.host, tsPath)) {
+                            if (!self.jitClassifiedCache.has(tsPath) && self.tsBackend.originalFileExists(tsPath)) {
                                 if (self.jitClassifyFile(tsPath)) return true;
                             }
-                            if (!self.jitClassifiedCache.has(tsxPath) && self.tsBackend.originalFileExists.call(self.tsBackend.host, tsxPath)) {
+                            if (!self.jitClassifiedCache.has(tsxPath) && self.tsBackend.originalFileExists(tsxPath)) {
                                 if (self.jitClassifyFile(tsxPath)) return true;
                             }
                         }
@@ -636,7 +636,7 @@ export class NrekiKernel {
                 }
 
                 if (self.vfs.has(posixPath)) return self.vfs.get(posixPath) !== null;
-                return self.tsBackend.originalFileExists.call(self.tsBackend.host, fileName);
+                return self.tsBackend.originalFileExists(fileName);
             },
 
             hides: this.mode !== "hologram" ? undefined : fileName => {
@@ -646,8 +646,7 @@ export class NrekiKernel {
 
             getModifiedTime(fileName: string): Date {
                 const posixPath = self.toPosix(path.resolve(self.projectRoot, fileName));
-                if (self.vfsClock.has(posixPath)) return self.vfsClock.get(posixPath)!;
-                return ts.sys.getModifiedTime?.(fileName) ?? new Date();
+                return self.vfsClock.get(posixPath) ?? ts.sys.getModifiedTime?.(fileName) ?? new Date();
             },
 
             directoryExists(dirName: string): boolean {
@@ -684,8 +683,8 @@ export class NrekiKernel {
                 }
                 // NREKI-SEC-05: the LanguageService reads through here, not readFile().
                 if (isSensitivePath(posixPath)) return undefined;
-                if (!self.tsBackend.originalFileExists.call(self.tsBackend.host, fileName)) return undefined;
-                const content = self.tsBackend.originalReadFile.call(self.tsBackend.host, fileName);
+                if (!self.tsBackend.originalFileExists(fileName)) return undefined;
+                const content = self.tsBackend.originalReadFile(fileName);
                 if (!content) return undefined;
                 return ts.ScriptSnapshot.fromString(content);
             },
@@ -693,8 +692,6 @@ export class NrekiKernel {
 
         this.tsBackend.createCompilerInfra(this.projectRoot, vfsAdapter);
 
-        // Sync host reference for test access (JIT holography tests)
-        this.host = this.tsBackend.host;
         // ──────────────────────────────────────────────────────────────
 
         // Incremental cache: delegate to backend
@@ -710,9 +707,7 @@ export class NrekiKernel {
                         return this.tsBackend.host.readFile(fileName);
                     },
                 };
-                const oldProgram = ts.readBuilderProgram(
-                    this.tsBackend.compilerOptions, readBuildHost
-                ) as ts.EmitAndSemanticDiagnosticsBuilderProgram | undefined;
+                const oldProgram = ts.readBuilderProgram(this.tsBackend.compilerOptions, readBuildHost);
                 if (oldProgram) {
                     this.tsBackend.startFrom(oldProgram);
                 }
@@ -996,7 +991,7 @@ export class NrekiKernel {
                     } else if (!this.rootNames.has(posixDep)) {
                         const preExists = this.vfs.has(posixDep)
                             ? this.vfs.get(posixDep) !== null
-                            : this.tsBackend.originalFileExists.call(this.tsBackend.host, posixDep);
+                            : this.tsBackend.originalFileExists(posixDep);
                         if (preExists && this.isTypeScriptFile(posixDep)) {
                             this.currentEditTargets.add(posixDep);
                             this.prunedTsLookup.delete(posixDep);
@@ -1534,7 +1529,7 @@ export class NrekiKernel {
                     .map(e => this.resolvePosixPath(e.targetFile)).filter(file => !fs.existsSync(file));
                 for (const stub of stubs) {
                     this.nativeStubProbes.add(stub);
-                    if (this.nativeStubProbes.size > 256) this.nativeStubProbes.delete(this.nativeStubProbes.values().next().value!);
+                    if (this.nativeStubProbes.size > 256) dropOldest(this.nativeStubProbes);
                 }
                 return result;
             } finally {
@@ -1778,7 +1773,7 @@ export class NrekiKernel {
                 }
                 originalFatalErrors.push(...errorsBeyondBaseline(sidecarErrors, baseline));
             } catch (err) {
-                const reason = (err as Error)?.message ?? String(err);
+                const reason = messageOf(err) ?? String(err);
                 degradedLanguages.push(sidecar.languageId);
                 sidecarWarnings.push(
                     `[⚠️ NREKI WARNING: ${sidecar.languageId} validation failed (${reason.slice(0, 160)}). ` +
@@ -2240,7 +2235,7 @@ export class NrekiKernel {
 
             // Persist build state for next session (warm boot)
             try {
-                this.tsBackend.tsBuilder!.emit(
+                present(this.tsBackend.tsBuilder, "There is no build to save").emit(
                     undefined,
                     (fileName, text) => {
                         // Only write .tsbuildinfo, not .js/.d.ts; never through a link.
@@ -2262,7 +2257,7 @@ export class NrekiKernel {
         } catch (error) {
             // PHYSICAL ROLLBACK
             logger.error(error instanceof NrekiConflictError || (physicalUndoLog.length === 0 && createdTmps.length === 0)
-                ? `Commit aborted before any write: ${(error as Error).message}`
+                ? `Commit aborted before any write: ${messageOf(error)}`
                 : `OS write failure! Physical rollback: ${error}`);
             this.diskExpectations.clear();
 
@@ -2347,8 +2342,8 @@ export class NrekiKernel {
             try {
                 fs.unlinkSync(log.backup);
             } catch (err) {
-                if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-                    logger.warn(`Committed; could not remove backup ${path.basename(log.backup)}: ${(err as Error).message}`);
+                if (codeOf(err) !== "ENOENT") {
+                    logger.warn(`Committed; could not remove backup ${path.basename(log.backup)}: ${messageOf(err)}`);
                 }
             }
         }
@@ -2376,8 +2371,8 @@ export class NrekiKernel {
             fs.unlinkSync(walPath);
             return;
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-            logger.warn(`Could not delete ${path.basename(walPath)} (${(err as Error).message}); marking it committed.`);
+            if (codeOf(err) === "ENOENT") return;
+            logger.warn(`Could not delete ${path.basename(walPath)} (${messageOf(err)}); marking it committed.`);
         }
         writeStateFile(this.projectRoot, walPath, JSON.stringify({
             status: "committed", pid: process.pid, ts: new Date().toISOString(), files: [],
@@ -2418,19 +2413,17 @@ export class NrekiKernel {
                     }
                     this.buildShadowLookups();
                     this.currentEditTargets.clear();
-                    this.rootNames = new Set(
+                    this.tsBackend.rootNames = new Set(
                         [...this.rootNames].filter(f => /\.d\.[mc]?ts$/i.test(f)),
                     );
-                    this.tsBackend.rootNames = this.rootNames;
                 } else if (this.ambientFiles.length > 0) {
                     // Eager mode: re-filter to ambient-only
                     const ambientSet = new Set(
                         this.ambientFiles.map(f => this.toPosix(path.resolve(this.projectRoot, f))),
                     );
-                    this.rootNames = new Set(
+                    this.tsBackend.rootNames = new Set(
                         [...this.rootNames].filter(f => ambientSet.has(f)),
                     );
-                    this.tsBackend.rootNames = this.rootNames;
                     this.buildShadowLookups();
                 }
             }
@@ -2487,12 +2480,13 @@ export class NrekiKernel {
                 "Use Layer 1 AST navigator for reference queries.",
             );
         }
-        if (!this.booted || !this.tsBackend.tsLanguageService || !this.tsBackend.tsBuilder) {
+        const language = this.tsBackend.tsLanguageService;
+        if (!this.booted || !language || !this.tsBackend.tsBuilder) {
             throw new Error("[NREKI] Kernel or Language Service not booted.");
         }
 
         const posixPath = this.toPosix(path.resolve(this.projectRoot, targetFile));
-        const program = this.tsBackend.tsLanguageService.getProgram();
+        const program = language.getProgram();
         if (!program) throw new Error("[NREKI] Could not get program from LanguageService");
         const sourceFile = program.getSourceFile(posixPath);
         if (!sourceFile) throw new Error(`[NREKI] File not tracked: ${targetFile}`);
@@ -2507,7 +2501,7 @@ export class NrekiKernel {
                     ts.isMethodDeclaration(parent) || ts.isVariableDeclaration(parent) ||
                     ts.isInterfaceDeclaration(parent) || ts.isTypeAliasDeclaration(parent) ||
                     ts.isPropertySignature(parent) || ts.isMethodSignature(parent)
-                ) && (parent as ts.NamedDeclaration).name === node) {
+                ) && parent.name === node) {
                     targetPos = node.getStart(sourceFile);
                     return;
                 }
@@ -2521,7 +2515,7 @@ export class NrekiKernel {
         }
 
         // 2. Fire the LanguageService reference scanner
-        const references = this.tsBackend.tsLanguageService.findReferences(posixPath, targetPos);
+        const references = language.findReferences(posixPath, targetPos);
         if (!references || references.length === 0) {
             return {
                 safe: true,
@@ -2741,7 +2735,7 @@ export class NrekiKernel {
             const target = safePath(this.projectRoot, file);
             return sha256File(target);
         } catch (err) {
-            return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+            return codeOf(err) === "ENOENT" ? null : undefined;
         }
     }
 
@@ -2836,7 +2830,7 @@ export class NrekiKernel {
      * dead (validation then reports "LSP offline") rather than left validating
      * against content that never reached disk.
      */
-    private async resyncSidecarsFromDisk(paths: Iterable<string>): Promise<void> {
+    private async resyncSidecarsFromDisk(paths: Iterable<string, void, void>): Promise<void> {
         for (const p of paths) {
             const sidecar = this.lspSidecars.get(path.extname(p).toLowerCase());
             if (!sidecar || !sidecar.isHealthy() || !sidecar.hasOpenDocument(p)) continue;

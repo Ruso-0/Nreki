@@ -24,6 +24,8 @@ import { Worker } from "node:worker_threads";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { loadPolyBenchVerified, DEFAULT_CSV_PATH } from "./eval-phase5/polybench-loader.js";
+import { taskAnswer } from "./eval-phase5/task-messages.js";
+import { onText } from "../src/utils/chunks.js";
 
 const TARGETS = [
     "mui__material-ui-11451",  // 2,265 chunks (Sprint 4.8.10: +178 MB)
@@ -34,9 +36,12 @@ const TARGETS = [
 // Same runner subset as Sprint 4.9 stress: skip voyage (network) and
 // aider (Python venv) to keep wall-clock manageable while exercising
 // every WASM module the orchestrator loads.
+/** @type {import("./eval-phase5/task-worker-body.js").ReportRunnerName[]} */
 const RUNNERS_LIST = [
     "fast_grep", "ripgrep", "bm25", "nreki-mbf-off", "nreki-mbf-on",
 ];
+/** @typedef {import("./eval-phase5/task-worker-body.js").TaskBodyInput} TaskBodyInput */
+/** @typedef {import("./eval-phase5/task-worker-body.js").TaskBodyOutput} TaskBodyOutput */
 const WORKSPACE = ".eval-phase5-cache";
 const WORKER_BOOTSTRAP = new URL(
     "./eval-phase5/task-worker-bootstrap.mjs",
@@ -45,9 +50,11 @@ const WORKER_BOOTSTRAP = new URL(
 
 // Capture "max 65535" / "too many references" warnings from stdout +
 // stderr so we can assert zero of them survived in the worker layer.
+/** @type {string[]} */
 const overflowWarnings = [];
 const originalStdoutWrite = process.stdout.write.bind(process.stdout);
 const originalStderrWrite = process.stderr.write.bind(process.stderr);
+/** @param {(chunk: string | Uint8Array) => boolean} orig @returns {(chunk: string | Uint8Array) => boolean} */
 function makeSpy(orig) {
     return chunk => {
         const text = typeof chunk === "string"
@@ -62,7 +69,9 @@ function makeSpy(orig) {
 process.stdout.write = makeSpy(originalStdoutWrite);
 process.stderr.write = makeSpy(originalStderrWrite);
 
+/** @param {number} bytes */
 function mb(bytes) { return (bytes / 1024 / 1024).toFixed(1); }
+/** @param {string} label */
 function snap(label) {
     if (global.gc) global.gc();
     const m = process.memoryUsage();
@@ -70,6 +79,9 @@ function snap(label) {
     return m;
 }
 
+/** @typedef {{ output: TaskBodyOutput | undefined, exitCode: number, error: Error | undefined, wallMs: number }} WorkerRun */
+
+/** @param {TaskBodyInput} input @returns {Promise<WorkerRun>} */
 function runTaskInWorker(input) {
     return new Promise(resolve => {
         const startedAt = Date.now();
@@ -81,24 +93,30 @@ function runTaskInWorker(input) {
         // Spy on worker stdout/stderr too so warnings emitted inside
         // the worker are caught (workers do NOT inherit our spied
         // process.stdout.write of the parent).
-        worker.stdout?.on("data", chunk => {
-            const text = chunk.toString("utf-8");
+        onText(worker.stdout, text => {
             if (text.includes("too many references") || text.includes("max 65535")) {
                 overflowWarnings.push(`[worker stdout] ${text.slice(0, 200)}`);
             }
         });
-        worker.stderr?.on("data", chunk => {
-            const text = chunk.toString("utf-8");
+        onText(worker.stderr, text => {
             if (text.includes("too many references") || text.includes("max 65535")) {
                 overflowWarnings.push(`[worker stderr] ${text.slice(0, 200)}`);
             }
         });
 
+        /** @type {TaskBodyOutput | undefined} */
         let captured;
+        /** @type {Error | undefined} */
         let workerError;
-        worker.once("message", msg => { captured = msg; });
-        worker.once("error", err => { workerError = err; });
-        worker.once("exit", code => {
+        /** @type {import("../src/utils/messages.js").Messages} */
+        const answers = worker;
+        answers.once("message", message => {
+            const answer = taskAnswer.safeParse(message);
+            if (answer.success) captured = answer.data;
+            else workerError = answer.error;
+        });
+        worker.once("error", (/** @type {Error} */ err) => { workerError = err; });
+        worker.once("exit", (/** @type {number} */ code) => {
             resolve({
                 output: captured,
                 exitCode: code,
@@ -111,6 +129,7 @@ function runTaskInWorker(input) {
 
 const all = await loadPolyBenchVerified(DEFAULT_CSV_PATH);
 const baseline = snap("baseline");
+/** @type {{ task: string, exitCode: number, wallMs: number, rssBefore: number, rssAfter: number, rssDelta: number, externalBefore: number, externalAfter: number, externalDelta: number, chunksIndexed: number | string | null, runnerCount: number, taskError: string | null }[]} */
 const perTask = [];
 let workerLeaks = 0;
 let workerCrashes = 0;
@@ -135,6 +154,7 @@ for (let ti = 0; ti < TARGETS.length; ti++) {
     if (error) workerCrashes++;
 
     // Pull chunks-indexed from the NREKI runner metadata if present.
+    /** @type {number | string | null} */
     let chunksIndexed = null;
     const nrekiCell = output?.result?.runners?.["nreki-mbf-on"]
         ?? output?.result?.runners?.["nreki-mbf-off"];

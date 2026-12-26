@@ -19,8 +19,8 @@ function mkTmp(prefix: string): string {
     return d;
 }
 afterEach(() => {
-    while (tmpDirs.length > 0) {
-        try { fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true }); } catch { /* best effort */ }
+    for (let dir = tmpDirs.pop(); dir; dir = tmpDirs.pop()) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
 });
 

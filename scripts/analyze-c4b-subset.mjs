@@ -33,10 +33,22 @@
  */
 
 import * as fs from "node:fs/promises";
+import { z } from "zod";
+
+// The fields of orchestrate.ts's PerTaskResult that this analysis reads.
+const Cell = z.object({
+    result: z.object({ error: z.string().optional() }),
+    metrics: z.object({ first_hit_recall: z.number(), strict_chunk_containment: z.number(), token_cost: z.number(), latency_ms: z.number() }),
+});
+const Task = z.object({ instance_id: z.string(), repo: z.string(), runners: z.record(z.string(), Cell) });
+/** @typedef {z.infer<typeof Task>} Task */
+/** @typedef {{ n_total: number, n_ok: number, error_rate: number, recall_mean: number, chunk_mean: number, token_cost_mean: number, latency_p50_ms: number, latency_p95_ms: number }} Stats */
 
 const INPUT_PATH = "results-c4b-full.jsonl";
 
+/** @param {string[]} argv */
 function parseArgv(argv) {
+    /** @type {{ jsonOut: string | null }} */
     const opts = { jsonOut: null };
     for (let i = 2; i < argv.length; i++) {
         if (argv[i] === "--json" && i + 1 < argv.length) {
@@ -46,7 +58,9 @@ function parseArgv(argv) {
     return opts;
 }
 
+/** @param {number[]} xs */
 function mean(xs) { return xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length; }
+/** @param {number[]} xs @param {number} p */
 function percentile(xs, p) {
     if (xs.length === 0) return 0;
     const sorted = [...xs].sort((a, b) => a - b);
@@ -60,7 +74,7 @@ const tasks = raw
     .split("\n")
     .map(l => l.trim())
     .filter(Boolean)
-    .map(l => JSON.parse(l));
+    .map(l => Task.parse(JSON.parse(l)));
 
 console.log(`[subset] loaded ${tasks.length} tasks from ${INPUT_PATH}`);
 
@@ -95,7 +109,7 @@ console.log(`[subset] Voyage intended universe: N=${subsetIntended.length}`);
 
 console.log("\n[subset] Voyage in-subset RUNTIME FAILURES (counted in N=21, recall=0):");
 for (const t of subsetIntendedFailures) {
-    const err = t.runners["voyage-3"].result.error;
+    const err = t.runners["voyage-3"].result.error ?? "";
     console.log(`  ${t.instance_id}  (${t.repo})`);
     console.log(`    ${err.slice(0, 140)}${err.length > 140 ? "..." : ""}`);
 }
@@ -122,7 +136,9 @@ const RUNNERS = [
  *   - "as_zero":   include error cells in the mean as recall=0
  *                  (uniform coverage penalty across runners).
  */
+/** @param {Task[]} universe @param {"exclude" | "as_zero"} mode */
 function statsOver(universe, mode) {
+    /** @type {Record<string, Stats>} */
     const out = {};
     for (const name of RUNNERS) {
         const cells = universe
@@ -130,7 +146,14 @@ function statsOver(universe, mode) {
             .filter(c => c && c.result);
         const okCells = cells.filter(c => !c.result.error);
 
-        let recalls, chunks, tokens, lats;
+        /** @type {number[]} */
+        let recalls;
+        /** @type {number[]} */
+        let chunks;
+        /** @type {number[]} */
+        let tokens;
+        /** @type {number[]} */
+        let lats;
         if (mode === "as_zero") {
             // Every cell contributes; error cells contribute recall=0,
             // chunk=0, token_cost=cell's measured (could be 0 if errored
@@ -165,6 +188,7 @@ const statsN21AsZero  = statsOver(subsetIntended, "as_zero");
 
 // === Table emission ===
 
+/** @param {string} title @param {Record<string, Stats>} stats @param {number} N */
 function emitTable(title, stats, N) {
     console.log("");
     console.log("=".repeat(115));
@@ -218,6 +242,7 @@ console.log("\n" + "=".repeat(115));
 console.log("HEADLINE CONTRASTS");
 console.log("=".repeat(115));
 
+/** @param {string} label @param {Record<string, Stats>} statsA @param {Record<string, Stats>} statsB */
 function contrast(label, statsA, statsB) {
     const v = statsA["voyage-3"];
     const n = statsB["nreki-mbf-on"];

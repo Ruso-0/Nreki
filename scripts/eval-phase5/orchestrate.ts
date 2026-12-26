@@ -60,6 +60,11 @@ import {
     mean,
 } from "./metrics.js";
 import { printConsoleSummary, writeJsonReport } from "./report.js";
+import { taskResult } from "./task-results.js";
+import { jsonAt } from "../../src/utils/json.js";
+import { messageOf } from "../../src/utils/errors.js";
+import { taskAnswer } from "./task-messages.js";
+import { oneOf } from "../../src/utils/one-of.js";
 
 // Re-export for backwards compatibility with downstream tooling (report
 // generators, scripts/analyze-suspects-*.ts) that pulled these types
@@ -234,8 +239,8 @@ export async function readCompletedTaskIds(jsonlPath: string): Promise<Set<strin
         const trimmed = line.trim();
         if (!trimmed) continue;
         try {
-            const parsed = JSON.parse(trimmed) as { instance_id?: string };
-            if (parsed.instance_id) done.add(parsed.instance_id);
+            const id = jsonAt(JSON.parse(trimmed), "instance_id");
+            if (typeof id === "string" && id) done.add(id);
         } catch {
             process.stderr.write(
                 `[orchestrate] WARN: skipping malformed JSONL line in ${jsonlPath}\n`,
@@ -297,8 +302,10 @@ function runTaskInChild(input: TaskBodyInput): Promise<TaskBodyOutput> {
         let captured: TaskBodyOutput | undefined;
         let childError: Error | undefined;
 
-        child.once("message", (msg: unknown) => {
-            captured = msg as TaskBodyOutput;
+        child.once("message", message => {
+            const answer = taskAnswer.safeParse(message);
+            if (answer.success) captured = answer.data;
+            else childError = new Error(`its message is not the result of a task: ${answer.error.message}`);
         });
         child.once("error", (err: Error) => {
             childError = err;
@@ -391,7 +398,7 @@ export async function orchestrate(options: OrchestrateOptions): Promise<Aggregat
             const trimmed = line.trim();
             if (!trimmed) continue;
             try {
-                const parsed = JSON.parse(trimmed) as PerTaskResult;
+                const parsed = taskResult.parse(JSON.parse(trimmed));
                 if (parsed.instance_id && !completedIds.has(parsed.instance_id)) {
                     completedIds.add(parsed.instance_id);
                     perTask.push(parsed);
@@ -453,9 +460,7 @@ export async function orchestrate(options: OrchestrateOptions): Promise<Aggregat
     // Aggregate per-runner.
     const per_runner: Record<string, PerRunnerAggregate> = {};
     for (const name of runnersList) {
-        const cells = perTask
-            .map(t => t.runners[name])
-            .filter((c): c is NonNullable<typeof c> => c !== undefined);
+        const cells = perTask.flatMap(t => t.runners[name] ?? []);
         const okCells = cells.filter(c => !c.result.error);
 
         const recalls = okCells.map(c => c.metrics.first_hit_recall);
@@ -517,12 +522,11 @@ function parseArgv(argv: string[]): OrchestrateOptions {
             case "--output": opts.outputPath = next(); break;
             case "--runners": {
                 const names = next().split(",").filter(Boolean);
-                const valid = new Set<string>(ALL_REPORT_RUNNERS);
-                const invalid = names.filter(name => !valid.has(name));
+                const invalid = names.filter(name => !oneOf(ALL_REPORT_RUNNERS, name));
                 if (invalid.length > 0) {
                     throw new Error(`Unknown runner(s): ${invalid.join(", ")}`);
                 }
-                opts.runners = names as ReportRunnerName[];
+                opts.runners = names.flatMap(name => oneOf(ALL_REPORT_RUNNERS, name) ?? []);
                 break;
             }
             case "--csv": opts.csvPath = next(); break;
@@ -551,9 +555,10 @@ const isDirectInvocation = (() => {
 })();
 
 if (isDirectInvocation) {
-    const opts = parseArgv(process.argv);
-    orchestrate(opts).catch(err => {
-        console.error(`Orchestrator threw: ${(err as Error).message}`);
+    try {
+        await orchestrate(parseArgv(process.argv));
+    } catch (err) {
+        console.error(`Orchestrator threw: ${messageOf(err)}`);
         process.exit(1);
-    });
+    }
 }

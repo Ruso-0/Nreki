@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import { readSuspects } from "./suspects-file.js";
 
 const RESERVED_INITIAL = new Set([
     "typeof", "asserts", "keyof", "infer", "extends",
@@ -22,25 +22,6 @@ function classify(t: string, oracleEmpty: boolean): Cat {
     if (NON_IDENT_RX.test(t)) return "D";
     if (oracleEmpty) return "E";
     return "F";
-}
-
-interface Suspect {
-    file: string;
-    symbol: string;
-    line: number;
-    tsx_consumes: string[];
-    tsx_produces: string[];
-    tsc_consumes: string[];
-    tsc_produces: string[];
-    spurious_consumes: string[];
-    spurious_produces: string[];
-}
-
-interface SuspectsFile {
-    corpus: string;
-    zone: string;
-    total_suspects: number;
-    suspects: Suspect[];
 }
 
 const FILES = [
@@ -77,7 +58,7 @@ function newStats(name: string): Stats {
 }
 
 function processFile(file: string): Stats {
-    const data = JSON.parse(fs.readFileSync(file, "utf-8")) as SuspectsFile;
+    const data = readSuspects(file);
     const stats = newStats(data.corpus);
 
     for (const s of data.suspects) {

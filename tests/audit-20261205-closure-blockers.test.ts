@@ -23,13 +23,16 @@ import { resolveExecutable } from "../src/utils/safe-exec.js";
 import { handleNavigate, type RouterDependencies } from "../src/router.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { defined } from "./defined.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { toolText } from "./tool-text.js";
 
 const pyrightAvailable =
     resolveExecutable("basedpyright-langserver") !== null || resolveExecutable("pyright-langserver") !== null;
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
-    while (cleanups.length > 0) await cleanups.pop()!();
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) await clean();
 });
 
 let sharedParser: ASTParser;
@@ -216,7 +219,8 @@ describe("P1 #4 & P1 #5: Python .pyi import isolation and first-stub Write with 
         await deps.engine.initialize();
         expect(await deps.engine.findDependents("shared.pyi")).toEqual(["main.py"]);
         expect(await deps.engine.findDependents("shared.ts")).toEqual([]);
-        expect(await deps.engine.findDependents("svc_b/util.py")).toEqual(expect.arrayContaining(["svc_b/caller.py", "runner.py"]));
+        const users = await deps.engine.findDependents("svc_b/util.py");
+        for (const file of ["svc_b/caller.py", "runner.py"]) expect(users).toContain(file);
         expect(await deps.engine.findDependents("svc_a/util.py")).toEqual(["runner.py"]);
     });
 
@@ -361,7 +365,7 @@ describe("Additional confirmed defects (#1-#5)", () => {
             tool_input: { file_path: "src/app.js", old_string: "value = 1", new_string: "value = 2" },
         }, deps);
         expect(editRes).toEqual({ status: "allow" });
-        expect(deps.kernel!.getValidatedConfigName()).toBe("jsconfig.json");
+        expect(defined(deps.kernel).getValidatedConfigName()).toBe("jsconfig.json");
     }, 60_000);
 
     it("Defect #3: context honors 'Do not read svc.pyi' without hiding svc.py, and keeps imported .py definitions when .pyi coexists", async () => {
@@ -452,7 +456,7 @@ describe("Packaged MCP server (bin/nreki.cjs over stdio)", () => {
         });
         const client = new Client({ name: "audit-e2e", version: "1.0.0" }, {});
         await client.connect(transport);
-        const pid = transport.pid!;
+        const pid = defined(transport.pid);
         cleanups.push(async () => {
             await client.close();
             for (let i = 0; i < 40; i++) {
@@ -461,10 +465,10 @@ describe("Packaged MCP server (bin/nreki.cjs over stdio)", () => {
             }
         });
         return {
-            call: async (name: string, args: Record<string, unknown>) => {
+            call: async (name: string, args: JsonObject) => {
                 const res = await client.callTool({ name, arguments: args });
                 return {
-                    text: (res.content as Array<{ text: string }>).map(c => c.text).join("\n"),
+                    text: toolText(res),
                     isError: res.isError === true,
                 };
             },

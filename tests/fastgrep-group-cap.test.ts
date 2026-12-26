@@ -10,17 +10,18 @@ import path from "path";
 import { NrekiEngine } from "../src/engine.js";
 import { handleFastGrep } from "../src/handlers/navigate.js";
 import type { NavigateParams, RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
-vi.mock("../src/handlers/fast-grep-caps.js", async (importOriginal) => ({
-    ...await importOriginal<typeof import("../src/handlers/fast-grep-caps.js")>(),
+vi.mock(import("../src/handlers/fast-grep-caps.js"), async (importOriginal) => ({
+    ...await importOriginal(),
     GROUP_BY_HIT_CAP: 3,
 }));
 
 const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
 afterEach(() => {
-    while (engines.length > 0) { try { engines.pop()!.shutdown(); } catch { /* closed */ } }
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let engine = engines.pop(); engine; engine = engines.pop()) { try { engine.shutdown(); } catch { /* closed */ } }
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 async function indexedDeps(files: Record<string, string>): Promise<RouterDependencies> {
@@ -33,7 +34,7 @@ async function indexedDeps(files: Record<string, string>): Promise<RouterDepende
     const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
     engines.push(engine);
     await engine.ensureIndexed();
-    return { engine } as unknown as RouterDependencies;
+    return partsOf(engine);
 }
 
 async function grep(deps: RouterDependencies, query: string, extra: Partial<NavigateParams>): Promise<string> {

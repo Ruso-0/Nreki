@@ -35,6 +35,7 @@ import type { ChunkResult, RetrievalResult } from "../types-runners.js";
 import { isTestFile } from "../ground-truth.js";
 import { payloadTokens } from "../utils/tokenizer.js";
 import { computeNrekiDensity, type NrekiDensity } from "./nreki-density.js";
+import { messageOf } from "../../../src/utils/errors.js";
 
 /** Default maxCrossFile passed to tfcCompress when MBF is on. */
 export const NREKI_TOP_MAX_CROSS_FILE = 10;
@@ -178,8 +179,7 @@ export async function runNREKI(
         //    Phase 4 cross-file Type Ledger parafovea (Furia round 19 P1).
         const maxCrossFile = engine.isMarkovBlanketEnabled() ? topMaxCrossFile : 0;
         const compressedTexts: string[] = [];
-        for (const relPath of retrieved_files) {
-            const focusEntry = fileFocus.get(relPath)!;
+        for (const [relPath, focusEntry] of fileFocus) {
             const focus = extractFocus(focusEntry.rawCode, relPath);
             const absPath = path.join(repoRoot, relPath);
 
@@ -237,7 +237,7 @@ export async function runNREKI(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     } finally {
         if (ownsEngine) {

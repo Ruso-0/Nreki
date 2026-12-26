@@ -3,24 +3,34 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { dir, groups, counts, corpus, sha } from "./semillas.mjs";
+import { z } from "zod";
+import { dir, groups, counts, corpus, sha, isSaved } from "./semillas.mjs";
+
+const Totales = z.object({ corpus: z.string(), calls: z.number(), partial: z.number(), errors: z.number(),
+    receipts: z.string().nullable().optional() });
+const Tools = z.object({ result: z.json() });
+/** @typedef {import("zod").infer<typeof import("./semillas.mjs").Saved>} Saved */
 
 const [left, right] = process.argv.slice(2);
 assert(left !== right && [left, right].every(n => n && /^[a-z0-9-]+$/.test(n)));
 const expected = groups.flatMap(({ name, queries }) => queries.map(({ args, source }, index) =>
     ({ name, index, args, source })));
-const id = r => r.name + "/" + r.index;
+const id = (/** @type {{ name: string, index: number }} */ r) => r.name + "/" + r.index;
+/** @param {string} run */
 function load(run) {
     const folder = path.join(dir, "referencias", run);
-    const read = file => fs.readFileSync(path.join(folder, file), "utf8");
-    const stats = JSON.parse(read("totales.json"));
+    const read = (/** @type {string} */ file) => fs.readFileSync(path.join(folder, file), "utf8");
+    const stats = Totales.parse(JSON.parse(read("totales.json")));
     assert.equal(stats.corpus, sha(corpus));
     assert.equal(stats.calls, expected.length);
+    /** @type {Map<string, Saved>} */
     const rows = new Map();
+    /** @type {Set<string>} */
     const partial = new Set();
     for (const file of ["respuestas.jsonl", "plazos.jsonl"]) {
         for (const line of read(file).split("\n").filter(Boolean)) {
             const row = JSON.parse(line);
+            assert(isSaved(row), "Respuesta con otra forma en " + file);
             assert(!rows.has(id(row)), "Repetida " + id(row));
             assert.equal(row.response.jsonrpc, "2.0");
             assert(Array.isArray(row.response.result.content));
@@ -30,7 +40,7 @@ function load(run) {
     }
     assert.equal(rows.size, expected.length);
     assert.equal(partial.size, stats.partial);
-    const tools = JSON.parse(read("tools-list.json")).result;
+    const tools = Tools.parse(JSON.parse(read("tools-list.json"))).result;
     const prefix = JSON.parse(read("prefijo.json"));
     return { rows, stats, partial, prefix, tools };
 }
@@ -41,14 +51,18 @@ assert.deepEqual(a.prefix, b.prefix);
 assert.equal(JSON.stringify(a.tools), JSON.stringify(b.tools));
 const summary = { counts, calls: expected.length, rawResultDifferences: 0, transportIdDifferences: 0,
     receiptDifferences: 0, equalFull: 0, partial: [a.partial.size, b.partial.size], bothPartial: 0,
-    differentPartial: 0, differentClass: 0, differentFull: 0, errors: [a.stats.errors, b.stats.errors] };
+    differentPartial: 0, differentClass: 0, differentFull: 0, errors: [a.stats.errors, b.stats.errors], fullDigest: "" };
+/** @type {{ key: string, partial: boolean[], pos: number, a: string, b: string }[]} */
 const issues = [];
 // Sustituir solo los 5 bytes aleatorios del recibo. Conservar número, orden y todos los demás bytes.
+/** @param {Saved["response"]["result"]} result */
 function normalize(result) {
     if (fixed) return JSON.stringify(result);
     const copy = structuredClone(result);
     for (const part of copy.content) {
-        if (part.type === "text") part.text = part.text.replace(/^Read receipt: [0-9a-f]{10}(?=-\d+\r?$)/gm,
+        if (part.type !== "text") continue;
+        assert(part.text !== undefined, "Parte de texto sin texto");
+        part.text = part.text.replace(/^Read receipt: [0-9a-f]{10}(?=-\d+\r?$)/gm,
             "Read receipt: <session>");
     }
     return JSON.stringify(copy);

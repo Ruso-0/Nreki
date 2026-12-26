@@ -6,10 +6,10 @@ import { execFileSync } from "node:child_process";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
 import { contextForTerms } from "../src/handlers/context-terms.js";
-import type { RouterDependencies } from "../src/router.js";
 import { ExactChunks } from "../src/search/exact-chunks.js";
 import { FastGrepRAMCache } from "../src/search/fastgrep-cache.js";
 import { GrepBudget } from "../src/search/regex-texts.js";
+import { partsOf } from "./router-parts.js";
 
 describe("context exact prefilter agrees with SQLite", () => {
     let root: string, db: NrekiDB, cache: FastGrepRAMCache, a: string, b: string;
@@ -133,7 +133,7 @@ describe("context exact prefilter agrees with SQLite", () => {
         });
         vi.spyOn(engine, "passageIndex").mockResolvedValue({ total: db.chunkCount(), files: () => [file], byWords: () => [], holding });
         try {
-            await contextForTerms({ engine } as RouterDependencies, "needle", [], ["needle"], yes, () => null, "");
+            await contextForTerms(partsOf(engine), "needle", [], ["needle"], yes, () => null, "");
             expect(holding).toHaveBeenCalledOnce();
             expect(fallback).not.toHaveBeenCalled();
         } finally { engine.shutdown(); }
@@ -238,20 +238,7 @@ describe("context exact prefilter agrees with SQLite", () => {
             await one.ensureIndexed();
             one["db"].save();
             expect(await lookup("FirstValue")).toBeGreaterThan(0);
-            const program = `
-                import { NrekiEngine } from "./src/engine.ts";
-                import fs from "node:fs";
-                import path from "node:path";
-                const root = process.argv[1];
-                const two = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, "shared.db") });
-                try {
-                    await two.ensureIndexed();
-                    const file = path.join(root, "real.ts");
-                    fs.writeFileSync(file, "export const SecondValue = 22;\\n");
-                    await two.indexFile(file);
-                } finally { two.shutdown(); }
-            `;
-            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", program, root], {
+            execFileSync(process.execPath, ["--import", "tsx", "tests/programs/index-from-another-process.ts", root, "real.ts", "export const SecondValue = 22;\n"], {
                 cwd: new URL("../", import.meta.url), stdio: "pipe",
                 env: { ...process.env, NREKI_SEMANTIC: "off", NREKI_VOYAGE_API_KEY: "", VOYAGE_API_KEY: "" },
             });

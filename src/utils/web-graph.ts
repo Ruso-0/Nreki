@@ -194,12 +194,13 @@ export function extractWebImports(content: string, ext: string): string[] {
             }
         }
 
-        const withoutScripts = masked
-            .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, m => m.replace(/[^\n]/g, " "))
-            .replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_full, _a, cssBody: string) => {
-                for (const imp of extractWebImports(cssBody, ".css")) out.add(imp);
-                return _full.replace(/[^\n]/g, " ");
-            });
+        const blank = (text: string): string => text.replace(/[^\n]/g, " ");
+        const style = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+        const withStyles = masked.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, blank);
+        for (const [, css] of withStyles.matchAll(style)) {
+            for (const imp of extractWebImports(css, ".css")) out.add(imp);
+        }
+        const withoutScripts = withStyles.replace(style, blank);
 
         const tagRe = /<(script|link)\b([^>]*)>/gi;
         let tm: RegExpExecArray | null;
@@ -294,7 +295,10 @@ export function checkBrokenWebAssets(root: string, filePath: string, content: st
 
     if (ext === ".html" || ext === ".htm") {
         const masked = maskHtmlComments(content)
-            .replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full, attrs) => `<script${attrs}>` + " ".repeat(Math.max(0, full.length - `<script${attrs}></script>`.length)) + "</script>");
+            .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, full => {
+                const open = full.slice(0, full.indexOf(">") + 1), close = "</script>";
+                return open + " ".repeat(full.length - open.length - close.length) + close;
+            });
         const baseHref = extractHtmlBaseHref(masked);
         const tagRe = /<(script|link|img|source|video|audio)\b([^>]*)>/gi;
         let m: RegExpExecArray | null;
@@ -305,17 +309,14 @@ export function checkBrokenWebAssets(root: string, filePath: string, content: st
                 const relTokens = (attrs.get("rel") ?? "").toLowerCase().split(/\s+/).filter(Boolean);
                 const checkable = relTokens.some(r =>
                     r === "stylesheet" || r === "icon" || r === "preload" || r === "modulepreload" || r === "manifest" || r === "apple-touch-icon");
-                if (checkable && attrs.get("href")) {
-                    recordIfMissing(attrs.get("href")!, m.index, `<link rel="${relTokens.join(" ")}">`, masked, baseHref);
-                }
+                const href = attrs.get("href");
+                if (checkable && href) recordIfMissing(href, m.index, `<link rel="${relTokens.join(" ")}">`, masked, baseHref);
             } else {
-                const src = attrs.get("src");
+                const src = attrs.get("src"), poster = attrs.get("poster"), srcset = attrs.get("srcset");
                 if (src) recordIfMissing(src, m.index, `<${tag} src>`, masked, baseHref);
-                if (tag === "video" && attrs.get("poster")) {
-                    recordIfMissing(attrs.get("poster")!, m.index, "<video poster>", masked, baseHref);
-                }
-                if ((tag === "img" || tag === "source") && attrs.get("srcset")) {
-                    for (const entry of attrs.get("srcset")!.split(",")) {
+                if (tag === "video" && poster) recordIfMissing(poster, m.index, "<video poster>", masked, baseHref);
+                if ((tag === "img" || tag === "source") && srcset) {
+                    for (const entry of srcset.split(",")) {
                         const urlPart = entry.trim().split(/\s+/)[0];
                         if (urlPart) recordIfMissing(urlPart, m.index, `<${tag} srcset>`, masked, baseHref);
                     }
@@ -432,7 +433,7 @@ function camelToKebab(s: string): string {
 }
 
 function kebabToCamel(s: string): string {
-    return s.replace(/-([a-z0-9])/gi, (_, ch: string) => ch.toUpperCase());
+    return s.replace(/-[a-z0-9]/gi, pair => pair[1].toUpperCase());
 }
 
 export function looksLikeWebSelectorQuery(raw: string): boolean {

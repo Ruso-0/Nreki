@@ -17,94 +17,15 @@ import {
     type RouterDependencies,
     type McpToolResponse,
 } from "../src/router.js";
-import { CircuitBreaker } from "../src/circuit-breaker.js";
-import { AstSandbox } from "../src/ast-sandbox.js";
-import { TokenMonitor } from "../src/monitor.js";
+import { answeringRouterParts } from "./router-parts.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
 
 // ─── Mock dependencies ──────────────────────────────────────────────
 
-function createMockDeps(tmpDir: string): RouterDependencies {
-    const mockEngine = {
-        initialize: vi.fn().mockResolvedValue(undefined),
-        search: vi.fn().mockResolvedValue([]),
-        getStats: vi.fn().mockReturnValue({
-            filesIndexed: 10,
-            totalChunks: 100,
-            compressionRatio: 0.6,
-            watchedPaths: ["/test"],
-        }),
-        hasIndexedFiles: vi.fn().mockReturnValue(true),
-        hasFreshIndex: vi.fn().mockReturnValue(true),
-        ensureIndexedBackground: vi.fn().mockReturnValue(false),
-        getParser: vi.fn().mockReturnValue({
-            initialize: vi.fn().mockResolvedValue(undefined),
-            parse: vi.fn().mockResolvedValue({ chunks: [] }),
-            isSupported: vi.fn().mockReturnValue(true),
-        }),
-        getProjectRoot: vi.fn().mockReturnValue(tmpDir),
-        indexDirectory: vi.fn().mockResolvedValue({ indexed: 5, skipped: 0, errors: 0 }),
-        getRepoMap: vi.fn().mockResolvedValue({
-            map: {},
-            text: "# Repo Map\nfile1.ts\nfile2.ts",
-            fromCache: false,
-        }),
-        compressFile: vi.fn().mockResolvedValue({
-            compressed: "function foo() { ... }",
-            chunksFound: 3,
-            originalSize: 1000,
-            compressedSize: 200,
-            ratio: 0.8,
-            tokensSaved: 200,
-        }),
-        compressFileAdvanced: vi.fn().mockResolvedValue({
-            compressed: "fn foo() => ...",
-            originalSize: 1000,
-            compressedSize: 200,
-            ratio: 0.8,
-            tokensSaved: 200,
-            breakdown: {
-                preprocessingReduction: 100,
-                tokenFilterReduction: 300,
-                structuralReduction: 400,
-            },
-        }),
-        logUsage: vi.fn(),
-        getSessionReport: vi.fn().mockReturnValue({
-            totalTokensSaved: 5000,
-            totalOriginalTokens: 15000,
-            overallRatio: 0.66,
-            durationMinutes: 10,
-            savedUsdSonnet: 0.015,
-            savedUsdOpus: 0.075,
-            byFileType: [],
-        }),
-        getMetadata: vi.fn().mockReturnValue(null),
-        getUsageStats: vi.fn().mockReturnValue({
-            total_input: 1000,
-            total_output: 500,
-            total_saved: 3000,
-            tool_calls: 15,
-        }),
-        shutdown: vi.fn(),
-        getTopHeavyFiles: vi.fn().mockReturnValue([]),
-        markFileRead: vi.fn(),
-    // TODO(v10.19.x): Deuda técnica heredada. Reemplazar escape de tipos con mock type-safe estricto para NrekiEngine.
-    } as any;
-
-    const monitor = new TokenMonitor();
-    const sandbox = new AstSandbox();
-    const circuitBreaker = new CircuitBreaker();
-
-    return {
-        engine: mockEngine,
-        monitor,
-        sandbox,
-        circuitBreaker,
-    };
-}
+const createMockDeps = (tmpDir: string): RouterDependencies =>
+    answeringRouterParts(tmpDir, { search: [], mapText: "# Repo Map\nfile1.ts\nfile2.ts" });
 
 // ─── nreki_navigate dispatch ───────────────────────────────────────────
 
@@ -129,7 +50,7 @@ describe("handleNavigate", () => {
     });
 
     it("dispatches 'search' with results from engine", async () => {
-        deps.engine.search = vi.fn().mockResolvedValue([
+        vi.spyOn(deps.engine, "search").mockResolvedValue([
             {
                 path: "/test/file.ts",
                 shorthand: "fn init()",
@@ -194,9 +115,9 @@ describe("handleNavigate", () => {
     });
 
     it("reads limit from flat params", async () => {
-        deps.engine.search = vi.fn().mockResolvedValue([]);
+        const search = vi.spyOn(deps.engine, "search").mockResolvedValue([]);
         await handleNavigate("search", { action: "search", query: "test", limit: 5 }, deps);
-        expect(deps.engine.search).toHaveBeenCalledWith("test", 5);
+        expect(search).toHaveBeenCalledWith("test", 5);
     });
 });
 

@@ -17,7 +17,7 @@ import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { detectMode } from "../src/detect-mode.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!(); });
+afterEach(async () => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) await clean(); });
 
 function tmp(prefix: string, files: Record<string, string> = {}): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

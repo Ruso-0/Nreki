@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { createRequire } from "node:module";
 import { WholeFileTokens, estimateTokens } from "../src/utils/token-estimator.js";
 import { GrepBudget } from "../src/search/regex-texts.js";
+import { loadPackage } from "../src/utils/load-package.js";
 
-const { Tiktoken } = createRequire(import.meta.url)("tiktoken") as typeof import("tiktoken");
+const { Tiktoken } = loadPackage("tiktoken");
 
 describe("whole file context token budget", () => {
     it("reuses only the same revision, tokenizer and normal form", () => {

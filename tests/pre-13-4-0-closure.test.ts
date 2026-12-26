@@ -22,7 +22,7 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import net, { type AddressInfo } from "node:net";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -43,16 +43,23 @@ import { OtherConfigScanner } from "../src/kernel/other-configs.js";
 import { ASTParser } from "../src/parser.js";
 import type { RouterDependencies } from "../src/router.js";
 import { auditEgressPolicy, startEgressProxy, vetDestination, type EgressLookup } from "../src/utils/audit-egress.js";
+import { jsonAt, type JsonObject } from "../src/utils/json.js";
+import { listIn, objectIn, readJson } from "./json-file.js";
+import { defined } from "./defined.js";
+import { editingParts } from "./router-parts.js";
+import { onText } from "../src/utils/chunks.js";
+import { toolText } from "./tool-text.js";
+import { listenLocally } from "../src/utils/port-of.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const HOOK = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
 const SERVER = path.join(repoRoot, "dist", "index.js");
 
 const dirs: string[] = [];
-const cleanups: Array<() => Promise<unknown> | unknown> = [];
+const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
-    while (cleanups.length > 0) {
-        try { await cleanups.pop()!(); } catch { /* already closed */ }
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) {
+        try { await clean(); } catch { /* already closed */ }
     }
     vi.unstubAllEnvs();
     for (const dir of dirs.splice(0)) {
@@ -96,7 +103,7 @@ async function startServer(cwd: string, opts: {
         stderr: "pipe",
     });
     let stderr = "";
-    transport.stderr?.on("data", chunk => { stderr += String(chunk); });
+    onText(transport.stderr, text => { stderr += text; });
     const client = new Client(
         { name: opts.clientName ?? "pre-13-4-0-test", version: "1.0.0" },
         { capabilities: opts.roots ? { roots: { listChanged: true } } : {} },
@@ -113,19 +120,16 @@ async function startServer(cwd: string, opts: {
     return { client, stderr: () => stderr };
 }
 
-async function call(client: Client, name: string, args: Record<string, unknown>, toolUseId?: string): Promise<{ text: string; isError: boolean }> {
+async function call(client: Client, name: string, args: JsonObject, toolUseId?: string): Promise<{ text: string; isError: boolean }> {
     const r = await client.callTool({
         name,
         arguments: args,
         ...(toolUseId ? { _meta: { "claudecode/toolUseId": toolUseId } } : {}),
     });
-    return {
-        text: (r.content as Array<{ text?: string }>).map(c => c.text ?? "").join("\n"),
-        isError: r.isError === true,
-    };
+    return { text: toolText(r), isError: r.isError === true };
 }
 
-async function navigateUntil(client: Client, args: Record<string, unknown>, needle: string): Promise<string> {
+async function navigateUntil(client: Client, args: JsonObject, needle: string): Promise<string> {
     let text = "";
     for (let i = 0; i < 40; i++) {
         text = (await call(client, "nreki_navigate", args)).text;
@@ -151,7 +155,7 @@ const hookEnv: NodeJS.ProcessEnv = (() => {
 })();
 
 /** Run the hook as Claude Code does (several may run at once). */
-function runHook(project: string, payload: Record<string, unknown>): Promise<void> {
+function runHook(project: string, payload: JsonObject): Promise<void> {
     return new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [HOOK], {
             cwd: project,
@@ -159,7 +163,7 @@ function runHook(project: string, payload: Record<string, unknown>): Promise<voi
             stdio: ["pipe", "ignore", "pipe"],
         });
         let stderr = "";
-        child.stderr.on("data", chunk => { stderr += String(chunk); });
+        onText(child.stderr, text => { stderr += text; });
         child.on("error", reject);
         child.on("close", code => (code === 0 ? resolve() : reject(new Error(`hook exited ${code}: ${stderr}`))));
         child.stdin.end(JSON.stringify(payload));
@@ -330,7 +334,7 @@ describe("F14: native Read receipts belong to one session", () => {
         expect(receiptId).toBeTruthy();
         expect(await editFragile(2)).toBe("edited");
         const rereadBeforeClear = (await call(client, "nreki_code", { action: "read", path: "src/fragile.ts", _nreki_bypass: "chronos_recovery" })).text;
-        const postEditReceipt = /Read receipt: (\S+)/.exec(rereadBeforeClear)?.[1]!;
+        const postEditReceipt = defined(/Read receipt: (\S+)/.exec(rereadBeforeClear)?.[1]);
         expect((await call(client, "nreki_code", { action: "read", path: "src/fragile.ts", since: postEditReceipt })).text)
             .toContain(`unchanged since ${postEditReceipt}`);
 
@@ -390,14 +394,14 @@ describe("F14: native Read receipts belong to one session", () => {
         write(project, "package.json", "{}\n");
         runInit({ cwd: project, home, agent: "claude", mcp: false });
         const settingsPath = path.join(project, ".claude", "settings.json");
-        type Settings = { hooks?: Record<string, Array<{ matcher?: string; hooks: Array<{ type: string; command: string }> }>> };
-        const wired = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as Settings;
-        expect(Object.keys(wired.hooks ?? {}).sort()).toEqual(["PostToolBatch", "PostToolUse", "PreToolUse", "SessionStart", "Stop"]);
-        expect(wired.hooks!.PostToolUse.map(e => e.matcher)).toEqual(["Read", "Bash", "PowerShell", "Edit|Write|MultiEdit"]);
-        expect(wired.hooks!.PreToolUse.map(e => e.matcher)).toContain("mcp__.*nreki.*");
+        const wired = readJson(settingsPath);
+        const matchers = (event: string) => listIn(wired, "hooks", event).map(entry => jsonAt(entry, "matcher"));
+        expect(Object.keys(objectIn(wired, "hooks")).sort()).toEqual(["PostToolBatch", "PostToolUse", "PreToolUse", "SessionStart", "Stop"]);
+        expect(matchers("PostToolUse")).toEqual(["Read", "Bash", "PowerShell", "Edit|Write|MultiEdit"]);
+        expect(matchers("PreToolUse")).toContain("mcp__.*nreki.*");
         // A hook of the user's that shares NREKI's PostToolUse matcher stays.
         const mine = { type: "command", command: "node my-post-read.mjs" };
-        wired.hooks!.PostToolUse[0].hooks.push(mine);
+        listIn(wired, "hooks", "PostToolUse", 0, "hooks").push(mine);
         fs.writeFileSync(settingsPath, JSON.stringify(wired, null, 2));
         write(project, ".nreki/receipts/abc/x.json", "{}");
         write(project, ".nreki/bindings/y.json", "{}");
@@ -408,7 +412,7 @@ describe("F14: native Read receipts belong to one session", () => {
             encoding: "utf8",
         });
         expect(run.status, run.stderr).toBe(0);
-        const after = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as Settings;
+        const after = objectIn(readJson(settingsPath));
         expect(JSON.stringify(after)).not.toContain("nreki-enforcer.mjs");
         expect(after.hooks).toEqual({ PostToolUse: [{ matcher: "Read", hooks: [mine] }] });
         expect(fs.existsSync(path.join(project, ".nreki", "receipts"))).toBe(false);
@@ -416,8 +420,7 @@ describe("F14: native Read receipts belong to one session", () => {
 
         registerGlobalAgent("claude", { home, version: "13.4.0" });
         const userSettings = path.join(home, ".claude", "settings.json");
-        const global = JSON.parse(fs.readFileSync(userSettings, "utf8")) as Settings;
-        expect(Object.keys(global.hooks ?? {}).sort()).toEqual(["PostToolBatch", "PostToolUse", "PreToolUse", "SessionStart", "Stop"]);
+        expect(Object.keys(objectIn(readJson(userSettings, "hooks"))).sort()).toEqual(["PostToolBatch", "PostToolUse", "PreToolUse", "SessionStart", "Stop"]);
         unregisterGlobalAll(home);
         expect(fs.existsSync(userSettings) ? fs.readFileSync(userSettings, "utf8") : "").not.toMatch(/nreki/);
     }, 60_000);
@@ -436,11 +439,7 @@ afterEach(async () => {
 async function serve(handler: http.RequestListener): Promise<number> {
     const server = http.createServer(handler);
     servers.push(server);
-    await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", () => resolve());
-    });
-    return (server.address() as AddressInfo).port;
+    return listenLocally(server);
 }
 
 /** A plain HTTP request through the egress proxy. */
@@ -451,7 +450,7 @@ function viaProxy(proxyUrl: string, target: string): Promise<{ status: number; b
         const req = http.request({ host: proxy.hostname, port: Number(proxy.port), method: "GET", path: target, headers: { host: url.host } });
         req.on("response", res => {
             let body = "";
-            res.on("data", c => { body += c; });
+            onText(res, text => { body += text; });
             res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
         });
         req.on("error", reject);
@@ -677,22 +676,7 @@ function reExportProject(): string {
 function kernelDeps(dir: string, mode: "project" | "file" | "hologram"): RouterDependencies {
     const kernel = new NrekiKernel();
     kernel.boot(dir, mode);
-    return {
-        engine: {
-            initialize: async () => {},
-            getProjectRoot: () => dir,
-            getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
-            findDependents: async () => [],
-            getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
-        },
-        sandbox,
-        kernel,
-        nrekiMode: mode,
-    } as unknown as RouterDependencies;
+    return editingParts(dir, { parser, sandbox }, {}, { kernel, nrekiMode: mode });
 }
 
 const TO_STRING = { path: "src/internal.ts", symbol: "calc", new_code: "export function calc(x: number): string {\n    return String(x * 2);\n}" };

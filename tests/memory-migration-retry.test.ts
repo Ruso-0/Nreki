@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
 import { MemoryStore } from "../src/memory-store.js";
 import { writeLegacyImage } from "./legacy-image.js";
+import { onText } from "../src/utils/chunks.js";
 
 describe("legacy memory migration during contention and I/O failures", () => {
     let root: string;
@@ -67,7 +68,7 @@ describe("legacy memory migration during contention and I/O failures", () => {
             "setInterval(() => {}, 1000);",
         ].join("\n"), receipt], { stdio: ["ignore", "pipe", "ignore"] });
         await new Promise<void>((resolve, reject) => {
-            writer.stdout.on("data", chunk => { if (String(chunk).includes("ready")) resolve(); });
+            onText(writer.stdout, text => { if (text.includes("ready")) resolve(); });
             writer.once("exit", code => reject(new Error(`the writer exited early (${code})`)));
         });
         const exited = new Promise(resolve => writer.once("exit", resolve));

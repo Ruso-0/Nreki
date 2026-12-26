@@ -21,7 +21,7 @@
 import "./bootstrap-root.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { RootsListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import { type RequestMeta, RootsListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import crypto from "crypto";
 import os from "os";
@@ -51,7 +51,8 @@ import { hookDirFor, publishHookMarker } from "./hooks/hook-dir.js";
 import { SessionOutput } from "./session-output.js";
 import { NrekiKernel } from "./kernel/nreki-kernel.js";
 import { ChronosMemory } from "./chronos-memory.js";
-import { logger } from "./utils/logger.js";
+import { isJsonObject, type Json, type JsonObject } from "./utils/json.js";
+import { logFailure, logger } from "./utils/logger.js";
 import { isSensitivePath, unsafeWriteTarget, writeStateFile } from "./utils/path-jail.js";
 import { onDiskCase } from "./utils/path-case.js";
 import { ensureGitExcludes, removeStaleTemps } from "./utils/state-hygiene.js";
@@ -78,6 +79,7 @@ import {
     pickRootsFromMcpRoots,
     sameDir,
 } from "./project-root.js";
+import { codeOf, messageOf } from "./utils/errors.js";
 
 
 // ─── Performance Mode Auto-Detection ────────────────────────────────
@@ -170,7 +172,7 @@ if (args[0] === "deinit") {
                     logger.warn(`${rel}: ${action.note}`);
                 }
             } catch (err) {
-                logger.error(`Failed to clean ${rel}: ${(err as Error).message}`);
+                logger.error(`Failed to clean ${rel}: ${messageOf(err)}`);
             }
         }
     }
@@ -185,7 +187,7 @@ if (args[0] === "deinit") {
             logger.info("Deleted .claude/hooks/nreki-enforcer.mjs");
             modified = true;
         } catch (err) {
-            logger.error(`Failed to delete hook script: ${(err as Error).message}`);
+            logger.error(`Failed to delete hook script: ${messageOf(err)}`);
         }
     }
 
@@ -203,7 +205,7 @@ if (args[0] === "deinit") {
             }
         }
     } catch (err) {
-        logger.error(`Failed to clean instruction files: ${(err as Error).message}`);
+        logger.error(`Failed to clean instruction files: ${messageOf(err)}`);
     }
 
     // 5. The root SKILL.md v10.16 appended NREKI's skill to: only NREKI's own
@@ -230,7 +232,7 @@ if (args[0] === "deinit") {
                 modified = true;
             }
         } catch (err) {
-            logger.error(`Failed to clean SKILL.md: ${(err as Error).message}`);
+            logger.error(`Failed to clean SKILL.md: ${messageOf(err)}`);
         }
     }
 
@@ -244,7 +246,7 @@ if (args[0] === "deinit") {
             logger.info(`Removed .nreki/${folder} (${what})`);
             modified = true;
         } catch (err) {
-            logger.error(`Failed to clean ${what}: ${(err as Error).message}`);
+            logger.error(`Failed to clean ${what}: ${messageOf(err)}`);
         }
     }
 
@@ -263,7 +265,7 @@ if (args[0] === "deinit") {
                     logger.warn(`${removed.path}: ${removed.note}`);
                 }
             } catch (err) {
-                logger.error(`Failed to clean ${host} MCP registration: ${(err as Error).message}`);
+                logger.error(`Failed to clean ${host} MCP registration: ${messageOf(err)}`);
             }
         }
     }
@@ -282,7 +284,7 @@ if (args[0] === "deinit") {
                 }
             }
         } catch (err) {
-            logger.error(`Failed to clean global registrations: ${(err as Error).message}`);
+            logger.error(`Failed to clean global registrations: ${messageOf(err)}`);
         }
     }
 
@@ -321,7 +323,7 @@ if (args[0] === "key") {
         }
         process.exit(0);
     } catch (err) {
-        process.stderr.write(`nreki key failed: ${(err as Error).message}\n`);
+        process.stderr.write(`nreki key failed: ${messageOf(err)}\n`);
         process.exit(1);
     }
 }
@@ -383,7 +385,7 @@ if (args[0] === "init") {
         }
         process.exit(0);
     } catch (err) {
-        process.stderr.write(`nreki init failed: ${(err as Error).message}\n`);
+        process.stderr.write(`nreki init failed: ${messageOf(err)}\n`);
         process.exit(1);
     }
 }
@@ -418,7 +420,7 @@ interface WorkspaceRuntime {
     shutdown: () => void;
 }
 
-const pinnedByEnv = decideProjectRoot(process.env.NREKI_PROJECT_ROOT).kind === "apply";
+const pinned = decideProjectRoot(process.env.NREKI_PROJECT_ROOT), pinnedByEnv = pinned.kind === "apply";
 let currentWorkspace: WorkspaceRuntime | null = null;
 let liveTransportConnected = false;
 let connectedClient: RouterDependencies["clientInfo"];
@@ -523,7 +525,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 kernel.registerSidecar(".go", new GoLspSidecar(root));
                 logger.info("Go project detected (go.mod). gopls sidecar registered.");
             } catch (err) {
-                logger.error(`Failed to load Go sidecar: ${(err as Error).message}`);
+                logger.error(`Failed to load Go sidecar: ${messageOf(err)}`);
             }
         }
         if (hasPyProject) {
@@ -534,7 +536,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 kernel.registerSidecar(".pyi", pySidecar);
                 logger.info(`Python project detected. ${pySidecar.command[0]} sidecar registered.`);
             } catch (err) {
-                logger.error(`Failed to load Python sidecar: ${(err as Error).message}`);
+                logger.error(`Failed to load Python sidecar: ${messageOf(err)}`);
             }
         }
     }
@@ -600,7 +602,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                             try {
                                 process.kill(pid, 0);
                             } catch (err) {
-                                if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+                                if (codeOf(err) === "ESRCH") {
                                     const stale = path.join(sessionsDir, entry);
                                     if (!unsafeWriteTarget(root, stale)) {
                                         try { fs.unlinkSync(stale); } catch { /* raced */ }
@@ -621,7 +623,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                                 return result;
                             });
                         } catch (ipcErr) {
-                            logger.warn(`Native edit IPC server unavailable (falling back to session-only marker): ${(ipcErr as Error).message}`);
+                            logger.warn(`Native edit IPC server unavailable (falling back to session-only marker): ${messageOf(ipcErr)}`);
                         }
                     }
                 }
@@ -686,9 +688,9 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
                 () => {
                     logger.info("File watcher started (reactive mode).");
                     // From here its events keep them current: the first question finds them read.
-                    engine.loadTextFiles().catch((err: Error) => logger.warn(`Text files not read ahead: ${err.message}`));
+                    engine.loadTextFiles().catch(err => logger.warn(`Text files not read ahead: ${messageOf(err)}`));
                 },
-                (err: Error) => logger.error(`File watcher failed (non-fatal): ${err.message}`),
+                err => logger.error(`File watcher failed (non-fatal): ${messageOf(err)}`),
             );
 
             // A reopened index only needs a disk check: run it now, so the first
@@ -696,16 +698,17 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
             // already shows full coverage. A cold project still indexes on first use.
             void engine.initialize().then(() => {
                 if (!closed && engine.hasIndexedFiles()) engine.ensureIndexedBackground(true);
-            }).catch((err: Error) => logger.warn(`Index reconciliation at startup skipped: ${err.message}`));
+            }).catch(err => logger.warn(`Index reconciliation at startup skipped: ${messageOf(err)}`));
 
-            if (nrekiMode === "hologram" && kernel) {
+            const hologram = nrekiMode === "hologram" ? kernel : undefined;
+            if (hologram) {
                 setImmediate(async () => {
                     if (closed) return;
                     try {
-                        await ensureHologramReady(kernel!, nrekiMode, root);
+                        await ensureHologramReady(hologram, nrekiMode, root);
                         logger.info("WASM parser pre-loaded. JIT Holography ready.");
                     } catch (err) {
-                        logger.warn(`WASM pre-load failed: ${(err as Error).message}`);
+                        logger.warn(`WASM pre-load failed: ${messageOf(err)}`);
                     }
                 });
             }
@@ -749,7 +752,7 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
 
 function queueWorkspace<T>(action: () => Promise<T>): Promise<T> {
     const next = switchChain.then(action);
-    switchChain = next.then(() => {}, (err) => logger.error(`Workspace setup failed: ${String(err)}`));
+    switchChain = logFailure(next, logger.error, "Workspace setup failed");
     return next;
 }
 
@@ -903,7 +906,7 @@ function workspacePath(root: string, file: string): string | null {
             if (fs.realpathSync.native(prefix) === real) {
                 // A link directly to the root must itself be shared by the client.
                 if (fs.lstatSync(prefix).isSymbolicLink()) {
-                    const granted = pinnedByEnv ? [process.env.NREKI_PROJECT_ROOT!] : [...clientRootDirs, ...configuredExtraRootDirs()];
+                    const granted = pinned.kind === "apply" ? [pinned.dir] : [...clientRootDirs, ...configuredExtraRootDirs()];
                     if (!granted.some(dir => path.relative(dir, prefix) === "")) return null;
                 }
                 return path.join(root, path.relative(prefix, file));
@@ -1037,13 +1040,13 @@ async function refreshClientRootsInline(): Promise<void> {
 
 /** Check every target before switching cwd, opening a database or granting read credits.
  * Relative paths stay relative to the active workspace unless project_root was explicit. */
-function checkWriteWorkspace(args: Record<string, unknown>, root: string): string | null {
+function checkWriteWorkspace(args: JsonObject, root: string): string | null {
     const action = args.action;
     if (action !== "batch_edit" && action !== "edit" && action !== "undo") return null;
     const files: string[] = [];
     if (action === "batch_edit" && Array.isArray(args.edits)) {
         for (const edit of args.edits) {
-            if (edit && typeof edit === "object" && "path" in edit && typeof edit.path === "string") files.push(edit.path);
+            if (isJsonObject(edit) && typeof edit.path === "string") files.push(edit.path);
         }
     } else if (typeof args.path === "string") files.push(args.path);
     const conflict = `${action} must target one workspace. Use one project_root per repository and paths relative to it.`;
@@ -1082,7 +1085,7 @@ function checkWriteWorkspace(args: Record<string, unknown>, root: string): strin
 }
 
 /** The dependencies of the workspace this call runs in, or why there is none. */
-async function resolveWorkspaceDeps(rawArgs: Record<string, unknown>): Promise<RouterDependencies | string> {
+async function resolveWorkspaceDeps(rawArgs: JsonObject): Promise<RouterDependencies | string> {
     const explicit = optStr(rawArgs.project_root)?.trim();
     if (pinnedByEnv && currentWorkspace) {
         const root = currentWorkspace.root;
@@ -1104,9 +1107,8 @@ async function resolveWorkspaceDeps(rawArgs: Record<string, unknown>): Promise<R
             if (d.kind === "ignore") return d.reason.replace(/^NREKI_PROJECT_ROOT\b/, "project_root");
             if (d.kind === "apply") requested = d.dir;
         } else {
-            const firstEditPath = Array.isArray(rawArgs.edits) && rawArgs.edits[0] && typeof rawArgs.edits[0] === "object"
-                ? optStr((rawArgs.edits[0] as Record<string, unknown>).path)
-                : undefined;
+            const firstEdit = Array.isArray(rawArgs.edits) ? rawArgs.edits.at(0) : undefined;
+            const firstEditPath = isJsonObject(firstEdit) ? optStr(firstEdit.path) : undefined;
             const targetPath = optStr(rawArgs.path) ?? firstEditPath;
             const relative = currentWorkspace && targetPath && path.isAbsolute(targetPath)
                 ? path.relative(currentWorkspace.root, targetPath) : "";
@@ -1189,30 +1191,30 @@ function workspaceError(text: string) {
  * Claude Code names each MCP call with the id of its tool_use block
  * (`_meta["claudecode/toolUseId"]`, the hook payload's `tool_use_id`).
  */
-function toolUseIdOf(extra: { _meta?: Record<string, unknown> } | undefined): string | undefined {
+function toolUseIdOf(extra: { _meta?: RequestMeta } | undefined): string | undefined {
     const id = extra?._meta?.["claudecode/toolUseId"];
     return typeof id === "string" ? id : undefined;
 }
 
 /** A relative `path` (or edits[].path) resolves in the active workspace, whichever it is now (A3). */
-function namesRelativePath(args: Record<string, unknown>): boolean {
-    const edits: unknown[] = Array.isArray(args.edits) ? args.edits : [];
-    const paths = [args.path, ...edits.map(e => (e && typeof e === "object" ? (e as Record<string, unknown>).path : undefined))];
+function namesRelativePath(args: JsonObject): boolean {
+    const edits = Array.isArray(args.edits) ? args.edits : [];
+    const paths = [args.path, ...edits.map(e => isJsonObject(e) ? e.path : undefined)];
     return paths.some(p => typeof p === "string" && p.trim() !== "" && !path.isAbsolute(p.trim()));
 }
 
 /** Rebase a shared root's alias, leaving all components below it for safePath. */
-function rebaseWorkspacePaths(args: Record<string, unknown>, root: string): void {
-    const fields: unknown[] = [args, ...(Array.isArray(args.edits) ? args.edits : [])];
+function rebaseWorkspacePaths(args: JsonObject, root: string): void {
+    const fields: Json[] = [args, ...(Array.isArray(args.edits) ? args.edits : [])];
     for (const field of fields) {
-        if (!field || typeof field !== "object" || !("path" in field) || typeof field.path !== "string") continue;
+        if (!isJsonObject(field) || typeof field.path !== "string") continue;
         const file = field.path;
         if (path.isAbsolute(file) && !isSensitivePath(file)) field.path = workspacePath(root, file) ?? file;
     }
 }
 
 async function withWorkspace(
-    args: Record<string, unknown>,
+    args: JsonObject,
     run: (deps: RouterDependencies) => Promise<McpToolResponse>,
     toolUseId?: string,
 ): Promise<McpToolResponse> {
@@ -1262,6 +1264,13 @@ async function withWorkspace(
     return response;
 }
 
+const plainValue = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+/**
+ * An argument that a tool takes without saying so: a value or a list of values. Anything else counts as not sent, and
+ * never makes the call fail. The schema that the client sees leaves it open.
+ */
+const UNLISTED_ARGUMENT = z.unknown().pipe(z.union([plainValue, z.array(plainValue.catch(null))]).optional().catch(undefined));
+
 server.registerTool(
     "nreki_navigate",
     {
@@ -1282,10 +1291,10 @@ server.registerTool(
             terms: z.array(z.string()).optional(),
             limit: z.number().optional(),
             project_root: z.string().optional(),
-        }).passthrough(),
+        }).catchall(UNLISTED_ARGUMENT),
     },
     (args, extra) => withWorkspace(args, async (activeDeps) => {
-        const a: Record<string, unknown> = args;
+        const a: JsonObject = args;
         const params: NavigateParams = {
             action: args.action, query: args.query, symbol: args.symbol, path: args.path, limit: args.limit,
             include_raw: optBool(a.include_raw), kind: optStr(a.kind), signatures: optBool(a.signatures),
@@ -1343,10 +1352,10 @@ server.registerTool(
             ).optional(),
             output: z.string().optional(),
             project_root: z.string().optional(),
-        }).passthrough(),
+        }).catchall(UNLISTED_ARGUMENT),
     },
     (args, extra) => withWorkspace(args, async (activeDeps) => {
-        const a: Record<string, unknown> = args;
+        const a: JsonObject = args;
         const params: CodeParams = {
             action: args.action, path: args.path, symbol: args.symbol, focus: args.focus, mode: args.mode,
             new_code: args.new_code, search_text: args.search_text, replace_text: args.replace_text,
@@ -1386,10 +1395,10 @@ server.registerTool(
             index: z.number().optional(),
             project_root: z.string().optional(),
             allow_remote: z.boolean().optional(),
-        }).passthrough(),
+        }).catchall(UNLISTED_ARGUMENT),
     },
     (args, extra) => withWorkspace(args, async (activeDeps) => {
-        const a: Record<string, unknown> = args;
+        const a: JsonObject = args;
         const { action, text, index, path: guardPath, symbol } = args;
         const viewports = Array.isArray(a.viewports)
             ? a.viewports.filter((n): n is number => typeof n === "number" && Number.isFinite(n))
@@ -1414,8 +1423,8 @@ server.registerTool(
 // ─── Claude Code's hooks (hooks/host-hooks.ts) ────────────────────────
 
 /** A hook never moves the session to another project: what happens outside the active one is not NREKI's to check. */
-async function runHostHook(args: Record<string, unknown>): Promise<McpToolResponse> {
-    let output: Record<string, unknown> = {};
+async function runHostHook(args: JsonObject): Promise<McpToolResponse> {
+    let output: JsonObject = {};
     try {
         const { pending } = await queueWorkspace(async () => {
             const active = currentWorkspace;
@@ -1425,14 +1434,14 @@ async function runHostHook(args: Record<string, unknown>): Promise<McpToolRespon
         });
         output = await pending;
     } catch (err) {
-        logger.warn(`Hook skipped: ${(err as Error).message}`);
+        logger.warn(`Hook skipped: ${messageOf(err)}`);
     }
     return { content: [{ type: "text" as const, text: JSON.stringify(output) }] };
 }
 
 server.registerTool(
     HOST_HOOK_TOOL,
-    { description: "Called by Claude Code's hooks, not by agents.", inputSchema: z.object({ event: z.string() }).passthrough() },
+    { description: "Called by Claude Code's hooks, not by agents.", inputSchema: z.object({ event: z.string() }).catchall(z.json().optional()) },
     args => runHostHook(args),
 );
 
@@ -1479,7 +1488,7 @@ async function main(): Promise<void> {
             try {
                 process.kill(initialPpid, 0);
             } catch (err) {
-                const code = (err as NodeJS.ErrnoException).code;
+                const code = codeOf(err);
                 if (code === "EPERM" || code === "EACCES") {
                     return;
                 }
@@ -1506,7 +1515,7 @@ async function main(): Promise<void> {
                 await switchWorkspace(clientRootDirs[0], "roots");
             });
         } catch (err) {
-            logger.warn(`MCP roots/list unavailable: ${(err as Error).message}`);
+            logger.warn(`MCP roots/list unavailable: ${messageOf(err)}`);
         }
     };
 
@@ -1555,7 +1564,11 @@ process.on("uncaughtException", (err) => {
     logger.error(`Uncaught exception (suppressed to keep MCP alive): ${err.stack ?? err.message}`);
 });
 
-main().catch((err) => {
-    logger.error(`Fatal error: ${err.message}`);
-    process.exit(1);
-});
+void (async () => {
+    try {
+        await main();
+    } catch (error) {
+        logger.error(`Fatal error: ${messageOf(error)}`);
+        process.exit(1);
+    }
+})();

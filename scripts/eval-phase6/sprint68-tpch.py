@@ -22,7 +22,10 @@ import json
 import random
 import sys
 from pathlib import Path
-from statistics import mean, median
+from statistics import mean
+from typing import TypedDict
+
+from recorded_runs import Cell, first_rank, load_runs
 
 ROOT = Path(__file__).resolve().parents[2]
 FULL = ROOT / "results-c4b-full.json"
@@ -35,43 +38,44 @@ RESAMPLES = 10_000
 SEED = 42
 
 
-def load_runs():
-    with open(FULL, encoding="utf-8") as f:
-        full = json.load(f)
-    with open(HYBRID, encoding="utf-8") as f:
-        hyb = json.load(f)
-    by_id = {t["instance_id"]: t for t in hyb["per_task"]}
-    for task in full["per_task"]:
-        h = by_id.get(task["instance_id"])
-        if h and "hybrid-rrf" in h["runners"]:
-            task["runners"]["hybrid-rrf"] = h["runners"]["hybrid-rrf"]
-    return full["per_task"]
+class Observed(TypedDict):
+    observed: float
+    ci95_low: float
+    ci95_high: float
 
 
-def first_rank(retrieved, truth_set):
-    for i, f in enumerate(retrieved):
-        if f in truth_set:
-            return i + 1
-    return None
+class RunnerBlock(TypedDict):
+    n: int
+    hits_at_5: int
+    recall_at_5: float
+    tokens_p50: float
+    tokens_p95: float
+    tokens_mean: float
+    tokens_sum: float
+    tpch: dict[str, Observed]
 
 
-def task_cell(body, gt_strict):
-    """Returns dict {tokens, hit_5, error} or None if cell missing."""
-    if body is None:
+class SubsetBlock(TypedDict):
+    n: int
+    hits_at_5: int
+    recall_at_5: float
+    tokens_p50: float
+    tokens_sum: float
+    tpch: dict[str, Observed]
+
+
+def task_cell(cell: Cell | None, gt_strict: list[str]) -> tuple[float, int] | None:
+    """Returns (tokens, hit_5), or None if the cell is missing or errored."""
+    if cell is None or cell.error:
         return None
-    res = body.get("result", {}) or {}
-    err = res.get("error")
-    if err:
-        return {"error": err, "tokens": None, "hit_5": 0}
-    tokens = body["metrics"]["token_cost"]
     if not gt_strict:
-        return {"error": None, "tokens": tokens, "hit_5": 1}
-    rank = first_rank(res.get("retrieved_files", []), set(gt_strict))
+        return (cell.token_cost, 1)
+    rank = first_rank(cell.retrieved_files, set(gt_strict))
     hit_5 = 1 if (rank is not None and rank <= K) else 0
-    return {"error": None, "tokens": tokens, "hit_5": hit_5}
+    return (cell.token_cost, hit_5)
 
 
-def percentile(xs, p):
+def percentile(xs: list[float], p: float) -> float:
     if not xs:
         return float("nan")
     s = sorted(xs)
@@ -85,7 +89,9 @@ def percentile(xs, p):
     return s[lo] + (s[hi] - s[lo]) * (k - lo)
 
 
-def bootstrap_tpch(pairs, n_retry, resamples=RESAMPLES, seed=SEED):
+def bootstrap_tpch(
+    pairs: list[tuple[float, int]], n_retry: int, resamples: int = RESAMPLES, seed: int = SEED,
+) -> tuple[float, float, float]:
     """
     pairs: list of (tokens, hit_5).
     Returns (observed_tpch, ci_low, ci_high).
@@ -93,7 +99,7 @@ def bootstrap_tpch(pairs, n_retry, resamples=RESAMPLES, seed=SEED):
     if not pairs:
         return (float("nan"), float("nan"), float("nan"))
     rng = random.Random(seed)
-    sims = []
+    sims: list[float] = []
     n = len(pairs)
     for _ in range(resamples):
         num = 0.0
@@ -118,42 +124,45 @@ def bootstrap_tpch(pairs, n_retry, resamples=RESAMPLES, seed=SEED):
     return (observed, lo, hi)
 
 
-def analyze():
-    tasks = load_runs()
+def tpch_at_each_retry(pairs: list[tuple[float, int]], seed: int) -> dict[str, Observed]:
+    tpch: dict[str, Observed] = {}
+    for n_retry in (0, 1, 2):
+        obs, lo, hi = bootstrap_tpch(pairs, n_retry, seed=seed + n_retry)
+        tpch[f"n_retry_{n_retry}"] = {
+            "observed": obs,
+            "ci95_low": lo,
+            "ci95_high": hi,
+        }
+    return tpch
+
+
+def analyze() -> None:
+    tasks = load_runs(FULL, HYBRID)
     runners = ["nreki-mbf-off", "nreki-mbf-on", "hybrid-rrf",
                "bm25", "ripgrep", "fast_grep",
                "voyage-3", "aider"]
 
-    out = {
-        "version": "sprint-6.8",
-        "K": K,
-        "bootstrap_resamples": RESAMPLES,
-        "seed": SEED,
-        "per_runner": {},
-    }
-
     # Sweep N=100 ("native") and the all-runners intersection
     # subset where every measured retriever succeeded.
-    successful_ids = {r: set() for r in runners}
-    cells = {r: {} for r in runners}  # cells[r][instance_id] = {tokens, hit_5}
+    successful_ids: dict[str, set[str]] = {r: set() for r in runners}
+    cells: dict[str, dict[str, tuple[float, int]]] = {r: {} for r in runners}  # cells[r][instance_id] = (tokens, hit_5)
     for t in tasks:
-        gt = t["ground_truth"]["strict_src"]
         for r in runners:
-            cell = task_cell(t["runners"].get(r), gt)
-            if cell is None or cell.get("error"):
+            cell = task_cell(t.runners.get(r), t.strict_src)
+            if cell is None:
                 continue
-            cells[r][t["instance_id"]] = cell
-            successful_ids[r].add(t["instance_id"])
+            cells[r][t.instance_id] = cell
+            successful_ids[r].add(t.instance_id)
 
     # Native (per-runner own successful subset)
+    native: dict[str, RunnerBlock] = {}
     for r in runners:
-        pairs = [(c["tokens"], c["hit_5"]) for c in cells[r].values()]
+        pairs = list(cells[r].values())
         if not pairs:
-            out["per_runner"][r] = {"n": 0, "status": "NOT_MEASURED"}
             continue
         tokens_all = [p[0] for p in pairs]
         hits = sum(p[1] for p in pairs)
-        body = {
+        native[r] = {
             "n": len(pairs),
             "hits_at_5": hits,
             "recall_at_5": hits / len(pairs),
@@ -161,17 +170,8 @@ def analyze():
             "tokens_p95": percentile(tokens_all, 95),
             "tokens_mean": mean(tokens_all),
             "tokens_sum": sum(tokens_all),
-            "tpch": {},
+            "tpch": tpch_at_each_retry(pairs, SEED),
         }
-        for n_retry in (0, 1, 2):
-            obs, lo, hi = bootstrap_tpch(pairs, n_retry,
-                                         seed=SEED + n_retry)
-            body["tpch"][f"n_retry_{n_retry}"] = {
-                "observed": obs,
-                "ci95_low": lo,
-                "ci95_high": hi,
-            }
-        out["per_runner"][r] = body
 
     # Apples-to-apples: tasks where EVERY runner with N>=80 succeeded.
     # Voyage (N=16) and aider (N=13) are kept out of the intersection;
@@ -179,45 +179,43 @@ def analyze():
     full100_runners = [r for r in runners
                        if r not in ("voyage-3", "aider")
                        and len(successful_ids[r]) >= 80]
-    intersection_ids = None
+    intersection_ids: set[str] | None = None
     for r in full100_runners:
         if intersection_ids is None:
             intersection_ids = set(successful_ids[r])
         else:
             intersection_ids &= successful_ids[r]
+    if intersection_ids is None:
+        intersection_ids = set()
 
-    out["intersection_full100_runners"] = sorted(full100_runners)
-    out["intersection_size"] = len(intersection_ids) if intersection_ids else 0
+    in_subset: dict[str, SubsetBlock] = {}
+    subset_runners = full100_runners + ["voyage-3", "aider"] if intersection_ids else []
+    for r in subset_runners:
+        pairs = [cells[r][iid] for iid in intersection_ids if iid in cells[r]]
+        if not pairs:
+            continue
+        hits = sum(p[1] for p in pairs)
+        tokens_all = [p[0] for p in pairs]
+        in_subset[r] = {
+            "n": len(pairs),
+            "hits_at_5": hits,
+            "recall_at_5": hits / len(pairs),
+            "tokens_p50": percentile(tokens_all, 50),
+            "tokens_sum": sum(tokens_all),
+            "tpch": tpch_at_each_retry(pairs, SEED + 100),
+        }
 
-    if intersection_ids:
-        intersection_block = {}
-        for r in full100_runners + ["voyage-3", "aider"]:
-            pairs = [(cells[r][iid]["tokens"], cells[r][iid]["hit_5"])
-                     for iid in intersection_ids
-                     if iid in cells[r]]
-            if not pairs:
-                intersection_block[r] = {"n": 0, "status": "NOT_IN_SUBSET"}
-                continue
-            hits = sum(p[1] for p in pairs)
-            tokens_all = [p[0] for p in pairs]
-            body = {
-                "n": len(pairs),
-                "hits_at_5": hits,
-                "recall_at_5": hits / len(pairs),
-                "tokens_p50": percentile(tokens_all, 50),
-                "tokens_sum": sum(tokens_all),
-                "tpch": {},
-            }
-            for n_retry in (0, 1, 2):
-                obs, lo, hi = bootstrap_tpch(pairs, n_retry,
-                                             seed=SEED + 100 + n_retry)
-                body["tpch"][f"n_retry_{n_retry}"] = {
-                    "observed": obs,
-                    "ci95_low": lo,
-                    "ci95_high": hi,
-                }
-            intersection_block[r] = body
-        out["intersection_block"] = intersection_block
+    out = {
+        "version": "sprint-6.8",
+        "K": K,
+        "bootstrap_resamples": RESAMPLES,
+        "seed": SEED,
+        "per_runner": {r: native.get(r) or {"n": 0, "status": "NOT_MEASURED"} for r in runners},
+        "intersection_full100_runners": sorted(full100_runners),
+        "intersection_size": len(intersection_ids),
+        **({"intersection_block": {r: in_subset.get(r) or {"n": 0, "status": "NOT_IN_SUBSET"} for r in subset_runners}}
+           if intersection_ids else {}),
+    }
 
     OUT_JSON.write_text(json.dumps(out, indent=2, default=str),
                         encoding="utf-8")
@@ -233,14 +231,14 @@ def analyze():
     lines.append("| Retriever | N | hits@5 | R@5 | tokens p50 | tokens p95 | TPCH @N=0 | TPCH @N=1 | TPCH @N=2 |")
     lines.append("|---|---|---|---|---|---|---|---|---|")
 
-    def fmt_tpch(d):
+    def fmt_tpch(d: Observed) -> str:
         if d["observed"] == float("inf"):
             return "∞ (no hits)"
         return f"{d['observed']:.0f} [{d['ci95_low']:.0f}, {d['ci95_high']:.0f}]"
 
     for r in runners:
-        body = out["per_runner"][r]
-        if body.get("status") == "NOT_MEASURED":
+        body = native.get(r)
+        if body is None:
             lines.append(f"| {r} | 0 | — | — | — | — | — | — | — |")
             continue
         t = body["tpch"]
@@ -252,17 +250,17 @@ def analyze():
             f"{fmt_tpch(t['n_retry_2'])} |"
         )
 
-    if out.get("intersection_block"):
+    if intersection_ids:
         lines.append("")
-        lines.append(f"## Apples-to-apples intersection (N={out['intersection_size']} tasks where all full-100 runners succeeded)")
+        lines.append(f"## Apples-to-apples intersection (N={len(intersection_ids)} tasks where all full-100 runners succeeded)")
         lines.append("")
-        lines.append("Intersection includes: " + ", ".join(out["intersection_full100_runners"]))
+        lines.append("Intersection includes: " + ", ".join(sorted(full100_runners)))
         lines.append("")
         lines.append("| Retriever | n in subset | R@5 | tokens p50 | TPCH @N=0 | TPCH @N=1 | TPCH @N=2 |")
         lines.append("|---|---|---|---|---|---|---|")
         for r in runners:
-            body = out["intersection_block"].get(r, {})
-            if body.get("status") == "NOT_IN_SUBSET" or body.get("n", 0) == 0:
+            body = in_subset.get(r)
+            if body is None:
                 lines.append(f"| {r} | 0 | — | — | — | — | — |")
                 continue
             t = body["tpch"]

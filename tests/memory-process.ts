@@ -16,7 +16,7 @@ import path from "node:path";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleEngram } from "../src/handlers/guard.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 async function engram(root: string, dbPath: string, file: string, symbol: string, text: string, skew: number): Promise<void> {
     if (skew) {
@@ -26,7 +26,7 @@ async function engram(root: string, dbPath: string, file: string, symbol: string
     // Its final save must not wait 15 s for an index lock the test process holds.
     NrekiDB.LOCK_WAIT_MS = 300;
     const engine = new NrekiEngine({ dbPath, watchPaths: [root] });
-    const reply = await handleEngram({ action: "engram", path: file, symbol, text }, { engine } as RouterDependencies);
+    const reply = await handleEngram({ action: "engram", path: file, symbol, text }, partsOf(engine));
     try {
         engine.shutdown();
     } catch {

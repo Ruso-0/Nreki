@@ -17,6 +17,7 @@ import { NrekiEngine } from "../src/engine.js";
 import { NrekiDB } from "../src/database.js";
 import { handleFastGrep } from "../src/handlers/navigate.js";
 import type { RouterDependencies } from "../src/router.js";
+import { grepParts, partsOf } from "./router-parts.js";
 
 const ALPHA = [
     "/**",
@@ -165,7 +166,7 @@ describe("JavaScript top-level gaps", () => {
         try {
             for (const file of files) fs.writeFileSync(file, content);
             expect(await engine.indexDirectory(root)).toMatchObject({ indexed: 4, errors: 0 });
-            const deps = { engine } as RouterDependencies;
+            const deps = partsOf(engine);
             const grep = async (query: string) =>
                 (await handleFastGrep({ action: "fast_grep", query }, deps)).content[0].text;
             expect(await grep("group3")).toContain("Found 4 match(es)");
@@ -332,15 +333,7 @@ describe("NrekiDB: schema upgrade wipe and path boosts", () => {
 
 describe("fast_grep output cap", () => {
     function deps(hits: Array<{ path: string; raw_code: string; start_line: number; symbol_name: string }>): RouterDependencies {
-        return {
-            engine: {
-                initialize: async () => {},
-                getProjectRoot: () => path.resolve("/repo"),
-                hasIndexedFiles: () => true,
-                indexDirectory: async () => ({ indexed: 0, skipped: 0, errors: 0 }),
-                fastGrep: async (q: string, limit: number) => hits.filter(h => h.raw_code.includes(q)).slice(0, limit),
-            },
-        } as unknown as RouterDependencies;
+        return grepParts(path.resolve("/repo"), hits.length, async (q, limit) => hits.filter(h => h.raw_code.includes(q)).slice(0, limit));
     }
     // Distinct per file: a line repeated across files is printed once (see field-report-20261130).
     const manyLines = (n: number, tag: string) => Array.from({ length: n }, (_, i) => `const ${tag}${i} = ${i};`).join("\n");

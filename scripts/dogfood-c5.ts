@@ -7,8 +7,11 @@
 import fs from "node:fs";
 import { performance } from "node:perf_hooks";
 
+import { AstSandbox } from "../src/ast-sandbox.js";
+import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleTypeGraph } from "../src/handlers/type-graph.js";
+import { TokenMonitor } from "../src/monitor.js";
 import type { RouterDependencies, NavigateParams } from "../src/router.js";
 
 async function main() {
@@ -62,13 +65,7 @@ async function main() {
     console.log(`\n  top 5 consumed types:`);
     for (const f of consumeFreq.slice(0, 5)) console.log(`    ${f.count}x ${f.name}`);
 
-    // ── Mock deps for handler ─────────────────────────────────────
-    const deps = {
-        engine,
-        monitor: undefined as any,
-        sandbox: undefined as any,
-        circuitBreaker: undefined as any,
-    } as unknown as RouterDependencies;
+    const deps: RouterDependencies = { engine, monitor: new TokenMonitor(), sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker() };
 
     async function runQuery(label: string, params: NavigateParams) {
         console.log(`\n=== ${label} ===`);
@@ -76,7 +73,7 @@ async function main() {
         const t = performance.now();
         const r = await handleTypeGraph(params, deps);
         const ms = (performance.now() - t).toFixed(0);
-        const text = r.content[0].text as string;
+        const text = r.content[0].text;
         console.log(`elapsed: ${ms}ms`);
         // Print first 80 lines of output
         const lines = text.split("\n");
@@ -124,7 +121,9 @@ async function main() {
     console.log("\n=== END DOGFOOD ===");
 }
 
-main().catch(err => {
+try {
+    await main();
+} catch (err) {
     console.error("DOGFOOD FAILED:", err);
     process.exit(1);
-});
+}

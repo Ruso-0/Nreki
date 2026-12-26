@@ -11,6 +11,7 @@ import { TokenMonitor } from "../src/monitor.js";
 import { handleCode, handleGuard, handleNavigate, type RouterDependencies } from "../src/router.js";
 import { applyAutoVoyageRuntimeDefaults, resolveVoyageConfig } from "../src/search/voyage.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import { defined } from "./defined.js";
 
 function textOf(r: { content: Array<{ text?: string }> }): string {
     return r.content.map(c => c.text ?? "").join("\n");
@@ -257,7 +258,7 @@ describe("End-to-end NREKI pipeline harmony", () => {
         const deps = buildDeps(engine);
         const usage = vi.spyOn(engine, "logUsage");
         await handleCode("compress", { action: "compress", path: pathName, focus: "Alpha.run" }, deps);
-        const before = usage.mock.calls.find(([tool]) => tool === "nreki_compress_tfc")!;
+        const before = defined(usage.mock.calls.find(([tool]) => tool === "nreki_compress_tfc"));
         usage.mockClear();
         for (const [symbol, text] of [["Alpha.run", "alpha return value"], ["Beta.run", "ASSERT beta return value"]]) {
             expect((await handleGuard("engram", { action: "engram", path: pathName, symbol, text }, deps)).isError).not.toBe(true);
@@ -265,7 +266,7 @@ describe("End-to-end NREKI pipeline harmony", () => {
         const comp = textOf(await handleCode("compress", { action: "compress", path: pathName, focus: "Alpha.run" }, deps));
         expect(comp).toContain("[Engram Alpha.run]");
         expect(comp).not.toContain("[Engram Beta.run]");
-        const after = usage.mock.calls.find(([tool]) => tool === "nreki_compress_tfc")!;
+        const after = defined(usage.mock.calls.find(([tool]) => tool === "nreki_compress_tfc"));
         expect(after[2] - before[2]).toBe(estimateTokens("\n[Engram Alpha.run]: alpha return value"));
         for (const opts of [{ tier: 1 }, { level: "aggressive" }]) {
             const summary = textOf(await handleCode("compress", { action: "compress", path: pathName, ...opts }, deps));

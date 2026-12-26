@@ -15,6 +15,7 @@ import path from "path";
 import { batchSemanticEdit, type BatchEditOp } from "../src/semantic-edit.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
+import { defined } from "./defined.js";
 
 let tmpDir: string;
 let parser: ASTParser;
@@ -258,7 +259,7 @@ describe("Batch Edit ACID", () => {
         expect(result.error).toBeUndefined();
         const component = originalComponent.replace("'pending'", editChild ? "'ready'" : "'pending'").replace("'Import'", "'Import rows'");
         expect(fs.readFileSync(file, "utf8")).toBe(prelude + (insertHelper ? helper + "\r\n\r\n" : "") + component);
-        expect(result.newRawCodes?.get(parent.rawCodeKey!)).toBe(component);
+        expect(result.newRawCodes?.get(defined(parent.rawCodeKey))).toBe(component);
     });
 
     it("rejects intersecting nested patch anchors and preserves the entire batch", async () => {

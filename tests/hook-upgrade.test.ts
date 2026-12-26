@@ -12,9 +12,10 @@ import path from "path";
 import { upgradeEnforcerHook } from "../src/init/hook-upgrade.js";
 import { runInit } from "../src/init/init-runner.js";
 import { unsafeWriteTarget } from "../src/utils/path-jail.js";
+import { codeOf } from "../src/utils/errors.js";
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 function tmp(prefix: string): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -30,7 +31,7 @@ function linkedClaudeDir(ctx: { skip: (note?: string) => void }): { project: str
     try {
         fs.symlinkSync(outside, path.join(project, ".claude"), process.platform === "win32" ? "junction" : "dir");
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "EPERM") ctx.skip("environment blocks directory junctions");
+        if (codeOf(err) === "EPERM") ctx.skip("environment blocks directory junctions");
         throw err;
     }
     return { project, outside };

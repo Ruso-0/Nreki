@@ -1,14 +1,15 @@
 /**
  * Unit tests for handleTypeGraph (Phase 3 nreki_navigate type_graph).
  *
- * Uses a mock engine that satisfies only the methods handleTypeGraph
- * calls, with an in-memory graph for deterministic walks. NO sql.js.
+ * The engine opens no index: what handleTypeGraph asks of it comes from an
+ * in-memory graph, for deterministic walks. NO sql.js.
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { handleTypeGraph } from "../src/handlers/type-graph.js";
 import type { ChunkRecord } from "../src/database.js";
 import type { RouterDependencies, NavigateParams } from "../src/router.js";
+import { routerParts } from "./router-parts.js";
 
 interface MockChunk {
     id: number;
@@ -57,22 +58,19 @@ function mkDeps(chunks: MockChunk[]): RouterDependencies {
         }
     }
 
-    const mockEngine = {
-        initialize: async () => {},
-        hasIndexedFiles: () => true,
-        indexDirectory: async () => ({ indexed: 0, skipped: 0, errors: 0 }),
-        getProjectRoot: () => "/test",
-        getChunksByConsumedType: (typeName: string) => byConsumed.get(typeName) ?? [],
-        getChunksByProducedType: (typeName: string) => byProduced.get(typeName) ?? [],
-        getSymbolIOByChunkId: (chunkId: number) =>
-            ioByChunk.get(chunkId) ?? { consumes: [], produces: [] },
-        getChunksByIds: (ids: number[]) => {
-            const map = new Map(chunks.map(c => [c.id, buildChunkRecord(c)]));
-            return ids.map(id => map.get(id)).filter((c): c is ChunkRecord => c !== undefined);
-        },
-        getAllTypeNames: () => Array.from(allTypes),
-    };
-    return { engine: mockEngine } as unknown as RouterDependencies;
+    const parts = routerParts("/test"), { engine } = parts;
+    vi.spyOn(engine, "hasIndexedFiles").mockReturnValue(true);
+    vi.spyOn(engine, "indexDirectory").mockResolvedValue({ indexed: 0, skipped: 0, errors: 0 });
+    vi.spyOn(engine, "getProjectRoot").mockReturnValue("/test");
+    vi.spyOn(engine, "getChunksByConsumedType").mockImplementation(typeName => byConsumed.get(typeName) ?? []);
+    vi.spyOn(engine, "getChunksByProducedType").mockImplementation(typeName => byProduced.get(typeName) ?? []);
+    vi.spyOn(engine, "getSymbolIOByChunkId").mockImplementation(chunkId => ioByChunk.get(chunkId) ?? { consumes: [], produces: [] });
+    vi.spyOn(engine, "getChunksByIds").mockImplementation(ids => {
+        const map = new Map(chunks.map(c => [c.id, buildChunkRecord(c)]));
+        return ids.flatMap(id => map.get(id) ?? []);
+    });
+    vi.spyOn(engine, "getAllTypeNames").mockReturnValue(Array.from(allTypes));
+    return parts;
 }
 
 describe("handleTypeGraph (Sub-sprint C.3)", () => {

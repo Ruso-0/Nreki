@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+import { type Json, jsonAt } from "../src/utils/json.js";
+import { onText } from "../src/utils/chunks.js";
 
 // ESM equivalent of __dirname (package.json type=module)
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -41,20 +43,20 @@ describe("Graceful shutdown on stdin close (zombie fix v10.19.0)", () => {
 
         const child = spawn(process.execPath, [binPath], { cwd: project, stdio: ["pipe", "pipe", "pipe"] });
         let stderr = "";
-        child.stderr.setEncoding("utf8").on("data", (d: string) => { stderr += d; });
+        onText(child.stderr, text => { stderr += text; });
         child.stdin.on("error", () => { /* EPIPE if it died early: reported by the exit below */ });
         const exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
         const ready = new Promise<void>((resolve, reject) => {
             let pending = "";
-            child.stdout.setEncoding("utf8").on("data", (d: string) => {
-                pending += d;
+            onText(child.stdout, text => {
+                pending += text;
                 const lines = pending.split("\n");
                 pending = lines.pop() ?? "";
                 for (const line of lines) {
-                    let msg: { id?: unknown; method?: unknown; error?: { message?: string } };
+                    let msg: Json;
                     try { msg = JSON.parse(line); } catch { continue; }
-                    if (msg.id !== 1 || msg.method !== undefined) continue; // the answer, not a request from the server
-                    if (msg.error) reject(new Error(`initialize failed: ${msg.error.message}`));
+                    if (jsonAt(msg, "id") !== 1 || jsonAt(msg, "method") !== undefined) continue; // the answer, not a request from the server
+                    if (jsonAt(msg, "error")) reject(new Error(`initialize failed: ${jsonAt(msg, "error", "message")}`));
                     else resolve();
                 }
             });

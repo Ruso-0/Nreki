@@ -7,6 +7,7 @@ import { SECONDARY_DIRS } from "./file-filter.js";
 import { GitIndex } from "./git-tracked.js";
 import { isSensitivePath } from "./path-jail.js";
 import { readSource } from "./read-source.js";
+import { codeOf, isPermissionError } from "./errors.js";
 
 export const DEFAULT_EXTENSIONS = [
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
@@ -35,11 +36,6 @@ const TOOL_DIRS: ReadonlyMap<string, { atRoot: boolean; manifests: readonly stri
 const DATA_DIRS = new Set(["evidence", "runs", "artifacts", "__snapshots__", "snapshots", "test-results"]);
 const PRODUCTION_DIRS = new Set(["crates", "src", "lib", "core"]);
 const slash = (p: string) => p.split(path.sep).join("/");
-
-/** EACCES/EPERM: the entry exists, but this process may not list, probe or read it. */
-export function isPermissionError(error: unknown): boolean {
-    return error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM");
-}
 
 /** `child` is `parent` itself or lies below it. */
 export function isInsidePath(parent: string, child: string): boolean {
@@ -291,7 +287,7 @@ export class ProjectFilter {
 export async function* walkProjectFiles(root: string, filter: ProjectFilter, options: {
     accept?: (file: string) => boolean;
     deadline?: number;
-} = {}): AsyncGenerator<string> {
+} = {}): AsyncGenerator<string, void, void> {
     const deadline = options.deadline ?? Infinity;
     const rank = (entry: fs.Dirent) => {
         if (!entry.isDirectory()) return 1;
@@ -299,13 +295,13 @@ export async function* walkProjectFiles(root: string, filter: ProjectFilter, opt
         return PRODUCTION_DIRS.has(name) ? 0 : SECONDARY_DIRS.has(name) ? 2 : 1;
     };
     let inspected = 0;
-    async function* visit(dir: string): AsyncGenerator<string> {
+    async function* visit(dir: string): AsyncGenerator<string, void, void> {
         if (Date.now() >= deadline) return;
         let entries: fs.Dirent[];
         try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); }
         catch (error) {
             if (isPermissionError(error)) filter.unreadable.add(dir);
-            else if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+            else if (!["ENOENT", "ENOTDIR"].includes(codeOf(error) ?? "")) throw error;
             return;
         }
         entries.sort((a, b) => rank(a) - rank(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));

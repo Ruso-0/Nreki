@@ -16,7 +16,7 @@ import { AstSandbox } from "../src/ast-sandbox.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleBatchEdit, handleEdit } from "../src/handlers/code/edit.js";
 import { batchSemanticEdit, type BatchEditOp } from "../src/semantic-edit.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 const CACHE = [
     "import { join } from \"node:path\";",
@@ -164,23 +164,7 @@ describe("batch_edit: a file-scope patch with a named insert or replace", () => 
         const source = "\n// first declaration\nexport function first() { return 1; }\n\n// footer\n";
         const file = write(source);
         // The regression blocked the event loop. A child timeout stays effective even then.
-        const program = `
-            import path from "node:path";
-            import { ASTParser } from "./src/parser.ts";
-            import { AstSandbox } from "./src/ast-sandbox.ts";
-            import { batchSemanticEdit } from "./src/semantic-edit.ts";
-            const file = process.argv[1];
-            const parser = new ASTParser();
-            const sandbox = new AstSandbox();
-            await parser.initialize();
-            await sandbox.initialize();
-            const result = await batchSemanticEdit([
-                { path: file, symbol: "first", mode: "replace", new_code: "export function first() { return 2; }" },
-                { path: file, symbol: "", mode: "patch", search_text: "// footer", replace_text: "// end" },
-            ], parser, sandbox, path.dirname(file));
-            if (!result.success) throw new Error(result.error);
-        `;
-        execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", program, file], {
+        execFileSync(process.execPath, ["--import", "tsx", "tests/programs/replace-beside-a-footer.ts", file], {
             cwd: new URL("../", import.meta.url), timeout: 20_000, windowsHide: true, stdio: "pipe",
         });
         expect(fs.readFileSync(file, "utf8")).toBe(source.replace("return 1", "return 2").replace("// footer", "// end"));
@@ -241,7 +225,7 @@ describe("batch_edit handler", () => {
         fs.writeFileSync(file, CACHE);
         const engine = new NrekiEngine({ dbPath: path.join(project, ".nreki.db"), watchPaths: [project] });
         try {
-            const deps = { engine, sandbox } as RouterDependencies;
+            const deps = partsOf(engine, { sandbox });
             const missing = await handleBatchEdit({ action: "batch_edit", edits: [{ path: "cache.ts", new_code: "export function first(): number {\n    return 10;\n}" }] }, deps);
             expect(missing.isError).toBe(true);
             expect(missing.content[0].text).toContain("symbol");

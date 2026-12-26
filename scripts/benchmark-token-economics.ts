@@ -258,7 +258,9 @@ async function main() {
   try { fs.unlinkSync(path.join(ROOT, ".nreki-bench-token-ec.db")); } catch { /* ok */ }
 }
 
-main().catch(err => {
+try {
+  await main();
+} catch (err) {
   console.error(err);
   process.exit(1);
-});
+}

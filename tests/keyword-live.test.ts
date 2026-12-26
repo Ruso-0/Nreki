@@ -219,19 +219,7 @@ it("still counts the packed rows of a word that comes back after a clean-up", ()
 
 it("indexes what did not fit in memory with an object for every word and pair", () => {
     // 1.6 million pairs of words, nearly all different. The index of 14.3.0 used up these 128 MB before row 5,000.
-    // It prints one string: with FORCE_COLOR, console.log colours a number even into a pipe.
-    const script = `
-        import { KeywordIndex } from "./src/search/keyword-index.ts";
-        const index = new KeywordIndex();
-        let seed = 7;
-        const word = () => 1000 + ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 8) % 3000;
-        for (let i = 1; i <= 16000; i++) {
-            index.insert(i, "head", "src/" + i % 500 + ".ts", [Array.from({ length: 100 }, word).join(" ")]);
-        }
-        index.insert(20000, "needle", "found.ts", ["1000 2000"]);
-        console.log(index.searchPassages("needle 1000 2000", 1)[0].rowid + " " + Math.round(process.memoryUsage().arrayBuffers / 2 ** 20));
-    `;
-    const out = execFileSync(process.execPath, ["--max-old-space-size=128", "--import", "tsx", "--input-type=module", "-e", script], {
+    const out = execFileSync(process.execPath, ["--max-old-space-size=128", "--import", "tsx", "tests/programs/fill-keyword-index.ts"], {
         cwd: new URL("../", import.meta.url), encoding: "utf8", stdio: "pipe",
     });
     const [found, blocks] = out.trim().split(" ").map(Number);

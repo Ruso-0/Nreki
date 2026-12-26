@@ -6,9 +6,9 @@
  * response, then computes NREKI on the exact same task subset.
  */
 
-import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { mean, percentile } from "./metrics.js";
+import { readTaskResults } from "./task-results.js";
 
 const DEFAULT_INPUT = "results-c4b-v2-full.jsonl";
 const DEFAULT_RESAMPLES = 10_000;
@@ -60,12 +60,6 @@ function fmt(n: number, decimals = 3): string {
     return n.toFixed(decimals);
 }
 
-function readJsonl(inputPath: string): PerTaskResult[] {
-    const raw = readFileSync(inputPath, "utf-8").trim();
-    if (!raw) return [];
-    return raw.split("\n").filter(Boolean).map(line => JSON.parse(line) as PerTaskResult);
-}
-
 function rng(seed: number): () => number {
     let state = seed >>> 0;
     return () => {
@@ -107,10 +101,10 @@ export function bootstrapPairedDelta(
     };
 }
 
-function isSuccessfulVoyage(task: PerTaskResult): boolean {
-    if (task.error) return false;
-    const voyage = task.runners["voyage-3"];
-    return voyage !== undefined && !voyage.result.error;
+/** The cells of a task that Voyage answered and NREKI has too; nothing for any other task. */
+function pairOf(task: PerTaskResult): Array<{ id: string; voyage: RunnerCell; nreki: RunnerCell }> {
+    const { "voyage-3": voyage, "nreki-mbf-on": nreki } = task.runners;
+    return !task.error && voyage && !voyage.result.error && nreki ? [{ id: task.instance_id, voyage, nreki }] : [];
 }
 
 function summarize(retriever: string, cells: RunnerCell[]): RetrieverSummary {
@@ -128,32 +122,24 @@ export function analyzePairedVoyage(
     inputPath = DEFAULT_INPUT,
     resamples = DEFAULT_RESAMPLES,
 ): PairedAnalysis {
-    const pairedTasks = records.filter(task =>
-        isSuccessfulVoyage(task) && task.runners["nreki-mbf-on"] !== undefined,
-    );
-    const voyageCells = pairedTasks.map(t => t.runners["voyage-3"]!);
-    const nrekiCells = pairedTasks.map(t => t.runners["nreki-mbf-on"]!);
+    const pairs = records.flatMap(pairOf);
 
     return {
         inputPath,
-        n: pairedTasks.length,
-        taskIds: pairedTasks.map(t => t.instance_id),
+        n: pairs.length,
+        taskIds: pairs.map(p => p.id),
         summaries: [
-            summarize("voyage-3", voyageCells),
-            summarize("nreki-mbf-on", nrekiCells),
+            summarize("voyage-3", pairs.map(p => p.voyage)),
+            summarize("nreki-mbf-on", pairs.map(p => p.nreki)),
         ],
         bootstrapFhr: bootstrapPairedDelta(
-            pairedTasks.map(t => ({
-                voyage: t.runners["voyage-3"]!.metrics.first_hit_recall,
-                nreki: t.runners["nreki-mbf-on"]!.metrics.first_hit_recall,
-            })),
+            pairs.map(({ voyage, nreki }) => ({ voyage: voyage.metrics.first_hit_recall, nreki: nreki.metrics.first_hit_recall })),
             resamples,
             DEFAULT_SEED,
         ),
         bootstrapClr: bootstrapPairedDelta(
-            pairedTasks.map(t => ({
-                voyage: t.runners["voyage-3"]!.metrics.strict_chunk_containment,
-                nreki: t.runners["nreki-mbf-on"]!.metrics.strict_chunk_containment,
+            pairs.map(({ voyage, nreki }) => ({
+                voyage: voyage.metrics.strict_chunk_containment, nreki: nreki.metrics.strict_chunk_containment,
             })),
             resamples,
             DEFAULT_SEED + 1,
@@ -191,7 +177,7 @@ function parseInput(argv: string[]): string {
 
 export function main(argv = process.argv): void {
     const inputPath = parseInput(argv);
-    const records = readJsonl(inputPath);
+    const records = readTaskResults(inputPath);
     const analysis = analyzePairedVoyage(records, inputPath);
     process.stdout.write(renderPairedAnalysis(analysis) + "\n");
 }

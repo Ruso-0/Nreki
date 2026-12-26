@@ -19,23 +19,18 @@
  * 15. auto-context-opt-in: no auto_context means no signatures
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import {
-    applySemanticSplice,
-    semanticEdit,
-    batchSemanticEdit,
-    detectSignatureChange,
-    type SpliceTarget,
-    type EditMode,
-} from "../src/semantic-edit.js";
+import { applySemanticSplice, semanticEdit, batchSemanticEdit, detectSignatureChange, type SpliceTarget } from "../src/semantic-edit.js";
 import { repoMapToText, type RepoMap, type RepoMapEntry } from "../src/repo-map.js";
 import { applyContextHeartbeat } from "../src/router.js";
 import type { RouterDependencies, McpToolResponse } from "../src/router.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
+import { routerParts, partsOf } from "./router-parts.js";
+import { defined } from "./defined.js";
 
 // ─── Setup ──────────────────────────────────────────────────────────
 
@@ -188,14 +183,14 @@ describe("Phantom Scalpel: Patch Mode", () => {
 
         const result = await semanticEdit(
             filePath, "add", undefined, parser, sandbox,
-            tmpDir, "patch" as EditMode, false,
+            tmpDir, "patch", false,
             "a: number, b: number", "a: number, b: number, c: number",
         );
 
         expect(result.success).toBe(true);
         expect(result.newRawCode).toBeDefined();
         expect(result.oldRawCode).toBeDefined();
-        expect(detectSignatureChange(result.oldRawCode!, result.newRawCode!)).toBe(true);
+        expect(detectSignatureChange(defined(result.oldRawCode), defined(result.newRawCode))).toBe(true);
     });
 
     // ─── 8. patch-delete ───────────────────────────────────────────
@@ -236,15 +231,15 @@ describe("Phantom Scalpel: Patch Mode", () => {
         ].join("\n"));
 
         const result = await batchSemanticEdit([
-            { path: filePath, symbol: "alpha", mode: "patch" as EditMode, search_text: "return 1", replace_text: "return 10" },
-            { path: filePath, symbol: "beta", mode: "patch" as EditMode, search_text: "return 2", replace_text: "return 20" },
-            { path: filePath, symbol: "gamma", new_code: "export function gamma() {\n    return 300;\n}", mode: "replace" as EditMode },
+            { path: filePath, symbol: "alpha", mode: "patch", search_text: "return 1", replace_text: "return 10" },
+            { path: filePath, symbol: "beta", mode: "patch", search_text: "return 2", replace_text: "return 20" },
+            { path: filePath, symbol: "gamma", new_code: "export function gamma() {\n    return 300;\n}", mode: "replace" },
         ], parser, sandbox, tmpDir, false);
 
         expect(result.success).toBe(true);
         expect(result.editCount).toBe(3);
         expect(result.newRawCodes).toBeDefined();
-        expect(result.newRawCodes!.size).toBe(3);
+        expect(defined(result.newRawCodes).size).toBe(3);
 
         const diskContent = fs.readFileSync(filePath, "utf-8");
         expect(diskContent).toContain("return 10");
@@ -290,11 +285,11 @@ describe("Phantom Scalpel: Zero-Bounce I/O", () => {
         const engine = new NrekiEngine({ dbPath: path.join(dir, ".nreki-test.db"), watchPaths: [dir] });
         await engine.initialize();
         try {
-            const deps = { engine } as unknown as RouterDependencies;
-            const shielded = (await handleRead({ action: "read", path: "large.ts" } as never, deps)).content[0].text ?? "";
+            const deps = partsOf(engine);
+            const shielded = (await handleRead({ action: "read", path: "large.ts" }, deps)).content[0].text ?? "";
             expect(shielded).toContain("AUTO-SHIELD");
 
-            const raw = (await handleRead({ action: "read", path: "large.ts", _nreki_bypass: "chronos_recovery" } as never, deps)).content[0].text ?? "";
+            const raw = (await handleRead({ action: "read", path: "large.ts", _nreki_bypass: "chronos_recovery" }, deps)).content[0].text ?? "";
             expect(raw).not.toContain("AUTO-SHIELD");
             expect(raw).toContain("export const variable_599");
         } finally {
@@ -392,24 +387,13 @@ describe("Phantom Scalpel: Topological Folding", () => {
 // ─── 13-14. Pressure Valve ─────────────────────────────────────────
 
 describe("Phantom Scalpel: Pressure Valve", () => {
-    function makeMockDeps(pressure: number, totalOutput: number): RouterDependencies {
-        return {
-            engine: {
-                getUsageStats: () => ({ total_input: 0, total_output: totalOutput, total_saved: 0, tool_calls: 10 }),
-                getMetadata: (key: string) => {
-                    if (key === "nreki_plan_last_drift") return "0";
-                    return null;
-                },
-                getMemoryNote: () => null,
-                setMetadata: () => {},
-            } as any,
-            monitor: {} as any,
-            sandbox: {} as any,
-            circuitBreaker: {
-                getState: () => ({ escalationLevel: 0, history: [] }),
-            } as any,
-            pressure,
-        };
+    function makeMockDeps(pressure: number, totalOutput: number, planPath: string | null = null): RouterDependencies {
+        const deps = routerParts(tmpDir);
+        vi.spyOn(deps.engine, "getUsageStats").mockReturnValue({ total_input: 0, total_output: totalOutput, total_saved: 0, tool_calls: 10 });
+        vi.spyOn(deps.engine, "getMetadata").mockImplementation(key => key === "nreki_plan_last_drift" ? "0" : null);
+        vi.spyOn(deps.engine, "getMemoryNote").mockImplementation(key => key === "nreki_master_plan" ? planPath : null);
+        vi.spyOn(deps.engine, "setMetadata").mockReturnValue(undefined);
+        return { ...deps, pressure };
     }
 
     it("13. pressure-heartbeat-kill: pressure >0.9 suppresses heartbeat", () => {
@@ -428,9 +412,7 @@ describe("Phantom Scalpel: Pressure Valve", () => {
     it("14. pressure-plan-truncate: pressure 0.75 truncates plan", () => {
         // Create a mock plan file
         const planPath = writeTmp("test-plan.md", "A".repeat(5000));
-        const deps = makeMockDeps(0.75, 100000);
-        Object.assign(deps.engine, { getMemoryNote: (key: string) => (key === "nreki_master_plan" ? planPath : null) });
-        (deps.engine as any).getProjectRoot = () => tmpDir;
+        const deps = makeMockDeps(0.75, 100000, planPath);
 
         const response: McpToolResponse = {
             content: [{ type: "text" as const, text: "tool output" }],

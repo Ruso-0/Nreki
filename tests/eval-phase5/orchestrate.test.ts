@@ -11,36 +11,37 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { objectIn, readJson } from "../json-file.js";
 
 vi.mock("../../scripts/eval-phase5/repo-cloner.js", () => ({
-    cloneTaskRepo: vi.fn(async (task, workspaceRoot) => {
+    cloneTaskRepo: vi.fn(async (task: PolyBenchTask, workspaceRoot: string) => {
         const dir = path.join(workspaceRoot, `task-${task.repo.replace("/", "-")}-pr${task.pr_number}`);
         await fs.mkdir(dir, { recursive: true });
         return dir;
     }),
-    installTaskDeps: vi.fn(),
+    installTaskDeps: vi.fn<typeof installTaskDeps>(),
 }));
 
 vi.mock("../../scripts/eval-phase5/runners/voyage-runner.js", () => ({
-    runVoyage: vi.fn(),
+    runVoyage: vi.fn<typeof runVoyage>(),
 }));
 vi.mock("../../scripts/eval-phase5/runners/fast-grep-runner.js", () => ({
-    runFastGrep: vi.fn(),
+    runFastGrep: vi.fn<typeof runFastGrep>(),
 }));
 vi.mock("../../scripts/eval-phase5/runners/ripgrep-runner.js", () => ({
-    runRipgrep: vi.fn(),
+    runRipgrep: vi.fn<typeof runRipgrep>(),
 }));
 vi.mock("../../scripts/eval-phase5/runners/bm25-runner.js", () => ({
-    runBM25: vi.fn(),
+    runBM25: vi.fn<typeof runBM25>(),
 }));
 vi.mock("../../scripts/eval-phase5/runners/aider-runner.js", () => ({
-    runAider: vi.fn(),
+    runAider: vi.fn<typeof runAider>(),
 }));
 vi.mock("../../scripts/eval-phase5/runners/nreki-runner.js", () => ({
-    runNREKI: vi.fn(),
+    runNREKI: vi.fn<typeof runNREKI>(),
 }));
 vi.mock("../../scripts/eval-phase5/polybench-loader.js", () => ({
-    loadPolyBenchVerified: vi.fn(),
+    loadPolyBenchVerified: vi.fn<typeof loadPolyBenchVerified>(),
     DEFAULT_CSV_PATH: "MOCKED",
 }));
 
@@ -54,9 +55,10 @@ import { runBM25 } from "../../scripts/eval-phase5/runners/bm25-runner.js";
 import { runAider } from "../../scripts/eval-phase5/runners/aider-runner.js";
 import { runNREKI } from "../../scripts/eval-phase5/runners/nreki-runner.js";
 import { loadPolyBenchVerified } from "../../scripts/eval-phase5/polybench-loader.js";
-import { cloneTaskRepo } from "../../scripts/eval-phase5/repo-cloner.js";
+import { cloneTaskRepo, type installTaskDeps } from "../../scripts/eval-phase5/repo-cloner.js";
+import type { PerTaskResult } from "../../scripts/eval-phase5/task-worker-body.js";
 
-const m = <T>(fn: T): ReturnType<typeof vi.fn> => fn as unknown as ReturnType<typeof vi.fn>;
+const m = vi.mocked;
 
 function fakeTask(id: string, repo = "owner/repo"): PolyBenchTask {
     const patch = "diff --git a/src/a.ts b/src/a.ts\n@@\n-x\n+y\n";
@@ -148,8 +150,7 @@ describe("orchestrate", () => {
         // Aggregate latency p50 of a single-task run is just that latency.
         expect(report.per_runner["voyage-3"].latency_ms_p50).toBe(80);
         // The JSON was written.
-        const written = JSON.parse(await fs.readFile(OUTPUT, "utf-8"));
-        expect(written.total_tasks_completed).toBe(1);
+        expect(readJson(OUTPUT, "total_tasks_completed")).toBe(1);
     });
 
     it("per-runner error isolation: 1 runner throwing does NOT abort the task", async () => {
@@ -263,7 +264,7 @@ describe("orchestrate", () => {
         m(loadPolyBenchVerified).mockResolvedValue([fakeTask("t1"), fakeTask("t2")]);
         m(cloneTaskRepo)
             .mockRejectedValueOnce(new Error("Time-Travel guard failed"))
-            .mockImplementationOnce(async (task, ws) => {
+            .mockImplementationOnce(async (task: PolyBenchTask, ws: string) => {
                 const dir = path.join(ws, `task-${task.repo.replace("/", "-")}-pr${task.pr_number}-2`);
                 await fs.mkdir(dir, { recursive: true });
                 return dir;
@@ -307,11 +308,10 @@ describe("orchestrate", () => {
             const content = await fs.readFile(jsonlPath, "utf-8");
             const lines = content.trim().split("\n");
             expect(lines).toHaveLength(2);
-            const parsed = lines.map(l => JSON.parse(l));
-            expect(parsed[0].instance_id).toBe("t1");
-            expect(parsed[1].instance_id).toBe("t2");
+            const parsed = lines.map(line => objectIn(JSON.parse(line)));
+            expect(parsed.map(result => result.instance_id)).toEqual(["t1", "t2"]);
             // Per-task PerTaskResult shape preserved (runners populated).
-            expect(Object.keys(parsed[0].runners).length).toBeGreaterThan(0);
+            expect(Object.keys(objectIn(parsed[0], "runners")).length).toBeGreaterThan(0);
         });
 
         it("resume: pre-existing JSONL line for t1 -> only t2 is executed", async () => {
@@ -319,12 +319,12 @@ describe("orchestrate", () => {
             m(loadPolyBenchVerified).mockResolvedValue([fakeTask("t1"), fakeTask("t2")]);
             // Pre-seed JSONL with a completed t1.
             const jsonlPath = path.join(WORKSPACE, "results.jsonl");
-            const preCompleted = {
+            const preCompleted: PerTaskResult = {
                 instance_id: "t1",
                 repo: "owner/repo",
                 base_commit: "0".repeat(40),
                 task_category: "Bug Fix",
-                ground_truth: { strict_src: ["src/a.ts"], modified_nodes: [] },
+                ground_truth: { strict_src: ["src/a.ts"], permissive: ["src/a.ts"], maximal: ["src/a.ts"], anti_tests_filter_applied: true },
                 runners: {
                     "voyage-3": {
                         result: fakeResult("voyage-3", true, 200, 80),
@@ -390,8 +390,7 @@ describe("orchestrate", () => {
                 outputJsonlPath: jsonlPath,
                 taskIds: ["t1"],
             });
-            const content = await fs.readFile(jsonlPath, "utf-8");
-            const parsed = JSON.parse(content.trim());
+            const parsed = objectIn(readJson(jsonlPath));
             expect(parsed.instance_id).toBe("t1");
             expect(parsed.error).toMatch(/clone failed/);
         });
@@ -400,8 +399,8 @@ describe("orchestrate", () => {
             process.env.VOYAGE_API_KEY = "test-key";
             m(loadPolyBenchVerified).mockResolvedValue([fakeTask("t1")]);
             const jsonlPath = path.join(WORKSPACE, "results.jsonl");
-            // First line is garbage; we expect the run to proceed and t1 to execute.
-            await fs.writeFile(jsonlPath, "{ NOT JSON ;;;\n", "utf-8");
+            // Garbage and a row cut short: we expect the run to proceed and t1 to execute.
+            await fs.writeFile(jsonlPath, "{ NOT JSON ;;;\n{\"instance_id\":\"t1\"}\n", "utf-8");
             await orchestrate({
                 workspaceRoot: WORKSPACE,
                 outputPath: OUTPUT,

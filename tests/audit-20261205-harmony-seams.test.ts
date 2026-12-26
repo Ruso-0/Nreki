@@ -30,10 +30,12 @@ import { validateNativeEdit } from "../src/hooks/native-edit-validator.js";
 import { semanticEdit } from "../src/semantic-edit.js";
 import { findDefinition } from "../src/ast-navigator.js";
 import type { RouterDependencies } from "../src/router.js";
+import { defined } from "./defined.js";
+import { editingParts } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 let sharedParser: ASTParser;
@@ -102,7 +104,7 @@ describe("Seam 1: TypeScript in manifest projects without tsconfig.json", () => 
             tool_input: { file_path: "app.ts", old_string: "seed: number = 1", new_string: "seed: number = 2" },
         }, deps);
         expect(nativeOk).toEqual({ status: "allow" });
-        expect(deps.kernel!.getSemanticCoverage(path.join(dir, "app.ts"))).toMatchObject({
+        expect(defined(deps.kernel).getSemanticCoverage(path.join(dir, "app.ts"))).toMatchObject({
             backend: "typescript",
             outsideProgram: false,
             unconfiguredTs: true,
@@ -266,7 +268,7 @@ describe("Seam 2: Python .pyi stubs across navigation, graph, sidecar and TTRD",
         expect(single.error).toContain("total");
         expect(fs.readFileSync(path.join(bareDir, "svc.pyi"), "utf8")).toBe(stub);
 
-        const bareDeps = { engine: { getProjectRoot: () => bareDir }, sandbox: sharedSandbox, nrekiMode: "syntax" } as unknown as RouterDependencies;
+        const bareDeps = editingParts(bareDir, { parser: sharedParser, sandbox: sharedSandbox }, {}, { nrekiMode: "syntax" });
         const nativeStrip = await validateNativeEdit({
             tool_name: "Edit",
             tool_input: { file_path: "svc.pyi", old_string: " -> int", new_string: "" },

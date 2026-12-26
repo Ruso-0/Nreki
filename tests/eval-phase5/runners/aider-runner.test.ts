@@ -6,6 +6,7 @@
  * binary.
  */
 
+import path from "node:path";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
     runAider,
@@ -17,6 +18,7 @@ import {
 } from "../../../scripts/eval-phase5/runners/aider-runner.js";
 import type { AiderSpawnFn } from "../../../scripts/eval-phase5/runners/aider-runner.js";
 import type { PolyBenchTask } from "../../../scripts/eval-phase5/types.js";
+import { defined } from "../../defined.js";
 
 function mkTask(problem: string, overrides: Partial<PolyBenchTask> = {}): PolyBenchTask {
     return {
@@ -74,9 +76,9 @@ describe("parseAiderRepoMap", () => {
 
     it("higher rank (earlier in output) maps to a higher base score", () => {
         const scores = parseAiderRepoMap(REAL_OUTPUT, [], "/tmp/ws");
-        const a = scores.get("src/SuggestModel.ts")!;
-        const b = scores.get("src/CompletionModel.ts")!;
-        const c = scores.get("src/utils.ts")!;
+        const a = defined(scores.get("src/SuggestModel.ts"));
+        const b = defined(scores.get("src/CompletionModel.ts"));
+        const c = defined(scores.get("src/utils.ts"));
         expect(a).toBeGreaterThan(b);
         expect(b).toBeGreaterThan(c);
     });
@@ -93,8 +95,8 @@ describe("parseAiderRepoMap", () => {
     it("query keyword boost lifts the score when keyword appears in section body", () => {
         const scoresNoBoost = parseAiderRepoMap(REAL_OUTPUT, [], "/tmp/ws");
         const scoresWithBoost = parseAiderRepoMap(REAL_OUTPUT, ["triggerWith"], "/tmp/ws");
-        const before = scoresNoBoost.get("src/SuggestModel.ts")!;
-        const after = scoresWithBoost.get("src/SuggestModel.ts")!;
+        const before = defined(scoresNoBoost.get("src/SuggestModel.ts"));
+        const after = defined(scoresWithBoost.get("src/SuggestModel.ts"));
         expect(after).toBeGreaterThan(before);
     });
 
@@ -247,7 +249,7 @@ describe("resolveAiderBinary", () => {
         // to project root; the absolutised form must still end in it.
         expect(resolved.endsWith(DEFAULT_AIDER_BINARY)).toBe(true);
         // And it must be absolute so spawn(cwd=workspace) finds it.
-        expect(require("node:path").isAbsolute(resolved)).toBe(true);
+        expect(path.isAbsolute(resolved)).toBe(true);
     });
 
     it("honours AIDER_BINARY env override (kept absolute when already absolute)", () => {

@@ -27,7 +27,12 @@ const BUCKETS = [
 
 const THRESHOLDS_TO_TEST = [40, 50, 60, 70, 80, 100, 120, 150];
 
+/** @typedef {{ name: string, lines: number, kind: string }} SymbolSize */
+/** @typedef {Record<number, { count: number, pct: number }>} Blocked */
+
+/** @param {string} dir @returns {string[]} */
 function walkTs(dir) {
+    /** @type {string[]} */
     const out = [];
     if (!fs.existsSync(dir)) return out;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -42,16 +47,20 @@ function walkTs(dir) {
     return out;
 }
 
+/** @param {string} filePath @param {string} sourceCode */
 function extractSymbols(filePath, sourceCode) {
     const sourceFile = ts.createSourceFile(filePath, sourceCode, ts.ScriptTarget.Latest, true);
+    /** @type {SymbolSize[]} */
     const symbols = [];
 
+    /** @param {ts.Node} node */
     function lineCount(node) {
         const start = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
         const end = sourceFile.getLineAndCharacterOfPosition(node.getEnd());
         return end.line - start.line + 1;
     }
 
+    /** @param {ts.Node} node @returns {node is ts.FunctionLikeDeclaration} */
     function isRealFunction(node) {
         return (
             ts.isFunctionDeclaration(node) ||
@@ -64,6 +73,7 @@ function extractSymbols(filePath, sourceCode) {
         );
     }
 
+    /** @param {ts.Node} node */
     function visit(node, depth = 0) {
         if (isRealFunction(node) && node.body) {
             const lines = lineCount(node);
@@ -81,14 +91,17 @@ function extractSymbols(filePath, sourceCode) {
     return symbols;
 }
 
+/** @param {number[]} sortedAsc @param {number} p */
 function percentile(sortedAsc, p) {
     if (sortedAsc.length === 0) return 0;
     const idx = Math.ceil((p / 100) * sortedAsc.length) - 1;
     return sortedAsc[Math.max(0, Math.min(idx, sortedAsc.length - 1))];
 }
 
+/** @param {{ name: string, root: string }} sample */
 function analyze(sample) {
     const files = walkTs(sample.root);
+    /** @type {SymbolSize[]} */
     const symbols = [];
     for (const f of files) {
         try {
@@ -106,6 +119,7 @@ function analyze(sample) {
         count: symbols.filter((s) => s.lines >= lo && s.lines < hi).length,
     }));
 
+    /** @type {Blocked} */
     const blockedPctByThreshold = {};
     for (const t of THRESHOLDS_TO_TEST) {
         const blocked = symbols.filter((s) => s.lines > t).length;
@@ -135,6 +149,7 @@ function analyze(sample) {
 const reports = SAMPLES.map(analyze);
 
 const aggregateAll = (() => {
+    /** @type {SymbolSize[]} */
     const all = [];
     for (const sample of SAMPLES) {
         const files = walkTs(sample.root);
@@ -150,6 +165,7 @@ const aggregateAll = (() => {
         range: hi === Infinity ? `>=${lo}L` : `${lo}-${hi}L`,
         count: all.filter((s) => s.lines >= lo && s.lines < hi).length,
     }));
+    /** @type {Blocked} */
     const blockedPctByThreshold = {};
     for (const t of THRESHOLDS_TO_TEST) {
         const blocked = all.filter((s) => s.lines > t).length;

@@ -10,7 +10,10 @@ import { hasDirectHooks, isDirectHook, mergeDirectHooks } from "../src/init/dire
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { dependenciesMissing } from "../src/kernel/missing-dependencies.js";
 import { addPin } from "../src/pin-memory.js";
-import type { RouterDependencies } from "../src/router.js";
+import { jsonAt, type JsonObject } from "../src/utils/json.js";
+import { listIn, objectIn, textIn } from "./json-file.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
@@ -33,10 +36,10 @@ async function session(files: Record<string, string>, mode: "file" | "project" |
     await engine.initialize();
     await engine.indexDirectory(root);
     const kernel = mode === "syntax" ? undefined : new NrekiKernel();
-    const deps = {
-        engine, kernel, nrekiMode: mode, sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker(root),
+    const deps = partsOf(engine, {
+        kernel, nrekiMode: mode, sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker(root),
         editChecks: { listening: false, allow: 0, deny: 0, skip: 0, accepted: 0, rejected: 0 },
-    } as unknown as RouterDependencies;
+    });
     const send = (event: string, more: Record<string, string> = {}) => handleHostHook({ event, session: "session-1", ...more }, deps);
     const edit = async (rel: string, from: string, to: string, host: { before?: string } = {}) => {
         const before = fs.readFileSync(at(rel), "utf8");
@@ -46,9 +49,10 @@ async function session(files: Record<string, string>, mode: "file" | "project" |
     };
     const batch = async () => {
         const output = await send("batch");
-        const said = (output.hookSpecificOutput as { hookEventName: string; additionalContext: string } | undefined);
-        if (said) expect(said.hookEventName).toBe("PostToolBatch");
-        return said?.additionalContext ?? "";
+        if (!output.hookSpecificOutput) return "";
+        const said = objectIn(output, "hookSpecificOutput");
+        expect(said.hookEventName).toBe("PostToolBatch");
+        return textIn(said, "additionalContext");
     };
     return { root, at, write, engine, kernel, deps, send, edit, batch };
 }
@@ -349,10 +353,10 @@ describe("native edits are type-checked without a tool call", () => {
         const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART }, "project");
         await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
         await s.batch();
-        const ok = await s.kernel!.interceptAtomicBatch([{ targetFile: "src/cart.ts", proposedContent: CART.replace("quoteCents(unit) * count", "quoteCents(unit, count)") }]);
+        const ok = await defined(s.kernel).interceptAtomicBatch([{ targetFile: "src/cart.ts", proposedContent: CART.replace("quoteCents(unit) * count", "quoteCents(unit, count)") }]);
         expect(ok.safe).toBe(true);
-        await s.kernel!.rollbackAll();
-        const wrong = await s.kernel!.interceptAtomicBatch([{ targetFile: "src/cart.ts", proposedContent: CART.replace("quoteCents(unit) * count", "quoteCents(unit, count, 3)") }]);
+        await defined(s.kernel).rollbackAll();
+        const wrong = await defined(s.kernel).interceptAtomicBatch([{ targetFile: "src/cart.ts", proposedContent: CART.replace("quoteCents(unit) * count", "quoteCents(unit, count, 3)") }]);
         expect(wrong.structured?.map(e => e.code)).toEqual(["TS2554"]);
         expect(fs.readFileSync(s.at("src/cart.ts"), "utf8")).toBe(CART);
     });
@@ -384,7 +388,7 @@ describe("native edits are type-checked without a tool call", () => {
         expect((await s.send("stop")).reason).toContain("return unit as any");
         await s.edit("src/price.ts", "return unit as any;", "return unit;");
         expect(await s.send("stop")).toEqual({});
-        vi.spyOn(s.kernel!, "reviewAppliedEdits").mockRejectedValueOnce(new Error("temporary outage"));
+        vi.spyOn(defined(s.kernel), "reviewAppliedEdits").mockRejectedValueOnce(new Error("temporary outage"));
         await s.edit("src/price.ts", "return unit;", "return String(unit);");
         expect(await s.batch()).toBe("");
         expect((await s.send("stop")).reason).toContain("TS2322");
@@ -502,19 +506,19 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.send("edited", { file: s.at("src/gone.ts"), before: "a" })).toEqual({});
         expect(await s.send("something-new")).toEqual({});
         expect(await s.batch()).toBe("");
-        vi.spyOn(s.kernel!, "reviewAppliedEdits").mockRejectedValue(new Error("compiler crashed"));
+        vi.spyOn(defined(s.kernel), "reviewAppliedEdits").mockRejectedValue(new Error("compiler crashed"));
         await s.edit("src/price.ts", "return unit;", "return unit + 1;");
         expect(await s.batch()).toBe("");
     });
 });
 
 describe("an edit that adds an any or a suppression is refused before it is written", () => {
-    const refused = (output: Record<string, unknown>) => {
-        const said = output.hookSpecificOutput as { hookEventName: string; permissionDecision: string; permissionDecisionReason: string } | undefined;
-        if (!said) return "";
+    const refused = (output: JsonObject) => {
+        if (!output.hookSpecificOutput) return "";
+        const said = objectIn(output, "hookSpecificOutput");
         expect(said.hookEventName).toBe("PreToolUse");
         expect(said.permissionDecision).toBe("deny");
-        return said.permissionDecisionReason;
+        return textIn(said, "permissionDecisionReason");
     };
 
     it("refuses each kind, as batch_edit does, and lets the rest through", async () => {
@@ -683,7 +687,7 @@ describe("what an agent asked to remember comes back after a compaction", () => 
         addPin(s.root, "Do not touch legacy", "user");
         const output = await s.send("compacted");
         expect(output.hookSpecificOutput).toMatchObject({ hookEventName: "SessionStart" });
-        const said = (output.hookSpecificOutput as { additionalContext: string }).additionalContext;
+        const said = textIn(output, "hookSpecificOutput", "additionalContext");
         for (const part of ["1. Change quoteCents", "Prices are whole cents", "Do not touch legacy"]) expect(said).toContain(part);
         expect(said.length).toBeLessThan(10_000);
     });
@@ -692,13 +696,13 @@ describe("what an agent asked to remember comes back after a compaction", () => 
 describe("registering the direct hooks", () => {
     it("adds them beside the user's, updates old ones and repeats nothing", () => {
         const mine = { hooks: [{ type: "command", command: "echo mine" }] };
-        const hooks: Record<string, unknown> = { Stop: [mine], PostToolUse: [{ matcher: "Edit|Write|MultiEdit", hooks: [{ type: "command", command: "prettier" }] }] };
+        const hooks: JsonObject = { Stop: [mine], PostToolUse: [{ matcher: "Edit|Write|MultiEdit", hooks: [{ type: "command", command: "prettier" }] }] };
         expect(hasDirectHooks(hooks)).toBe(false);
         expect(mergeDirectHooks(hooks)).toBe(6);
         expect(hasDirectHooks(hooks)).toBe(true);
         expect(mergeDirectHooks(hooks)).toBe(0);
-        expect((hooks.Stop as unknown[])[0]).toEqual(mine);
-        expect((hooks.PreToolUse as Array<{ matcher: string }>).map(e => e.matcher)).toEqual(["Edit|Write|MultiEdit", "Bash|PowerShell"]);
+        expect(jsonAt(hooks, "Stop", 0)).toEqual(mine);
+        expect(listIn(hooks, "PreToolUse").map(entry => jsonAt(entry, "matcher"))).toEqual(["Edit|Write|MultiEdit", "Bash|PowerShell"]);
         const original = { type: "command", command: "echo user" };
         const legacy = { matcher: "Edit|Write", hooks: [original, { type: "mcp_tool", tool: "nreki_hook" }] };
         const oldSettings = { PreToolUse: [legacy] };
@@ -706,9 +710,9 @@ describe("registering the direct hooks", () => {
         expect(oldSettings.PreToolUse[0]).toEqual({ matcher: "Edit|Write", hooks: [original] });
         expect(oldSettings.PreToolUse.filter(e => e.hooks.some(isDirectHook))).toHaveLength(2);
         expect(JSON.stringify(oldSettings.PreToolUse)).toContain("${tool_input.edits}");
-        const calls = Object.values(hooks).flatMap(entries => (entries as Array<{ hooks: Array<Record<string, unknown>> }>).flatMap(e => e.hooks)).filter(isDirectHook);
+        const calls = Object.values(hooks).flatMap(entries => listIn(entries).flatMap(entry => listIn(entry, "hooks"))).filter(isDirectHook);
         expect(calls).toHaveLength(6);
-        calls[0].timeout = 1;
+        objectIn(calls[0]).timeout = 1;
         expect(hasDirectHooks(hooks)).toBe(false);
         expect(mergeDirectHooks(hooks)).toBe(1);
         expect(hasDirectHooks(hooks)).toBe(true);

@@ -19,8 +19,9 @@ import {
 import { TokenMonitor } from "../src/monitor.js";
 import { ASTParser } from "../src/parser.js";
 import type { DependencyGraph } from "../src/repo-map.js";
-import type { VectorIndex } from "../src/search/vector-index.js";
+import { VectorIndex } from "../src/search/vector-index.js";
 import { VoyageReranker } from "../src/search/reranker.js";
+import { defined } from "./defined.js";
 
 let root: string;
 let engine: NrekiEngine | undefined;
@@ -98,36 +99,26 @@ describe("Step 1: calibrated rerank scores, low-confidence floor & warm stat rec
         const id2 = db.insertChunk(p2, ".service-grid", ".service-grid { gap: 16px; }", "css_rule", 1, 1, 0, 28, ".service-grid");
         const id3 = db.insertChunk(p3, ".site-footer", ".site-footer { padding: 24px; }", "css_rule", 1, 1, 0, 31, ".site-footer");
 
-        class LowScoreReranker extends VoyageReranker {
-            override async rank(): Promise<number[] | null> {
-                return [id1, id2, id3];
-            }
-            override async rankScored() {
-                return [
-                    { id: id1, score: 0.07 },
-                    { id: id2, score: 0.05 },
-                    { id: id3, score: 0.02 },
-                ];
-            }
-        }
-
-        const fakeVectors: Pick<VectorIndex, "model" | "rerankModel" | "searchQuery" | "reranker"> = {
-            model: "voyage-code-4",
-            rerankModel: "rerank-3",
-            searchQuery: async () => [
-                { id: id1, score: 0.42 },
-                { id: id2, score: 0.39 },
-                { id: id3, score: 0.35 },
-            ],
-            reranker: new LowScoreReranker("pa-test", "rerank-3", root),
-        };
+        const vectors = new VectorIndex(db, { apiKey: "pa-test", model: "voyage-code-4", rerankModel: "rerank-3" }, root, { env: {} });
+        vi.spyOn(vectors, "searchQuery").mockResolvedValue([
+            { id: id1, score: 0.42 },
+            { id: id2, score: 0.39 },
+            { id: id3, score: 0.35 },
+        ]);
+        const reranker = defined(vectors.reranker);
+        vi.spyOn(reranker, "rank").mockResolvedValue([id1, id2, id3]);
+        vi.spyOn(reranker, "rankScored").mockResolvedValue([
+            { id: id1, score: 0.07 },
+            { id: id2, score: 0.05 },
+            { id: id3, score: 0.02 },
+        ]);
 
         const searcher = new SearchEngine(
             db,
             async () => emptyGraph,
             () => root,
             async () => {},
-            () => fakeVectors as VectorIndex,
+            () => vectors,
         );
 
         const hits = await searcher.search("per-service color theme overrides", 5);

@@ -14,6 +14,7 @@ import {
     type NrekiInterceptResult,
 } from "../src/kernel/nreki-kernel.js";
 import { detectMode } from "../src/index.js";
+import { defined } from "./defined.js";
 
 // ─── Config ────────────────────────────────────────────────────────
 const PRISMA_DIR = path.resolve("prisma-test");
@@ -75,8 +76,8 @@ async function main() {
 
     try {
         kernel.boot(PRISMA_DIR, bootMode);
-    } catch (err: any) {
-        console.error(`Boot failed: ${err.message}`);
+    } catch (err) {
+        console.error("Boot failed:", err);
         process.exit(1);
     }
 
@@ -215,7 +216,7 @@ async function main() {
             console.log(`Regressions: ${resultE.regressions?.length ?? 0}`);
             if (hasRegressions) {
                 console.log(`Verdict: DETECTED ✅ (TTRD regression caught)`);
-                for (const reg of resultE.regressions!) {
+                for (const reg of defined(resultE.regressions)) {
                     console.log(`  → ${reg.symbol}: ${reg.oldType} → ${reg.newType}`);
                 }
             } else if (!resultE.safe) {
@@ -242,8 +243,9 @@ async function main() {
     console.log("═══════════════════════════════════════════════════");
 }
 
-main().catch(err => {
-    console.error(`\nFATAL: ${err.message}`);
-    console.error(err.stack);
+try {
+    await main();
+} catch (err) {
+    console.error("\nFATAL:", err);
     process.exit(1);
-});
+}

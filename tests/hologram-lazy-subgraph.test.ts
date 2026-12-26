@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import { defined } from "./defined.js";
 
 function createTempProject(files: Record<string, string>): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-holo-lazy-"));
@@ -143,7 +144,7 @@ describe("hologram lazy subgraph", () => {
             ].join("\n"),
         }]);
         expect(result2.safe).toBe(false);
-        expect(result2.structured!.length).toBeGreaterThan(0);
+        expect(defined(result2.structured).length).toBeGreaterThan(0);
     });
 
     it("36. Different targets load different subgraph sizes", () => {

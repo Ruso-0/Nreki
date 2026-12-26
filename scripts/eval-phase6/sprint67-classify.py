@@ -26,6 +26,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from recorded_runs import Classified, Pair, Task, read_tasks
+
 ROOT = Path(__file__).resolve().parents[2]
 RESULTS = ROOT / "results-c4b-full.json"
 CACHE = ROOT / ".eval-phase5-cache" / "task-workspaces"
@@ -321,32 +323,26 @@ def detect_any_edge(
     return False
 
 
-def classify_task(task: dict) -> dict:
-    """
-    Returns a dict {
-        instance_id, repo, gt_size, bucket, reason,
-        pairs: [{f1, f2, has_type_edge, has_any_edge, jaccard}, ...]
-    }
-    """
-    instance_id = task["instance_id"]
-    repo = task["repo"]
+def classify_task(task: Task) -> Classified:
+    instance_id = task.instance_id
+    repo = task.repo
     pull_number_str = instance_id.rsplit("-", 1)[-1]
     try:
         pull_number = int(pull_number_str)
     except ValueError:
         return {"instance_id": instance_id, "repo": repo,
-                "gt_size": len(task["ground_truth"]["strict_src"]),
+                "gt_size": len(task.strict_src),
                 "bucket": "C", "reason": "unparseable instance_id",
                 "pairs": []}
     repo_root = slug_to_task_dir(repo, pull_number)
     if not repo_root.is_dir():
         return {"instance_id": instance_id, "repo": repo,
-                "gt_size": len(task["ground_truth"]["strict_src"]),
+                "gt_size": len(task.strict_src),
                 "bucket": "C",
                 "reason": f"workspace missing at {repo_root}",
                 "pairs": []}
 
-    gt_strict_src = task["ground_truth"]["strict_src"]
+    gt_strict_src = task.strict_src
     if len(gt_strict_src) < 2:
         return {"instance_id": instance_id, "repo": repo,
                 "gt_size": len(gt_strict_src),
@@ -363,7 +359,7 @@ def classify_task(task: dict) -> dict:
         file_src_cache[p] = src
         id_cache[p] = extract_identifiers(src) if src is not None else set()
 
-    pair_results = []
+    pair_results: list[Pair] = []
     has_A_pair = False
     has_B_pair = False
     for i in range(len(gt_paths)):
@@ -400,16 +396,14 @@ def classify_task(task: dict) -> dict:
             "pairs": pair_results}
 
 
-def main():
-    with open(RESULTS, encoding="utf-8") as f:
-        full = json.load(f)
-    tasks = full["per_task"]
+def main() -> None:
+    tasks = read_tasks(RESULTS)
     print(f"Classifying {len(tasks)} tasks (Jaccard threshold = {JACCARD_THRESHOLD})...",
           file=sys.stderr)
 
-    out_lines = []
-    bucket_counts = Counter()
-    repo_bucket = Counter()
+    out_lines: list[str] = []
+    bucket_counts: Counter[str] = Counter()
+    repo_bucket: Counter[tuple[str, str]] = Counter()
     for i, task in enumerate(tasks):
         result = classify_task(task)
         out_lines.append(json.dumps(result, ensure_ascii=False))
@@ -439,8 +433,8 @@ def main():
         "| Repo | A | B | C | Total |",
         "|---|---|---|---|---|",
     ]
-    repos_in_order = sorted({t['repo'] for t in tasks},
-                            key=lambda r: -sum(1 for t in tasks if t["repo"] == r))
+    repos_in_order = sorted({t.repo for t in tasks},
+                            key=lambda r: -sum(1 for t in tasks if t.repo == r))
     for repo in repos_in_order:
         a = repo_bucket[(repo, "A")]
         b = repo_bucket[(repo, "B")]

@@ -13,10 +13,13 @@ function file(path: string): string {
     return path;
 }
 
-function quoted(token: string): string {
-    let path: string;
-    try { path = JSON.parse(token); }
+function parsed(token: string) {
+    try { return JSON.parse(token); }
     catch { throw new Error("Malformed JSON candidate path"); }
+}
+
+function quoted(token: string): string {
+    const path = parsed(token);
     check(typeof path === "string" && token.endsWith('"'));
     return file(path);
 }

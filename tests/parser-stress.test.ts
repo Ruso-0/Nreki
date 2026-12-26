@@ -13,8 +13,9 @@
  * parser must tolerate ~200 cumulative parses of a moderately large
  * TS source. With the fix, no warning ever surfaces.
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { ASTParser } from "../src/parser.js";
+import { messageOf } from "../src/utils/errors.js";
 
 /**
  * Build a synthetic TS source string with N top-level functions. Each
@@ -61,42 +62,31 @@ describe("ASTParser stress: cumulative parses do not overflow WASM refcounts", (
         // NREKI logger eventually routes through it. We also capture
         // any "too many references" error that the underlying
         // tree-sitter binding could throw. Both paths are checked.
-        const originalStdoutWrite = process.stdout.write.bind(process.stdout);
-        const originalStderrWrite = process.stderr.write.bind(process.stderr);
-        const stdoutSpy = (chunk: string | Uint8Array): boolean => {
-            const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8");
-            if (text.includes("too many references") || text.includes("max 65535")) {
-                capturedWarnings.push(text);
-            }
-            return originalStdoutWrite(chunk as never);
-        };
-        const stderrSpy = (chunk: string | Uint8Array): boolean => {
-            const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8");
-            if (text.includes("too many references") || text.includes("max 65535")) {
-                capturedWarnings.push(text);
-            }
-            return originalStderrWrite(chunk as never);
-        };
-        process.stdout.write = stdoutSpy as typeof process.stdout.write;
-        process.stderr.write = stderrSpy as typeof process.stderr.write;
+        const spies = [process.stdout, process.stderr].map(stream => {
+            const write = stream.write.bind(stream);
+            return vi.spyOn(stream, "write").mockImplementation((chunk, encoding, done) => {
+                const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf-8");
+                if (text.includes("too many references") || text.includes("max 65535")) {
+                    capturedWarnings.push(text);
+                }
+                return write(chunk, encoding, done);
+            });
+        });
 
         try {
             const source = generateLargeTSSource(1000);
             // 200 iterations is 2-3x the empirical threshold where the
             // pre-fix parser flooded with overflow warnings.
             for (let i = 0; i < 200; i++) {
-                let result;
                 try {
-                    result = await parser.parse(`stress-${i}.ts`, source);
+                    expect((await parser.parse(`stress-${i}.ts`, source)).chunks.length).toBeGreaterThan(0);
                 } catch (err) {
-                    capturedErrors.push(`iter ${i}: ${(err as Error).message}`);
+                    capturedErrors.push(`iter ${i}: ${messageOf(err)}`);
                     throw err;
                 }
-                expect(result.chunks.length).toBeGreaterThan(0);
             }
         } finally {
-            process.stdout.write = originalStdoutWrite as typeof process.stdout.write;
-            process.stderr.write = originalStderrWrite as typeof process.stderr.write;
+            for (const spy of spies) spy.mockRestore();
         }
 
         expect(capturedErrors).toEqual([]);

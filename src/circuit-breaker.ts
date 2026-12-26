@@ -220,7 +220,7 @@ export class CircuitBreaker {
         if (this.state.tripped) {
             return {
                 tripped: true,
-                reason: this.state.tripReason!,
+                reason: this.state.tripReason ?? "",
                 level: this.state.escalationLevel,
             };
         }

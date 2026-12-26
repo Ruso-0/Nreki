@@ -23,27 +23,33 @@
  * @author Jherson Eddie Tintaya Holguin (Ruso-0) + Claude Opus 4.6
  */
 
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { diagnosticIn } from '../src/kernel/backends/lsp-sidecar-base.js';
+import { onText } from '../src/utils/chunks.js';
+import { jsonAt, type Json, type JsonObject } from '../src/utils/json.js';
+import { messageOf } from "../src/utils/errors.js";
+
+type Diagnostic = ReturnType<typeof diagnosticIn>;
 
 // ─── JSON-RPC over stdio (LSP Transport Layer) ────────────────────
 
 class LspClient {
-    private proc: ChildProcess;
+    private proc: ChildProcessWithoutNullStreams;
     private buffer = '';
     private contentLength = -1;
     private requestId = 0;
-    private pendingRequests = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
-    private notificationHandlers = new Map<string, (params: any) => void>();
+    private pendingRequests = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void }>();
+    private notificationHandlers = new Map<string, (params: Json) => void>();
 
     constructor(command: string, args: string[] = []) {
         this.proc = spawn(command, args, {
             stdio: ['pipe', 'pipe', 'pipe'],
         });
 
-        this.proc.stdout!.on('data', (chunk: Buffer) => this.onData(chunk.toString('utf-8')));
-        this.proc.stderr!.on('data', (chunk: Buffer) => {
+        onText(this.proc.stdout, text => this.onData(text));
+        onText(this.proc.stderr, text => {
             // gopls logs to stderr — silent unless debugging
-            const msg = chunk.toString('utf-8').trim();
+            const msg = text.trim();
             if (msg && process.env.LSP_DEBUG) console.error(`[gopls stderr] ${msg}`);
         });
 
@@ -84,38 +90,35 @@ class LspClient {
             this.contentLength = -1;
 
             try {
-                const msg = JSON.parse(body);
-                this.dispatch(msg);
+                this.dispatch(JSON.parse(body));
             } catch {
                 console.error('[LSP] Failed to parse JSON:', body.slice(0, 200));
             }
         }
     }
 
-    private dispatch(msg: any): void {
-        if ('id' in msg && 'result' in msg || 'id' in msg && 'error' in msg) {
+    private dispatch(msg: Json): void {
+        const id = jsonAt(msg, 'id'), method = jsonAt(msg, 'method'), result = jsonAt(msg, 'result'), error = jsonAt(msg, 'error');
+        if (typeof id === 'number' && (result !== undefined || error !== undefined)) {
             // Response to a request
-            const pending = this.pendingRequests.get(msg.id);
-            if (pending) {
-                this.pendingRequests.delete(msg.id);
-                if (msg.error) pending.reject(new Error(`LSP error: ${JSON.stringify(msg.error)}`));
-                else pending.resolve(msg.result);
-            }
-        } else if ('method' in msg && !('id' in msg)) {
+            const pending = this.pendingRequests.get(id);
+            this.pendingRequests.delete(id);
+            if (error) pending?.reject(new Error(`LSP error: ${JSON.stringify(error)}`));
+            else pending?.resolve(result ?? null);
+        } else if (typeof method === 'string' && id === undefined) {
             // Notification from server
-            const handler = this.notificationHandlers.get(msg.method);
-            if (handler) handler(msg.params);
+            this.notificationHandlers.get(method)?.(jsonAt(msg, 'params') ?? null);
         }
     }
 
-    private send(payload: any): void {
+    private send(payload: JsonObject): void {
         const body = JSON.stringify(payload);
         const header = `Content-Length: ${Buffer.byteLength(body, 'utf-8')}\r\n\r\n`;
-        this.proc.stdin!.write(header + body);
+        this.proc.stdin.write(header + body);
     }
 
     // Send a request (expects response)
-    request(method: string, params: any): Promise<any> {
+    request(method: string, params: Json): Promise<Json> {
         const id = ++this.requestId;
         return new Promise((resolve, reject) => {
             this.pendingRequests.set(id, { resolve, reject });
@@ -124,17 +127,17 @@ class LspClient {
     }
 
     // Send a notification (no response expected)
-    notify(method: string, params: any): void {
+    notify(method: string, params: Json): void {
         this.send({ jsonrpc: '2.0', method, params });
     }
 
     // Register handler for server notifications
-    onNotification(method: string, handler: (params: any) => void): void {
+    onNotification(method: string, handler: (params: Json) => void): void {
         this.notificationHandlers.set(method, handler);
     }
 
     // Wait for a specific notification to arrive
-    waitForNotification(method: string, timeoutMs: number = 10000): Promise<any> {
+    waitForNotification(method: string, timeoutMs: number = 10000): Promise<Json> {
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.notificationHandlers.delete(method);
@@ -149,9 +152,9 @@ class LspClient {
     }
 
     // Collect ALL diagnostics for a given URI (gopls may send multiple batches)
-    collectDiagnostics(uri: string, settleMs: number = 2000): Promise<any[]> {
+    collectDiagnostics(uri: string, settleMs: number = 2000): Promise<Diagnostic[]> {
         return new Promise((resolve) => {
-            let diagnostics: any[] = [];
+            let diagnostics: Diagnostic[] = [];
             let settleTimer: NodeJS.Timeout;
 
             const resetTimer = () => {
@@ -163,8 +166,9 @@ class LspClient {
             };
 
             this.onNotification('textDocument/publishDiagnostics', (params) => {
-                if (params.uri === uri) {
-                    diagnostics = params.diagnostics || [];
+                if (jsonAt(params, 'uri') === uri) {
+                    const found = jsonAt(params, 'diagnostics');
+                    diagnostics = Array.isArray(found) ? found.map(diagnosticIn) : [];
                     resetTimer();
                 }
             });
@@ -182,15 +186,6 @@ class LspClient {
         }
         this.proc.kill('SIGTERM');
     }
-}
-
-// ─── LSP Diagnostic Types ─────────────────────────────────────────
-
-interface LspDiagnostic {
-    range: { start: { line: number; character: number }; end: { line: number; character: number } };
-    severity: number; // 1=Error, 2=Warning, 3=Info, 4=Hint
-    message: string;
-    source?: string;
 }
 
 // ─── The PoC ──────────────────────────────────────────────────────
@@ -263,7 +258,7 @@ async function main() {
         ],
     });
     lsp.notify('initialized', {});
-    console.log(`       Server: ${initResult.serverInfo?.name ?? 'gopls'} ${initResult.serverInfo?.version ?? ''}`);
+    console.log(`       Server: ${jsonAt(initResult, 'serverInfo', 'name') ?? 'gopls'} ${jsonAt(initResult, 'serverInfo', 'version') ?? ''}`);
 
     // ── Virtual Go file URIs (inside the real workspace, but files don't exist on disk) ──
     const mainUri = `${workspaceUri}/main.go`;
@@ -306,7 +301,7 @@ async function main() {
     // ── Step 4: Collect baseline diagnostics ──
     console.log('[4/7] Collecting baseline diagnostics...');
     const baselineDiags = await lsp.collectDiagnostics(mainUri, 3000);
-    const baselineErrors = baselineDiags.filter((d: LspDiagnostic) => d.severity === 1);
+    const baselineErrors = baselineDiags.filter(d => d.severity === 1);
     console.log(`       Baseline: ${baselineErrors.length} errors, ${baselineDiags.length} total diagnostics`);
 
     // ── Step 5: AI edit — inject type error via didChange ──
@@ -334,7 +329,7 @@ async function main() {
     // ── Step 6: Collect post-edit diagnostics ──
     console.log('[6/7] Collecting post-edit diagnostics...');
     const postDiags = await lsp.collectDiagnostics(mainUri, 3000);
-    const postErrors = postDiags.filter((d: LspDiagnostic) => d.severity === 1);
+    const postErrors = postDiags.filter(d => d.severity === 1);
 
     // ── Step 7: Δ(P,E) Verdict ──
     const delta = postErrors.length - baselineErrors.length;
@@ -364,8 +359,7 @@ async function main() {
         console.log('  ╚═══════════════════════════════════════════════════════╝');
         console.log();
         console.log('  Errors detected:');
-        for (const diag of postErrors) {
-            const d = diag as LspDiagnostic;
+        for (const d of postErrors) {
             console.log(`    → L${d.range.start.line + 1}:${d.range.start.character + 1}: ${d.message}`);
         }
     } else {
@@ -394,7 +388,9 @@ async function main() {
     process.exit(delta > 0 ? 2 : 0);
 }
 
-main().catch((err) => {
-    console.error(`[FATAL] ${err.message}`);
+try {
+    await main();
+} catch (err) {
+    console.error(`[FATAL] ${messageOf(err)}`);
     process.exit(1);
-});
+}

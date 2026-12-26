@@ -421,6 +421,7 @@ export async function computeAudit(
 
     let typeSafetyScore = 0.5;
     let typeSafetyAvailable = false;
+    let typeSafetyDetail = "Kernel not booted. Run with Claude Code for type safety analysis.";
 
     if (isDeep && kernel) {
         typeSafetyAvailable = true;
@@ -428,6 +429,7 @@ export async function computeAudit(
         const trackedFiles = kernel.getTrackedFiles();
         const errorDensity = trackedFiles > 0 ? errorCount / trackedFiles : 0;
         typeSafetyScore = bucketScoreInverse(errorDensity, [0.0, 0.05, 0.15]);
+        typeSafetyDetail = `Error density: ${errorCount} errors / ${trackedFiles} files`;
 
         if (errorCount > 0) {
             issues.push({
@@ -446,9 +448,7 @@ export async function computeAudit(
         score: typeSafetyScore,
         weight: isDeep ? 0.20 : 0.0,
         label: typeSafetyAvailable ? scoreToLabel(typeSafetyScore) : "N/A (boot kernel for deep audit)",
-        detail: typeSafetyAvailable
-            ? `Error density: ${kernel!.getCurrentErrorCount()} errors / ${kernel!.getTrackedFiles()} files`
-            : "Kernel not booted. Run with Claude Code for type safety analysis.",
+        detail: typeSafetyDetail,
         available: typeSafetyAvailable,
     });
 

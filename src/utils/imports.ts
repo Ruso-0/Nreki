@@ -275,7 +275,7 @@ export function extractDependencies(code: string, ext: string): ImportDependency
         // ── Named ESM: import { foo, bar as baz } from "./utils/math" ──
         const namedRe =
             /import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/g;
-        let match;
+        let match: RegExpExecArray | null;
         while ((match = namedRe.exec(code)) !== null) {
             if (!isLocalPath(match[2])) continue;
             const pathHint =
@@ -321,7 +321,7 @@ export function extractDependencies(code: string, ext: string): ImportDependency
     } else if (ext === ".py" || ext === ".pyi") {
         // ── Python 1: from X.Y import Z as W (single or parenthesized) ──
         const pyFromRe = /^from\s+([a-zA-Z0-9_.]+)\s+import\s+(?:\(([^)]*)\)|([^#\n]+))/gm;
-        let match;
+        let match: RegExpExecArray | null;
         while ((match = pyFromRe.exec(code)) !== null) {
             const pathHint = match[1].split(".").pop() || match[1];
             const importList = (match[2] || match[3] || "").replace(/\\\n/g, " ");
@@ -370,7 +370,7 @@ export function extractDependencies(code: string, ext: string): ImportDependency
                 `\\b${escapeRegExp(localName)}\\.([a-zA-Z_]\\w*)`,
                 "g",
             );
-            let uMatch;
+            let uMatch: RegExpExecArray | null;
             while ((uMatch = usageRe.exec(code)) !== null) {
                 const symbol = uMatch[1];
                 if (symbol.length > 2) {
@@ -397,7 +397,7 @@ export function extractDependencies(code: string, ext: string): ImportDependency
                 // Strip 'import' keyword and parens so lineRe doesn't capture "import" as alias
                 const inner = block.replace(/^import\s*\(?\s*/, "").replace(/\)\s*$/, "");
                 lineRe.lastIndex = 0;
-                let m;
+                let m: RegExpExecArray | null;
                 while ((m = lineRe.exec(inner)) !== null) {
                     const alias = m[1];
                     const fullPath = m[2];
@@ -421,7 +421,7 @@ export function extractDependencies(code: string, ext: string): ImportDependency
                 `\\b${escapeRegExp(localName)}\\.([A-Z]\\w*)`,
                 "g",
             );
-            let uMatch;
+            let uMatch: RegExpExecArray | null;
             while ((uMatch = usageRe.exec(code)) !== null) {
                 deps.push({
                     symbol: uMatch[1],

@@ -12,11 +12,13 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { defined } from "./defined.js";
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
-function project(files: Record<string, string>, compilerOptions: Record<string, unknown> = {}): string {
+function project(files: Record<string, string>, compilerOptions: JsonObject = {}): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-ts-host-"));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({
@@ -27,11 +29,7 @@ function project(files: Record<string, string>, compilerOptions: Record<string, 
     return dir;
 }
 
-interface BackendView {
-    tsProgram: { getSourceFile(p: string): object | undefined; getSourceFiles(): readonly object[] };
-    sourceFiles: Map<string, unknown>;
-}
-const backendOf = (kernel: NrekiKernel) => (kernel as unknown as { tsBackend: BackendView }).tsBackend;
+const programOf = (kernel: NrekiKernel) => defined(kernel["tsBackend"].tsProgram);
 const posix = (p: string) => p.replace(/\\/g, "/");
 
 describe("compiler host: parsed files are kept across program builds", () => {
@@ -48,7 +46,7 @@ describe("compiler host: parsed files are kept across program builds", () => {
             if (r.safe) await kernel.commitToDisk();
             return r;
         };
-        const parsed = (file: string) => backendOf(kernel).tsProgram.getSourceFile(posix(path.join(dir, file)));
+        const parsed = (file: string) => programOf(kernel).getSourceFile(posix(path.join(dir, file)));
         return { dir, kernel, edit, parsed };
     }
 
@@ -91,8 +89,7 @@ describe("compiler host: parsed files are kept across program builds", () => {
     it("does not accumulate old versions of an edited file", async () => {
         const { kernel, edit } = await threeFiles();
         for (let i = 0; i < 12; i++) expect((await edit("other.ts", `export const o = ${i + 10};\n`)).safe).toBe(true);
-        const backend = backendOf(kernel);
-        expect(backend.sourceFiles.size).toBe(backend.tsProgram.getSourceFiles().length);
+        expect(kernel["tsBackend"]["sourceFiles"].size).toBe(programOf(kernel).getSourceFiles().length);
     });
 });
 

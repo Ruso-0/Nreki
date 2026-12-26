@@ -4,23 +4,21 @@ import os from "os";
 import path from "path";
 import { NrekiEngine } from "../src/engine.js";
 import { handleFastGrep } from "../src/handlers/navigate.js";
-import type { RouterDependencies } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 async function waitFor(assertion: () => void | Promise<void>, timeoutMs = 3000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
-    let lastError: unknown;
-    while (Date.now() < deadline) {
+    for (;;) {
         try {
             await assertion();
             return;
         } catch (err) {
-            lastError = err;
-            await sleep(100);
+            if (Date.now() >= deadline) throw err;
         }
+        await sleep(100);
     }
-    if (lastError) throw lastError;
 }
 
 describe("engine watcher and fast_grep bootstrap", () => {
@@ -46,7 +44,7 @@ describe("engine watcher and fast_grep bootstrap", () => {
     async function fastGrepText(query: string): Promise<string> {
         const response = await handleFastGrep(
             { action: "fast_grep", query, limit: 10 },
-            { engine } as unknown as RouterDependencies,
+            partsOf(engine),
         );
         return response.content[0]?.text ?? "";
     }

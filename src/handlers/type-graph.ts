@@ -146,8 +146,10 @@ export async function handleTypeGraph(
     for (const id of seedConsumers) addNode(id, "CONSUMES", seedType, 1);
     for (const id of seedProducers) addNode(id, "PRODUCES", seedType, 1);
 
-    while (queue.length > 0 && visited.size < maxNodes) {
-        const { chunkId, depth } = queue.shift()!;
+    while (visited.size < maxNodes) {
+        const next = queue.shift();
+        if (!next) break;
+        const { chunkId, depth } = next;
         const nextDepth = depth + 1;
         const io = engine.getSymbolIOByChunkId(chunkId);
         const otherTypes = new Set([...io.consumes, ...io.produces].filter(t => t !== seedType));

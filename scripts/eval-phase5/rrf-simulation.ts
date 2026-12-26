@@ -7,9 +7,9 @@
  * remains in this file only for side-by-side deltas.
  */
 
-import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { mean } from "./metrics.js";
+import { readTaskResults } from "./task-results.js";
 
 const DEFAULT_INPUT = "results-c4b-v2-full.jsonl";
 const DEFAULT_RRF_K = 60;
@@ -127,64 +127,19 @@ export interface RrfSimulationReport {
     overlap: OverlapReport;
 }
 
-function parseJsonlStrict(inputPath: string): PerTaskResult[] {
-    const raw = readFileSync(inputPath, "utf-8");
-    const records: PerTaskResult[] = [];
-    const lines = raw.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
-        if (!line) continue;
-        try {
-            records.push(JSON.parse(line) as PerTaskResult);
-        } catch (err) {
-            throw new Error(
-                `Malformed JSONL at ${inputPath}:${i + 1}: ${(err as Error).message}`,
-            );
-        }
-    }
-    return records;
-}
-
-function assertStringArray(value: unknown, label: string): string[] {
-    if (!Array.isArray(value)) {
-        throw new Error(`${label} schema error: retrieved_files is not an array`);
-    }
-    for (const [idx, item] of value.entries()) {
-        if (typeof item !== "string") {
-            throw new Error(`${label} schema error: retrieved_files[${idx}] is not a string`);
-        }
-    }
+function assertDistinct(files: string[], label: string): string[] {
     const seen = new Set<string>();
-    for (const item of value) {
-        if (seen.has(item)) {
-            throw new Error(`${label} schema error: duplicate retrieved_files entry ${item}`);
+    for (const file of files) {
+        if (seen.has(file)) {
+            throw new Error(`${label} schema error: duplicate retrieved_files entry ${file}`);
         }
-        seen.add(item);
+        seen.add(file);
     }
-    return value;
+    return files;
 }
 
 function chunkKey(chunk: Pick<ChunkResult, "file_path" | "start_line" | "end_line">): string {
     return `${chunk.file_path}\0${chunk.start_line}\0${chunk.end_line}`;
-}
-
-function assertChunkArray(value: unknown, label: string): ChunkResult[] {
-    if (!Array.isArray(value)) {
-        throw new Error(`${label} schema error: retrieved_chunks is not an array`);
-    }
-    for (const [idx, chunk] of value.entries()) {
-        if (
-            typeof chunk?.file_path !== "string" ||
-            typeof chunk?.start_line !== "number" ||
-            typeof chunk?.end_line !== "number"
-        ) {
-            throw new Error(`${label} schema error: retrieved_chunks[${idx}] lacks file_path/start_line/end_line`);
-        }
-        if (chunk.score !== undefined && typeof chunk.score !== "number") {
-            throw new Error(`${label} schema error: retrieved_chunks[${idx}].score is not numeric`);
-        }
-    }
-    return value;
 }
 
 function fallbackChunks(files: string[]): ChunkResult[] {
@@ -196,27 +151,24 @@ function fallbackChunks(files: string[]): ChunkResult[] {
 }
 
 function chunksForCell(cell: RunnerCell, label: string, strictChunks: boolean): ChunkResult[] {
-    if (cell.result.retrieved_chunks !== undefined) {
-        return assertChunkArray(cell.result.retrieved_chunks, label);
-    }
+    if (cell.result.retrieved_chunks !== undefined) return cell.result.retrieved_chunks;
     if (strictChunks) {
         throw new Error(`${label} schema error: retrieved_chunks missing`);
     }
-    return fallbackChunks(assertStringArray(cell.result.retrieved_files, label));
+    return fallbackChunks(assertDistinct(cell.result.retrieved_files, label));
 }
 
-function validateTask(task: PerTaskResult, strictChunks: boolean): void {
-    if (!Array.isArray(task.ground_truth?.strict_src)) {
-        throw new Error(`${task.instance_id} schema error: ground_truth.strict_src missing`);
-    }
+/** The two cells that the fusion needs, once their files and chunks have been looked at. */
+function validCells(task: PerTaskResult, strictChunks: boolean): { nreki: RunnerCell; bm25: RunnerCell } {
     const nreki = task.runners["nreki-mbf-on"];
     const bm25 = task.runners.bm25;
     if (!nreki) throw new Error(`${task.instance_id} schema error: nreki-mbf-on missing`);
     if (!bm25) throw new Error(`${task.instance_id} schema error: bm25 missing`);
-    assertStringArray(nreki.result?.retrieved_files, `${task.instance_id} nreki-mbf-on`);
-    assertStringArray(bm25.result?.retrieved_files, `${task.instance_id} bm25`);
+    assertDistinct(nreki.result.retrieved_files, `${task.instance_id} nreki-mbf-on`);
+    assertDistinct(bm25.result.retrieved_files, `${task.instance_id} bm25`);
     chunksForCell(nreki, `${task.instance_id} nreki-mbf-on`, strictChunks);
     chunksForCell(bm25, `${task.instance_id} bm25`, strictChunks);
+    return { nreki, bm25 };
 }
 
 function dedupeChunks(chunks: ChunkResult[]): ChunkResult[] {
@@ -246,8 +198,8 @@ export function rrfFuse(
     k = DEFAULT_RRF_K,
     limit = DEFAULT_LIMIT,
 ): string[] {
-    assertStringArray(nrekiFiles, "nreki");
-    assertStringArray(bm25Files, "bm25");
+    assertDistinct(nrekiFiles, "nreki");
+    assertDistinct(bm25Files, "bm25");
 
     const nrekiRanks = rankMap(nrekiFiles, file => file, limit);
     const bm25Ranks = rankMap(bm25Files, file => file, limit);
@@ -471,11 +423,9 @@ function simulateChunkTasks(
     return records
         .filter(task => !task.error && task.ground_truth.strict_src.length > 0)
         .map(task => {
-            validateTask(task, strictChunks);
-            const nrekiCell = task.runners["nreki-mbf-on"]!;
-            const bm25Cell = task.runners.bm25!;
-            const nrekiChunks = chunksForCell(nrekiCell, `${task.instance_id} nreki-mbf-on`, strictChunks);
-            const bm25Chunks = chunksForCell(bm25Cell, `${task.instance_id} bm25`, strictChunks);
+            const { nreki, bm25 } = validCells(task, strictChunks);
+            const nrekiChunks = chunksForCell(nreki, `${task.instance_id} nreki-mbf-on`, strictChunks);
+            const bm25Chunks = chunksForCell(bm25, `${task.instance_id} bm25`, strictChunks);
             const rrfChunks = rrfFuseChunks(nrekiChunks, bm25Chunks, k, limit, hybridLimit);
             return {
                 instanceId: task.instance_id,
@@ -493,9 +443,9 @@ function simulateFileLevelTasks(records: PerTaskResult[], k: number, limit: numb
     return records
         .filter(task => !task.error && task.ground_truth.strict_src.length > 0)
         .map(task => {
-            validateTask(task, false);
-            const nrekiFiles = task.runners["nreki-mbf-on"]!.result.retrieved_files.slice(0, limit);
-            const bm25Files = task.runners.bm25!.result.retrieved_files.slice(0, limit);
+            const { nreki, bm25 } = validCells(task, false);
+            const nrekiFiles = nreki.result.retrieved_files.slice(0, limit);
+            const bm25Files = bm25.result.retrieved_files.slice(0, limit);
             const rrfFiles = rrfFuse(nrekiFiles, bm25Files, k, limit);
             return {
                 instanceId: task.instance_id,
@@ -660,7 +610,7 @@ function parseInput(argv: string[]): string {
 
 export function main(argv = process.argv): void {
     const inputPath = parseInput(argv);
-    const records = parseJsonlStrict(inputPath);
+    const records = readTaskResults(inputPath);
     const report = analyzeRrfSimulation(records, inputPath, DEFAULT_RRF_K, DEFAULT_LIMIT, DEFAULT_RESAMPLES, true);
     if (report.n !== EXPECTED_STRICT_TASKS) {
         throw new Error(

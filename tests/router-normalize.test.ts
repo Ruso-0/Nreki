@@ -8,28 +8,25 @@
  * (patch mode bypasses the passport check, so a "blind" patch-shaped payload
  * now passes instead of being blocked).
  */
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { handleCode, type CodeParams, type RouterDependencies } from "../src/router.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { defined } from "./defined.js";
+import { partsOf, routerParts } from "./router-parts.js";
 
-// Minimal stub kernel matching only the methods router touches on the hot path.
+// An engine that opens no index and keeps its notes in memory: what the router touches on the hot path.
 function makeStubDeps(projectRoot: string): RouterDependencies {
-    const metadata = new Map<string, string>();
-    const engine = {
-        initialize: async () => { /* no-op */ },
-        getMetadata: (k: string) => metadata.get(k) || "",
-        setMetadata: (k: string, v: string) => { metadata.set(k, v); },
-        getUsageStats: () => ({ total_output: 0 }),
-        getProjectRoot: () => projectRoot,
-    };
-    return {
-        engine: engine as unknown as RouterDependencies["engine"],
+    const metadata = new Map<string, string>(), { engine } = routerParts(projectRoot);
+    vi.spyOn(engine, "getMetadata").mockImplementation(k => metadata.get(k) || "");
+    vi.spyOn(engine, "setMetadata").mockImplementation((k, v) => { metadata.set(k, v); });
+    vi.spyOn(engine, "getUsageStats").mockReturnValue({ total_input: 0, total_output: 0, total_saved: 0, tool_calls: 0 });
+    return partsOf(engine, {
         enforcer: new CognitiveEnforcer(projectRoot),
         pressure: 0,
-    } as unknown as RouterDependencies;
+    });
 }
 
 describe("normalizeEditModes (Patch 2 / v10.5.8)", () => {
@@ -96,9 +93,9 @@ describe("normalizeEditModes (Patch 2 / v10.5.8)", () => {
             ],
         };
         await handleCode("batch_edit", params, deps);
-        expect(params.edits![0].mode).toBe("patch");
-        expect(params.edits![1].mode).toBe("replace");
-        expect(params.edits![2].mode).toBe("insert_before"); // preserved
+        expect(defined(params.edits)[0].mode).toBe("patch");
+        expect(defined(params.edits)[1].mode).toBe("replace");
+        expect(defined(params.edits)[2].mode).toBe("insert_before"); // preserved
     });
 
     it("edit with no fields at all gets no mode (no spurious inference)", async () => {

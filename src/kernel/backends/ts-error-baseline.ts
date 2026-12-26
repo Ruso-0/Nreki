@@ -167,8 +167,8 @@ function linesOf(message: string): readonly Line[] {
         .replace(LACKS, "Type '$1' is not assignable to type '$2'.\n$&").replaceAll("'null' or 'undefined'", "'null | undefined'");
     for (const line of said.split("\n")) {
         const { text, ...lacking } = lacksIn(line.trim()), cites: string[] = [], above = lines.at(-1);
-        const outline = text.replace(CITED, (_, cited: string) => {
-            cites.push(cited);
+        const outline = text.replace(CITED, quoted => {
+            cites.push(quoted.slice(1, -1));
             return "'…'";
         }).replace(/^Argument of type (.+) parameter of type/, "Type $1 type");
         const isAboutOne = outline === above?.outline && cites.filter((cited, i) => cited !== above.cites[i]).length === 1;

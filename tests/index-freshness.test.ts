@@ -7,7 +7,10 @@ import { NrekiDB } from "../src/database.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
-import type { RouterDependencies } from "../src/router.js";
+import { firstReturned } from "./first-returned.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
+import { gate } from "./gate.js";
 
 const roots: string[] = [];
 const engines: NrekiEngine[] = [];
@@ -77,23 +80,20 @@ describe("reconciliation failures and lifecycle", () => {
         const initializing = vi.spyOn(engine, "initialize");
         const parser = engine.getParser();
         const original = parser.parse.bind(parser);
-        let entered!: () => void;
-        let resume!: () => void;
-        const started = new Promise<void>(resolve => { entered = resolve; });
-        const gate = new Promise<void>(resolve => { resume = resolve; });
+        const started = gate(), pause = gate();
         vi.spyOn(parser, "parse").mockImplementation(async (file, content) => {
             const result = await original(file, content);
             if (path.basename(file) === "changed.ts") {
-                entered();
-                await gate;
+                started.open();
+                await pause.opened;
             }
             return result;
         });
         const lookup = engine.search("changingValue", 10);
-        await started;
+        await started.opened;
         engine.shutdown();
         const calls = initializing.mock.calls.length;
-        resume();
+        pause.open();
         await expect(lookup).rejects.toThrow("Index session closed");
         expect(engine.hasFreshIndex()).toBe(false);
         expect(initializing).toHaveBeenCalledTimes(calls);
@@ -117,12 +117,12 @@ describe("compact HTML indexing", () => {
             '<span id="leaf">niño</span><b>INLINE_NEEDLE</b>', ...wrappers.map(() => "</div>")].join("\n");
         fs.writeFileSync(file, html);
         const engine = open(root);
-        const chunks = (await engine.indexFile(file))!.chunks;
+        const chunks = defined(await engine.indexFile(file)).chunks;
         expect(chunks.find(chunk => chunk.symbolName === "n0")?.rawCode).toBe(wrappers[0]);
         expect(chunks.find(chunk => chunk.symbolName === "leaf")?.rawCode).toBe('<span id="leaf">niño</span>');
         expect(chunks.reduce((n, c) => n + c.rawCode.length, 0)).toBeLessThan(html.length);
         expect((await engine.getParser().parse(file, html)).chunks.find(c => c.symbolName === "wrap0")?.rawCode).toContain("INLINE_NEEDLE");
-        const found = await handleFastGrep({ action: "fast_grep", query: "INLINE_NEEDLE" }, { engine } as RouterDependencies);
+        const found = await handleFastGrep({ action: "fast_grep", query: "INLINE_NEEDLE" }, partsOf(engine));
         expect(found.content[0].text).toContain("(L92)");
         expect((await engine.search("INLINE_NEEDLE", 5)).some(row => row.rawCode.includes("INLINE_NEEDLE"))).toBe(true);
     });
@@ -131,13 +131,13 @@ describe("compact HTML indexing", () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-html-anchor-"));
         roots.push(root);
         const file = path.join(root, "view.html");
-        const html = ['<section id="heroContainer" data-hook="animationSignal">', ...Array(160).fill("<p>row</p>"), "</section>"].join("\n");
+        const html = ['<section id="heroContainer" data-hook="animationSignal">', ...new Array<string>(160).fill("<p>row</p>"), "</section>"].join("\n");
         fs.writeFileSync(file, html);
         const engine = open(root);
         const enforcer = new CognitiveEnforcer(root);
         const read = vi.spyOn(enforcer, "registerFocusedSymbols");
         for (const query of ["Inspect heroContainer", "Inspect animationSignal"]) {
-            const out = await handleContext({ action: "context", query }, { engine, enforcer } as RouterDependencies);
+            const out = await handleContext({ action: "context", query }, partsOf(engine, { enforcer }));
             expect(out.content[0].text).toContain('162 lines: compress focus:"heroContainer"');
             expect(out.content[0].text).not.toContain("current and complete code");
             expect(read.mock.calls.flatMap(([, names]) => names)).not.toContain("heroContainer");
@@ -146,7 +146,7 @@ describe("compact HTML indexing", () => {
         // Landmark sections are intentionally summarized, while an ordinary div
         // with the same shape remains a one-line editable anchor.
         const divFile = path.join(root, "plain.html");
-        const divHtml = ['<div id="heroContainer" data-hook="animationSignal">', ...Array(160).fill("<p>row</p>"), "</div>"].join("\n");
+        const divHtml = ['<div id="heroContainer" data-hook="animationSignal">', ...new Array<string>(160).fill("<p>row</p>"), "</div>"].join("\n");
         const divChunks = (await engine.getParser().parse(divFile, divHtml, "index")).chunks;
         expect(divChunks.find(chunk => chunk.symbolName === "heroContainer")?.rawCode)
             .toBe('<div id="heroContainer" data-hook="animationSignal">');
@@ -208,7 +208,7 @@ describe("persisted index freshness", () => {
 
     it("refreshes RAM fast_grep before serving a reopened database without watcher events", async () => {
         const { engine } = await offlineChanges();
-        const deps = { engine } as RouterDependencies;
+        const deps = partsOf(engine);
         const old = await handleFastGrep({ action: "fast_grep", query: OLD }, deps);
         expect(old.content[0].text).toContain("No matches found");
         const current = await handleFastGrep({ action: "fast_grep", query: CURRENT }, deps);
@@ -219,7 +219,7 @@ describe("persisted index freshness", () => {
 
     it("returns pending instead of stale source during MCP background reconciliation", async () => {
         const { engine } = await offlineChanges();
-        const deps = { engine } as RouterDependencies;
+        const deps = partsOf(engine);
         // Search waits briefly for a reopened index: make this reconciliation outlast that wait.
         const indexDirectory = engine.indexDirectory.bind(engine);
         vi.spyOn(engine, "indexDirectory").mockImplementation(async (...args) => {
@@ -238,7 +238,7 @@ describe("persisted index freshness", () => {
 
     it("a reconciliation that finishes within the short wait answers the first search with current source", async () => {
         const { engine } = await offlineChanges();
-        const first = await handleSearch({ action: "search", query: "changingValue", include_raw: true }, { engine } as RouterDependencies);
+        const first = await handleSearch({ action: "search", query: "changingValue", include_raw: true }, partsOf(engine));
         expect(first.content[0].text).not.toContain("Index pending");
         expect(first.content[0].text).not.toContain(OLD);
         expect(first.content[0].text).toContain(CURRENT);
@@ -255,7 +255,7 @@ describe("persisted index freshness", () => {
         expect(search.some(r => r.rawCode.includes(CURRENT))).toBe(true);
         expect(grep.some(r => r.raw_code.includes(CURRENT))).toBe(true);
         expect(indexing).toHaveBeenCalledTimes(1);
-        const stats = await indexing.mock.results[0].value;
+        const stats = await firstReturned(indexing);
         expect(stats).toEqual({ indexed: 2, skipped: 1, errors: 0 });
     });
 

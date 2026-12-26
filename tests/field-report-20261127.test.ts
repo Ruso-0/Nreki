@@ -36,7 +36,11 @@ import { ensureGitExcludes, removeStaleTemps, trackedNrekiState } from "../src/u
 import { upgradeEnforcerHook } from "../src/init/hook-upgrade.js";
 import { runInit } from "../src/init/init-runner.js";
 import { CLAUDE_HOOK_TOOLS } from "../src/init/global-register.js";
-import type { RouterDependencies } from "../src/router.js";
+import { jsonAt, type JsonObject } from "../src/utils/json.js";
+import { isNrekiHookCommand } from "../src/init/global-register.js";
+import { listIn, readJson } from "./json-file.js";
+import { messageOf } from "../src/utils/errors.js";
+import { partsOf } from "./router-parts.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK_TEMPLATE = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
@@ -45,8 +49,8 @@ const isWin = process.platform === "win32";
 const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
 afterEach(() => {
-    while (engines.length > 0) { try { engines.pop()!.shutdown(); } catch { /* closed */ } }
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let engine = engines.pop(); engine; engine = engines.pop()) { try { engine.shutdown(); } catch { /* closed */ } }
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 function mkTmp(prefix: string): string {
@@ -68,7 +72,7 @@ function open(root: string): NrekiEngine {
     return engine;
 }
 
-const depsOf = (engine: NrekiEngine) => ({ engine } as unknown as RouterDependencies);
+const depsOf = (engine: NrekiEngine) => (partsOf(engine));
 const textOf = (res: { content: Array<{ text?: string }> }) => res.content.map(c => c.text ?? "").join("\n");
 
 /** The same folder spelled another way (on Windows: lower-case drive letter and names, as VS Code passes it). */
@@ -226,7 +230,7 @@ describe("3. status reports what NREKI measured", () => {
         const engine = open(root);
         await engine.ensureIndexed();
         const monitor = new TokenMonitor({ logPath: path.join(root, "no-such-usage.jsonl") });
-        const text = textOf(await handleStatus({ engine, monitor } as unknown as RouterDependencies));
+        const text = textOf(await handleStatus(partsOf(engine, { monitor })));
         expect(text).toContain("This session:");
         expect(text).toContain("not visible to NREKI");
         expect(text).not.toContain("Total Used:");
@@ -360,7 +364,7 @@ function liveProject(prefix: string): { root: string; big: string } {
     return { root, big };
 }
 
-function runHook(hookFile: string, root: string, payload: Record<string, unknown>, env: Record<string, string> = {}) {
+function runHook(hookFile: string, root: string, payload: JsonObject, env: Record<string, string> = {}) {
     const res = spawnSync(process.execPath, [hookFile], {
         input: JSON.stringify(payload),
         cwd: root,
@@ -486,7 +490,7 @@ describe("7c. installs", () => {
         const hook = write(root, ".claude/hooks/nreki-enforcer.mjs", "#!/usr/bin/env node\n// nreki-enforcer:v5 — older build\n");
         const template = fs.readFileSync(HOOK_TEMPLATE, "utf8");
         expect(upgradeEnforcerHook(root, () => template)).toBe("upgraded");
-        expect(fs.readFileSync(hook, "utf8")).toContain("nreki-enforcer:v11");
+        expect(fs.readFileSync(hook, "utf8")).toContain("nreki-enforcer:v12");
         fs.writeFileSync(hook, "// nreki-enforcer:v99 — from a newer init\n");
         expect(upgradeEnforcerHook(root, () => template)).toBe("current");
         expect(fs.readFileSync(hook, "utf8")).toContain("v99");
@@ -501,8 +505,8 @@ describe("7c. installs", () => {
         const claudeMd = path.join(project, "CLAUDE.md");
         fs.writeFileSync(claudeMd, `# My project\nUse pnpm.\n\n${fs.readFileSync(claudeMd, "utf8")}`);
         const settingsPath = path.join(project, ".claude", "settings.json");
-        const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-        settings.hooks.PreToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: "node my-own-guard.mjs" }] });
+        const settings = readJson(settingsPath);
+        listIn(settings, "hooks", "PreToolUse").push({ matcher: "Bash", hooks: [{ type: "command", command: "node my-own-guard.mjs" }] });
         fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
 
         // CLAUDE_CONFIG_DIR elsewhere keeps the project install on purpose (audit F3): not this test.
@@ -524,9 +528,9 @@ describe("7c. installs", () => {
         expect(md).toContain("Use pnpm.");
         expect(md).not.toContain("# NREKI ACTIVE");
 
-        const userSettings = JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8"));
-        const covered = (tool: string) => userSettings.hooks.PreToolUse.some((e: { matcher: string; hooks: Array<{ command: string }> }) =>
-            e.matcher === tool && e.hooks.some(h => h.command.includes("nreki-enforcer.mjs")));
+        const entries = listIn(readJson(path.join(home, ".claude", "settings.json")), "hooks", "PreToolUse");
+        const covered = (tool: string): boolean => entries.some(entry =>
+            jsonAt(entry, "matcher") === tool && listIn(entry, "hooks").some(isNrekiHookCommand));
         for (const tool of CLAUDE_HOOK_TOOLS) expect(covered(tool), tool).toBe(true);
         expect(fs.readFileSync(path.join(home, ".claude", "CLAUDE.md"), "utf8")).toContain("# NREKI ACTIVE");
     });
@@ -555,7 +559,7 @@ describe("8. refusals say why", () => {
         expect(() => safePath(root, ".claude/hooks/nreki-enforcer.mjs")).toThrow(/runs code/);
         expect(() => safePath(root, ".mcp.json")).toThrow(/runs code/);
         let message = "";
-        try { safePath(root, ".env"); } catch (err) { message = (err as Error).message; }
+        try { safePath(root, ".env"); } catch (err) { message = messageOf(err); }
         expect(message).toContain("Access to sensitive file blocked");
         expect(message).not.toContain("runs code");
     });

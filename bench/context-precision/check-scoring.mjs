@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { score, shown } from "./report.mjs";
 
 const fence = "```";
-const wrap = (...lines) => [fence, ...lines, fence].join("\n");
+const wrap = (/** @type {string[]} */ ...lines) => [fence, ...lines, fence].join("\n");
 const target = "app/cache.ts", code = "// app/cache.ts:L8-L9 in save (L5-L15)";
-const evaluate = (text, file = target) => score({ text }, [file], () => 0);
+const evaluate = (/** @type {string} */ text, file = target) => score({ text }, [file], () => 0);
 const other = wrap("// app/head.ts:L1-L1", "const s = 1;");
 const pathOnly = evaluate(other + "\nmore candidates, best first:\n" + target + ":L8-L9");
 assert(pathOnly.anyNamed && !pathOnly.anyCode && !pathOnly.top1 && !pathOnly.top3);

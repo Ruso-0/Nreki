@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -23,6 +27,10 @@ import {
     rrfFuse,
 } from "../scripts/eval-phase5/rrf-simulation.js";
 import { printConsoleSummary } from "../scripts/eval-phase5/report.js";
+import { readTaskResults } from "../scripts/eval-phase5/task-results.js";
+import type { AggregateReport } from "../scripts/eval-phase5/orchestrate.js";
+import type { RetrievalResult, RetrieverName } from "../scripts/eval-phase5/types-runners.js";
+import { defined } from "./defined.js";
 
 function cell(files: string[], fhr: number, clr: number, tokens: number, error?: string) {
     return {
@@ -35,6 +43,13 @@ function cell(files: string[], fhr: number, clr: number, tokens: number, error?:
         },
     };
 }
+
+/** What a runner gives back for the task `t1`. */
+const retrieved = (retriever: RetrieverName, files: string[], tokens: number, ms: number): RetrievalResult => ({
+    instance_id: "t1", retriever, retrieved_files: files,
+    retrieved_chunks: files.map(file_path => ({ file_path, start_line: 1, end_line: 1 })),
+    latency_ms: ms, token_cost: { input_tokens: tokens, output_tokens: 0, total_tokens: tokens },
+});
 
 describe("Phase 6.0 methodology scripts", () => {
     it("paired Voyage analysis keeps only successful voyage tasks", () => {
@@ -53,12 +68,27 @@ describe("Phase 6.0 methodology scripts", () => {
                     "nreki-mbf-on": cell(["a.ts"], 1, 1, 10),
                 },
             },
-        ] as any;
+        ];
 
         const analysis = analyzePairedVoyage(records, "fake.jsonl", 100);
         expect(analysis.n).toBe(1);
         expect(analysis.taskIds).toEqual(["ok"]);
         expect(renderPairedAnalysis(analysis)).toContain("Successful voyage-3 paired subset: N=1");
+    });
+
+    it("reads the published results, and says where a file stops being one of results", () => {
+        const published = fileURLToPath(new URL("../docs/paper-phase5/supplementary/data/results-c4b-v2-full.jsonl", import.meta.url));
+        expect(readTaskResults(published)).toHaveLength(100);
+
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-results-")), file = path.join(dir, "results.jsonl");
+        const [first] = fs.readFileSync(published, "utf-8").split("\n");
+        // It starts as PowerShell 5.1 writes a file: with a mark that is no part of the first row.
+        fs.writeFileSync(file, `\uFEFF${first}\n\n${first.replace("\"strict_src\"", "\"strict\"")}\n`);
+        try {
+            expect(() => readTaskResults(file)).toThrow(/results\.jsonl:3: [^]*strict_src/);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     });
 
     it("Recall@K and MRR use first relevant rank and exclude Aider", () => {
@@ -81,11 +111,11 @@ describe("Phase 6.0 methodology scripts", () => {
                     aider: { result: { retrieved_files: [], error: "timeout" } },
                 },
             },
-        ] as any;
+        ];
 
         const summaries = computeRecallAtK(records);
-        const bm25 = summaries.find(s => s.retriever === "bm25")!;
-        const nreki = summaries.find(s => s.retriever === "nreki-mbf-on")!;
+        const bm25 = defined(summaries.find(s => s.retriever === "bm25"));
+        const nreki = defined(summaries.find(s => s.retriever === "nreki-mbf-on"));
         expect(summaries.some(s => s.retriever === "aider")).toBe(false);
         expect(bm25.r1).toBe(0);
         expect(bm25.r3).toBe(0.5);
@@ -97,9 +127,9 @@ describe("Phase 6.0 methodology scripts", () => {
     });
 
     it("console report separates Aider infrastructure from IR table", () => {
-        const report = {
+        const report: AggregateReport = {
             timestamp_utc: "now",
-            options: {},
+            options: { workspaceRoot: ".", outputPath: "report.json" },
             total_tasks_attempted: 1,
             total_tasks_completed: 1,
             per_runner: {
@@ -116,7 +146,6 @@ describe("Phase 6.0 methodology scripts", () => {
                     latency_ms_p99: 990,
                     error_rate: 0,
                     completed_tasks: 1,
-                    excluded_empty_gt: 0,
                 },
                 aider: {
                     first_hit_recall_mean: 0,
@@ -131,16 +160,18 @@ describe("Phase 6.0 methodology scripts", () => {
                     latency_ms_p99: Number.NaN,
                     error_rate: 1,
                     completed_tasks: 0,
-                    excluded_empty_gt: 0,
                 },
             },
             per_task: [
                 {
                     instance_id: "t1",
                     repo: "owner/repo",
+                    base_commit: "0".repeat(40),
+                    task_category: "Bug Fix",
+                    ground_truth: { strict_src: ["a.ts"], permissive: ["a.ts"], maximal: ["a.ts"], anti_tests_filter_applied: true },
                     runners: {
                         bm25: {
-                            result: { retrieved_files: ["a.ts"] },
+                            result: retrieved("bm25", ["a.ts"], 50, 500),
                             metrics: {
                                 first_hit_recall: 1,
                                 strict_chunk_containment: 1,
@@ -149,7 +180,7 @@ describe("Phase 6.0 methodology scripts", () => {
                             },
                         },
                         aider: {
-                            result: { retrieved_files: [], error: "Aider timeout: exceeded" },
+                            result: { ...retrieved("aider", [], 0, 0), error: "Aider timeout: exceeded" },
                             metrics: {
                                 first_hit_recall: 0,
                                 strict_chunk_containment: 0,
@@ -160,12 +191,10 @@ describe("Phase 6.0 methodology scripts", () => {
                     },
                 },
             ],
-        } as any;
-        const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
-
-        printConsoleSummary(report);
-        const out = log.mock.calls.map(args => args.join(" ")).join("\n");
-        log.mockRestore();
+        };
+        let out = "";
+        vi.stubGlobal("console", { log: (line: string) => { out += `${line}\n`; } });
+        try { printConsoleSummary(report); } finally { vi.unstubAllGlobals(); }
 
         expect(out).toContain("Information Retrieval (Aider excluded");
         expect(out).toContain("Mean disclosure (not headline)");
@@ -191,10 +220,10 @@ describe("Phase 6.0 methodology scripts", () => {
                     aider: cell([], 0, 0, 0, "Aider timeout: exceeded"),
                 },
             },
-        ] as any;
+        ];
 
         const rows = aggregateRows(records);
-        const bm25 = rows.find(r => r.retriever === "bm25")!;
+        const bm25 = defined(rows.find(r => r.retriever === "bm25"));
         expect(bm25.tokenP50).toBe(20);
         expect(bm25.tokenP95).toBe(29);
         expect(bm25.tokenP99).toBe(29.8);
@@ -229,7 +258,7 @@ describe("Phase 6.0 methodology scripts", () => {
                     "nreki-mbf-on": { result: { retrieved_files: ["z.ts"] } },
                 },
             },
-        ] as any;
+        ];
 
         const report = analyzeBootstrapRkMrr(records, "fake.jsonl", 100);
         expect(report.n).toBe(2);
@@ -280,7 +309,7 @@ describe("Phase 6.0 methodology scripts", () => {
                     } },
                 },
             },
-        ] as any;
+        ];
 
         const report = analyzeRrfSimulation(records, "fake.jsonl", 60, 10, 100);
         expect(report.n).toBe(2);

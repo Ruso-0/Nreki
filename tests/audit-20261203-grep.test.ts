@@ -16,6 +16,7 @@ import { handleFastGrep } from "../src/handlers/navigate.js";
 import { TokenMonitor } from "../src/monitor.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
+import type { NavigateParams } from "../src/router.js";
 
 let root: string;
 let engine: NrekiEngine | undefined;
@@ -40,11 +41,11 @@ function write(rel: string, content: string): void {
     fs.writeFileSync(full, content, "utf8");
 }
 
-async function grep(args: Record<string, unknown>): Promise<string> {
+async function grep(args: Omit<NavigateParams, "action">): Promise<string> {
     engine ??= new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
     await engine.ensureIndexed();
     const deps = { engine, monitor: new TokenMonitor(), sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker(root) };
-    const res = await handleFastGrep({ action: "fast_grep", ...args } as never, deps as never);
+    const res = await handleFastGrep({ action: "fast_grep", ...args }, deps);
     expect(res.isError, res.content[0].text).not.toBe(true);
     return res.content[0].text;
 }

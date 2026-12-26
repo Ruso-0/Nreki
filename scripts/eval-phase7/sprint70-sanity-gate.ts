@@ -15,6 +15,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import * as path from "node:path";
+import { messageOf } from "../../src/utils/errors.js";
 
 interface GateResult {
     name: string;
@@ -35,7 +36,7 @@ function safeExec(cmd: string, args: string[]): { ok: boolean; out: string } {
         }).trim();
         return { ok: true, out };
     } catch (e) {
-        return { ok: false, out: (e as Error).message };
+        return { ok: false, out: messageOf(e) };
     }
 }
 
@@ -45,7 +46,7 @@ function gate(name: string, fn: () => GateResult): GateResult {
     } catch (e) {
         return {
             name, pass: false,
-            detail: `gate threw: ${(e as Error).message}`,
+            detail: `gate threw: ${messageOf(e)}`,
             blocker_level: "HARD",
         };
     }
@@ -74,8 +75,8 @@ gates.push(gate("aider --version present", () => {
 
 gates.push(gate("node ≥ v18", () => {
     const r = safeExec("node", ["--version"]);
-    const ok = r.ok && /^v(\d+)/.test(r.out)
-        && parseInt(r.out.match(/^v(\d+)/)![1], 10) >= 18;
+    const major = /^v(\d+)/.exec(r.out);
+    const ok = r.ok && major !== null && parseInt(major[1], 10) >= 18;
     return {
         name: "node ≥ v18", pass: ok, detail: r.out,
         blocker_level: "HARD",

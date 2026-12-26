@@ -18,6 +18,10 @@ import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotoc
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { hookDirFor, publishHookMarker } from "../src/hooks/hook-dir.js";
+import { objectIn, readJson } from "./json-file.js";
+import { defined } from "./defined.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { toolText } from "./tool-text.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const HOOK = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
@@ -44,7 +48,7 @@ afterEach(() => {
 });
 
 /** The real hook, run by Claude Code in `projectDir`. */
-function runHook(projectDir: string, payload: Record<string, unknown>): { status: number | null; stderr: string } {
+function runHook(projectDir: string, payload: JsonObject): { status: number | null; stderr: string } {
     const run = spawnSync(process.execPath, [HOOK], {
         cwd: projectDir,
         env: { ...process.env, CLAUDE_PROJECT_DIR: projectDir },
@@ -79,7 +83,7 @@ describe("A3: the hook's folder (unit)", () => {
         const token = crypto.randomBytes(32).toString("hex");
         const remove = publishHookMarker(parent, token);
         const marker = path.join(parent, ".nreki", "sessions", String(process.pid));
-        const parsed = JSON.parse(fs.readFileSync(marker, "utf8")) as Record<string, unknown>;
+        const parsed = objectIn(readJson(marker));
         expect(parsed.readToken).toBe(token);
         expect(parsed).not.toHaveProperty("token");
         if (process.platform !== "win32") expect(fs.statSync(marker).mode & 0o777).toBe(0o600);
@@ -134,7 +138,7 @@ async function startBuiltServer(cwd: string, env: Record<string, string>, roots:
         }));
     }
     await client.connect(transport);
-    const pid = transport.pid!;
+    const pid = defined(transport.pid);
     return {
         client,
         pid,
@@ -148,9 +152,9 @@ async function startBuiltServer(cwd: string, env: Record<string, string>, roots:
     };
 }
 
-async function call(client: Client, name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+async function call(client: Client, name: string, args: JsonObject): Promise<{ text: string; isError: boolean }> {
     const r = await client.callTool({ name, arguments: args });
-    return { text: (r.content as Array<{ text: string }>).map(c => c.text).join("\n"), isError: r.isError === true };
+    return { text: toolText(r), isError: r.isError === true };
 }
 
 describe("A3: built server", () => {
@@ -158,7 +162,7 @@ describe("A3: built server", () => {
         const server = await startBuiltServer(parent, { NREKI_PROJECT_ROOT: sub, CLAUDE_CODE_SESSION_ID: SESSION });
         const hookMarker = path.join(parent, ".nreki", "sessions", String(server.pid));
         try {
-            const marker = JSON.parse(fs.readFileSync(hookMarker, "utf8")) as Record<string, unknown>;
+            const marker = objectIn(readJson(hookMarker));
             expect(marker.readToken).toMatch(/^[a-f0-9]{64}$/);
             expect(marker).not.toHaveProperty("token");
             expect(fs.existsSync(path.join(sub, ".nreki", "sessions", String(server.pid)))).toBe(true);

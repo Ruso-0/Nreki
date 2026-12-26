@@ -1,43 +1,46 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { extractTypeLedgerParafovea } from "../src/compressor-foveal-cross-file.js";
-
-interface MockRecord {
-    id: number;
-    path: string;
-    symbol_name: string;
-    shorthand: string;
-}
+import { type CrossFileEngine, extractTypeLedgerParafovea } from "../src/compressor-foveal-cross-file.js";
+import type { ChunkRecord, HybridSearchResult } from "../src/database.js";
 
 interface MockEngineOptions {
     lookup?: Map<string, number>;
     io?: Map<number, { consumes: string[]; produces: string[] }>;
     consumedBy?: Map<string, number[]>;
     producedBy?: Map<string, number[]>;
-    records?: MockRecord[];
-    search?: ReturnType<typeof vi.fn>;
+    records?: ChunkRecord[];
+    search?: CrossFileEngine["searchKeywords"];
 }
 
 function key(path: string, symbol: string): string {
     return `${path}::${symbol}`;
 }
 
-function mkRecord(id: number, path: string, symbol: string): MockRecord {
+function mkRecord(id: number, path: string, symbol: string): ChunkRecord {
     return {
         id,
         path,
         symbol_name: symbol,
         shorthand: `[func] ${symbol}()`,
+        raw_code: `function ${symbol}() {}`,
+        node_type: "func",
+        start_line: 1,
+        end_line: 1,
+        start_index: 0,
+        end_index: 0,
     };
 }
 
-function mkEngine(options: MockEngineOptions) {
+/** What the keyword search finds for a symbol that the Type Ledger does not hold. */
+const mkHit = (id: number, score: number): HybridSearchResult =>
+    ({ ...mkRecord(id, `/src/hit${id}.ts`, `hit${id}`), rrf_score: score });
+
+function mkEngine(options: MockEngineOptions): CrossFileEngine {
     const lookup = options.lookup ?? new Map<string, number>();
     const io = options.io ?? new Map<number, { consumes: string[]; produces: string[] }>();
     const consumedBy = options.consumedBy ?? new Map<string, number[]>();
     const producedBy = options.producedBy ?? new Map<string, number[]>();
     const records = options.records ?? [];
-    const search = options.search ?? vi.fn(() => []);
 
     return {
         getChunkIdByPathAndSymbol: (path: string, symbolName: string) =>
@@ -50,13 +53,13 @@ function mkEngine(options: MockEngineOptions) {
             producedBy.get(typeName) ?? [],
         getChunksByIds: (ids: number[]) =>
             records.filter(r => ids.includes(r.id)),
-        search,
-    } as any;
+        searchKeywords: options.search ?? (() => []),
+    };
 }
 
 describe("cross-file Type Ledger BM25 fallback", () => {
     it("Type Ledger resolves directly -> BM25 fallback NOT triggered", () => {
-        const search = vi.fn(() => [{ chunkId: 99, score: 10 }]);
+        const search = vi.fn(() => [mkHit(99, 10)]);
         const engine = mkEngine({
             lookup: new Map([[key("/src/fovea.ts", "makeUser"), 1]]),
             io: new Map([[1, { consumes: [], produces: ["User"] }]]),
@@ -82,7 +85,7 @@ describe("cross-file Type Ledger BM25 fallback", () => {
 
     it("Type Ledger fails -> BM25 fallback returns chunks", () => {
         const engine = mkEngine({
-            search: vi.fn(() => [{ chunkId: 2, score: 10 }]),
+            search: vi.fn(() => [mkHit(2, 10)]),
             records: [mkRecord(2, "/src/fallback.ts", "fallbackHit")],
         });
 
@@ -108,10 +111,7 @@ describe("cross-file Type Ledger BM25 fallback", () => {
                 mkRecord(2, "/src/shared.ts", "sharedHit"),
                 mkRecord(3, "/src/fallback.ts", "fallbackHit"),
             ],
-            search: vi.fn(() => [
-                { chunkId: 2, score: 10 },
-                { chunkId: 3, score: 8 },
-            ]),
+            search: vi.fn(() => [mkHit(2, 10), mkHit(3, 8)]),
         });
 
         const result = extractTypeLedgerParafovea(

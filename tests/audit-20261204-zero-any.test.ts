@@ -27,11 +27,13 @@ import { detectSignatureRegression, extractRawSignatures } from "../src/kernel/t
 import { validateNativeEdit } from "../src/hooks/native-edit-validator.js";
 import type { NrekiInterceptResult } from "../src/kernel/types.js";
 import type { RouterDependencies } from "../src/router.js";
+import { defined } from "./defined.js";
+import { editingParts } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
     vi.restoreAllMocks();
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 let parser: ASTParser;
@@ -65,22 +67,7 @@ const USER = "export interface User { name: string }\nexport function getUser():
 function kernelDeps(dir: string): RouterDependencies {
     const kernel = new NrekiKernel();
     kernel.boot(dir, "project");
-    return {
-        engine: {
-            initialize: async () => {},
-            getProjectRoot: () => dir,
-            getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
-            findDependents: async () => [],
-            getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
-        },
-        sandbox,
-        kernel,
-        nrekiMode: "project",
-    } as unknown as RouterDependencies;
+    return editingParts(dir, { parser, sandbox }, {}, { kernel, nrekiMode: "project" });
 }
 
 // ─── The guard ──────────────────────────────────────────────────────
@@ -294,22 +281,18 @@ describe("M1: TTRD judges what the edit wrote", () => {
 describe("M1: processKernelResult refuses a TTRD warning before the commit", () => {
     it("a Python/Go signature weakened in the kernel's check is not written", async () => {
         const dir = project({ "svc.py": "def total(xs: list[int]) -> int:\n    return sum(xs)\n" });
-        const kernel = {
-            rollbackAll: vi.fn(async () => undefined),
-            commitToDisk: vi.fn(async () => undefined),
-            resolvePosixPath: (f: string) => f,
-            getStagedWrites: () => [],
-        };
-        const deps = { kernel, engine: { getProjectRoot: () => dir } } as unknown as RouterDependencies;
+        const kernel = new NrekiKernel();
+        const rollback = vi.spyOn(kernel, "rollbackAll").mockResolvedValue(), commit = vi.spyOn(kernel, "commitToDisk").mockResolvedValue();
+        const deps = editingParts(dir, { parser, sandbox }, {}, { kernel });
         const result: NrekiInterceptResult = {
             safe: true, exitCode: 0,
             warnings: ["[⚠️ TTRD WARNING] Type degradation detected in svc.py::total().\n  Reason: Injected toxic untyped 'Any'\n  Old: `def total(xs: list[int]) -> int:`\n  New: `def total(xs: list[Any]) -> int:`"],
         };
-        const r = await processKernelResult(result, [path.join(dir, "svc.py")], deps, "## Batch Edit: BLOCKED BY NREKI (Layer 2)\n\n");
+        const r = await processKernelResult(kernel, result, [path.join(dir, "svc.py")], deps, "## Batch Edit: BLOCKED BY NREKI (Layer 2)\n\n");
         expect(r.committed).toBe(false);
-        expect(kernel.commitToDisk).not.toHaveBeenCalled();
-        expect(kernel.rollbackAll).toHaveBeenCalled();
-        expect(textOf(r.response!)).toContain("TTRD WARNING");
+        expect(commit).not.toHaveBeenCalled();
+        expect(rollback).toHaveBeenCalled();
+        expect(textOf(defined(r.response))).toContain("TTRD WARNING");
     });
 });
 
@@ -324,10 +307,10 @@ describe("M1: native edits follow the same rules", () => {
         const engine = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, ".nreki.db") });
         const nativeSandbox = new AstSandbox();
         cleanups.push(() => { engine.shutdown(); nativeSandbox.shutdown(); });
-        const deps = {
+        const deps: RouterDependencies = {
             engine, sandbox: nativeSandbox, kernel: new NrekiKernel(), nrekiMode: "project",
             monitor: new TokenMonitor(), circuitBreaker: new CircuitBreaker(root),
-        } as unknown as RouterDependencies;
+        };
         return { root, deps };
     }
     const nativeEdit = (oldText: string, newText: string) => ({ tool_name: "Edit", tool_input: { file_path: "a.ts", old_string: oldText, new_string: newText } });
@@ -348,7 +331,7 @@ describe("M1: native edits follow the same rules", () => {
 
     it("a new Python Any is refused natively too", async () => {
         const root = project({ "svc.py": "def total(xs: list[int]) -> int:\n    return sum(xs)\n" });
-        const deps = { engine: { getProjectRoot: () => root }, sandbox } as unknown as RouterDependencies;
+        const deps = editingParts(root, { parser, sandbox });
         const r = await validateNativeEdit({
             tool_name: "Edit", tool_input: { file_path: "svc.py", old_string: "list[int]", new_string: "list[Any]" },
         }, deps);

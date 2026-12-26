@@ -14,6 +14,7 @@
 
 import { beforeAll, describe, expect, it } from "vitest";
 import { ASTParser } from "../src/parser.js";
+import { defined } from "./defined.js";
 
 describe("C++ grammar activation", () => {
     let parser: ASTParser;
@@ -40,7 +41,7 @@ describe("C++ grammar activation", () => {
         const fn = result.chunks.find(c => c.symbolName === "helloWorld");
 
         expect(fn).toBeDefined();
-        expect(fn!.nodeType).toBe("func");
+        expect(defined(fn).nodeType).toBe("func");
     });
 
     it("indexes C++ classes", async () => {
@@ -54,7 +55,7 @@ describe("C++ grammar activation", () => {
         const klass = result.chunks.find(c => c.symbolName === "Greeter");
 
         expect(klass).toBeDefined();
-        expect(klass!.nodeType).toBe("class");
+        expect(defined(klass).nodeType).toBe("class");
     });
 
     it("does not crash on malformed C++", async () => {
@@ -73,7 +74,7 @@ describe("C++ grammar activation", () => {
         const fn = result.chunks.find(c => c.symbolName === "greet");
 
         expect(fn).toBeDefined();
-        expect(fn!.consumes).toBeUndefined();
-        expect(fn!.produces).toBeUndefined();
+        expect(defined(fn).consumes).toBeUndefined();
+        expect(defined(fn).produces).toBeUndefined();
     });
 });

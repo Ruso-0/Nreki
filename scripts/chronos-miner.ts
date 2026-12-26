@@ -2,7 +2,10 @@ import { execSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as readline from 'readline';
+import { z } from 'zod';
 import { buildDependencyGraph, computePageRank, type RepoMapEntry } from '../src/repo-map.js';
+import { messageOf } from "../src/utils/errors.js";
+import { dropOldest } from "../src/utils/drop-oldest.js";
 
 /**
  * NREKI Chronos Miner v11.2 — Lanczos-PRO
@@ -68,7 +71,7 @@ const sideRe = /^\s*import\s+["']([^"']+)["']/gm;
 
 function extractImportsFast(content: string): string[] {
     const imports = new Set<string>();
-    let m;
+    let m: RegExpExecArray | null;
     // SlicedString fix: (' ' + m[1]).slice(1) forces V8 to create a NEW string,
     // breaking the invisible pointer to the parent git cat-file buffer (~50MB).
     // Without this, each 5-byte import path anchors the entire buffer in RAM.
@@ -320,11 +323,34 @@ function analyzeTopologyNormalized(N: number, edges: SparseEdge[]): {
 
 // ─── IMMORTALITY DRIVE ───────────────────────────────────────────────
 
+const byFile = z.record(z.string(), z.number()).transform(counts => new Map(Object.entries(counts)));
+const fileSet = z.array(z.string()).transform(files => new Set(files));
+
+/** A commit that waits for its label. Ghosts carry no features. */
+const snapshot = z.object({
+    commit: z.string(),
+    features: z.object({
+        N: z.number(), density: z.number(), spatial_entropy: z.number(), robust_z: z.number(), normalized_gap: z.number(),
+        nodes: z.array(z.object({ id: z.string(), v2_aligned: z.number(), v3_aligned: z.number(), pr: z.number(), churn: z.number() })),
+        edges: z.array(z.array(z.number())),
+    }).nullable(),
+    _isShotgun: z.boolean(),
+    _isCosmetic: z.boolean(),
+    _filesTouched: fileSet,
+    _nonHubTouched: fileSet,
+});
+
+/** What save() leaves on disk. */
+const savedDrive = z.object({
+    recentLogSizes: z.array(z.number()), fileChurn: byFile, prevV2: byFile, prevV3: byFile, prevTimestamp: z.number(),
+    slidingWindow: z.array(snapshot),
+});
+
 class ImmortalityDrive {
     private stateFile: string;
     public recentLogSizes: number[] = [];
     public fileChurn: Map<string, number> = new Map();
-    public slidingWindow: any[] = [];
+    public slidingWindow: z.infer<typeof snapshot>[] = [];
     public prevV2: Map<string, number> = new Map();
     public prevV3: Map<string, number> = new Map();
     public prevTimestamp: number = 0;
@@ -337,17 +363,13 @@ class ImmortalityDrive {
     public load() {
         if (fs.existsSync(this.stateFile)) {
             try {
-                const data = JSON.parse(fs.readFileSync(this.stateFile, 'utf-8'));
-                this.recentLogSizes = data.recentLogSizes || [];
-                this.fileChurn = new Map(Object.entries(data.fileChurn || {}));
-                this.prevV2 = new Map(Object.entries(data.prevV2 || {}));
-                this.prevV3 = new Map(Object.entries(data.prevV3 || {}));
-                this.prevTimestamp = data.prevTimestamp || 0;
-                this.slidingWindow = (data.slidingWindow || []).map((snap: any) => ({
-                    ...snap,
-                    _filesTouched: new Set(snap._filesTouched),
-                    _nonHubTouched: new Set(snap._nonHubTouched)
-                }));
+                const saved = savedDrive.parse(JSON.parse(fs.readFileSync(this.stateFile, 'utf-8')));
+                this.recentLogSizes = saved.recentLogSizes;
+                this.fileChurn = saved.fileChurn;
+                this.prevV2 = saved.prevV2;
+                this.prevV3 = saved.prevV3;
+                this.prevTimestamp = saved.prevTimestamp;
+                this.slidingWindow = saved.slidingWindow;
             } catch { console.error("[IMMORTALITY] State corrupted. Starting fresh."); }
         }
     }
@@ -375,8 +397,8 @@ class ImmortalityDrive {
         const deltaHours = Math.max(0, currentTs - this.prevTimestamp) / 3600.0;
         const decayFactor = Math.exp(-CHURN_LAMBDA * deltaHours);
 
-        for (const key of this.fileChurn.keys()) {
-            const decayed = this.fileChurn.get(key)! * decayFactor;
+        for (const [key, churn] of this.fileChurn) {
+            const decayed = churn * decayFactor;
             if (decayed < 0.01) this.fileChurn.delete(key);
             else this.fileChurn.set(key, decayed);
         }
@@ -419,7 +441,7 @@ class ImmortalityDrive {
 // ─── MAIN MINING LOOP ────────────────────────────────────────────────
 
 export async function mineIndestructibleHistory(repoUrl: string) {
-    const repoName = repoUrl.split('/').pop()!.replace('.git', '');
+    const repoName = repoUrl.slice(repoUrl.lastIndexOf('/') + 1).replace('.git', '');
     const cloneDir = path.resolve(`/tmp/nreki-bare-${repoName}`);
     const outputFile = path.resolve(process.cwd(), `${repoName}_stgt_dataset.jsonl`);
     const activeCommitFile = path.resolve(process.cwd(), `${repoName}_active.tmp`);
@@ -563,9 +585,7 @@ export async function mineIndestructibleHistory(repoUrl: string) {
                             if (oldSha && oldSha !== op.sha) {
                                 const cachedEntry = blobCache.get(oldSha);
                                 if (cachedEntry) {
-                                    if (blobCache.size >= MAX_CACHE_SIZE) {
-                                        blobCache.delete(blobCache.keys().next().value!);
-                                    }
+                                    if (blobCache.size >= MAX_CACHE_SIZE) dropOldest(blobCache);
                                     blobCache.set(op.sha, cachedEntry);
                                 }
                             }
@@ -668,15 +688,13 @@ export async function mineIndestructibleHistory(repoUrl: string) {
                                     imports: extractImportsFast(batchOutput.toString('utf8', nlIndex + 1, contentEnd)),
                                     exports: [], signatures: [], lineCount: 0
                                 };
-                                if (blobCache.size >= MAX_CACHE_SIZE) {
-                                    blobCache.delete(blobCache.keys().next().value!);
-                                }
+                                if (blobCache.size >= MAX_CACHE_SIZE) dropOldest(blobCache);
                                 blobCache.set(header[0], entry);
                             }
                             offset = contentEnd + 1;
                         }
-                    } catch (err: any) {
-                        console.log(`[MINER] Batch chunk bypass: ${err.message?.slice(0, 80)}`);
+                    } catch (err) {
+                        console.log(`[MINER] Batch chunk bypass: ${(messageOf(err)).slice(0, 80)}`);
                     }
                 }
             }
@@ -724,8 +742,9 @@ export async function mineIndestructibleHistory(repoUrl: string) {
             let dotV2 = 0, dotV3 = 0, persistentNodes = 0;
             for (let idx = 0; idx < N; idx++) {
                 const file = currentFiles[idx];
-                if (drive.prevV2.has(file)) {
-                    dotV2 += drive.prevV2.get(file)! * (state.v2 ? state.v2[idx] : 0);
+                const before = drive.prevV2.get(file);
+                if (before !== undefined) {
+                    dotV2 += before * (state.v2 ? state.v2[idx] : 0);
                     if (state.v3) dotV3 += (drive.prevV3.get(file) || 0) * state.v3[idx];
                     persistentNodes++;
                 }
@@ -783,11 +802,11 @@ export async function mineIndestructibleHistory(repoUrl: string) {
             // when Ghost Snapshots accumulate and skip their exit cycle.
             // ══════════════════════════════════════════════════════════════
             while (drive.slidingWindow.length > LOOKAHEAD_WINDOW) {
-                const target = drive.slidingWindow.shift()!;
+                const target = drive.slidingWindow.shift();
 
                 // Ghost Snapshot desintegration: it fulfilled its prophecy.
                 // No topological features → silently destroy it.
-                if (!target.features) continue;
+                if (!target?.features) continue;
 
                 let t_collapse = 0;
                 let t_size = 0.0;
@@ -799,7 +818,7 @@ export async function mineIndestructibleHistory(repoUrl: string) {
                     if (future._isCosmetic) continue;
 
                     if (future._isShotgun) {
-                        const overlap = [...target._nonHubTouched].some((f: string) => future._filesTouched.has(f));
+                        const overlap = [...target._nonHubTouched].some(f => future._filesTouched.has(f));
                         if (overlap) {
                             t_collapse = 1;
                             t_size = Math.log1p(future._filesTouched.size);
@@ -843,8 +862,8 @@ export async function mineIndestructibleHistory(repoUrl: string) {
 
             if (fs.existsSync(activeCommitFile)) fs.unlinkSync(activeCommitFile);
 
-        } catch (err: any) {
-            console.log(`[MINER] Topological bypass on ${hash?.slice(0, 8)}: ${err.message?.slice(0, 80)}. Skipping.`);
+        } catch (err) {
+            console.log(`[MINER] Topological bypass on ${hash?.slice(0, 8)}: ${(messageOf(err)).slice(0, 80)}. Skipping.`);
             if (fs.existsSync(activeCommitFile)) fs.unlinkSync(activeCommitFile);
         }
     }
@@ -869,4 +888,4 @@ export async function mineIndestructibleHistory(repoUrl: string) {
 
 const repoUrl = process.argv[2];
 if (!repoUrl) { console.error('Usage: npx tsx scripts/chronos-miner.ts <repo-url>'); process.exit(1); }
-mineIndestructibleHistory(repoUrl).catch(err => { console.error(`[MINER] Fatal: ${err.message}`); process.exit(1); });
+try { await mineIndestructibleHistory(repoUrl); } catch (err) { console.error(`[MINER] Fatal: ${messageOf(err)}`); process.exit(1); }

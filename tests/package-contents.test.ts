@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { listIn, textIn } from "./json-file.js";
 
 it("npm packs sources without nested local indexes, test output or prior tarballs", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-pack-"));
@@ -25,8 +26,8 @@ it("npm packs sources without nested local indexes, test output or prior tarball
         const win = process.platform === "win32";
         const output = execFileSync(win ? "cmd.exe" : "npm", win ? ["/d", "/c", "npm.cmd", ...args] : args,
             { cwd: root, encoding: "utf8", windowsHide: true });
-        const [pack] = JSON.parse(output) as { files: { path: string }[] }[];
-        expect(pack.files.map(file => file.path).sort()).toEqual(["package.json", "src/module.ts", ...nativeSources, ...buildScripts].sort());
+        const packed = listIn(JSON.parse(output), 0, "files").map(file => textIn(file, "path"));
+        expect(packed.sort()).toEqual(["package.json", "src/module.ts", ...nativeSources, ...buildScripts].sort());
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }

@@ -5,6 +5,7 @@ import os from "os";
 import path from "path";
 import { IDLE_TTL_MS, MAX_WARM_WORKSPACES, WorkspacePool, maxWorkspaces } from "../src/workspace-pool.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
+import { firstReturned } from "./first-returned.js";
 
 interface Fake { readonly root: string }
 const base = path.join(os.tmpdir(), "nreki-pool");
@@ -80,11 +81,11 @@ describe("WorkspacePool", () => {
     });
 
     it("its idle timers never keep the process alive", () => {
-        const spy = vi.spyOn(globalThis, "setTimeout");
+        const clock: { setTimeout(run: () => void, ms?: number): NodeJS.Timeout } = globalThis;
+        const spy = vi.spyOn(clock, "setTimeout");
         const p = pool();
         p.park(ws("a"));
-        const timer = spy.mock.results[0]?.value as NodeJS.Timeout;
-        expect(timer.hasRef()).toBe(false);
+        expect(firstReturned(spy).hasRef()).toBe(false);
         p.drain();
     });
 

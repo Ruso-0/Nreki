@@ -7,9 +7,16 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { z } from "zod";
+
+// What is read of a request to the Messages endpoint; a content block keeps every key.
+const Block = z.record(z.string(), z.json());
+const Request = z.object({ model: z.string(), stream: z.boolean().optional(),
+    messages: z.array(z.object({ content: z.union([z.string(), z.array(Block)]) })) });
 
 const cli = process.argv[2] || "claude";
 const server = fileURLToPath(new URL("../dist/index.js", import.meta.url));
@@ -21,7 +28,9 @@ const home = path.join(scratch, "home");
 const file = path.join(cwd, "price.ts");
 const extra = path.join(cwd, "other.ts");
 const original = "export function price(unit: number): number { return unit; }\n";
+/** @param {string} new_string @returns {[string, Record<string, string>]} */
 const edit = new_string => ["Edit", { file_path: file, old_string: "return unit;", new_string }];
+/** @type {[string, Record<string, string>][]} */
 const script = [
     ["Read", { file_path: file }],
     edit("return unit as any;"),
@@ -30,11 +39,16 @@ const script = [
     ["Edit", { file_path: file, old_string: "unit: number", new_string: "unit: unknown" }],
     edit("return unit + 1;"),
 ];
+/** @type {Map<string, z.infer<typeof Block>>} */
 const answers = new Map();
+/** @typedef {[string, bigint, boolean]} Snapshot */
+/** @type {Snapshot[]} */
 const snapshots = [];
+/** @returns {Snapshot} */
 const snapshot = () => [fs.readFileSync(file, "utf8"), fs.statSync(file, { bigint: true }).mtimeNs, fs.existsSync(extra)];
 let calls = 0;
 
+/** @param {http.ServerResponse} res @param {z.infer<typeof Request>} body */
 function respond(res, body) {
     const tool = script[calls];
     const id = ++calls;
@@ -45,9 +59,11 @@ function respond(res, body) {
         stop_reason: tool ? "tool_use" : "end_turn", stop_sequence: null, usage };
     if (!body.stream) {
         res.writeHead(200, { "Content-Type": "application/json" });
-        return res.end(JSON.stringify(message));
+        res.end(JSON.stringify(message));
+        return;
     }
     res.writeHead(200, { "Content-Type": "text/event-stream" });
+    /** @param {string} type @param {import("../src/utils/json.js").JsonObject | { message: typeof message } | { index: number, content_block?: typeof content } | { delta: { stop_reason: string, stop_sequence: null }, usage: typeof usage }} data */
     const emit = (type, data) => res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n");
     emit("message_start", { message: { ...message, content: [], stop_reason: null } });
     emit("content_block_start", { index: 0, content_block: tool ? { ...content, input: {} } : { type: "text", text: "" } });
@@ -60,16 +76,15 @@ function respond(res, body) {
 }
 
 const api = http.createServer(async (req, res) => {
-    if (req.method !== "POST" || !/^\/v1\/messages(?:\?|$)/.test(req.url) || calls > 8) {
+    if (req.method !== "POST" || !/^\/v1\/messages(?:\?|$)/.test(String(req.url)) || calls > 8) {
         res.writeHead(404);
-        return res.end();
+        res.end();
+        return;
     }
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const body = Request.parse(JSON.parse(await text(req)));
     for (const message of body.messages) {
         if (!Array.isArray(message.content)) continue;
-        for (const c of message.content) if (c.type === "tool_result") answers.set(c.tool_use_id, c);
+        for (const c of message.content) if (c.type === "tool_result") answers.set(String(c.tool_use_id), c);
     }
     snapshots.push(snapshot());
     respond(res, body);
@@ -81,15 +96,20 @@ try {
     fs.writeFileSync(file, original);
     fs.writeFileSync(path.join(cwd, "tsconfig.json"), '{"compilerOptions":{"strict":true,"noEmit":true}}');
     const before = snapshot();
-    await new Promise((resolve, reject) => api.once("error", reject).listen(0, "127.0.0.1", resolve));
+    /** @type {Promise<void>} */
+    const listening = new Promise((resolve, reject) => api.once("error", reject).listen(0, "127.0.0.1", resolve));
+    await listening;
+    const address = api.address();
+    if (!address || typeof address === "string") throw new Error("The local endpoint has no port");
     const env = {
         ...getDefaultEnvironment(), HOME: home, USERPROFILE: home, LOCALAPPDATA: home, APPDATA: home,
         TMP: scratch, TEMP: scratch, TMPDIR: scratch, NREKI_USER_HOME: home, NREKI_TRUST_DIR: path.join(home, "trust"),
         NREKI_PROJECT_ROOT: cwd, NREKI_SEMANTIC: "off", CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
-        ANTHROPIC_API_KEY: "local-test-only", ANTHROPIC_BASE_URL: "http://127.0.0.1:" + api.address().port,
+        ANTHROPIC_API_KEY: "local-test-only", ANTHROPIC_BASE_URL: "http://127.0.0.1:" + address.port,
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1",
         NO_PROXY: "127.0.0.1,localhost", HTTP_PROXY: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1",
     };
+    /** @type {import("node:child_process").ExecFileSyncOptionsWithStringEncoding} */
     const options = { cwd, env, windowsHide: true, timeout: 90000, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" };
     console.log(execFileSync(cli, ["--version"], options).trim());
     execFileSync(process.execPath, [server, "init", "--project", "--agent", "claude", "--no-mcp", "--no-prompt"],
@@ -101,17 +121,19 @@ try {
         "--strict-mcp-config", "--mcp-config", config, "--setting-sources", "project,local", "--model", "sonnet",
         "--no-session-persistence", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
         "--allowedTools", "Read", "Edit", "Write", "mcp__nreki"], options);
-    const answer = n => answers.get("toolu_local" + n);
+    const answer = (/** @type {number} */ n) => answers.get("toolu_local" + n);
     assert.equal(calls, script.length + 1);
-    assert.ok(answer(1) && !answer(1).is_error, "Read did not succeed");
-    for (const [i, reason] of [[2, /explicit 'any'/], [3, /double cast/], [4, /explicit 'any'/], [5, /unsafe use of 'unknown'/]]) {
+    assert.ok(answer(1) && !answer(1)?.is_error, "Read did not succeed");
+    /** @type {[number, RegExp][]} */
+    const refusals = [[2, /explicit 'any'/], [3, /double cast/], [4, /explicit 'any'/], [5, /unsafe use of 'unknown'/]];
+    for (const [i, reason] of refusals) {
         const result = answer(i);
         assert.match(JSON.stringify(result ?? null), /NREKI refused/);
-        assert.ok(result.is_error);
+        assert.ok(result?.is_error);
         assert.match(JSON.stringify(result), reason);
         assert.deepEqual(snapshots[i], before, "The client wrote a rejected edit");
     }
-    assert.ok(answer(6) && !answer(6).is_error, "Valid Edit did not succeed");
+    assert.ok(answer(6) && !answer(6)?.is_error, "Valid Edit did not succeed");
     assert.equal(fs.readFileSync(file, "utf8"), original.replace("return unit;", "return unit + 1;"));
     assert.ok(!fs.existsSync(extra));
     console.log("PASS  Claude Code honored four NREKI refusals before writing and applied the valid Edit. Scripted local responses only.");

@@ -13,6 +13,7 @@ import type { RouterDependencies, NavigateParams } from "../src/router.js";
 import { NrekiEngine } from "../src/engine.js";
 import { ASTParser } from "../src/parser.js";
 import { generateRepoMap, repoMapToText } from "../src/repo-map.js";
+import { grepParts, partsOf } from "./router-parts.js";
 
 function mkChunk(partial: {
     path: string;
@@ -35,22 +36,13 @@ function mkChunk(partial: {
 }
 
 function mkDeps(chunks: ChunkRecord[]): RouterDependencies {
-    const mockEngine = {
-        initialize: async () => {},
-        getProjectRoot: () => "/test",
-        hasIndexedFiles: () => true,
-        getStats: () => ({ filesIndexed: chunks.length, totalChunks: chunks.length }),
-        indexDirectory: async () => ({ indexed: 0, skipped: 0, errors: 0 }),
-        logUsage: () => {},
-        fastGrep: async (query: string, limit: number) =>
-            chunks.filter(c => c.raw_code.includes(query)).slice(0, limit).map(c => ({
-                path: c.path,
-                raw_code: c.raw_code,
-                start_line: c.start_line,
-                symbol_name: c.symbol_name,
-            })),
-    };
-    return { engine: mockEngine } as unknown as RouterDependencies;
+    return grepParts("/test", chunks.length, async (query, limit) =>
+        chunks.filter(c => c.raw_code.includes(query)).slice(0, limit).map(c => ({
+            path: c.path,
+            raw_code: c.raw_code,
+            start_line: c.start_line,
+            symbol_name: c.symbol_name,
+        })));
 }
 
 describe("handleFastGrep correctness & deduplication", () => {
@@ -150,14 +142,7 @@ describe("handleFastGrep correctness & deduplication", () => {
             { path: "/test/rules.css", raw_code: ".card { color: #123456; }", start_line: 1, symbol_name: "card", start_index: 0 },
             { path: "/test/rules.css", raw_code: "color: #123456;", start_line: 1, symbol_name: "color", start_index: 8 },
         ];
-        const deps = {
-            engine: {
-                initialize: async () => {}, getProjectRoot: () => "/test", hasIndexedFiles: () => true,
-                getStats: () => ({ filesIndexed: 1, totalChunks: 2 }), logUsage: () => {},
-                fastGrep: async () => hits,
-            },
-        } as unknown as RouterDependencies;
-        const result = await handleFastGrep({ action: "fast_grep", query: "#123456", group_by: "count" }, deps);
+        const result = await handleFastGrep({ action: "fast_grep", query: "#123456", group_by: "count" }, grepParts("/test", 1, async () => hits));
         expect(result.content[0].text).toContain("Exact total: 1 occurrence(s)");
     });
 
@@ -186,7 +171,7 @@ describe("scoped and literal alternatives in fast_grep", () => {
     let root: string;
     let engine: NrekiEngine;
     const grep = (query: string, scope?: string, limit?: number) =>
-        handleFastGrep({ action: "fast_grep", query, path: scope, limit }, { engine } as RouterDependencies);
+        handleFastGrep({ action: "fast_grep", query, path: scope, limit }, partsOf(engine));
 
     beforeAll(async () => {
         root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-scope-"));
@@ -285,7 +270,7 @@ describe("Full lexical & conceptual recall (indexAstChunks + BM25 + repo-map pur
     });
 
     it("fast_grep finds imports, file headers, and top-level calls outside functions", async () => {
-        const deps = { engine } as unknown as RouterDependencies;
+        const deps = partsOf(engine);
 
         const impRes = await handleFastGrep({ action: "fast_grep", query: "TOP_LEVEL_IMPORT_MARKER" }, deps);
         expect(impRes.content[0].text).toContain("path-jail.ts");
@@ -301,15 +286,17 @@ describe("Full lexical & conceptual recall (indexAstChunks + BM25 + repo-map pur
         const searchOnly = {
             initialize: engine.initialize.bind(engine),
             ensureIndexedBackground: engine.ensureIndexedBackground.bind(engine),
+            ensureIndexed: engine.ensureIndexed.bind(engine),
             hasFreshIndex: engine.hasFreshIndex.bind(engine),
+            hasIndexedFiles: engine.hasIndexedFiles.bind(engine),
+            getStats: engine.getStats.bind(engine),
             search: engine.search.bind(engine),
             getProjectRoot: engine.getProjectRoot.bind(engine),
             logUsage: engine.logUsage.bind(engine),
         };
-        const deps = { engine: searchOnly } as RouterDependencies;
         const res = await handleSearch(
             { action: "search", query: "what prevents a file path from escaping the project directory" },
-            deps,
+            { engine: searchOnly },
         );
         const text = res.content[0].text;
         expect(text).toContain("path-jail.ts");

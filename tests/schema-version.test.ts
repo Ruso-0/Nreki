@@ -4,6 +4,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import initSqlJs from "sql.js";
+import { defined } from "./defined.js";
 
 // Tests del Schema Version Gate (v10.18.1, updated v11.0.0 amputation).
 // Diseño Black-Box: solo API pública de NrekiDB.
@@ -122,7 +123,7 @@ describe("Parser schema version gate", () => {
         );
         // Re-escribe la versión que el propio gate acaba de fijar: robusto a
         // futuros bumps de PARSER_SCHEMA_VERSION (un literal no lo era).
-        db1.setMetadata("parser_schema_version", db1.getMetadata("parser_schema_version")!);
+        db1.setMetadata("parser_schema_version", defined(db1.getMetadata("parser_schema_version")));
         db1.save();
 
         // Reabrir con schema actual -> gate no entra -> datos preservados

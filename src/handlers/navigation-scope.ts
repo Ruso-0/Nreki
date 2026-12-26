@@ -4,6 +4,7 @@ import { decideProjectRoot, sameDir } from "../project-root.js";
 import { safePath } from "../utils/path-jail.js";
 import { isInsidePath, nestedGitBoundary } from "../utils/project-filter.js";
 import type { McpToolResponse } from "../router.js";
+import { messageOf } from "../utils/errors.js";
 
 export interface NavigationScope {
     scopePath?: string;
@@ -42,6 +43,6 @@ export function navigationScope(root: string, requested?: string): NavigationSco
         }
         return { scopePath, acceptsPath: file => isInsidePath(scopePath, path.resolve(root, file)) };
     } catch (err) {
-        return fail(`Security error: ${(err as Error).message}`);
+        return fail(`Security error: ${messageOf(err)}`);
     }
 }

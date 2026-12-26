@@ -16,7 +16,7 @@ import path from "path";
 import chokidar, { type FSWatcherEventMap } from "chokidar";
 import type { EventEmitter } from "node:events";
 import { WindowsWatcher } from "./engine/windows-watcher.js";
-import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, isPermissionError, listImmediateNestedGitRepos, ProjectFilter } from "./utils/project-filter.js";
+import { DEFAULT_EXTENSIONS, DEFAULT_IGNORE, isInsidePath, listImmediateNestedGitRepos, ProjectFilter } from "./utils/project-filter.js";
 import { GitIndex } from "./utils/git-tracked.js";
 
 import { NrekiDB, type ChunkRecord, type FastGrepHit } from "./database.js";
@@ -36,7 +36,7 @@ import {
     BRIDGE_GUARD_MAX_FILES, generateDependencyGraph, refreshDependencyGraph, getOrGenerateRepoMap, withSpectralTopology,
     type RepoMap, type DependencyGraph,
 } from "./repo-map.js";
-import { logger } from "./utils/logger.js";
+import { logFailure, logger } from "./utils/logger.js";
 import { FastGrepRAMCache } from "./search/fastgrep-cache.js";
 import { ExactChunks } from "./search/exact-chunks.js";
 import { ProjectTextFiles } from "./search/text-files.js";
@@ -59,6 +59,8 @@ import { resolveVoyageConfig } from "./search/voyage.js";
 // ─── Shared types (re-exported for backward compatibility) ──────────
 export type { SearchResult, SearchProvenance, SemanticStatus, IndexStats, EngineConfig, SessionReport } from "./engine-types.js";
 import type { EngineConfig, IndexStats, SearchProvenance, SearchResult, SemanticStatus, SessionReport } from "./engine-types.js";
+import { asError, isPermissionError, messageOf } from "./utils/errors.js";
+import { present } from "./utils/present.js";
 
 // ─── Session Tracker ─────────────────────────────────────────────────
 
@@ -149,6 +151,8 @@ class SessionTracker {
 type UsageRow = [tool: string, input: number, output: number, saved: number];
 type ContextUsage = { row: UsageRow; files: readonly string[]; form: "lf" | "original" };
 
+const NOT_STARTED = "The engine is used before initialize()";
+
 export class NrekiEngine {
     public readonly fgCache = new FastGrepRAMCache();
     private readonly regexTexts = new RegexTexts();
@@ -163,9 +167,9 @@ export class NrekiEngine {
     private compressor: Compressor;
     private advancedCompressor: AdvancedCompressor;
 
-    // Sub-pipelines (injected after initialize)
-    private indexer!: IndexPipeline;
-    private searcher!: SearchEngine;
+    // Sub-pipelines: initialize() makes them.
+    private indexer?: IndexPipeline;
+    private searcher?: SearchEngine;
 
     private watcher: (EventEmitter<FSWatcherEventMap> & { close(): Promise<void> }) | null = null;
     private watcherReady: Promise<void> | null = null;
@@ -395,15 +399,16 @@ export class NrekiEngine {
                 this.fgCache.tombstoneByPath(twin);
             }
         }
+        const indexer = present(this.indexer, NOT_STARTED);
         let result: IndexFileResult;
         try {
-            result = await this.indexer.indexFile(file, options);
+            result = await indexer.indexFile(file, options);
         } catch (error) {
             if (isPermissionError(error)) return this.lostAccess(file);
             this.resetGraph();
             throw error;
         }
-        if (this.indexer.unreadable.delete(path.resolve(file))) this.resetGraph();
+        if (indexer.unreadable.delete(path.resolve(file))) this.resetGraph();
         if (result && "unchanged" in result) {
             // A restored permission or a large index reopened before reconciliation
             // can leave a verified SQLite row without its corresponding RAM slots.
@@ -429,7 +434,7 @@ export class NrekiEngine {
         // covers sibling watch roots and canonical DB order for callers of exportAllChunksForCache.
         this.fgCache.clear();
         this.regexTexts.clear();
-        const result = await this.indexer.indexDirectory(dirPath);
+        const result = await present(this.indexer, NOT_STARTED).indexDirectory(dirPath);
         if (this.closed || session !== this.indexSession) throw new Error("[NREKI] Index session closed.");
         this.fgCache.populateFromDatabase(this.db, this.readableFilter());
         this.resetGraph();
@@ -487,7 +492,7 @@ export class NrekiEngine {
     /** The file exists but cannot be read: its rows stay in SQLite and stop being served. */
     private lostAccess(file: string): null {
         this.resetGraph();
-        this.indexer.unreadable.add(path.resolve(file));
+        this.indexer?.unreadable.add(path.resolve(file));
         this.fgCache.tombstoneByPath(file);
         return null;
     }
@@ -597,7 +602,7 @@ export class NrekiEngine {
     ensureIndexedBackground(prewarm = false): boolean {
         if (this.backgroundIndexPromise || this.indexReconciled) return false;
         const session = this.indexSession;
-        this.backgroundIndexPromise = (async () => {
+        this.backgroundIndexPromise = logFailure((async () => {
             // Warm the saved rows before applying offline edits as deltas.
             // A foreground lookup can still start ensureIndexed immediately,
             // independently of this speculative restore and its yields.
@@ -620,10 +625,7 @@ export class NrekiEngine {
                 }
                 logger.info("Background keyword preparation finished.");
             }
-        })()
-            .catch((err) => {
-                logger.error(`Background indexing failed: ${(err as Error).message}`);
-            })
+        })(), logger.error, "Background indexing failed")
             .finally(() => {
                 if (session === this.indexSession) this.backgroundIndexPromise = null;
             });
@@ -654,7 +656,7 @@ export class NrekiEngine {
         await this.ensureIndexedForLookup();
         return navigationStage("searchMs", async () => {
             await this.db.prepareKeywordIndex();
-            return this.searcher.search(query, limit, options);
+            return present(this.searcher, NOT_STARTED).search(query, limit, options);
         });
     }
 
@@ -850,6 +852,11 @@ export class NrekiEngine {
 
     getSymbolIOByChunkId(chunkId: number): { consumes: string[]; produces: string[] } {
         return this.db.getSymbolIOByChunkId(chunkId);
+    }
+
+    /** The best matches of a query by its words, best first. */
+    searchKeywords(query: string, limit: number) {
+        return this.db.searchKeywordOnly(query, limit);
     }
 
     getChunksByIds(ids: number[]) {
@@ -1311,7 +1318,10 @@ export class NrekiEngine {
                 };
             }
         }
-        return this.literalOrder.files.filter(file => inScope(slots.get(file)![0]));
+        return this.literalOrder.files.filter(file => {
+            const live = slots.get(file);
+            return live !== undefined && inScope(live[0]);
+        });
     }
 
     /**
@@ -1593,7 +1603,7 @@ export class NrekiEngine {
             this.indexReconciled = false;
             this.resetGraph();
             this.stopWatcher();
-            void this.startWatcher().catch(err => logger.warn(`Watcher refresh failed: ${err.message}`));
+            void logFailure(this.startWatcher(), logger.warn, "Watcher refresh failed");
             // A concurrent reconciliation may have discovered files under the old policy.
             // Run a new pass after it, including newly admitted subtrees.
             const pending = this.backgroundIndexPromise ?? this.reconciliationPromise ?? Promise.resolve();
@@ -1622,7 +1632,7 @@ export class NrekiEngine {
             return (file: string, stat: fs.Stats): boolean => {
                 // A duplicate after the first stamp still needs a read. Only fast-path
                 // published files, leaving internal write tickets and recovery alone.
-                if (!this.initialized || !this.indexer.verified.has(file) || this.isUnreadable(file) ||
+                if (!this.initialized || !this.indexer?.verified.has(file) || this.isUnreadable(file) ||
                     !shouldProcess(file, stat.size).process || !checks.some(check => check(file))) return false;
                 const key = this.normalizeInternalPath(file);
                 if (this.expectedInternalHashes.has(key) || this.lastInternalAck.has(key)) return false;
@@ -1664,7 +1674,7 @@ export class NrekiEngine {
                 }
                 resolve();
             });
-            watcher.once("error", reject);
+            watcher.once("error", err => reject(asError(err)));
         });
 
         this.watcher
@@ -1746,7 +1756,7 @@ export class NrekiEngine {
                 if (external) {
                     externalBatch.push(filePath);
                     try { await this.externalFileChange?.(filePath); }
-                    catch (err) { logger.warn(`Semantic cache refresh failed for ${filePath}: ${(err as Error).message}`); }
+                    catch (err) { logger.warn(`Semantic cache refresh failed for ${filePath}: ${messageOf(err)}`); }
                 }
                 try {
                     // A change event: compare content even if the stat looks unchanged.
@@ -1754,13 +1764,13 @@ export class NrekiEngine {
                     if (res || diskContent === null) madeChanges = true;
                 } catch (err) {
                     logger.error(
-                        `Queue error for ${filePath}: ${(err as Error).message}`
+                        `Queue error for ${filePath}: ${messageOf(err)}`
                     );
                 }
             }
             if (externalBatch.length > 0 && this.externalBatchChange) {
                 try { await this.externalBatchChange(externalBatch); }
-                catch (err) { logger.warn(`Semantic batch cache refresh failed: ${(err as Error).message}`); }
+                catch (err) { logger.warn(`Semantic batch cache refresh failed: ${messageOf(err)}`); }
             }
         } finally {
             if (madeChanges && !this.closed) {
@@ -1795,7 +1805,7 @@ export class NrekiEngine {
     getSkippedNestedGitRepos(): string[] {
         const root = this.getProjectRoot();
         const found = new Set<string>(this.hasFreshIndex() ? [] : listImmediateNestedGitRepos(root, this.config.ignorePaths));
-        for (const abs of this.indexer.nestedGitRepos) {
+        for (const abs of this.indexer?.nestedGitRepos ?? []) {
             if (!isInsidePath(root, abs)) continue;
             const rel = path.relative(root, abs).replace(/\\/g, "/");
             if (rel) found.add(rel);
@@ -1904,12 +1914,9 @@ export class NrekiEngine {
      */
     getUsageStats(since: string | undefined, mode: "output"): { total_output: number };
     getUsageStats(since?: string): ReturnType<NrekiDB["getUsageStats"]>;
-    getUsageStats(since?: string, mode?: "output") {
+    getUsageStats(since?: string, mode?: "output"): ReturnType<NrekiDB["getUsageStats"]> {
         if (!mode) this.finishContextUsage();
         const stats = this.db.getUsageStats(since);
-        if (mode === "output") {
-            return { total_output: this.usageBuffer.reduce((sum, row) => sum + row[2], stats.total_output) };
-        }
         for (const [, input, output, saved] of this.usageBuffer) {
             stats.total_input += input;
             stats.total_output += output;
@@ -1938,7 +1945,7 @@ export class NrekiEngine {
         this.saveTimeout = setTimeout(() => {
             this.saveTimeout = null;
             if (!this.closed) {
-                void this.db.saveAsync().catch(err => logger.warn(`Deferred DB save failed: ${(err as Error).message}`));
+                void logFailure(this.db.saveAsync(), logger.warn, "Deferred DB save failed");
             }
         }, 1_000);
     }
@@ -1983,7 +1990,7 @@ export class NrekiEngine {
         try {
             this.parser.shutdown();
         } catch (err) {
-            logger.warn(`Parser shutdown failed: ${(err as Error).message}`);
+            logger.warn(`Parser shutdown failed: ${messageOf(err)}`);
         }
         this.db.close();
         this.closed = true;

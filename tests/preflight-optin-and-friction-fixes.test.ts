@@ -18,6 +18,11 @@ import { nativeEditEndpoint } from "../src/hooks/native-edit-ipc.js";
 import { validateNativeEdit } from "../src/hooks/native-edit-validator.js";
 import { isAdditiveDeclarationChange } from "../src/kernel/backends/ts-compiler-wrapper.js";
 import type { RouterDependencies } from "../src/router.js";
+import { objectIn, readJson } from "./json-file.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { onText } from "../src/utils/chunks.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -47,7 +52,7 @@ function endpointLive(endpoint: string): Promise<boolean> {
     });
 }
 
-function runHook(root: string, payload: Record<string, unknown>, extraEnv: Record<string, string> = {}): Promise<{
+function runHook(root: string, payload: JsonObject, extraEnv: Record<string, string> = {}): Promise<{
     code: number | null;
     stdout: string;
     stderr: string;
@@ -65,8 +70,8 @@ function runHook(root: string, payload: Record<string, unknown>, extraEnv: Recor
         });
         let stdout = "";
         let stderr = "";
-        child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
-        child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+        onText(child.stdout, text => { stdout += text; });
+        onText(child.stderr, text => { stderr += text; });
         child.once("error", reject);
         child.once("close", code => resolve({ code, stdout, stderr }));
         child.stdin.end(JSON.stringify(payload));
@@ -121,12 +126,12 @@ describe("Claude Code token-friction & preflight opt-in regressions", () => {
 
             const markerPath = path.join(root, ".nreki", "sessions", String(pid));
             expect(fs.existsSync(markerPath)).toBe(true);
-            const metadata = JSON.parse(fs.readFileSync(markerPath, "utf8")) as { startedAt?: string; token?: string };
+            const metadata = objectIn(readJson(markerPath));
             expect(metadata.startedAt).toBeTruthy();
             expect(metadata.token).toBeUndefined();
             expect("token" in metadata).toBe(false);
 
-            const endpoint = nativeEditEndpoint(root, pid!);
+            const endpoint = nativeEditEndpoint(root, defined(pid));
             expect(await endpointLive(endpoint)).toBe(false);
 
             // Large whole-file Read steering remains active via session marker
@@ -390,7 +395,7 @@ describe("Claude Code token-friction & preflight opt-in regressions", () => {
         cleanups.push(() => engine.shutdown());
         await engine.initialize();
         await engine.indexDirectory(root);
-        const ctxRes = await handleContext({ action: "context", query: "fix clampValue" }, { engine } as unknown as RouterDependencies);
+        const ctxRes = await handleContext({ action: "context", query: "fix clampValue" }, partsOf(engine));
         const ctxHeader = (ctxRes.content[0]?.text ?? "").split("\n")[0] ?? "";
         expect(ctxHeader).not.toContain("edit it with batch_edit");
         expect(ctxHeader).toContain("no further read is needed");

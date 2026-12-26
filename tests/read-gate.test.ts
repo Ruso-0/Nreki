@@ -16,13 +16,15 @@ import { NrekiEngine } from "../src/engine.js";
 import { handlePrepareRefactor, handleReferences } from "../src/handlers/navigate.js";
 import { readAdmittedSource } from "../src/utils/safe-read.js";
 import type { RouterDependencies } from "../src/router.js";
+import { codeOf } from "../src/utils/errors.js";
+import { partsOf } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
 afterEach(() => {
     vi.restoreAllMocks();
-    while (engines.length > 0) { try { engines.pop()!.shutdown(); } catch { /* closed */ } }
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let engine = engines.pop(); engine; engine = engines.pop()) { try { engine.shutdown(); } catch { /* closed */ } }
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 function dir(prefix: string, files: Record<string, string>): string {
@@ -41,7 +43,7 @@ async function indexedDeps(files: Record<string, string>): Promise<{ deps: Route
     const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
     engines.push(engine);
     await engine.ensureIndexed();
-    return { deps: { engine } as unknown as RouterDependencies, root, engine };
+    return { deps: partsOf(engine), root, engine };
 }
 
 const textOf = (res: { content: Array<{ text?: string }> }) => res.content.map(c => c.text ?? "").join("\n");
@@ -53,7 +55,7 @@ function swapForLink(folder: string, target: string): boolean {
         fs.symlinkSync(target, folder, process.platform === "win32" ? "junction" : "dir");
     } catch (err) {
         fs.renameSync(folder + "-old", folder);
-        if ((err as NodeJS.ErrnoException).code === "EPERM") return false;
+        if (codeOf(err) === "EPERM") return false;
         throw err;
     }
     // Remove the link itself before its parent (cleanups run last-in first-out).

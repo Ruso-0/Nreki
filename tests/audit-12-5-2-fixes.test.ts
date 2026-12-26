@@ -20,7 +20,6 @@ import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { NrekiEngine } from "../src/engine.js";
 import { handleGuard } from "../src/router.js";
-import type { RouterDependencies } from "../src/router.js";
 import { TokenMonitor } from "../src/monitor.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { extractLiteralTerms, handleContext } from "../src/handlers/context-pack.js";
@@ -29,6 +28,9 @@ import { onDiskCase, onDiskCaseUnder } from "../src/utils/path-case.js";
 import { latencyTracker } from "../src/utils/latency-tracker.js";
 import { trackedNrekiState } from "../src/utils/state-hygiene.js";
 import { runInit } from "../src/init/init-runner.js";
+import { type Json, jsonAt, type JsonObject } from "../src/utils/json.js";
+import { listIn, readJson, textIn } from "./json-file.js";
+import { partsOf } from "./router-parts.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK_TEMPLATE = path.join(repoRoot, "templates", "hooks", "nreki-enforcer.mjs");
@@ -38,8 +40,8 @@ const caseInsensitive = isWin || process.platform === "darwin";
 const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
 afterEach(() => {
-    while (engines.length > 0) { try { engines.pop()!.shutdown(); } catch { /* closed */ } }
-    while (cleanups.length > 0) cleanups.pop()!();
+    for (let engine = engines.pop(); engine; engine = engines.pop()) { try { engine.shutdown(); } catch { /* closed */ } }
+    for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
 
 function mkTmp(prefix: string): string {
@@ -95,11 +97,10 @@ describe("F1. 'this session' is this engine's session, buffered calls included",
         expect(session.total_output).toBe(777);
         expect(session.tool_calls).toBe(1);
 
-        const deps = {
-            engine,
+        const deps = partsOf(engine, {
             monitor: new TokenMonitor({ logPath: path.join(root, "no-such-usage.jsonl") }),
             circuitBreaker: new CircuitBreaker(root),
-        } as unknown as RouterDependencies;
+        });
         const report = textOf(await handleGuard("report", { action: "report" }, deps));
         expect(deps.pressure ?? 0).toBeLessThan(0.1); // 200k of history made it 1.0: heartbeat off for good
         expect(report).toContain("Output Avoided: 777");
@@ -116,7 +117,7 @@ function liveProject(prefix: string): string {
     return root;
 }
 
-function hookProcess(hookFile: string, root: string, payload: Record<string, unknown>, env: Record<string, string>): Promise<number | null> {
+function hookProcess(hookFile: string, root: string, payload: JsonObject, env: Record<string, string>): Promise<number | null> {
     return new Promise((resolve, reject) => {
         const child = spawn(process.execPath, [hookFile], {
             cwd: root,
@@ -134,7 +135,7 @@ let callSeq = 0;
  * Claude Code runs every matching hook of a call in parallel, each with the
  * call's tool_use_id; the call is blocked if any of them exits 2.
  */
-async function call(hooks: string[], root: string, payload: Record<string, unknown>, env: Record<string, string> = {}): Promise<"blocked" | "allowed"> {
+async function call(hooks: string[], root: string, payload: JsonObject, env: Record<string, string> = {}): Promise<"blocked" | "allowed"> {
     const withId = { ...payload, tool_use_id: `toolu_test_${process.pid}_${++callSeq}` };
     const codes = await Promise.all(hooks.map(h => hookProcess(h, root, withId, env)));
     return codes.includes(2) ? "blocked" : "allowed";
@@ -312,7 +313,7 @@ describe("F7. literal mentions: only text to change, within token_budget", () =>
         await engine.ensureIndexed();
         const text = textOf(await handleContext(
             { action: "context", query: "cambiar Limpieza en toda la página", token_budget: 300 },
-            { engine } as unknown as RouterDependencies,
+            partsOf(engine),
         ));
         expect(text).toContain('"Limpieza" (any case): 60 line(s) in 30 file(s)');
         expect(text).toContain('fast_grep query:"Limpieza" ignore_case:true lists them');
@@ -328,9 +329,9 @@ describe("F8. project install and removal keep the user's own hooks", () => {
         write(project, "package.json", "{}");
         write(project, ".claude/settings.json", JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node my-own-guard.mjs" }] }] } }, null, 2));
         runInit({ cwd: project, home: mkTmp("nreki-f8-home-"), agent: "claude", mcp: false });
-        type Entry = { matcher: string; hooks: Array<{ command: string }> };
-        const read = () => JSON.parse(fs.readFileSync(path.join(project, ".claude", "settings.json"), "utf8")).hooks.PreToolUse as Entry[];
-        const bash = read().filter(e => e.matcher === "Bash").flatMap(e => e.hooks.map(h => h.command));
+        const read = () => listIn(readJson(path.join(project, ".claude", "settings.json")), "hooks", "PreToolUse");
+        const commandsOf = (entry: Json) => listIn(entry, "hooks").map(hook => textIn(hook, "command"));
+        const bash = read().filter(entry => jsonAt(entry, "matcher") === "Bash").flatMap(commandsOf);
         expect(bash).toContain("node my-own-guard.mjs");
         expect(bash.some(c => c.includes("nreki-enforcer.mjs"))).toBe(true);
 
@@ -340,7 +341,7 @@ describe("F8. project install and removal keep the user's own hooks", () => {
         expect(r.status, r.stderr).toBe(0);
         const left = read();
         expect(JSON.stringify(left)).not.toContain("nreki-enforcer.mjs");
-        expect(left.flatMap(e => e.hooks.map(h => h.command))).toEqual(["node my-own-guard.mjs"]);
+        expect(left.flatMap(commandsOf)).toEqual(["node my-own-guard.mjs"]);
     }, 60_000);
 });
 
@@ -369,7 +370,7 @@ describe("F10. smaller holes", () => {
 
     it.runIf(isWin)("a Git Bash /d/… path is the same file", async () => {
         const root = liveProject("nreki-f10-msys-");
-        const msys = path.join(root, "src", "big.ts").replace(/\\/g, "/").replace(/^([A-Za-z]):/, (_, d: string) => `/${d.toLowerCase()}`);
+        const msys = path.join(root, "src", "big.ts").replace(/\\/g, "/").replace(/^[A-Za-z]:/, drive => `/${drive[0].toLowerCase()}`);
         expect(await call([HOOK_TEMPLATE], root, shell("Bash", `cat ${msys}`, root))).toBe("blocked");
     });
 

@@ -80,8 +80,7 @@ function sumColonCount(stdout: string): number {
 function collectFiles(root: string): string[] {
     const out: string[] = [];
     const stack = [root];
-    while (stack.length) {
-        const dir = stack.pop()!;
+    for (let dir = stack.pop(); dir !== undefined; dir = stack.pop()) {
         let entries: fs.Dirent[];
         try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
         for (const e of entries) {
@@ -359,4 +358,4 @@ async function main() {
     try { fs.unlinkSync(path.join(ROOT, ".nreki-benchmark-4way.vec")); } catch {}
 }
 
-main().catch(e => { console.error(e); process.exit(1); });
+try { await main(); } catch (e) { console.error(e); process.exit(1); }

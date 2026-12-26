@@ -11,11 +11,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ensureHologramReady } from "../src/handlers/code/kernel-bridge.js";
 import { standaloneContractError } from "../src/kernel/backends/ts-compiler-wrapper.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 type Files = Record<string, string>;
 type Mode = "project" | "file" | "hologram";
 
-const tsconfig = (options: object = {}): string => JSON.stringify({
+const tsconfig = (options: JsonObject = {}): string => JSON.stringify({
     compilerOptions: {
         target: "ES2022", module: "Node16", moduleResolution: "Node16", strict: true, jsx: "preserve", noEmit: true, skipLibCheck: true,
         noUncheckedSideEffectImports: true, noImplicitOverride: true, noImplicitReturns: true, ...options,
@@ -1183,6 +1184,12 @@ it("still refuses what a table can lack, unless a package says its keys (noUnche
     expect(await check({ [file]: sizes("string") })).toEqual(refusedFor(`${file} TS2345`, `${file} TS2345`, `${file} TS4111`));
     const script = "import { takesText } from \"./own.js\";\n/** @type {Record<import(\"pkg\").Name, string>} */\nconst names = { md: \"a\", lg: \"b\" };\ntakesText(names.md);\n";
     expect(await check({ "src/new.js": script })).toEqual(ACCEPTED);
+});
+
+it("is not refused either when package.json starts with the mark that some Windows programs write", async () => {
+    const check = await open({ ...PROJECT, "package.json": `\uFEFF${PROJECT["package.json"]}` });
+    expect(await check({ "src/new.ts": "import { EventEmitter } from \"node:events\";\nimport { Base } from \"pkg\";\nexport class New extends Base { bus = new EventEmitter(); }\n" })).toEqual(ACCEPTED);
+    expect(await check({ "src/new.ts": "import { on } from \"pkg\";\non(\"a\", message => { notThere(message); });\n" })).toEqual(refusedFor("src/new.ts TS2304"));
 });
 
 it("the same, next to a folder with its packages, and one of them twice", async () => {

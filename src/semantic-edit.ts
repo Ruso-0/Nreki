@@ -34,10 +34,13 @@ import { countPayloadLines, payloadLineLimit, SYMBOL_REPLACE_LIMIT } from "./lim
 import { findQualifiedChunk, findQualifiedChunks } from "./utils/qualified-name.js";
 import { pythonHeaderLine, pythonLogicalLine } from "./utils/python-lines.js";
 import crypto from "crypto";
+import { messageOf } from "./utils/errors.js";
+import { present } from "./utils/present.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
-export type EditMode = "replace" | "insert_before" | "insert_after" | "patch";
+export const EDIT_MODES = ["replace", "insert_before", "insert_after", "patch"] as const;
+export type EditMode = typeof EDIT_MODES[number];
 
 export interface EditResult {
     success: boolean;
@@ -372,7 +375,7 @@ export function suggestSymbolCase(chunks: ParsedChunk[], symbolName: string): st
 
 // ─── Indentation of a replace/insert payload ────────────────────────
 
-const leadingWs = (line: string): number => (/^[ \t]*/.exec(line) as RegExpExecArray)[0].length;
+const leadingWs = (line: string): number => line.search(/[^ \t]|$/);
 
 /**
  * Python: the indentation — in the payload's own coordinates — that its lines
@@ -827,7 +830,7 @@ export async function batchSemanticEdit(
         } catch (err) {
             return {
                 success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                error: `Cannot read file "${filePath}": ${(err as Error).message}`,
+                error: `Cannot read file "${filePath}": ${messageOf(err)}`,
             };
         }
     }
@@ -843,7 +846,7 @@ export async function batchSemanticEdit(
     //
     // Patches of ONE symbol that do are made one after another (splicePatchesInOrder).
     for (const [filePath, fileEdits] of editsByFile.entries()) {
-        let virtualCode = vfs.get(filePath)!;
+        let virtualCode = present(vfs.get(filePath), `${filePath} was not read`);
         const parseResult = await parser.parse(filePath, virtualCode);
         const ext = path.extname(filePath).toLowerCase();
         const fileEol = detectEol(virtualCode);
@@ -887,7 +890,7 @@ export async function batchSemanticEdit(
                     }
                 } catch (err) {
                     return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                        error: `${edit.path}: ${(err as Error).message}` };
+                        error: `${edit.path}: ${messageOf(err)}` };
                 }
                 continue;
             }
@@ -1051,7 +1054,7 @@ export async function batchSemanticEdit(
                 } catch (err) {
                     if (together) {
                         return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                            error: `${path.relative(projectRoot, filePath)}: ${(err as Error).message}` };
+                            error: `${path.relative(projectRoot, filePath)}: ${messageOf(err)}` };
                     }
                     // One symbol whose patches do not all apply to its original text: one after another, below.
                 }
@@ -1085,7 +1088,7 @@ export async function batchSemanticEdit(
                 // FIX-3 (audit): clarify sequencing — "in array order", not "top-to-bottom".
                 return {
                     success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
-                    error: `Error splicing "${symName}" in ${path.relative(projectRoot, filePath)}: ${(err as Error).message}\n` +
+                    error: `Error splicing "${symName}" in ${path.relative(projectRoot, filePath)}: ${messageOf(err)}\n` +
                            `(Note: multiple patches to the same symbol are applied in array order; each patch sees mutations from preceding patches.) No files modified.`,
                 };
             }
@@ -1205,7 +1208,7 @@ export async function batchSemanticEdit(
                         for (const tp of tmpFiles.values()) {
                             if (fs.existsSync(tp)) try { fs.unlinkSync(tp); } catch {}
                         }
-                        throw new Error(`Backup failed for ${filePath}: ${(backupErr as Error).message}`);
+                        throw new Error(`Backup failed for ${filePath}: ${messageOf(backupErr)}`);
                     }
                 }
 
@@ -1245,7 +1248,7 @@ export async function batchSemanticEdit(
                 editCount: edits.length,
                 fileCount: editsByFile.size,
                 files: [],
-                error: `ACID commit aborted: ${(fatalErr as Error).message}. ${renamedFiles.length} files reverted from backup.`,
+                error: `ACID commit aborted: ${messageOf(fatalErr)}. ${renamedFiles.length} files reverted from backup.`,
             };
         }
     } else {
@@ -1329,7 +1332,7 @@ export async function semanticEdit(
             newLines: 0,
             tokensAvoided: 0,
             syntaxValid: false,
-            error: `Cannot read file: ${(err as Error).message}`,
+            error: `Cannot read file: ${messageOf(err)}`,
         };
     }
 
@@ -1341,7 +1344,7 @@ export async function semanticEdit(
             parseResult.chunks = [topLevelPatchTarget(parseResult, content, mode, searchText)];
         } catch (err) {
             return { success: false, filePath, symbolName, oldLines: 0, newLines: 0, tokensAvoided: 0,
-                syntaxValid: false, error: (err as Error).message };
+                syntaxValid: false, error: messageOf(err) };
         }
     }
 
@@ -1538,7 +1541,7 @@ export async function semanticEdit(
             newLines: newCode ? newCode.split("\n").length : 0,
             tokensAvoided: 0,
             syntaxValid: false,
-            error: (err as Error).message,
+            error: messageOf(err),
         };
     }
 

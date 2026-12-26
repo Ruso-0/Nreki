@@ -7,7 +7,6 @@ import { describe, it, expect, afterEach, beforeAll, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { createRequire } from "module";
 import { isSensitivePath } from "../src/utils/path-jail.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { NrekiEngine } from "../src/engine.js";
@@ -18,18 +17,24 @@ import { handleDefinition } from "../src/handlers/navigate.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { wrapWithCircuitBreaker } from "../src/middleware/circuit-breaker.js";
-import * as imports from "../src/utils/imports.js";
+import { redactSecrets } from "../src/utils/imports.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import type { RouterDependencies } from "../src/router.js";
 import type { McpToolResponse } from "../src/router.js";
+import { defined } from "./defined.js";
+import { editingParts, partsOf } from "./router-parts.js";
+import type { JsonObject } from "../src/utils/json.js";
+import { loadPackage } from "../src/utils/load-package.js";
+import { NrekiDB } from "../src/database.js";
+import { VectorIndex } from "../src/search/vector-index.js";
+import { ChronosMemory } from "../src/chronos-memory.js";
 
-const require = createRequire(import.meta.url);
-const { get_encoding } = require("tiktoken") as typeof import("tiktoken");
+const { get_encoding } = loadPackage("tiktoken");
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 let parser: ASTParser;
 let sandbox: AstSandbox;
@@ -50,28 +55,13 @@ function project(files: Record<string, string>): string {
     return dir;
 }
 
-const TSCONFIG = (extra: Record<string, unknown> = {}) => JSON.stringify({
+const TSCONFIG = (extra: JsonObject = {}) => JSON.stringify({
     compilerOptions: { strict: true, noEmit: true, target: "ES2022", module: "ESNext", moduleResolution: "Bundler", ...extra },
     include: ["src/**/*.ts"],
 });
 
-function mockDeps(dir: string, graph: Record<string, string[]>, extra: Partial<Record<string, unknown>> = {}): RouterDependencies {
-    return {
-        engine: {
-            initialize: async () => {},
-            getProjectRoot: () => dir,
-            getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
-            findDependents: async (rel: string) => graph[rel.replace(/\\/g, "/")] ?? [],
-            getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
-        },
-        sandbox,
-        ...extra,
-    } as unknown as RouterDependencies;
-}
+const mockDeps = (dir: string, graph: Record<string, string[]>, extra: Partial<RouterDependencies> = {}): RouterDependencies =>
+    editingParts(dir, { parser, sandbox }, graph, extra);
 
 function fileModeDeps(dir: string, graph: Record<string, string[]>): RouterDependencies {
     const kernel = new NrekiKernel();
@@ -127,15 +117,9 @@ describe("kernel: errors that already exist, and auto-heal", () => {
         const dir = project({ "tsconfig.json": TSCONFIG(), "src/a.ts": "export const a = 1;\n" });
         const kernel = new NrekiKernel();
         kernel.boot(dir, "file");
-        const heal = (kernel as unknown as {
-            phase4_healingCascade(
-                errors: Array<{ file: string; line: number; column: number; code: string; message: string }>,
-                edited: Set<string>, evaluated: Set<string>, mutated: Set<string>, baselines: ReadonlyMap<unknown, unknown>,
-            ): Promise<{ healed: boolean }>;
-        }).phase4_healingCascade.bind(kernel);
-        const result = await heal(
+        const result = await kernel["phase4_healingCascade"](
             [{ file: "global", line: 0, column: 0, code: "TS9999", message: "Cascade exceeded threshold" }],
-            new Set(), new Set(), new Set(), new Map<unknown, unknown>(),
+            new Set(), new Set(), new Set(), new Map(), new Map(),
         );
         expect(result.healed).toBe(false);
     });
@@ -214,7 +198,7 @@ describe("F-07/F-08: context", () => {
             "src/orders/discount.ts": "import type { OrderItem } from \"./item.js\";\n\n/** Discount applied to each line, rounded per line. */\nexport function discountedTotal(items: OrderItem[]): number {\n    return items.reduce((sum, item) => sum + Math.round(item.price * item.qty * 0.9), 0);\n}\n",
             "src/catalog/books.ts": "export function byAuthor(names: string[]): string[] {\n    return names.slice();\n}\n",
         });
-        const text = textOf(await handleContext({ action: "context", query: "OrderItem discounts are rounded on each line instead of once on the order subtotal." }, { engine } as unknown as RouterDependencies));
+        const text = textOf(await handleContext({ action: "context", query: "OrderItem discounts are rounded on each line instead of once on the order subtotal." }, partsOf(engine)));
         expect(text).toContain("export interface OrderItem {");
         expect(text).toContain("export function discountedTotal(items: OrderItem[]): number {");
     });
@@ -223,7 +207,7 @@ describe("F-07/F-08: context", () => {
         const body = Array.from({ length: 120 }, (_, i) => `    x += ${i};`).join("\n");
         const { dir, engine } = await indexed({ "src/huge.ts": `export function hugeRoutine(x: number): number {\n${body}\n    return x;\n}\n` });
         const enforcer = new CognitiveEnforcer(dir);
-        const text = textOf(await handleContext({ action: "context", query: "refactor hugeRoutine" }, { engine, enforcer } as unknown as RouterDependencies));
+        const text = textOf(await handleContext({ action: "context", query: "refactor hugeRoutine" }, partsOf(engine, { enforcer })));
         expect(text).toContain("123 lines: compress focus:\"hugeRoutine\"");
         const blind = enforcer.evaluate("nreki_code", "edit", { path: "src/huge.ts", symbol: "hugeRoutine", mode: "replace" });
         expect(blind.blocked).toBe(true);
@@ -257,7 +241,7 @@ describe("F-07/F-08: context", () => {
             "src/c/range.ts": "export function coveredWeight(weight: number, upper: number): number {\n    return Math.max(0, Math.min(weight, upper));\n}\n",
             "src/c/gamma.ts": "import { coveredWeight } from \"./range.js\";\n\nexport function gammaRun(w: number): number {\n    return coveredWeight(w, 10);\n}\n",
         });
-        const text = textOf(await handleContext({ action: "context", query: "fix alphaRun, betaRun and gammaRun" }, { engine } as unknown as RouterDependencies));
+        const text = textOf(await handleContext({ action: "context", query: "fix alphaRun, betaRun and gammaRun" }, partsOf(engine)));
         expect(text).toContain("export function gammaRun(w: number): number {");
         expect(text).toContain("export function coveredWeight(weight: number, upper: number): number {");
     });
@@ -318,7 +302,7 @@ describe("F-11: the circuit breaker keeps the error that tripped it", () => {
         });
         let res: McpToolResponse | undefined;
         for (let i = 0; i < 3; i++) res = await wrapWithCircuitBreaker(cb, "nreki_code", "batch_edit", failing, "src/a.ts", "total");
-        const text = textOf(res!);
+        const text = textOf(defined(res));
         expect(text).toContain("BREAK & BUILD");
         expect(text).toContain("TS2322 - Type 'string' is not assignable to type 'number'.");
         expect(text).not.toContain("the current file");
@@ -327,8 +311,6 @@ describe("F-11: the circuit breaker keeps the error that tripped it", () => {
 
 describe("F-12: secrets in ordinary code are blanked before they leave for Voyage", () => {
     it("token shapes, key blocks and the literals of lines that name a secret", () => {
-        const redact = (imports as unknown as { redactSecrets?: (t: string) => string }).redactSecrets;
-        expect(redact).toBeTypeOf("function");
         // Token-shaped values are assembled at run time: written whole, they would
         // trip secret scanners (GitHub push protection) on this test file.
         const stripe = ["sk", "live", "51Habcdefghijklmnopqrstu"].join("_");
@@ -343,7 +325,7 @@ describe("F-12: secrets in ordinary code are blanked before they leave for Voyag
             `-----END ${keyLabel}-----\`;`,
             "const greeting = \"hello world\";",
         ].join("\n");
-        const out = redact!(src);
+        const out = redactSecrets(src);
         for (const secret of [stripe.slice(0, 11), "hunter2-long", github.slice(0, 10), "MIIEvQIBADANBgkq"]) expect(out).not.toContain(secret);
         expect(out).toContain("const greeting = \"hello world\";");
     });
@@ -361,18 +343,15 @@ describe("F-12: secrets in ordinary code are blanked before they leave for Voyag
         ["an Authorization header literal", `fetch(url, { headers: { Authorization: "Bearer ${VALUE}" } });`],
     ];
     for (const [name, code] of leaks) {
-        it(`blanks ${name}, also in the text VectorIndex embeds`, async () => {
-            const { redactSecrets } = await import("../src/utils/imports.js");
-            const { VectorIndex } = await import("../src/search/vector-index.js");
+        it(`blanks ${name}, also in the text VectorIndex embeds`, () => {
             for (const part of [VALUE, VALUE.slice(0, 20), VALUE.slice(20)]) expect(redactSecrets(code)).not.toContain(part);
-            const index = new VectorIndex({} as never, { apiKey: "synthetic-placeholder", model: "voyage-code-4" }, "/offline-repro", { env: {} });
+            const index = new VectorIndex(new NrekiDB(), { apiKey: "synthetic-placeholder", model: "voyage-code-4" }, "/offline-repro", { env: {} });
             const embedded = index.embedText({ id: 1, path: "/offline-repro/src/settings.ts", node_type: "variable", raw_code: code, symbol_name: "settings", context_comment: "" }) ?? "";
             expect(embedded).not.toContain(VALUE.slice(0, 20));
         });
     }
 
-    it("leaves ordinary code alone", async () => {
-        const { redactSecrets } = await import("../src/utils/imports.js");
+    it("leaves ordinary code alone", () => {
         const code = "interface Login {\n    password: string;\n}\nconst greeting = \"hello\";\nconst maxTokens = 4000;\nconst label = `total: ${1 + 2}`;";
         expect(redactSecrets(code)).toBe(code);
     });
@@ -381,7 +360,10 @@ describe("F-12: secrets in ordinary code are blanked before they leave for Voyag
 describe("F-13: turns NREKI itself cost", () => {
     it("Chronos does not block a patch on a high-friction file; a replace still needs the read", async () => {
         const dir = project({ "src/a.ts": "export function total(x: number): number {\n    return x + 1;\n}\n" });
-        const chronos = { isHighFriction: () => true, hasReadUncompressed: () => false, recordTrip: vi.fn() };
+        const chronos = new ChronosMemory(dir);
+        vi.spyOn(chronos, "isHighFriction").mockReturnValue(true);
+        vi.spyOn(chronos, "hasReadUncompressed").mockReturnValue(false);
+        vi.spyOn(chronos, "recordTrip").mockReturnValue(undefined);
         const deps = mockDeps(dir, {}, { nrekiMode: "syntax", chronos });
         const patch = await handleEdit({ action: "edit", path: "src/a.ts", symbol: "total", mode: "patch", search_text: "x + 1", replace_text: "x + 2" }, deps);
         expect(textOf(patch)).not.toContain("High Friction");
@@ -405,7 +387,7 @@ describe("F-14: definition", () => {
         const files: Record<string, string> = {};
         for (let i = 0; i < 5; i++) files[`src/mod${i}/view.ts`] = `export function render(x: number): number {\n    return x + ${i};\n}\n`;
         const { engine } = await indexed(files);
-        const text = textOf(await handleDefinition({ action: "definition", symbol: "render" }, { engine } as unknown as RouterDependencies));
+        const text = textOf(await handleDefinition({ action: "definition", symbol: "render" }, partsOf(engine)));
         expect(text).toContain("Found 5 definition(s).");
         expect(text.match(/^### \d+\. /gm)?.length).toBe(3);
         expect(text).toContain("Also defined at: ");

@@ -2,23 +2,30 @@
 import fs from "node:fs";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { score, shown } from "./report.mjs";
+import { z } from "zod";
+import { Gold, Row, score, shown } from "./report.mjs";
+
+const Count = z.object({ top1: z.number(), top3: z.number(), anyCode: z.number(), anyNamed: z.number(), allNamed: z.number() });
+const Summary = z.object({ all: z.object({ n: z.number(), A: Count, B: Count, C: Count }) });
+/** @typedef {"A" | "B" | "C"} Arm */
+/** @typedef {keyof z.infer<typeof Count>} Metric */
 
 const lab = "D:/Nreki/.nreki/plan/context-precision-v2";
 const group = process.argv[2];
 assert(["pilot", "main"].includes(group));
-const read = suffix => fs.readFileSync(path.join(lab, group + suffix), "utf8");
-const summary = JSON.parse(read("-summary.json"));
-const records = read(".ndjson").trim().split("\n").map(JSON.parse);
-const gold = JSON.parse(read("-gold.json"));
+const read = (/** @type {string} */ suffix) => fs.readFileSync(path.join(lab, group + suffix), "utf8");
+const summary = Summary.parse(JSON.parse(read("-summary.json")));
+const records = read(".ndjson").trim().split("\n").map(line => Row.parse(JSON.parse(line)));
+const gold = Gold.parse(JSON.parse(read("-gold.json")));
+/** @type {Arm[]} */
 const keys = ["A", "B", "C"];
+/** @type {Metric[]} */
 const metrics = ["top1", "top3", "anyCode", "anyNamed", "allNamed"];
 const rows = records.map(record => {
-    const line = { id: record.id, lang: record.lang, order: record.order };
-    for (const arm of keys) {
+    const armOf = (/** @type {Arm} */ arm) => {
         const answer = record[arm];
         const s = score(answer, gold[record.id], () => 0);
-        line[arm] = {
+        return {
             ...s, graph: answer.text.includes("dependency graph (still building)"),
             textFiles: answer.text.includes("text files that are not code (still being read)"),
             exact: /^Exact search reached .* limit/im.test(answer.text),
@@ -27,11 +34,14 @@ const rows = records.map(record => {
             first: shown(answer.text)[0]?.file,
             bodies: answer.text.split("\x60\x60\x60").filter((_, i) => i % 2 === 1),
         };
-    }
-    return line;
+    };
+    return { id: record.id, lang: record.lang, order: record.order, A: armOf("A"), B: armOf("B"), C: armOf("C") };
 });
+/** @typedef {(typeof rows)[number]} Line */
 assert.equal(rows.length, summary.all.n);
+/** @param {Line[]} list */
 function count(list) {
+    /** @type {(Metric | "timeout" | "graph" | "textFiles" | "exact")[]} */
     const fields = [...metrics, "timeout", "graph", "textFiles", "exact"];
     return Object.fromEntries(keys.map(k => [k, Object.fromEntries(fields.map(f =>
         [f, list.filter(r => r[k][f]).length]))]));
@@ -45,9 +55,11 @@ const deltas = rows.map(r => ({
     gained: metrics.filter(m => !r.A[m] && r.B[m]), lost: metrics.filter(m => r.A[m] && !r.B[m]),
     timed: keys.filter(k => r[k].timeout),
 })).filter(r => r.gained.length || r.lost.length);
-const sameBody = r => JSON.stringify(r.A.bodies) === JSON.stringify(r.C.bodies);
+const sameBody = (/** @type {Line} */ r) => JSON.stringify(r.A.bodies) === JSON.stringify(r.C.bodies);
 const ofInterest = rows.filter(r => r.A.top1 !== r.B.top1);
-const changes = Object.fromEntries(["A", "B"].map(winner => {
+/** @type {Arm[]} */
+const winners = ["A", "B"];
+const changes = Object.fromEntries(winners.map(winner => {
     const subset = ofInterest.filter(r => r[winner].top1);
     const other = winner === "A" ? "B" : "A";
     return [winner, { firstOnly: subset.filter(r => r[other].anyCode).length,

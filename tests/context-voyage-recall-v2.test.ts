@@ -5,9 +5,8 @@ import path from "path";
 import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { expandSpanishContextQuery } from "../src/utils/spanish-query.js";
-import type { RouterDependencies } from "../src/router.js";
-
-type VoyageReqBody = { input: string[]; model: string; input_type: "document" | "query" };
+import { voyageRequest, type VoyageRequest } from "./voyage-request.js";
+import { partsOf } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -58,9 +57,9 @@ describe("Voyage first-call readiness, relocated prewarm reuse & Context Pack 2.
         vi.stubEnv("NREKI_SEMANTIC", "voyage");
         vi.stubEnv("NREKI_VOYAGE_API_KEY", "pa-test-cold");
 
-        const calls: VoyageReqBody[] = [];
+        const calls: VoyageRequest[] = [];
         vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { body: string }) => {
-            const body = JSON.parse(init.body) as VoyageReqBody;
+            const body = voyageRequest(init);
             calls.push(body);
             // Simulate realistic network latency on initial document embedding batch
             if (body.input_type === "document") {
@@ -88,7 +87,7 @@ describe("Voyage first-call readiness, relocated prewarm reuse & Context Pack 2.
         // NO manual syncSemanticIndex() call: call handleContext cold, exactly like an MCP session!
         const res = await handleContext(
             { action: "context", query: "negative credit when cancelling an annual membership early" },
-            { engine } as unknown as RouterDependencies,
+            partsOf(engine),
         );
         const out = textOf(res);
 
@@ -122,9 +121,9 @@ describe("Voyage first-call readiness, relocated prewarm reuse & Context Pack 2.
         vi.stubEnv("NREKI_SEMANTIC", "voyage");
         vi.stubEnv("NREKI_VOYAGE_API_KEY", "pa-test-relocate");
 
-        const calls: VoyageReqBody[] = [];
+        const calls: VoyageRequest[] = [];
         vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { body: string }) => {
-            const body = JSON.parse(init.body) as VoyageReqBody;
+            const body = voyageRequest(init);
             calls.push(body);
             return {
                 ok: true,
@@ -159,7 +158,7 @@ describe("Voyage first-call readiness, relocated prewarm reuse & Context Pack 2.
         cleanups.push(() => sessionEngine.shutdown());
         const res = await handleContext(
             { action: "context", query: "unused days credit when switching membership" },
-            { engine: sessionEngine } as unknown as RouterDependencies,
+            partsOf(sessionEngine),
         );
         // Wait for any background sync that ensureIndexed triggered
         await sessionEngine.syncSemanticIndex();
@@ -241,13 +240,11 @@ describe("Voyage first-call readiness, relocated prewarm reuse & Context Pack 2.
         const res = await handleContext({
             action: "context",
             query: "El prorrateo de reembolso anual con zona horaria calcula mal los días. No leas verify.mjs.", token_budget: 3000,
-        }, { engine } as unknown as RouterDependencies);
+        }, partsOf(engine));
         const text = textOf(res);
 
         // 1. Spanish expansion bridged prorrateo + reembolso + anual + zona -> proration refund annual timezone
-        expect(expandSpanishContextQuery("prorrateo de reembolso anual por zona horaria")).toEqual(
-            expect.stringContaining("proration"),
-        );
+        expect(expandSpanishContextQuery("prorrateo de reembolso anual por zona horaria")).toContain("proration");
 
         // 2. Forbidden oracle file named in negative imperative ("No leas verify.mjs") is never returned
         expect(text).not.toContain("secret oracle");

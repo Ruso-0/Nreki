@@ -22,37 +22,34 @@
  */
 
 import { computeGroundTruth } from "./ground-truth.js";
-import {
-    executeTaskBody,
-    type TaskBodyInput,
-    type TaskBodyOutput,
-} from "./task-worker-body.js";
+import { taskRequest } from "./task-messages.js";
+import { executeTaskBody, type TaskBodyOutput } from "./task-worker-body.js";
+import { messageOf } from "../../src/utils/errors.js";
 
 if (typeof process.send !== "function") {
     throw new Error("task-worker.ts must be invoked via child_process.fork() (no IPC channel detected)");
 }
 
-const sendOutput = process.send.bind(process);
-
-process.once("message", async (msg: { input: TaskBodyInput }) => {
+process.once("message", async message => {
+    const { input } = taskRequest.parse(message);
     let output: TaskBodyOutput;
     try {
-        output = await executeTaskBody(msg.input);
+        output = await executeTaskBody(input);
     } catch (err) {
         output = {
             result: {
-                instance_id: msg.input.task.instance_id,
-                repo: msg.input.task.repo,
-                base_commit: msg.input.task.base_commit,
-                task_category: msg.input.task.task_category,
-                ground_truth: computeGroundTruth(msg.input.task),
+                instance_id: input.task.instance_id,
+                repo: input.task.repo,
+                base_commit: input.task.base_commit,
+                task_category: input.task.task_category,
+                ground_truth: computeGroundTruth(input.task),
                 runners: {},
-                error: `worker uncaught: ${(err as Error).message}`,
+                error: `worker uncaught: ${messageOf(err)}`,
             },
             taskDir: null,
         };
     }
-    sendOutput(output, (sendErr: Error | null) => {
+    process.send?.(output, (sendErr: Error | null) => {
         // Disconnect so the child's IPC channel closes cleanly and the
         // process can exit immediately. Without explicit disconnect the
         // child can linger waiting for additional messages.

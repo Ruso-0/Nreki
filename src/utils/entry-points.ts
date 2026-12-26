@@ -15,6 +15,7 @@
 
 import fs from "fs";
 import path from "path";
+import { isJsonObject, type Json } from "./json.js";
 import { safePath } from "./path-jail.js";
 import { extractWebImports } from "./web-graph.js";
 
@@ -68,10 +69,10 @@ function readSmall(root: string, rel: string): string | null {
 }
 
 /** Every string inside a package.json `exports`/`bin` value (conditions and subpaths included). */
-function stringsIn(value: unknown, out: string[]): void {
+function stringsIn(value: Json | undefined, out: string[]): void {
     if (typeof value === "string") out.push(value);
     else if (Array.isArray(value)) for (const v of value) stringsIn(v, out);
-    else if (value && typeof value === "object") for (const v of Object.values(value)) stringsIn(v, out);
+    else if (isJsonObject(value)) for (const v of Object.values(value)) stringsIn(v, out);
 }
 
 /**
@@ -97,12 +98,13 @@ export function declaredEntries(root: string, files: ReadonlyArray<string>): Set
         } else if (base === "package.json") {
             const text = readSmall(root, rel);
             if (text === null) continue;
-            let pkg: Record<string, unknown>;
-            try { pkg = JSON.parse(text) as Record<string, unknown>; } catch { continue; }
-            if (!pkg || typeof pkg !== "object") continue;
+            let pkg: Json;
+            try { pkg = JSON.parse(text); } catch { continue; }
+            if (!isJsonObject(pkg)) continue;
             const specs: string[] = [];
             for (const field of ["main", "module", "browser", "types", "typings"]) {
-                if (typeof pkg[field] === "string") specs.push(pkg[field] as string);
+                const target = pkg[field];
+                if (typeof target === "string") specs.push(target);
             }
             stringsIn(pkg.bin, specs);
             stringsIn(pkg.exports, specs);

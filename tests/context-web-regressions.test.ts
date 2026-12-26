@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { NrekiEngine } from "../src/engine.js";
-import type { RouterDependencies } from "../src/router.js";
 import { extractTaskIdentifiers, handleContext } from "../src/handlers/context-pack.js";
 import { webMentions } from "../src/handlers/context-web.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import { partsOf } from "./router-parts.js";
 
 describe("CSS selector evidence", () => {
     let root: string, engine: NrekiEngine;
@@ -62,11 +62,11 @@ describe("CSS selector evidence", () => {
     afterEach(() => vi.restoreAllMocks());
 
     async function context(query: string) {
-        return (await handleContext({ action: "context", query }, { engine } as RouterDependencies)).content[0].text;
+        return (await handleContext({ action: "context", query }, partsOf(engine))).content[0].text;
     }
     it("keeps compound selectors and backticked kebab names out of path and identifier matching", () => {
         const query = "Adjust .panel-card.hot, #home-shell and `panel-card` in assets/foo-bar.css, Obj.prop, .js .css .html.";
-        expect(webMentions(query).selectors).toEqual(expect.arrayContaining([".panel-card.hot", "#home-shell", "panel-card"]));
+        for (const selector of [".panel-card.hot", "#home-shell", "panel-card"]) expect(webMentions(query).selectors).toContain(selector);
         expect(webMentions(query).selectors).toHaveLength(3);
         expect(extractTaskIdentifiers(query).pathHints).toEqual(["assets/foo-bar.css"]);
         expect(extractTaskIdentifiers(query).weak).not.toContain("panel");
@@ -111,7 +111,7 @@ describe("CSS selector evidence", () => {
     });
     it("accounts for framing when several matched functions nearly fill the requested budget", async () => {
         const query = Array.from({ length: 8 }, (_, i) => "label" + i + "()").join(" ");
-        const result = (await handleContext({ action: "context", query, token_budget: 440 }, { engine } as RouterDependencies)).content[0].text;
+        const result = (await handleContext({ action: "context", query, token_budget: 440 }, partsOf(engine))).content[0].text;
         expect(result).toContain("function label0");
         expect(estimateTokens(result)).toBeLessThanOrEqual(440);
     });

@@ -26,7 +26,7 @@ const MAIN = "from lib import helper\n\nprint(helper())\n";
 const LIB = "def helper() -> int:\n    return undefined_thing\n";
 
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!(); });
+afterEach(async () => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) await clean(); });
 
 function pyProject(): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-real-pyright-"));

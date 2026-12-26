@@ -7,7 +7,9 @@ import { estimateTokens } from "../src/utils/token-estimator.js";
 import { ASTParser } from "../src/parser.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { handleFastGrep, handleSearch } from "../src/handlers/navigate.js";
-import type { RouterDependencies } from "../src/router.js";
+import { listIn, objectIn } from "./json-file.js";
+import { partsOf } from "./router-parts.js";
+import { gate } from "./gate.js";
 
 // A navigation answer from a reconciled index is the index's own answer, in the format asked
 // for; only auxiliary stages (dependency graph, Voyage) have a budget, and they degrade alone.
@@ -45,7 +47,7 @@ it("fits fresh disk matches into the requested context budget while the index is
     vi.spyOn(engine, "hasFreshIndex").mockReturnValue(false);
     for (const token_budget of [300, 900]) {
         const response = await handleContext({ action: "context", query: "buildSalesInvoice()", token_budget },
-            { engine } as RouterDependencies);
+            partsOf(engine));
         const text = response.content[0].text;
         expect(text).toContain("partial coverage");
         expect(text).toContain("pending.ts:L1");
@@ -57,14 +59,13 @@ it("fits fresh disk matches into the requested context budget while the index is
 
 /** Holds every dependency-graph request, as a cold graph of a large repository does. */
 const stallGraph = (engine: NrekiEngine) => {
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
+    const door = gate();
     const lookup = engine.getDependencyGraph.bind(engine);
     vi.spyOn(engine, "getDependencyGraph").mockImplementation(async () => {
-        await gate;
+        await door.opened;
         return lookup();
     });
-    cleanups.push(() => release());
+    cleanups.push(() => door.open());
 };
 const timed = async <T>(work: Promise<T>) => {
     const started = performance.now();
@@ -83,21 +84,20 @@ it("returns the indexed context in one call when a nearly finished index races g
         "b.ts": "export function pressureProbe() { return 2; }",
         "c.ts": "export function alignSensor() { return 17; }",
     }));
-    let resume!: () => void;
-    const pause = new Promise<void>(resolve => { resume = resolve; });
+    const pause = gate();
     const parse = ASTParser.prototype.parse;
     vi.spyOn(ASTParser.prototype, "parse").mockImplementation(async function (this: ASTParser, file, source, purpose = "symbols") {
-        if (purpose === "index" && path.basename(file) === "c.ts") await pause;
+        if (purpose === "index" && path.basename(file) === "c.ts") await pause.opened;
         return parse.call(this, file, source, purpose);
     });
     const scan = engine.scanPartialNavigation.bind(engine);
     vi.spyOn(engine, "scanPartialNavigation").mockImplementation(async (...args) => {
         const matches = await scan(...args);
-        setTimeout(resume, 20);
+        setTimeout(pause.open, 20);
         return matches;
     });
-    cleanups.push(async () => { resume(); await engine.ensureIndexed(); });
-    const { value, ms } = await timed(handleContext({ action: "context", query: "alignSensor" }, { engine } as RouterDependencies));
+    cleanups.push(async () => { pause.open(); await engine.ensureIndexed(); });
+    const { value, ms } = await timed(handleContext({ action: "context", query: "alignSensor" }, partsOf(engine)));
     expect(value.content[0].text).toContain("return 17");
     expect(value.content[0].text).not.toMatch(/Index warming|Index pending/);
     expect(ms).toBeLessThan(2_500);
@@ -107,7 +107,7 @@ it("with a fresh index and a stalled graph, context gives the whole symbol and l
     const engine = engineOn(project(FILES));
     await engine.ensureIndexed();
     stallGraph(engine);
-    const { value, ms } = await timed(handleContext({ action: "context", query: "applyDiscount" }, { engine } as RouterDependencies));
+    const { value, ms } = await timed(handleContext({ action: "context", query: "applyDiscount" }, partsOf(engine)));
     const text = value.content[0].text;
     expect(ms).toBeLessThan(2_500);
     expect(text).toContain("return total - total * rate;");
@@ -120,7 +120,7 @@ it("with a fresh index and a stalled graph, search keeps its ranked answer", asy
     const engine = engineOn(project(FILES));
     await engine.ensureIndexed();
     stallGraph(engine);
-    const { value, ms } = await timed(handleSearch({ action: "search", query: "applyDiscount" }, { engine } as RouterDependencies));
+    const { value, ms } = await timed(handleSearch({ action: "search", query: "applyDiscount" }, partsOf(engine)));
     const text = value.content[0].text;
     expect(ms).toBeLessThan(2_500);
     expect(text).toContain("src/pricing.ts");
@@ -136,7 +136,7 @@ it("with a fresh index, a slow local grep is not cut short: group_by count keeps
         await sleep(2_100);
         return grep(...args);
     });
-    const { value } = await timed(handleFastGrep({ action: "fast_grep", query: "applyDiscount", group_by: "count" }, { engine } as RouterDependencies));
+    const { value } = await timed(handleFastGrep({ action: "fast_grep", query: "applyDiscount", group_by: "count" }, partsOf(engine)));
     const text = value.content[0].text;
     expect(text).toContain("## Semantic Fast Grep (count)");
     expect(text).toContain("Exact total: 3 occurrence(s) on 3 line(s) across 2 file(s) (complete).");
@@ -148,19 +148,19 @@ it("with a fresh index and a slow Voyage query, search answers from BM25 and say
     vi.stubEnv("VOYAGE_API_KEY", "pa-test");
     let slowQueries = 0;
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: { body: string }) => {
-        const body: { input: string[]; input_type: string } = JSON.parse(init.body);
+        const body = objectIn(JSON.parse(init.body));
         if (body.input_type === "query") {
             slowQueries++;
             await sleep(2_200); // answered, but later than the navigation budget
         }
         return {
             ok: true, status: 200, headers: new Headers(),
-            json: async () => ({ data: body.input.map((_text, index) => ({ index, embedding: [1, 0, 0, 0.05] })) }),
+            json: async () => ({ data: listIn(body, "input").map((_text, index) => ({ index, embedding: [1, 0, 0, 0.05] })) }),
         };
     }));
     const engine = engineOn(project(FILES));
     await engine.syncSemanticIndex();
-    const { value, ms } = await timed(handleSearch({ action: "search", query: "discount on the total" }, { engine } as RouterDependencies));
+    const { value, ms } = await timed(handleSearch({ action: "search", query: "discount on the total" }, partsOf(engine)));
     const text = value.content[0].text;
     expect(slowQueries).toBe(1);
     expect(ms).toBeLessThan(2_500);
@@ -182,7 +182,7 @@ it("a graph already built still gives the importers after a slow local stage spe
         }
         return lookup(...args);
     });
-    const { value } = await timed(handleContext({ action: "context", query: "applyDiscount" }, { engine } as RouterDependencies));
+    const { value } = await timed(handleContext({ action: "context", query: "applyDiscount" }, partsOf(engine)));
     const text = value.content[0].text;
     expect(text).toContain("return total - total * rate;");
     expect(text).toContain("imported by src/checkout.ts");
@@ -191,20 +191,19 @@ it("a graph already built still gives the importers after a slow local stage spe
 
 it("an index that goes stale during an answer and cannot reconcile in time is answered from disk within the budget", async () => {
     const engine = engineOn(project(FILES));
-    let resume!: () => void;
-    const pause = new Promise<void>(resolve => { resume = resolve; });
+    const pause = gate();
     const reconcile = engine.indexDirectory.bind(engine);
     vi.spyOn(engine, "indexDirectory").mockImplementation(async (...args) => {
-        await pause; // a reconciliation a peer's save or a .gitignore change started
+        await pause.opened; // a reconciliation a peer's save or a .gitignore change started
         return reconcile(...args);
     });
     cleanups.push(async () => {
-        resume();
+        pause.open();
         await engine.ensureIndexed().catch(() => {});
     });
     // The answer begins on what looked like a reconciled index.
     vi.spyOn(engine, "hasFreshIndex").mockReturnValue(true);
-    const { value, ms } = await timed(handleSearch({ action: "search", query: "applyDiscount" }, { engine } as RouterDependencies));
+    const { value, ms } = await timed(handleSearch({ action: "search", query: "applyDiscount" }, partsOf(engine)));
     const text = value.content[0].text;
     expect(ms).toBeLessThan(2_500);
     expect(text).toContain("src/pricing.ts");
@@ -215,19 +214,18 @@ it("while the index warms, fast_grep group_by count gives partial counts over th
     const root = project(Object.fromEntries(["alpha", "beta", "gamma"].map(name =>
         [`${name}.ts`, `export function ${name}Needle() { return 42; }\n`])));
     const engine = engineOn(root);
-    let resume!: () => void;
-    const pause = new Promise<void>(resolve => { resume = resolve; });
+    const pause = gate();
     let indexParses = 0;
     const parse = ASTParser.prototype.parse;
     vi.spyOn(ASTParser.prototype, "parse").mockImplementation(async function (this: ASTParser, file, source, purpose = "symbols") {
-        if (purpose === "index" && ++indexParses === 3) await pause;
+        if (purpose === "index" && ++indexParses === 3) await pause.opened;
         return parse.call(this, file, source, purpose);
     });
     cleanups.push(async () => {
-        resume();
+        pause.open();
         await engine.ensureIndexed().catch(() => {});
     });
-    const { value } = await timed(handleFastGrep({ action: "fast_grep", query: "Needle", group_by: "count" }, { engine } as RouterDependencies));
+    const { value } = await timed(handleFastGrep({ action: "fast_grep", query: "Needle", group_by: "count" }, partsOf(engine)));
     const text = value.content[0].text;
     expect(engine.hasFreshIndex()).toBe(false);
     expect(text).toContain("## Semantic Fast Grep (count)");
@@ -244,37 +242,32 @@ it("a file the watcher indexes during the pass is counted once in a partial coun
     const root = project(Object.fromEntries(["a", "b", "c", "d"].map(name =>
         [`${name}.ts`, `export function ${name}Needle() { return 42; }\n`])));
     const engine = engineOn(root);
-    /** Holds the pass at a file's first index parse: `reached` when it gets there, `open` lets it on. */
-    const gate = () => {
-        let open!: () => void, arrived!: () => void;
-        const opened = new Promise<void>(resolve => { open = resolve; });
-        const reached = new Promise<void>(resolve => { arrived = resolve; });
-        return { open, opened, arrived, reached, passed: false };
-    };
-    const atB = gate(), atD = gate();
-    const gates = new Map([["b.ts", atB], ["d.ts", atD]]);
+    /** Holds the pass at a file's first index parse: `reached` opens when it gets there, and `on` lets it go on. */
+    const stop = () => ({ reached: gate(), on: gate(), passed: false });
+    const atB = stop(), atD = stop();
+    const stops = new Map([["b.ts", atB], ["d.ts", atD]]);
     const parse = ASTParser.prototype.parse;
     vi.spyOn(ASTParser.prototype, "parse").mockImplementation(async function (this: ASTParser, file, source, purpose = "symbols") {
-        const gate = gates.get(path.basename(file));
-        if (purpose === "index" && gate && !gate.passed) {
-            gate.passed = true;
-            gate.arrived();
-            await gate.opened;
+        const here = stops.get(path.basename(file));
+        if (purpose === "index" && here && !here.passed) {
+            here.passed = true;
+            here.reached.open();
+            await here.on.opened;
         }
         return parse.call(this, file, source, purpose);
     });
     cleanups.push(async () => {
-        for (const gate of gates.values()) gate.open();
+        for (const { on } of stops.values()) on.open();
         await engine.ensureIndexed().catch(() => {});
     });
     engine.ensureIndexedBackground();
-    await atB.reached;
+    await atB.reached.opened;
     await engine.indexFile(path.join(root, "c.ts")); // the watcher, before the pass gets to c.ts
     // c.ts changes again; the pass reads the new text before the watcher's next event.
     fs.writeFileSync(path.join(root, "c.ts"), "// moved down a line\nexport function cNeedle() { return 42; }\n");
-    atB.open();
-    await atD.reached;
-    const { value } = await timed(handleFastGrep({ action: "fast_grep", query: "Needle", group_by: "count" }, { engine } as RouterDependencies));
+    atB.on.open();
+    await atD.reached.opened;
+    const { value } = await timed(handleFastGrep({ action: "fast_grep", query: "Needle", group_by: "count" }, partsOf(engine)));
     const text = value.content[0].text;
     expect(text).toContain("3/4 files verified");
     expect(text).toContain("3 occurrence(s) on 3 line(s) across 3 file(s)");

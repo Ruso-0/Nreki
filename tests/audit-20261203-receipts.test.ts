@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CognitiveEnforcer, initialClientSession } from "../src/hooks/cognitive-enforcer.js";
 import { receiptFileKey, recordMac, sessionDirName, tokenId } from "../src/hooks/native-receipts.js";
 import { upgradeEnforcerHook } from "../src/init/hook-upgrade.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const HOOK = path.resolve(__dirname, "..", "templates", "hooks", "nreki-enforcer.mjs");
 // 60 functions of 3 lines each: past the 100-line blind-edit threshold.
@@ -51,7 +52,7 @@ function server(pid: number, session: string | null): { enforcer: CognitiveEnfor
 }
 
 /** The hook, run as Claude Code runs it. */
-function hook(payload: Record<string, unknown>): void {
+function hook(payload: JsonObject): void {
     const { CLAUDE_PID: _pid, CLAUDE_CODE_SESSION_ID: _sid, ...base } = process.env;
     const run = spawnSync(process.execPath, [HOOK], {
         cwd: root,
@@ -152,7 +153,7 @@ describe("F14 (v8): a native Read is credited to the session that made it, and t
 
         expect(upgradeEnforcerHook(root, () => upstream)).toBe("upgraded");
         const installed = fs.readFileSync(hookFile, "utf8");
-        expect(installed).toContain("nreki-enforcer:v11");
+        expect(installed).toContain("nreki-enforcer:v12");
         expect(installed).toContain("function onPostToolUse");
         expect(installed).not.toContain("receiptOwners");
         expect(upgradeEnforcerHook(root, () => upstream)).toBe("current");

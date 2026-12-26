@@ -1,3 +1,4 @@
+import { messageOf } from "./errors.js";
 /**
  * logger.ts — Lightweight stderr-only logger with structured output
  *
@@ -38,11 +39,19 @@ export const logger = {
     warn: (msg: string): void => {
         emit("WARN", msg);
     },
-    error: (msg: string, err?: unknown): void => {
-        const trace = err instanceof Error ? ` ${err.stack}` : (err ? ` ${err}` : "");
-        emit("ERROR", msg, trace || undefined);
+    error: (msg: string, err?: Error): void => {
+        emit("ERROR", msg, err && ` ${err.stack}`);
     },
     debug: (msg: string): void => {
         if (process.env.NREKI_DEBUG) emit("DEBUG", msg);
     },
 };
+
+/** Ends when `work` does. If it fails, `log` is told why: for work that nobody else waits for. */
+export async function logFailure<T>(work: Promise<T>, log: (msg: string) => void, what: string): Promise<void> {
+    try {
+        await work;
+    } catch (error) {
+        log(`${what}: ${messageOf(error)}`);
+    }
+}

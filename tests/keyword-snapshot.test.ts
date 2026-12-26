@@ -9,6 +9,8 @@ import { NrekiDB } from "../src/database.js";
 import { FlatKeywords } from "../src/search/keyword-flat.js";
 import { KeywordIndex } from "../src/search/keyword-index.js";
 import { signState } from "../src/utils/trust.js";
+import { numberIn, objectIn, textIn } from "./json-file.js";
+import { defined } from "./defined.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -98,9 +100,9 @@ it.each(["corrupt", "truncated", "unsigned", "other root", "version", "tokenizer
         if (kind === "version" || kind === "tokenizer") {
             // Correct signature but wrong format: verification alone is insufficient.
             const end = 68 + bytes.readUInt32LE(64);
-            const payload = JSON.parse(bytes.toString("utf8", 68, end));
-            if (kind === "version") payload.format++;
-            else payload.tokenizer = "x" + payload.tokenizer.slice(1);
+            const payload = objectIn(JSON.parse(bytes.toString("utf8", 68, end)));
+            if (kind === "version") payload.format = numberIn(payload, "format") + 1;
+            else payload.tokenizer = "x" + textIn(payload, "tokenizer").slice(1);
             expect(bytes.write(JSON.stringify(payload), 68)).toBe(end - 68);
             const hash = crypto.createHash("sha256").update(bytes.subarray(64)).digest("hex");
             bytes.write(signState("keyword-snapshot", hash), 0);
@@ -127,7 +129,7 @@ it("keeps multiple passages, ties, deletes, reinsertions and bigram scores acros
     live.insert(1, "pagar", "one.ts", ["saldo máximo", "pay invoice", "repeat repeat"]);
     live.insert(2, "pagar", "two.ts", ["pay invoice"]);
     live.insert(3, "pagar", "three.ts", ["invoice pay"]);
-    let restored = KeywordIndex.restore(live.freeze()!);
+    let restored = KeywordIndex.restore(live.freeze());
     const check = () => {
         for (const query of ["pagar", "pay invoice", "repeat", "saldo máximo"]) {
             expect(restored.searchPassages(query, 50)).toEqual(live.searchPassages(query, 50));
@@ -140,25 +142,14 @@ it("keeps multiple passages, ties, deletes, reinsertions and bigram scores acros
         index.insert(4, "pagar", "four.ts", ["pay invoice", "saldo máximo"]);
     }
     check();
-    restored = KeywordIndex.restore(restored.freeze()!);
+    restored = KeywordIndex.restore(restored.freeze());
     check();
 });
 
 it("ignores a temporary left by a process interrupted before publication", async () => {
     const { file, open, matches, build } = await fixture();
     fs.unlinkSync(file); // No previous generation to reuse.
-    const child = `
-        import { writeKeywords } from "./src/search/keyword-snapshot.ts";
-        import { KeywordIndex } from "./src/search/keyword-index.ts";
-        const index = new KeywordIndex();
-        index.insert(1, "interrupted", "pending.ts");
-        const writer = writeKeywords(process.argv[1], {
-            root: "test", owner: "test", schema: "test", generation: "test", rows: "test",
-        }, index.freeze(), () => true, () => false);
-        if (writer.next().done) process.exit(1);
-        process.exit(0); // Do not unwind the generator or publish the signature.
-    `;
-    execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", child, file], {
+    execFileSync(process.execPath, ["--import", "tsx", "tests/programs/stop-while-saving-keywords.ts", file], {
         cwd: new URL("../", import.meta.url), stdio: "pipe",
         env: { ...process.env, NREKI_SEMANTIC: "off", NREKI_VOYAGE_API_KEY: "", VOYAGE_API_KEY: "" },
     });
@@ -220,7 +211,7 @@ it("cancels an in-flight save when the committed revision changes", async () => 
     const db = await open();
     await db.prepareKeywordIndex();
     const previous = fs.readFileSync(file);
-    const identity = db["keywordOwner"]()!;
+    const identity = defined(db["keywordOwner"]());
     let current = true;
     const steps = writeKeywords(file, { ...identity, rows: "test" }, db["kwIndex"].freeze(), () => current, () => false);
     expect(steps.next().done).toBe(false);

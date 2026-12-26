@@ -35,6 +35,8 @@ import type { ChunkResult, RetrievalResult } from "../types-runners.js";
 import { isTestFile } from "../ground-truth.js";
 import { constructQuery } from "./query-construction.js";
 import { payloadTokens } from "../utils/tokenizer.js";
+import { messageOf } from "../../../src/utils/errors.js";
+import { onText } from "../../../src/utils/chunks.js";
 
 export const DEFAULT_AIDER_BINARY = path.join(
     ".venv-aider",
@@ -113,8 +115,8 @@ const defaultSpawnFn: AiderSpawnFn = (args, cwd, env) =>
             }
         }, AIDER_TIMEOUT_MS);
 
-        child.stdout.on("data", chunk => (stdout += chunk.toString("utf-8")));
-        child.stderr.on("data", chunk => (stderr += chunk.toString("utf-8")));
+        onText(child.stdout, text => { stdout += text; });
+        onText(child.stderr, text => { stderr += text; });
         child.on("error", err => {
             clearTimeout(timeout);
             resolve({ stdout: "", stderr: `spawn error: ${err.message}`, code: null, timedOut });
@@ -311,7 +313,7 @@ export async function runAider(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     }
 }

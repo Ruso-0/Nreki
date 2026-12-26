@@ -6,10 +6,12 @@
  */
 import fs from "fs";
 import path from "path";
+import { isJsonObject, type Json, type JsonObject, withoutPrototypeKeys } from "./utils/json.js";
 import { logger } from "./utils/logger.js";
 import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
 import { sawSymbol } from "./utils/qualified-name.js";
+import { messageOf } from "./utils/errors.js";
 
 export interface TypeDebtRecord {
     symbol: string;
@@ -33,6 +35,34 @@ export interface ChronosState {
     currentSessionId: number;
     globalTechDebt: number;
     files: Record<string, FileFragility>;
+}
+
+const numberIn = (value: Json | undefined): number => typeof value === "number" ? value : 0;
+
+function debtIn(value: Json): TypeDebtRecord | null {
+    if (!isJsonObject(value)) return null;
+    const { symbol, strictType, degradedType, sessionIntroduced } = value;
+    return typeof symbol === "string" && typeof strictType === "string" && typeof degradedType === "string"
+        ? { symbol, strictType, degradedType, sessionIntroduced: numberIn(sessionIntroduced) } : null;
+}
+
+/** The history that a file signed on this machine holds. A field that is not there counts as nothing yet. */
+function stateIn(saved: JsonObject): ChronosState {
+    const files: ChronosState["files"] = {};
+    for (const [file, data] of Object.entries(isJsonObject(saved.files) ? saved.files : {})) {
+        if (!isJsonObject(data)) continue;
+        files[file] = {
+            trips: numberIn(data.trips),
+            semanticErrors: numberIn(data.semanticErrors),
+            autoHeals: numberIn(data.autoHeals),
+            cfiScore: numberIn(data.cfiScore),
+            lastErrorPattern: typeof data.lastErrorPattern === "string" ? data.lastErrorPattern : null,
+            lastSessionTouched: numberIn(data.lastSessionTouched),
+            ...(Array.isArray(data.unpaidTypeDebts)
+                ? { unpaidTypeDebts: data.unpaidTypeDebts.map(debtIn).filter(debt => debt !== null) } : {}),
+        };
+    }
+    return { version: 1, currentSessionId: numberIn(saved.currentSessionId), globalTechDebt: numberIn(saved.globalTechDebt), files };
 }
 
 export class ChronosMemory {
@@ -63,14 +93,12 @@ export class ChronosMemory {
     private load(): ChronosState {
         if (fs.existsSync(this.dbPath)) {
             try {
-                const parsed = JSON.parse(fs.readFileSync(this.dbPath, "utf-8"), (k, v) => {
-                    if (k === "__proto__" || k === "constructor" || k === "prototype") return undefined;
-                    return v;
-                }) as ChronosState & { tag?: unknown };
-                const { tag, ...state } = parsed;
+                const parsed = JSON.parse(fs.readFileSync(this.dbPath, "utf-8"), withoutPrototypeKeys);
+                const signed: JsonObject = isJsonObject(parsed) ? parsed : {};
+                const { tag, ...state } = signed;
                 // Its symbol/type strings reach the agent in debt warnings: only
                 // a file signed on this machine is trusted (utils/trust.ts).
-                if (verifyState("chronos", JSON.stringify(state), tag)) return state as ChronosState;
+                if (verifyState("chronos", JSON.stringify(state), tag)) return stateIn(state);
                 const moved = quarantineFile(this.dbPath);
                 logger.warn(`[NREKI] ${this.dbPath} is not signed by this machine; file history starts fresh` +
                     (moved ? ` (old file moved to ${moved}).` : "."));
@@ -98,7 +126,7 @@ export class ChronosMemory {
             writeStateFile(this.projectRoot, this.dbPath, JSON.stringify(signed, null, 2));
         } catch (err) {
             // Runs from a timer: a throw here would be uncaught.
-            if (!this.persistWarned) logger.warn(`[NREKI] Chronos history not saved: ${(err as Error).message}`);
+            if (!this.persistWarned) logger.warn(`[NREKI] Chronos history not saved: ${messageOf(err)}`);
             this.persistWarned = true;
         }
     }

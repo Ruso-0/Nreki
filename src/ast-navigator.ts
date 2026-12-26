@@ -43,8 +43,6 @@ export interface ReferenceResult {
     context: string;
 }
 
-export type SymbolKind = "function" | "class" | "interface" | "type" | "variable" | "enum" | "method" | "any";
-
 // ─── Constants ──────────────────────────────────────────────────────
 
 const SUPPORTED_EXTENSIONS = new Set([
@@ -250,7 +248,7 @@ export async function findDefinition(
     projectRoot: string,
     parser: ASTParser,
     symbolName: string,
-    kind: SymbolKind = "any",
+    kind: string = "any",
     engine?: NrekiEngine,
 ): Promise<DefinitionResult[]> {
     if (!symbolName.trim()) return [];

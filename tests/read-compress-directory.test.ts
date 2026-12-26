@@ -13,44 +13,12 @@
  * (`nreki_navigate action:"outline" / "fast_grep" / "search"`).
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { handleCode, type RouterDependencies } from "../src/router.js";
-import { CircuitBreaker } from "../src/circuit-breaker.js";
-import { AstSandbox } from "../src/ast-sandbox.js";
-import { TokenMonitor } from "../src/monitor.js";
+import { routerParts } from "./router-parts.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
-
-function createMinimalDeps(tmpDir: string): RouterDependencies {
-    const mockEngine = {
-        initialize: vi.fn().mockResolvedValue(undefined),
-        getParser: vi.fn().mockReturnValue({
-            initialize: vi.fn().mockResolvedValue(undefined),
-            parse: vi.fn().mockResolvedValue({ chunks: [] }),
-            isSupported: vi.fn().mockReturnValue(true),
-        }),
-        getProjectRoot: vi.fn().mockReturnValue(tmpDir),
-        resolveImportSignatures: vi.fn().mockReturnValue([]),
-        compressFile: vi.fn().mockResolvedValue({
-            compressed: "", chunksFound: 0, originalSize: 0, compressedSize: 0, ratio: 1, tokensSaved: 0,
-        }),
-        compressFileAdvanced: vi.fn().mockResolvedValue({
-            compressed: "", originalSize: 0, compressedSize: 0, ratio: 1, tokensSaved: 0,
-            breakdown: { preprocessingReduction: 0, tokenFilterReduction: 0, structuralReduction: 0 },
-        }),
-        markFileRead: vi.fn(),
-        incrementAutoContext: vi.fn(),
-        logUsage: vi.fn(),
-    } as any;
-
-    return {
-        engine: mockEngine,
-        monitor: new TokenMonitor(),
-        sandbox: new AstSandbox(),
-        circuitBreaker: new CircuitBreaker(),
-    };
-}
 
 describe("nreki_code action:\"read\" — directory and missing-file guards", () => {
     let tmpDir: string;
@@ -58,7 +26,7 @@ describe("nreki_code action:\"read\" — directory and missing-file guards", () 
 
     beforeEach(() => {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-eisdir-"));
-        deps = createMinimalDeps(tmpDir);
+        deps = routerParts(tmpDir);
     });
 
     afterEach(() => {
@@ -73,7 +41,7 @@ describe("nreki_code action:\"read\" — directory and missing-file guards", () 
 
         expect(result.isError).toBe(true);
         expect(result.content[0].type).toBe("text");
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path is a directory/i);
         expect(text).toMatch(/nreki_navigate/);
         expect(text).not.toMatch(/EISDIR/i);
@@ -83,7 +51,7 @@ describe("nreki_code action:\"read\" — directory and missing-file guards", () 
         const result = await handleCode("read", { action: "read", path: "does/not/exist.ts" }, deps);
 
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path not found/i);
         expect(text).toMatch(/nreki_navigate/);
     });
@@ -95,7 +63,7 @@ describe("nreki_code action:\"compress\" — directory and missing-file guards",
 
     beforeEach(() => {
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-eisdir-c-"));
-        deps = createMinimalDeps(tmpDir);
+        deps = routerParts(tmpDir);
     });
 
     afterEach(() => {
@@ -110,7 +78,7 @@ describe("nreki_code action:\"compress\" — directory and missing-file guards",
 
         expect(result.isError).toBe(true);
         expect(result.content[0].type).toBe("text");
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path is a directory/i);
         expect(text).toMatch(/nreki_navigate/);
         expect(text).not.toMatch(/EISDIR/i);
@@ -120,7 +88,7 @@ describe("nreki_code action:\"compress\" — directory and missing-file guards",
         const result = await handleCode("compress", { action: "compress", path: "ghost.ts" }, deps);
 
         expect(result.isError).toBe(true);
-        const text = (result.content[0] as { text: string }).text;
+        const text = result.content[0].text;
         expect(text).toMatch(/Path not found/i);
     });
 });

@@ -1,24 +1,26 @@
 import { expect, it } from "vitest";
 import { NrekiDB, type FastGrepCacheRow } from "../src/database.js";
 import { FastGrepRAMCache } from "../src/search/fastgrep-cache.js";
+import { defined } from "./defined.js";
 
 it("invalidates one path without scanning unrelated slots after each append", () => {
     const cache = new FastGrepRAMCache();
     cache.appendChunks(Array.from({ length: 4096 }, (_, i): FastGrepCacheRow => [i + 1, `file${i}.ts`, "f", 1, "f()"]));
     let probes = 0;
-    const countReads = (array: string[]) => new Proxy(array, {
-        get(target, key, receiver) {
-            if (typeof key === "string" && /^\d+$/.test(key)) probes++;
-            return Reflect.get(target, key, receiver);
-        },
+    /** Counts every look at the rows of a column, from one on. */
+    const countReads = (column: string[], from: number): void => column.slice(from).forEach((text, i) => {
+        const row = { get text(): string { probes++; return text; }, set text(next: string) { text = next; } };
+        Object.defineProperty(column, from + i, defined(Object.getOwnPropertyDescriptor(row, "text")));
     });
-    cache.paths = countReads(cache.paths);
-    cache.rawCodes = countReads(cache.rawCodes);
+    countReads(cache.paths, 0);
+    countReads(cache.rawCodes, 0);
     for (let i = 0; i < 16; i++) {
         const file = `file${i}.ts`;
         cache.tombstoneByPath(file);
         cache.tombstoneByPath(file);
         cache.appendChunks([[5000 + i, file, "g", 1, "g()"]]);
+        countReads(cache.paths, 4096 + i);
+        countReads(cache.rawCodes, 4096 + i);
         expect(cache.slotsByFile().get(file)).toEqual([4096 + i]);
     }
     expect(cache.tombstoneCount).toBe(16);

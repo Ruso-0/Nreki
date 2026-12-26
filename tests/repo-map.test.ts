@@ -16,6 +16,7 @@ import path from "path";
 import os from "os";
 import { ASTParser } from "../src/parser.js";
 import { generateRepoMap, repoMapToText, computePageRank } from "../src/repo-map.js";
+import { defined } from "./defined.js";
 
 /** Same byte-identical comparator used in repo-map.ts */
 const stableCompare = (a: string, b: string): number =>
@@ -143,7 +144,7 @@ describe("Repo Map Generation", () => {
     it("should extract exports correctly", async () => {
         const map = await generateRepoMap(testDir, parser);
 
-        const authEntry = map.entries.find(e => e.filePath === "src/auth.ts")!;
+        const authEntry = defined(map.entries.find(e => e.filePath === "src/auth.ts"));
         expect(authEntry).toBeDefined();
         expect(authEntry.exports).toContain("AuthConfig");
         expect(authEntry.exports).toContain("AuthService");
@@ -151,7 +152,7 @@ describe("Repo Map Generation", () => {
         // Should NOT include non-exported function
         expect(authEntry.exports).not.toContain("internalHelper");
 
-        const dbEntry = map.entries.find(e => e.filePath === "src/database.ts")!;
+        const dbEntry = defined(map.entries.find(e => e.filePath === "src/database.ts"));
         expect(dbEntry.exports).toContain("QueryResult");
         expect(dbEntry.exports).toContain("connect");
         expect(dbEntry.exports).toContain("query");
@@ -160,18 +161,18 @@ describe("Repo Map Generation", () => {
     it("should extract imports correctly", async () => {
         const map = await generateRepoMap(testDir, parser);
 
-        const authEntry = map.entries.find(e => e.filePath === "src/auth.ts")!;
+        const authEntry = defined(map.entries.find(e => e.filePath === "src/auth.ts"));
         expect(authEntry.imports).toContain("express");
         expect(authEntry.imports).toContain("./database.js");
 
-        const dbEntry = map.entries.find(e => e.filePath === "src/database.ts")!;
+        const dbEntry = defined(map.entries.find(e => e.filePath === "src/database.ts"));
         expect(dbEntry.imports).toContain("./auth.js");
     });
 
     it("should extract function signatures", async () => {
         const map = await generateRepoMap(testDir, parser);
 
-        const authEntry = map.entries.find(e => e.filePath === "src/auth.ts")!;
+        const authEntry = defined(map.entries.find(e => e.filePath === "src/auth.ts"));
         // Should have signatures for the class and exported function
         expect(authEntry.signatures.length).toBeGreaterThan(0);
 
@@ -184,7 +185,7 @@ describe("Repo Map Generation", () => {
     it("should handle empty files", async () => {
         const map = await generateRepoMap(testDir, parser);
 
-        const emptyEntry = map.entries.find(e => e.filePath === "src/empty.ts")!;
+        const emptyEntry = defined(map.entries.find(e => e.filePath === "src/empty.ts"));
         expect(emptyEntry).toBeDefined();
         expect(emptyEntry.lineCount).toBe(1); // empty file has 1 line
         expect(emptyEntry.exports).toEqual([]);
@@ -195,7 +196,7 @@ describe("Repo Map Generation", () => {
     it("should handle files with no exports", async () => {
         const map = await generateRepoMap(testDir, parser);
 
-        const noExportEntry = map.entries.find(e => e.filePath === "src/no-exports.ts")!;
+        const noExportEntry = defined(map.entries.find(e => e.filePath === "src/no-exports.ts"));
         expect(noExportEntry).toBeDefined();
         expect(noExportEntry.exports).toEqual([]);
         // Should still have signatures for the private functions
@@ -206,8 +207,8 @@ describe("Repo Map Generation", () => {
         const map = await generateRepoMap(testDir, parser);
 
         // auth.ts imports from database.ts and database.ts imports from auth.ts
-        const authEntry = map.entries.find(e => e.filePath === "src/auth.ts")!;
-        const dbEntry = map.entries.find(e => e.filePath === "src/database.ts")!;
+        const authEntry = defined(map.entries.find(e => e.filePath === "src/auth.ts"));
+        const dbEntry = defined(map.entries.find(e => e.filePath === "src/database.ts"));
 
         expect(authEntry.imports).toContain("./database.js");
         expect(dbEntry.imports).toContain("./auth.js");
@@ -313,8 +314,8 @@ describe("Repo Map Text Rendering", () => {
         // Metadata in footer should use plain numbers, not locale-formatted (e.g., no commas in "1,234")
         const metadataMatch = text.match(/Files: (\d+) \| Lines: (\d+) \| lambda2: [\d.]+/);
         expect(metadataMatch).not.toBeNull();
-        expect(Number(metadataMatch![1])).toBe(map.totalFiles);
-        expect(Number(metadataMatch![2])).toBe(map.totalLines);
+        expect(Number(defined(metadataMatch)[1])).toBe(map.totalFiles);
+        expect(Number(defined(metadataMatch)[2])).toBe(map.totalLines);
     });
 });
 
@@ -339,10 +340,10 @@ describe("PageRank Architecture Scoring", () => {
 
         // core.ts should score higher than util.ts despite similar inDegree
         // because its importers (service-a, service-b) are themselves imported
-        expect(scores.get("core.ts")).toBeGreaterThan(scores.get("util.ts")!);
+        expect(scores.get("core.ts")).toBeGreaterThan(defined(scores.get("util.ts")));
 
         // Leaf files should have the lowest scores
-        expect(scores.get("leaf-1.ts")).toBeLessThan(scores.get("service-a.ts")!);
+        expect(scores.get("leaf-1.ts")).toBeLessThan(defined(scores.get("service-a.ts")));
     });
 
     it("should handle empty file list", () => {
@@ -370,7 +371,7 @@ describe("PageRank Architecture Scoring", () => {
             for (let j = 0; j < numImports; j++) {
                 const target = Math.floor(Math.random() * 1000);
                 if (target !== i) {
-                    importedBy.get(files[target])!.add(files[i]);
+                    defined(importedBy.get(files[target])).add(files[i]);
                 }
             }
         }

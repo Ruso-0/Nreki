@@ -16,6 +16,7 @@
 
 import { beforeAll, describe, expect, it } from "vitest";
 import { ASTParser } from "../src/parser.js";
+import { defined } from "./defined.js";
 
 describe("Header routing (.h grammar activation)", () => {
     let parser: ASTParser;
@@ -50,9 +51,9 @@ int point_distance(Point *a, Point *b);
         const point = result.chunks.find(c => c.symbolName === "Point");
 
         expect(init).toBeDefined();
-        expect(init!.nodeType).toBe("func");
+        expect(defined(init).nodeType).toBe("func");
         expect(dist).toBeDefined();
-        expect(dist!.nodeType).toBe("func");
+        expect(defined(dist).nodeType).toBe("func");
         expect(point).toBeDefined();
     });
 
@@ -62,7 +63,7 @@ int point_distance(Point *a, Point *b);
         const klass = result.chunks.find(c => c.symbolName === "Data");
 
         expect(klass).toBeDefined();
-        expect(klass!.nodeType).toBe("class");
+        expect(defined(klass).nodeType).toBe("class");
     });
 
     it("routes C++ headers to C++ grammar and captures classes", async () => {
@@ -77,7 +78,7 @@ public:
         expect(result.chunks.length).toBeGreaterThanOrEqual(1);
         const klass = result.chunks.find(c => c.symbolName === "Greeter");
         expect(klass).toBeDefined();
-        expect(klass!.nodeType).toBe("class");
+        expect(defined(klass).nodeType).toBe("class");
     });
 
     it("routes namespace headers to C++ grammar and captures inner class", async () => {
@@ -93,7 +94,7 @@ public:
         expect(result.chunks.length).toBeGreaterThanOrEqual(1);
         const klass = result.chunks.find(c => c.symbolName === "Helper");
         expect(klass).toBeDefined();
-        expect(klass!.nodeType).toBe("class");
+        expect(defined(klass).nodeType).toBe("class");
     });
 
     it("does not crash on malformed headers", async () => {
@@ -108,7 +109,7 @@ public:
         const fn = result.chunks.find(c => c.symbolName === "process");
 
         expect(fn).toBeDefined();
-        expect(fn!.consumes).toBeUndefined();
-        expect(fn!.produces).toBeUndefined();
+        expect(defined(fn).consumes).toBeUndefined();
+        expect(defined(fn).produces).toBeUndefined();
     });
 });

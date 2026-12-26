@@ -8,7 +8,9 @@
     },
     "include": [
         "src/**/*",
-        "tests/**/*.ts"
+        "tests/**/*.ts",
+        "scripts/**/*.ts",
+        "vitest.config.ts"
     ],
     "exclude": [
         "node_modules",

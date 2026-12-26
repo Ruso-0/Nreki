@@ -36,7 +36,7 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
         private readonly confirmIn?: (dir: string) => ConfirmContent,
     ) {
         super();
-        void this.initialize().catch(error => this.fail(error));
+        void this.reportFailure(this.initialize());
     }
 
     private async initialize(): Promise<void> {
@@ -50,8 +50,12 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
         this.schedule();
     }
 
-    private fail(error: Error): void {
-        if (!this.closed && this.listenerCount("error")) this.emit("error", error);
+    private async reportFailure(work: Promise<void>): Promise<void> {
+        try {
+            await work;
+        } catch (error) {
+            if (!this.closed && this.listenerCount("error")) this.emit("error", error instanceof Error ? error : new Error(String(error)));
+        }
     }
 
     private notify(event: Event, file: string): void {
@@ -190,7 +194,7 @@ export class WindowsWatcher extends EventEmitter<FSWatcherEventMap> {
     private schedule(): void {
         if (this.running || this.closed || !this.pending.size) return;
         this.running = true;
-        void this.drain().catch(error => this.fail(error)).finally(() => {
+        void this.reportFailure(this.drain()).finally(() => {
             this.running = false;
             this.schedule();
         });

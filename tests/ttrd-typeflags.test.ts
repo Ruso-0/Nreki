@@ -10,6 +10,7 @@ import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { defined } from "./defined.js";
 
 let tmpDir: string;
 let kernel: NrekiKernel;
@@ -83,8 +84,8 @@ describe("TTRD TypeFlags scoring", () => {
         }]);
         expect(r2.safe).toBe(true);
         expect(r2.regressions).toBeDefined();
-        expect(r2.regressions!.length).toBeGreaterThan(0);
-        expect(r2.regressions![0].symbol).toBe("getUser");
+        expect(defined(r2.regressions).length).toBeGreaterThan(0);
+        expect(defined(r2.regressions)[0].symbol).toBe("getUser");
 
         await kernel.rollbackAll();
     });
@@ -133,7 +134,7 @@ describe("TTRD TypeFlags scoring", () => {
         }]);
         expect(result.safe).toBe(true);
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.some(r => r.symbol === "getUser")).toBe(true);
+        expect(defined(result.regressions).some(r => r.symbol === "getUser")).toBe(true);
         await kernel.rollbackAll();
     });
 
@@ -166,7 +167,7 @@ describe("TTRD TypeFlags scoring", () => {
         expect(result.safe).toBe(true);
         // Structural collapse: typed wrapper destroyed, result is bare any
         expect(result.regressions).toBeDefined();
-        expect(result.regressions!.some(r => r.symbol === "Result")).toBe(true);
+        expect(defined(result.regressions).some(r => r.symbol === "Result")).toBe(true);
         await kernel.rollbackAll();
     });
 });

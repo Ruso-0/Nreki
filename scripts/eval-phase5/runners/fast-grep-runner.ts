@@ -28,6 +28,7 @@ import { constructQuery } from "./query-construction.js";
 import { NrekiEngine } from "../../../src/engine.js";
 import { payloadTokens } from "../utils/tokenizer.js";
 import { readFileChunk } from "../utils/chunks.js";
+import { messageOf } from "../../../src/utils/errors.js";
 
 export const FAST_GREP_DEFAULT_LIMIT = 50;
 
@@ -142,7 +143,7 @@ export async function runFastGrep(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     } finally {
         if (drv.dispose) {

@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { SpectralMath, type SparseEdge } from "../../src/kernel/spectral-topology.js";
 import { vonNeumannEntropy } from "../../src/spectral/vonNeumann.js";
 import { normalizedEigengap } from "../../src/spectral/eigengap.js";
+import { defined } from "../defined.js";
 
 describe("Lanczos-PRO canonical topologies", () => {
     it("Clique K_5 combinatorial: λ₂ = 5.0", () => {
@@ -11,7 +12,7 @@ describe("Lanczos-PRO canonical topologies", () => {
         }
         const res = SpectralMath.analyzeTopology(5, edges, false);
         expect(res.fiedler).toBeDefined();
-        expect(res.fiedler!).toBeCloseTo(5.0, 6);
+        expect(defined(res.fiedler)).toBeCloseTo(5.0, 6);
     });
 
     it("Ring N=10 combinatorial: λ₂ = 2 - 2cos(2π/10)", () => {
@@ -19,14 +20,14 @@ describe("Lanczos-PRO canonical topologies", () => {
         for (let i = 0; i < 10; i++) edges.push({ u: i, v: (i + 1) % 10, weight: 1 });
         const res = SpectralMath.analyzeTopology(10, edges, false);
         const expected = 2 - 2 * Math.cos(2 * Math.PI / 10);
-        expect(res.fiedler!).toBeCloseTo(expected, 6);
+        expect(defined(res.fiedler)).toBeCloseTo(expected, 6);
     });
 
     it("Star K_{1,4} normalized: λ₂ = 1.0", () => {
         const edges: SparseEdge[] = [];
         for (let i = 1; i < 5; i++) edges.push({ u: 0, v: i, weight: 1.0 });
         const res = SpectralMath.analyzeTopology(5, edges, true);
-        expect(res.fiedler!).toBeCloseTo(1.0, 6);
+        expect(defined(res.fiedler)).toBeCloseTo(1.0, 6);
     });
 
     it("Clique K_5 normalized: λ₂ = 5/4 = 1.25", () => {
@@ -35,7 +36,7 @@ describe("Lanczos-PRO canonical topologies", () => {
             for (let j = i + 1; j < 5; j++) edges.push({ u: i, v: j, weight: 1.0 });
         }
         const res = SpectralMath.analyzeTopology(5, edges, true);
-        expect(res.fiedler!).toBeCloseTo(1.25, 6);
+        expect(defined(res.fiedler)).toBeCloseTo(1.25, 6);
     });
 
     it("Disconnected components: λ₂ = 0", () => {
@@ -44,7 +45,7 @@ describe("Lanczos-PRO canonical topologies", () => {
             { u: 2, v: 3, weight: 1.0 }
         ];
         const res = SpectralMath.analyzeTopology(4, edges, false);
-        expect(res.fiedler!).toBeCloseTo(0.0, 5);
+        expect(defined(res.fiedler)).toBeCloseTo(0.0, 5);
     });
 
     it("N > 25000 opt-out: fiedler undefined", () => {

@@ -20,6 +20,8 @@ import { isTestFile } from "../ground-truth.js";
 import { constructQuery } from "./query-construction.js";
 import { payloadTokens } from "../utils/tokenizer.js";
 import { readFileChunk } from "../utils/chunks.js";
+import { messageOf } from "../../../src/utils/errors.js";
+import { onText } from "../../../src/utils/chunks.js";
 
 /**
  * rg --type filters scoping search to JS/TS source. Note: ripgrep's
@@ -58,8 +60,8 @@ const defaultSpawnFn: RgSpawnFn = (args, cwd) =>
         const child = spawn(resolveRgBinary(), args, { cwd, shell: false });
         let stdout = "";
         let stderr = "";
-        child.stdout.on("data", chunk => (stdout += chunk.toString("utf-8")));
-        child.stderr.on("data", chunk => (stderr += chunk.toString("utf-8")));
+        onText(child.stdout, text => { stdout += text; });
+        onText(child.stderr, text => { stderr += text; });
         child.on("error", err => {
             // ENOENT = rg not on PATH. Surface via stderr so caller
             // can produce a clear RetrievalResult.error.
@@ -199,7 +201,7 @@ export async function runRipgrep(
             retrieved_chunks: [],
             latency_ms: Date.now() - startedAt,
             token_cost: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-            error: (e as Error).message,
+            error: messageOf(e),
         };
     }
 }

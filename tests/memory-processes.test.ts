@@ -10,14 +10,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { NrekiDB } from "../src/database.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleMemorize } from "../src/handlers/guard.js";
-import { applyContextHeartbeat, type RouterDependencies } from "../src/router.js";
+import { applyContextHeartbeat } from "../src/router.js";
+import { partsOf } from "./router-parts.js";
+import { jsonAt } from "../src/utils/json.js";
 
 const repoRoot = path.resolve(__dirname, "..");
 const tsxCli = path.join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs");
@@ -35,11 +36,9 @@ describe("memory and the index between NREKI processes", () => {
             cwd: repoRoot, encoding: "utf8", timeout: 90_000,
         });
         expect(run.status, run.stderr).toBe(0);
-        const reply: unknown = JSON.parse(run.stdout);
-        if (typeof reply !== "object" || reply === null || !("text" in reply) || typeof reply.text !== "string") {
-            throw new Error(`unexpected reply: ${run.stdout}`);
-        }
-        return { text: reply.text, isError: "isError" in reply && reply.isError === true };
+        const reply = JSON.parse(run.stdout), said = jsonAt(reply, "text");
+        if (typeof said !== "string") throw new Error(`unexpected reply: ${run.stdout}`);
+        return { text: said, isError: jsonAt(reply, "isError") === true };
     };
     /** Runs `during` once, in the middle of this process publishing an image onto .nreki.db. */
     const whilePublishing = (during: () => void) => {
@@ -106,7 +105,10 @@ describe("memory and the index between NREKI processes", () => {
     it("never takes the index lock from a live holder however long it has held it, and takes a dead holder's at once", async () => {
         const marker = path.join(root, "holding");
         const holder = spawn(process.execPath, [tsxCli, helper, "hold-index", root, dbPath, marker], { cwd: repoRoot, stdio: "ignore" });
-        const exited = once(holder, "exit");
+        const exited = new Promise<void>((resolve, reject) => {
+            holder.once("error", reject);
+            holder.once("exit", () => resolve());
+        });
         try {
             await vi.waitFor(() => expect(fs.existsSync(marker)).toBe(true), { timeout: 60_000, interval: 50 });
             const db = new NrekiDB(dbPath, root);
@@ -138,10 +140,10 @@ describe("memory and the index between NREKI processes", () => {
             const [reader, writer] = engines;
             await reader.initialize();
             await writer.initialize();
-            const saved = await handleMemorize({ action: "memorize", text: "noted by the other server" }, { engine: writer } as RouterDependencies);
+            const saved = await handleMemorize({ action: "memorize", text: "noted by the other server" }, partsOf(writer));
             expect(saved.content[0].text).toContain("## Memory Saved");
             vi.spyOn(reader, "getUsageStats").mockReturnValue({ total_input: 60_000, total_output: 60_000, total_saved: 0, tool_calls: 1 });
-            const deps = { engine: reader, circuitBreaker: new CircuitBreaker(), pressure: 0 } as RouterDependencies;
+            const deps = partsOf(reader, { circuitBreaker: new CircuitBreaker(), pressure: 0 });
             const response = applyContextHeartbeat("search", { content: [{ type: "text", text: "results" }] }, deps);
             expect(response.content[0].text).toContain("noted by the other server");
         } finally {

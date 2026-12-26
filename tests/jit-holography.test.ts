@@ -78,7 +78,7 @@ describe("JIT Holography", () => {
             "main.ts": `import { User } from "./types";\nconst u: User = { name: "a", age: 1 };`,
         });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         // types.ts is prunable → fileExists should return false (hidden)
         const typesPath = toPosix(path.resolve(dir, "types.ts"));
@@ -92,7 +92,7 @@ describe("JIT Holography", () => {
             "types.ts": `export interface User { name: string; age: number; }`,
         });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         // First classify the .ts by asking about it
         const typesTs = toPosix(path.resolve(dir, "types.ts"));
@@ -108,7 +108,7 @@ describe("JIT Holography", () => {
             "types.ts": `export interface User { name: string; age: number; }`,
         });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         // Trigger JIT classify
         const typesTs = toPosix(path.resolve(dir, "types.ts"));
@@ -128,7 +128,7 @@ describe("JIT Holography", () => {
             "service.ts": `export function create(name: string) { return { name }; }`,
         });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         const servicePath = toPosix(path.resolve(dir, "service.ts"));
         expect(host.fileExists(servicePath)).toBe(true);
@@ -140,7 +140,7 @@ describe("JIT Holography", () => {
             "service.ts": `export function create(name: string) { return { name }; }`,
         });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         const servicePath = toPosix(path.resolve(dir, "service.ts"));
         // Trigger classify
@@ -155,7 +155,7 @@ describe("JIT Holography", () => {
             "types.ts": `export interface User { name: string; }`,
         });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         const typesPath = toPosix(path.resolve(dir, "types.ts"));
         host.fileExists(typesPath);
@@ -175,7 +175,7 @@ describe("JIT Holography", () => {
         kernel.setJitParser(parser, tsLanguage);
         kernel.setJitClassifier(classifyAndGenerateShadow);
         kernel.boot(dir, "project"); // Not hologram
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         const typesPath = toPosix(path.resolve(dir, "types.ts"));
         // In project mode, .ts should always be visible
@@ -189,11 +189,11 @@ describe("JIT Holography", () => {
             "main.ts": `import { User } from "./types";\nconst u: User = { name: "a" };`,
         });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         // Simulate setting edit target (like interceptAtomicBatch does)
         const typesPath = toPosix(path.resolve(dir, "types.ts"));
-        (kernel as any).currentEditTargets.add(typesPath);
+        kernel["currentEditTargets"].add(typesPath);
 
         // Should bypass JIT and show real .ts
         expect(host.fileExists(typesPath)).toBe(true);
@@ -206,7 +206,7 @@ describe("JIT Holography", () => {
             "c.ts": `export function noReturn() { return 1; }`,
         });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         expect(kernel.getJitCacheSize()).toBe(0);
 
@@ -252,7 +252,7 @@ describe("JIT Holography", () => {
 
         dir = createTempProject({ "types.ts": content });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         // Trigger JIT
         const typesTs = toPosix(path.resolve(dir, "types.ts"));
@@ -280,7 +280,7 @@ describe("JIT Holography", () => {
         }));
 
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         const tsxPath = toPosix(path.resolve(dir, "component.tsx"));
         host.fileExists(tsxPath); // trigger classification
@@ -298,7 +298,7 @@ describe("JIT Holography", () => {
             "main.ts": `import { User } from "./types";\nexport const u: User = { name: "a" };`,
         });
         const kernel = bootJitKernel(dir);
-        const host = (kernel as any).host;
+        const host = kernel.host;
 
         // Trigger JIT classification for both files
         const typesTs = toPosix(path.resolve(dir, "types.ts"));
@@ -309,10 +309,10 @@ describe("JIT Holography", () => {
         expect(cacheBefore).toBe(2);
 
         // Verify types.ts shadow exists before rollback
-        expect((kernel as any).prunedTsLookup.has(typesTs)).toBe(true);
+        expect(kernel["prunedTsLookup"].has(typesTs)).toBe(true);
 
         // Simulate an in-flight edit on main.ts (like interceptAtomicBatch does)
-        (kernel as any).currentEditTargets.add(mainTs);
+        kernel["currentEditTargets"].add(mainTs);
 
         // Snapshot cache size before rollback
         const sizeBefore = kernel.getJitCacheSize();
@@ -322,7 +322,7 @@ describe("JIT Holography", () => {
         await kernel.rollbackAll();
 
         // Cache preserved for types.ts (disk didn't change, classification valid)
-        expect((kernel as any).jitClassifiedCache.has(typesTs)).toBe(true);
+        expect(kernel["jitClassifiedCache"].has(typesTs)).toBe(true);
         // Cache size >= what we had before (updateProgram may re-classify more files)
         // The key invariant: we did NOT clear() the entire cache (would have been 0 before updateProgram)
         expect(kernel.getJitCacheSize()).toBeGreaterThanOrEqual(sizeBefore - 1);

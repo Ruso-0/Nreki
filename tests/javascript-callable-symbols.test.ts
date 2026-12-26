@@ -10,7 +10,8 @@ import { handleOutline, handleSearch } from "../src/handlers/navigate.js";
 import { handleCompress } from "../src/handlers/code/read.js";
 import { handleEngram } from "../src/handlers/guard.js";
 import { batchSemanticEdit, semanticEdit } from "../src/semantic-edit.js";
-import type { RouterDependencies } from "../src/router.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
 
 const source = [
     "const req = {};",
@@ -60,7 +61,7 @@ describe("JavaScript callable bindings", () => {
             "req", "res", "body", "req.get", "req.protocol", "res.send", "sendfile",
             "first", "second", "View.prototype.resolve", 'exports["encoded-name"]', "module.exports",
         ]);
-        const chain = chunks.find(c => c.symbolName === "req.get")!;
+        const chain = defined(chunks.find(c => c.symbolName === "req.get"));
         expect(chain.aliases).toEqual(["get", "req.header", "header"]);
         expect(chain).toMatchObject({ nodeType: "func", startLine: 4, endLine: 7 });
         expect(source.slice(chain.startIndex, chain.endIndex)).toBe(chain.rawCode);
@@ -109,7 +110,7 @@ describe("JavaScript callable bindings", () => {
         const filePath = fixture("request.cjs");
         const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
         engines.push(engine);
-        const deps = { engine } as RouterDependencies;
+        const deps = partsOf(engine);
         await engine.ensureIndexed();
         const exact = await engine.getChunksBySymbolExact("req.header");
         expect(exact).toHaveLength(1);
@@ -137,7 +138,7 @@ describe("JavaScript callable bindings", () => {
         const file = fixture("request.cjs");
         const engine = new NrekiEngine({ dbPath: path.join(root, ".nreki.db"), watchPaths: [root] });
         engines.push(engine);
-        const deps = { engine } as RouterDependencies;
+        const deps = partsOf(engine);
         await engine.ensureIndexed();
         const rule = "ASSERT Match case-insensitive HTTP header names.";
         const anchored = await handleEngram({ action: "engram", path: file, symbol: "req.header", text: rule }, deps);

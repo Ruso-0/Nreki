@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
+import { firstReturned } from "./first-returned.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -30,7 +31,7 @@ it("detaches the exported image after writing and reopens the signed index", asy
     const { db, open } = await fixture();
     const exported = vi.spyOn(db["db"], "export");
     db.save();
-    expect(exported.mock.results[0].value.byteLength).toBe(0);
+    expect(firstReturned(exported).byteLength).toBe(0);
     expect(db.chunkCount()).toBe(1);
     db.close();
     const fresh = await open();
@@ -54,7 +55,7 @@ it("releases a failed export and leaves the previous file and error intact", asy
     });
     expect(() => db.save()).toThrow("simulated disk full");
     fail.mockRestore();
-    expect(exported.mock.results[0].value.byteLength).toBe(0);
+    expect(firstReturned(exported).byteLength).toBe(0);
     expect(fs.readFileSync(file).equals(original)).toBe(true);
     expect(fs.readdirSync(root).some(f => f.endsWith(".tmp"))).toBe(false);
     db.save();

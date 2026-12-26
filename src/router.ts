@@ -19,6 +19,7 @@
  */
 
 import path from "path";
+import type { Json } from "./utils/json.js";
 import { safePath } from "./utils/path-jail.js";
 import { getPinnedText } from "./pin-memory.js";
 
@@ -41,11 +42,11 @@ import { sessionMemory } from "./session-memory.js";
 
 // ─── Types (consumed by handlers via `import type`) ─────────────────
 
-export interface McpToolResponse {
-    [key: string]: unknown;
+/** A type and not an interface: the answers of the SDK may have more fields, and only a type fits there as it is. */
+export type McpToolResponse = {
     content: Array<{ type: "text"; text: string }>;
     isError?: boolean;
-}
+};
 
 export interface RouterDependencies {
     engine: NrekiEngine;
@@ -68,6 +69,9 @@ export interface RouterDependencies {
         reviewed?: number; reviewedWithErrors?: number;
     };
 }
+
+/** What `context` takes of them. The engine is enough: the rest records what it showed. */
+export type ContextDependencies = Pick<RouterDependencies, "engine" | "sessionOutput" | "clientInfo" | "enforcer" | "chronos">;
 
 /** Flat params for nreki_navigate (replaces target + options bag). */
 export interface NavigateParams {
@@ -104,7 +108,7 @@ export interface NavigateParams {
     /** fast_grep: aggregate hits across the full index by matched value ("match"), file ("file"), or count only ("count"). */
     group_by?: string;
     /** context: strings the caller would grep for (an array, or one string separated by `|`). */
-    terms?: unknown;
+    terms?: Json;
 }
 
 /** Flat params for nreki_code (replaces path + options bag). */
@@ -353,7 +357,7 @@ export async function handleNavigate(
                 isError: true,
             };
     }
-    if (!response!.isError && deps.enforcer) {
+    if (!response.isError && deps.enforcer) {
         deps.enforcer.registerSuccess("nreki_navigate", action, params);
     }
     return applyContextHeartbeat(action, response, deps);
@@ -434,7 +438,7 @@ export async function handleCode(
         }
         if (enforceRes.blocked) {
             return {
-                content: [{ type: "text" as const, text: enforceRes.errorText! }],
+                content: [{ type: "text" as const, text: enforceRes.errorText }],
                 isError: true,
             };
         }
@@ -475,7 +479,7 @@ export async function handleCode(
             };
         }
     }
-    if (!response!.isError && deps.enforcer) {
+    if (!response.isError && deps.enforcer) {
         deps.enforcer.registerSuccess("nreki_code", action, params);
     }
     return applyContextHeartbeat(action, response, deps);

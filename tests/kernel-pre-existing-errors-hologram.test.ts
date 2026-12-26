@@ -21,6 +21,7 @@ import Parser from "web-tree-sitter";
 import { fileURLToPath } from "url";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import { classifyAndGenerateShadow } from "../src/hologram/shadow-generator.js";
+import type { JsonObject } from "../src/utils/json.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmDir = path.join(__dirname, "..", "wasm");
@@ -36,7 +37,7 @@ beforeAll(async () => {
     );
 });
 
-function createProject(files: Record<string, string>, tsconfigOpts: Record<string, unknown>): string {
+function createProject(files: Record<string, string>, tsconfigOpts: JsonObject): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-holo-pre-"));
     for (const [filePath, content] of Object.entries(files)) {
         const full = path.join(dir, filePath);

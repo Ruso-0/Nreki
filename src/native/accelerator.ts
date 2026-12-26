@@ -24,6 +24,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { logger } from "../utils/logger.js";
 import { isMultilineRegexPattern, RegexMatchLimitExceeded, type RegexMatch } from "../utils/regex-worker.js";
+import { messageOf } from "../utils/errors.js";
 
 /** The addon's abiVersion(): one built for another NREKI version is not loaded. */
 const ABI_VERSION = 2;
@@ -46,18 +47,18 @@ interface NativeBinding {
     dotTopK(matrix: Int8Array, dim: number, query: Float64Array, k: number): { indices: number[]; scores: number[] };
 }
 
-function isBinding(mod: unknown): mod is NativeBinding {
-    if (typeof mod !== "object" || mod === null) return false;
-    const m = mod as Record<string, unknown>;
-    return typeof m.abiVersion === "function" && typeof m.RegexScanner === "function" && typeof m.dotTopK === "function";
-}
+/** What an addon has. One built for another NREKI version may lack any of it. */
+export type Addon = Partial<NativeBinding>;
+
+const isBinding = (addon: Addon | null): addon is NativeBinding =>
+    typeof addon?.abiVersion === "function" && typeof addon.RegexScanner === "function" && typeof addon.dotTopK === "function";
 
 /** The addon's file name for this platform, as napi-rs names it. */
 export function addonFileName(platform: string = process.platform, arch: string = process.arch): string {
     let abi = "";
     if (platform === "win32") abi = "-msvc";
     if (platform === "linux") {
-        const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
+        const report: { header?: { glibcVersionRuntime?: string } } | undefined = process.report?.getReport();
         abi = report?.header?.glibcVersionRuntime ? "-gnu" : "-musl";
     }
     return `nreki-core.${platform}-${arch}${abi}.node`;
@@ -80,11 +81,12 @@ function loadBinding(): NativeBinding | null {
     } catch {
         return null; // not built for this platform
     }
-    let mod: unknown;
+    let mod: Addon | null;
     try {
-        mod = createRequire(import.meta.url)(file);
+        const load: (addon: string) => Addon | null = createRequire(import.meta.url);
+        mod = load(file);
     } catch (err) {
-        logger.warn(`Native accelerator ${file} failed to load (JavaScript runs): ${err instanceof Error ? err.message : String(err)}`);
+        logger.warn(`Native accelerator ${file} failed to load (JavaScript runs): ${messageOf(err)}`);
         return null;
     }
     if (isBinding(mod) && mod.abiVersion() === ABI_VERSION) {
@@ -110,7 +112,7 @@ export function nativeBackend(): "rust-napi" | "js-fallback" {
 /** Sets of UTF-16 code units: sorted, disjoint [first, last] ranges within the BMP. */
 type CodeSet = ReadonlyArray<readonly [number, number]>;
 
-function codeSet(ranges: Iterable<readonly [number, number]>): CodeSet {
+function codeSet(ranges: Iterable<readonly [number, number], void, void>): CodeSet {
     const out: Array<[number, number]> = [];
     for (const [lo, hi] of [...ranges].sort((a, b) => a[0] - b[0])) {
         const last = out[out.length - 1];

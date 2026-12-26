@@ -8,6 +8,7 @@
 
 import fs from "fs";
 import path from "path";
+import { isJsonObject, type Json } from "./utils/json.js";
 import { logger } from "./utils/logger.js";
 import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
@@ -45,16 +46,13 @@ function getPinsPath(projectRoot: string): string {
 function loadPins(projectRoot: string): PinnedRule[] {
     const pinsPath = getPinsPath(projectRoot);
     if (!fs.existsSync(pinsPath)) return [];
-    let raw: unknown;
+    let signed: Json;
     try {
-        raw = JSON.parse(fs.readFileSync(pinsPath, "utf-8"));
+        signed = JSON.parse(fs.readFileSync(pinsPath, "utf-8"));
     } catch {
         return [];
     }
-    const signed = raw !== null && typeof raw === "object" && !Array.isArray(raw)
-        ? raw as { pins?: unknown; tag?: unknown }
-        : null;
-    if (!signed || !Array.isArray(signed.pins) || !verifyState("pins", JSON.stringify(signed.pins), signed.tag)) {
+    if (!isJsonObject(signed) || !Array.isArray(signed.pins) || !verifyState("pins", JSON.stringify(signed.pins), signed.tag)) {
         const moved = quarantineFile(pinsPath);
         if (moved) fs.rmSync(pinsPath, { force: true });
         logger.warn(
@@ -64,10 +62,19 @@ function loadPins(projectRoot: string): PinnedRule[] {
         );
         return [];
     }
+    return signed.pins.map(pinIn).filter(pin => pin !== null);
+}
+
+const SOURCES: ReadonlyArray<PinnedRule["source"]> = ["user", "claude", "agent"];
+
+/** The rule that an item of the file is; null when a field of it is missing or is something else. */
+function pinIn(item: Json): PinnedRule | null {
     // A9: Prevent prototype pollution
-    return (signed.pins as unknown[]).filter((item: unknown): item is PinnedRule =>
-        typeof item === "object" && item !== null && !Object.hasOwn(item as object, "__proto__")
-    );
+    if (!isJsonObject(item) || Object.hasOwn(item, "__proto__")) return null;
+    const { id, text, createdAt } = item;
+    const source = SOURCES.find(name => name === item.source);
+    return typeof id === "string" && typeof text === "string" && typeof createdAt === "number" && source !== undefined
+        ? { id, text, createdAt, source } : null;
 }
 
 function savePins(projectRoot: string, pins: PinnedRule[]): void {
@@ -81,13 +88,13 @@ function savePins(projectRoot: string, pins: PinnedRule[]): void {
  * addPin applies (length, empty, control characters, blocked patterns, NFKC,
  * XML escaping): a quarantined file cannot smuggle in a rule addPin refuses (S-03).
  */
-export function adoptPins(projectRoot: string, candidates: ReadonlyArray<{ text: unknown }>): { adopted: number; rejected: string[] } {
+export function adoptPins(projectRoot: string, candidates: ReadonlyArray<{ text: string }>): { adopted: number; rejected: string[] } {
     const pins = loadPins(projectRoot);
     const known = new Set(pins.map(p => p.text));
     const rejected: string[] = [];
     let adopted = 0;
     for (const c of candidates) {
-        const text = typeof c.text === "string" ? c.text.trim() : "";
+        const text = c.text.trim();
         if (text.length === 0 || text.length > MAX_PIN_LENGTH) {
             rejected.push(`length ${text.length} (max ${MAX_PIN_LENGTH})`);
             continue;

@@ -1,20 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { regexCandidate } from "../src/search/regex-prefilter.js";
 import { findRegexMatchesInChunk } from "../src/utils/regex-worker.js";
+import { defined } from "./defined.js";
 
 describe("regexCandidate", () => {
     it("requires only literals shared by every possible match of a branch", () => {
-        const call = regexCandidate("(?:read|write)File\\s*\\(|unlinkSync\\(", "m")!;
+        const call = defined(regexCandidate("(?:read|write)File\\s*\\(|unlinkSync\\(", "m"));
         expect(call("writeFile (")).toBe(true);
         expect(call("unlinkSync(")).toBe(true);
         expect(call("File(")).toBe(false);
         expect(call("read(")).toBe(false);
         expect(call("writeFile")).toBe(false);
         expect(call("(File ... read")).toBe(true); // The scanner checks order and adjacency.
-        const optional = regexCandidate("pre(?:fix|\\d+)?X+end", "")!;
+        const optional = defined(regexCandidate("pre(?:fix|\\d+)?X+end", ""));
         expect(optional("preXXend")).toBe(true);
         expect(optional("preend")).toBe(false);
-        const mixed = regexCandidate("(foo|\\d+)tail", "")!;
+        const mixed = defined(regexCandidate("(foo|\\d+)tail", ""));
         expect(mixed("9tail")).toBe(true);
         expect(mixed("foo")).toBe(false);
     });
@@ -28,12 +29,12 @@ describe("regexCandidate", () => {
 
     it("never treats a user quantifier, character class or alternation as executable filter syntax", () => {
         for (const flag of ["u", "iu", "v", "q", "ii"]) expect(regexCandidate("foo", flag)).toBeNull();
-        const metacharacters = regexCandidate("\\.\\*\\(a\\+\\)\\+\\|\\[Z\\]", "i")!;
+        const metacharacters = defined(regexCandidate("\\.\\*\\(a\\+\\)\\+\\|\\[Z\\]", "i"));
         expect(metacharacters(".*(A+)+|[z]")).toBe(true);
         expect(metacharacters("AAAZ")).toBe(false);
-        expect(regexCandidate("a{4294967295}b", "m")!("ab")).toBe(true);
-        expect(regexCandidate("(?:a|b)".repeat(60), "")!("a")).toBe(true);
-        expect(regexCandidate("(?<!bad)good(?!no)", "")!("good")).toBe(true);
+        expect(defined(regexCandidate("a{4294967295}b", "m"))("ab")).toBe(true);
+        expect(defined(regexCandidate("(?:a|b)".repeat(60), ""))("a")).toBe(true);
+        expect(defined(regexCandidate("(?<!bad)good(?!no)", ""))("good")).toBe(true);
     });
 
     it.each([
@@ -44,7 +45,7 @@ describe("regexCandidate", () => {
         ["\\xzz", "xzz"], ["\\377", "ÿ"], ["\\u0000", "\0"], ["\\uFEFF", "\uFEFF"],
     ])("matches the JS interpretation of %j under /i", (source, text) => {
         expect(findRegexMatchesInChunk(source, "i", text).matches.length).toBeGreaterThan(0);
-        const filter = regexCandidate(source, "i")!;
+        const filter = defined(regexCandidate(source, "i"));
         expect(filter(text)).toBe(true);
         expect(filter("")).toBe(false);
     });
@@ -60,7 +61,7 @@ const atoms: [string, string][] = [
     ["\\uD800", "\ud800"], ["\\uDC00", "\udc00"],
 ];
 
-function* patterns(): Generator<[string, string]> {
+function* patterns(): Generator<[string, string], void, void> {
     for (const [a, x] of atoms) for (const [b, y] of atoms) {
         yield [a + b, x + y];
         yield [a + "|" + b, y];

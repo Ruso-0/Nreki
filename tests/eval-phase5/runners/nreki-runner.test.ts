@@ -12,7 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 vi.mock("../../../src/compressor-foveal.js", () => ({
-    tfcCompress: vi.fn(),
+    tfcCompress: vi.fn<typeof tfcCompress>(),
 }));
 
 import {
@@ -22,7 +22,7 @@ import {
     NREKI_TOP_MAX_CROSS_FILE,
 } from "../../../scripts/eval-phase5/runners/nreki-runner.js";
 import { tfcCompress } from "../../../src/compressor-foveal.js";
-import type { NrekiEngine } from "../../../src/engine.js";
+import { NrekiEngine } from "../../../src/engine.js";
 import type { SearchResult } from "../../../src/engine-types.js";
 import type { PolyBenchTask } from "../../../scripts/eval-phase5/types.js";
 
@@ -78,25 +78,20 @@ interface StubEngineConfig {
 }
 
 function makeStubEngine(cfg: StubEngineConfig): NrekiEngine {
-    const stub = {
-        initialize: vi.fn().mockResolvedValue(undefined),
-        hasIndexedFiles: vi.fn().mockReturnValue(true),
-        indexDirectory: vi.fn().mockResolvedValue({ indexed: 0, skipped: 0, errors: 0 }),
-        search: vi.fn(async () => {
-            if (cfg.searchThrows) throw cfg.searchThrows;
-            return cfg.hits;
-        }),
-        isMarkovBlanketEnabled: vi.fn().mockReturnValue(cfg.mbf),
-        shutdown: vi.fn(),
-        // Methods that tfcCompress / other call paths might touch -- not
-        // exercised because we mock tfcCompress, but kept so the engine
-        // satisfies the type at runtime if any pass-through occurs.
-        getParser: vi.fn(),
-    } as unknown as NrekiEngine;
-    return stub;
+    // A real engine that never opens its index: every answer that the runner asks for is given here.
+    const engine = new NrekiEngine({ dbPath: path.join(REPO_ROOT, ".nreki.db"), watchPaths: [REPO_ROOT], enableMarkovBlanket: cfg.mbf });
+    vi.spyOn(engine, "initialize").mockResolvedValue(undefined);
+    vi.spyOn(engine, "hasIndexedFiles").mockReturnValue(true);
+    vi.spyOn(engine, "indexDirectory").mockResolvedValue({ indexed: 0, skipped: 0, errors: 0 });
+    vi.spyOn(engine, "search").mockImplementation(async () => {
+        if (cfg.searchThrows) throw cfg.searchThrows;
+        return cfg.hits;
+    });
+    vi.spyOn(engine, "shutdown").mockReturnValue(undefined);
+    return engine;
 }
 
-const tfcMock = tfcCompress as unknown as ReturnType<typeof vi.fn>;
+const tfcMock = vi.mocked(tfcCompress);
 
 function mockTfcSuccess(compressed = "FOVEAL_PAYLOAD"): void {
     tfcMock.mockResolvedValue({
@@ -107,8 +102,10 @@ function mockTfcSuccess(compressed = "FOVEAL_PAYLOAD"): void {
             compressedSize: compressed.length,
             ratio: 0.5,
             tokensSaved: 100,
+            delivered: [{ start: 1, body: compressed }],
             zones: {
                 foveas: ["Foo"],
+                qualifiedFoveas: ["Foo"],
                 localParafovea: 1,
                 externalParafovea: 0,
                 upstream: 0,
@@ -245,8 +242,7 @@ describe("runNREKI", () => {
         });
         await runNREKI(mkTask("Foo"), REPO_ROOT, 1, { engine });
         expect(tfcMock).toHaveBeenCalledTimes(1);
-        const opts = tfcMock.mock.calls[0][4];
-        expect(opts.maxCrossFile).toBe(0);
+        expect(tfcMock.mock.calls[0][4]?.maxCrossFile).toBe(0);
     });
 
     it("enableMarkovBlanket=true -> tfcCompress invoked with maxCrossFile=NREKI_TOP_MAX_CROSS_FILE", async () => {
@@ -257,8 +253,7 @@ describe("runNREKI", () => {
         });
         await runNREKI(mkTask("Foo"), REPO_ROOT, 1, { engine });
         expect(tfcMock).toHaveBeenCalledTimes(1);
-        const opts = tfcMock.mock.calls[0][4];
-        expect(opts.maxCrossFile).toBe(NREKI_TOP_MAX_CROSS_FILE);
+        expect(tfcMock.mock.calls[0][4]?.maxCrossFile).toBe(NREKI_TOP_MAX_CROSS_FILE);
     });
 
     it("topMaxCrossFile option overrides the default when MBF is on", async () => {
@@ -268,7 +263,7 @@ describe("runNREKI", () => {
             hits: [mkSearchResult("src/foo.ts", "export class Foo {}")],
         });
         await runNREKI(mkTask("Foo"), REPO_ROOT, 1, { engine, topMaxCrossFile: 25 });
-        expect(tfcMock.mock.calls[0][4].maxCrossFile).toBe(25);
+        expect(tfcMock.mock.calls[0][4]?.maxCrossFile).toBe(25);
     });
 
     it("pre-built engine (options.engine) is NOT shut down by the runner", async () => {
@@ -278,7 +273,7 @@ describe("runNREKI", () => {
             hits: [mkSearchResult("src/foo.ts", "export class Foo {}")],
         });
         await runNREKI(mkTask("Foo"), REPO_ROOT, 1, { engine });
-        expect((engine.shutdown as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+        expect(engine.shutdown).not.toHaveBeenCalled();
     });
 
     it("tfcCompress returning kind:not_found -> fallback to rawCode (no crash)", async () => {
@@ -365,13 +360,13 @@ describe("runNREKI", () => {
             mbf: true,
             hits: [mkSearchResult("src/foo.ts", "export class Foo {}")],
         });
-        const stubEngine = engine as unknown as Record<string, unknown>;
-        stubEngine.getAllTypeNames = vi.fn().mockReturnValue(["Foo"]);
-        stubEngine.getChunksByConsumedType = vi.fn().mockReturnValue([]);
-        stubEngine.getChunksByProducedType = vi.fn().mockReturnValue([1]);
-        stubEngine.getChunksByIds = vi.fn().mockImplementation(
-            (ids: number[]) => ids.map(() => ({ path: path.join(REPO_ROOT, "src/foo.ts") })),
-        );
+        vi.spyOn(engine, "getAllTypeNames").mockReturnValue(["Foo"]);
+        vi.spyOn(engine, "getChunksByConsumedType").mockReturnValue([]);
+        vi.spyOn(engine, "getChunksByProducedType").mockReturnValue([1]);
+        vi.spyOn(engine, "getChunksByIds").mockImplementation(ids => ids.map(id => ({
+            id, path: path.join(REPO_ROOT, "src/foo.ts"), symbol_name: "Foo", node_type: "class_declaration",
+            shorthand: "class Foo", raw_code: "export class Foo {}", start_line: 1, end_line: 1, start_index: 0, end_index: 19,
+        })));
         const res = await runNREKI(mkTask("Foo"), REPO_ROOT, 1, { engine });
         expect(res.metadata).toBeDefined();
         expect(res.metadata?.ts_files_count).toBe(2);
@@ -388,8 +383,7 @@ describe("runNREKI", () => {
             mbf: true,
             hits: [mkSearchResult("src/foo.ts", "export class Foo {}")],
         });
-        const stubEngine = engine as unknown as Record<string, unknown>;
-        stubEngine.getAllTypeNames = vi.fn(() => { throw new Error("ledger blew up"); });
+        vi.spyOn(engine, "getAllTypeNames").mockImplementation(() => { throw new Error("ledger blew up"); });
         const res = await runNREKI(mkTask("Foo"), REPO_ROOT, 1, { engine });
         // Retrieval still succeeds.
         expect(res.error).toBeUndefined();

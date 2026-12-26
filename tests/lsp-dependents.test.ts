@@ -24,13 +24,14 @@ import { handleEdit, handleBatchEdit } from "../src/handlers/code/edit.js";
 import { ASTParser } from "../src/parser.js";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import type { RouterDependencies } from "../src/router.js";
+import { editingParts } from "./router-parts.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mockServerPath = path.resolve(__dirname, "mock-lsp-server.ts");
 const tsxCli = path.resolve(__dirname, "..", "node_modules", "tsx", "dist", "cli.mjs");
 
 const cleanups: Array<() => void | Promise<void>> = [];
-afterEach(async () => { while (cleanups.length > 0) await cleanups.pop()!(); });
+afterEach(async () => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) await clean(); });
 
 function tmp(prefix: string, files: Record<string, string> = {}): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -331,24 +332,8 @@ beforeAll(async () => {
     await sandbox.initialize();
 });
 
-function routerDeps(dir: string, kernel: NrekiKernel | undefined, mode: string, graph: Record<string, string[]>): RouterDependencies {
-    return {
-        engine: {
-            initialize: async () => {},
-            getProjectRoot: () => dir,
-            getParser: () => parser,
-            expectInternalEdit: vi.fn(),
-            cancelInternalEdit: vi.fn(),
-            invalidateCachedGraph: vi.fn(),
-            logUsage: vi.fn(),
-            findDependents: async (rel: string) => graph[rel.replace(/\\/g, "/")] ?? [],
-            getDependencyGraph: async () => ({ importedBy: new Map(), inDegree: new Map(), tiers: new Map() }),
-        },
-        sandbox,
-        kernel,
-        nrekiMode: mode,
-    } as unknown as RouterDependencies;
-}
+const routerDeps = (dir: string, kernel: NrekiKernel | undefined, nrekiMode: RouterDependencies["nrekiMode"], graph: Record<string, string[]>): RouterDependencies =>
+    editingParts(dir, { parser, sandbox }, graph, { kernel, nrekiMode });
 
 const textOf = (r: { content: Array<{ text?: string }> }) => r.content.map(c => c.text ?? "").join("\n");
 
@@ -497,7 +482,8 @@ describe("formatErrorList / formatBlastRadius", () => {
         const coverage = (f: string) => f.endsWith(".py") ? { backend: "lsp" as const, languageId: "python" }
             : f.endsWith(".js") ? { backend: null }
             : { backend: "typescript" as const, outsideProgram: f.includes("excluded") };
-        const kernel = { getSemanticCoverage: coverage } as unknown as NrekiKernel;
+        const kernel = new NrekiKernel();
+        vi.spyOn(kernel, "getSemanticCoverage").mockImplementation(coverage);
         const deps = ["a.ts", "b.ts", "excluded/c.ts", "d.js", "e.py"];
 
         expect([...verifiedImporters(deps, { kernelRan: false, kernel, mode: "project", injected: deps })]).toEqual([]);

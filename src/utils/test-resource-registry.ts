@@ -11,6 +11,6 @@ interface TestResourceGlobal {
 }
 
 export function registerTestResource(resource: TestDisposable): void {
-    const globalWithRegistry = globalThis as typeof globalThis & TestResourceGlobal;
+    const globalWithRegistry: typeof globalThis & TestResourceGlobal = globalThis;
     globalWithRegistry.__NREKI_REGISTER_TEST_RESOURCE__?.(resource);
 }

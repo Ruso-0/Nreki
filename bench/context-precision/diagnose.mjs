@@ -3,31 +3,37 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { get_encoding } from "tiktoken";
-import { score, shown } from "./report.mjs";
+import { z } from "zod";
+import { Gold, Row, score, shown } from "./report.mjs";
+
+// The first lab saved the same rows, without relations.
+/** @typedef {z.infer<typeof Row>["A"]} Answer */
+/** @typedef {"top1" | "top3" | "anyCode" | "anyNamed" | "allNamed"} Quality */
 
 const group = process.argv[2];
 assert(["pilot", "main"].includes(group));
 const root = "D:/Nreki/.nreki/plan";
-const read = (file, previous = false) => fs.readFileSync(path.join(root, previous ? "context-precision" : "context-precision-v2", group + file), "utf8");
-const rows = read(".ndjson").trim().split("\n").map(JSON.parse);
-const old = new Map(read(".ndjson", true).trim().split("\n").map(JSON.parse).map(r => [r.id, r]));
-const gold = JSON.parse(read("-gold.json"));
+const read = (/** @type {string} */ file, previous = false) => fs.readFileSync(path.join(root, previous ? "context-precision" : "context-precision-v2", group + file), "utf8");
+const rows = read(".ndjson").trim().split("\n").map(line => Row.parse(JSON.parse(line)));
+const old = new Map(read(".ndjson", true).trim().split("\n").map(line => Row.parse(JSON.parse(line))).map(r => [r.id, r]));
+const gold = Gold.parse(JSON.parse(read("-gold.json")));
 assert.equal(rows.length, group === "main" ? 92 : 8);
-const totals = values => {
+const totals = (/** @type {number[]} */ values) => {
     const sorted = values.toSorted((a,b) => a-b);
-    const quantile = p => +sorted[Math.ceil(p*sorted.length)-1].toFixed(4);
+    const quantile = (/** @type {number} */ p) => +sorted[Math.ceil(p*sorted.length)-1].toFixed(4);
     return { n: values.length, p50: quantile(.5), p95: quantile(.95), max: quantile(1),
         total: +sorted.reduce((a,b) => a+b, 0).toFixed(4) };
 };
 const encoder = get_encoding("o200k_base");
-const cost = text => encoder.encode_ordinary(text).length;
+const cost = (/** @type {string} */ text) => encoder.encode_ordinary(text).length;
 try {
     const metrics = rows.map(row => {
         const first = old.get(row.id);
-        assert(first.input === row.input);
-        const evaluate = response => score(response, gold[row.id], cost);
+        assert(first?.input === row.input);
+        const evaluate = (/** @type {Answer} */ response) => score(response, gold[row.id], cost);
         const a = evaluate(row.A), b = evaluate(row.B), prevA = evaluate(first.A), prevB = evaluate(first.B);
         const timings = row.B.relations;
+        assert(row.A.relations && row.C.relations && timings, "Row without relations: " + row.id);
         assert.equal(row.A.relations.length + row.C.relations.length, 0);
         const text = row.B.text, fence = "\x60\x60\x60";
         const code = text.startsWith(fence) && text.lastIndexOf(fence) > 0
@@ -39,12 +45,18 @@ try {
             eligible: shown(text).map(place => ({ hit: gold[row.id].includes(place.file), first: place.first, last: place.last })),
             graph: text.includes("dependency graph (still building)") };
     });
+    /** @type {Quality[]} */
     const quality = ["top1","top3","anyCode","anyNamed","allNamed"];
     const wins = Object.fromEntries(quality.map(k => [k, {
         baseChanged: metrics.filter(r => r.prevA[k] !== r.a[k]).length,
         winVsV1: metrics.filter(r => !r.prevB[k] && r.b[k]).length,
         lossVsV1: metrics.filter(r => r.prevB[k] && !r.b[k]).length,
     }]));
+    /** @type {{ group: string, wins: typeof wins, lostFirstInV1: number, recoveredFirst: number,
+     *   full: ReturnType<typeof totals>, fenced: ReturnType<typeof totals>, bodyEstimate: ReturnType<typeof totals>,
+     *   ramMs: ReturnType<typeof totals>, noRamPass: number, overOrEqual1ms: number, rewarded: number, graph: number,
+     *   pilot?: { id: string, positions: (typeof metrics)[number]["eligible"], tokens: number, fenced: number,
+     *     raw: number, ramMs: number, passages: number | undefined, boosts: number }[] }} */
     const result = {
         group, wins,
         lostFirstInV1: metrics.filter(r => r.prevA.top1 && !r.prevB.top1).length,

@@ -28,24 +28,31 @@ import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as fs from "node:fs/promises";
 import { loadPolyBenchVerified, DEFAULT_CSV_PATH } from "./eval-phase5/polybench-loader.js";
+import { taskAnswer } from "./eval-phase5/task-messages.js";
+import { onText } from "../src/utils/chunks.js";
 
 const TARGETS = [
     "mui__material-ui-11451",
     "mui__material-ui-22696",
     "mui__material-ui-42412",
 ];
+/** @type {import("./eval-phase5/task-worker-body.js").ReportRunnerName[]} */
 const RUNNERS_LIST = [
     "fast_grep", "ripgrep", "bm25", "nreki-mbf-off", "nreki-mbf-on",
 ];
+/** @typedef {import("./eval-phase5/task-worker-body.js").TaskBodyInput} TaskBodyInput */
+/** @typedef {import("./eval-phase5/task-worker-body.js").TaskBodyOutput} TaskBodyOutput */
 const WORKSPACE = ".eval-phase5-cache";
 const BOOTSTRAP_PATH = fileURLToPath(
     new URL("./eval-phase5/task-worker-bootstrap.mjs", import.meta.url),
 );
 
 // Overflow-warning capture (cheap, single boolean check per write).
+/** @type {string[]} */
 const overflowWarnings = [];
 const originalStdoutWrite = process.stdout.write.bind(process.stdout);
 const originalStderrWrite = process.stderr.write.bind(process.stderr);
+/** @param {(chunk: string | Uint8Array) => boolean} orig @returns {(chunk: string | Uint8Array) => boolean} */
 function makeSpy(orig) {
     return chunk => {
         const text = typeof chunk === "string"
@@ -65,6 +72,9 @@ function snap() {
     return process.memoryUsage();
 }
 
+/** @typedef {{ output: TaskBodyOutput | undefined, exitCode: number | null, signal: NodeJS.Signals | null, error: Error | undefined, wallMs: number }} ChildRun */
+
+/** @param {TaskBodyInput} input @returns {Promise<ChildRun>} */
 function runTaskInChild(input) {
     return new Promise(resolve => {
         const startedAt = Date.now();
@@ -72,23 +82,27 @@ function runTaskInChild(input) {
             stdio: ["ignore", "pipe", "pipe", "ipc"],
         });
         // Discard child output but watch for overflow warnings.
-        child.stdout?.on("data", chunk => {
-            const text = chunk.toString("utf-8");
+        onText(child.stdout, text => {
             if (text.includes("too many references") || text.includes("max 65535")) {
                 overflowWarnings.push(`[child stdout] ${text.slice(0, 200)}`);
             }
         });
-        child.stderr?.on("data", chunk => {
-            const text = chunk.toString("utf-8");
+        onText(child.stderr, text => {
             if (text.includes("too many references") || text.includes("max 65535")) {
                 overflowWarnings.push(`[child stderr] ${text.slice(0, 200)}`);
             }
         });
 
+        /** @type {TaskBodyOutput | undefined} */
         let captured;
+        /** @type {Error | undefined} */
         let childError;
-        child.once("message", msg => { captured = msg; });
-        child.once("error", err => { childError = err; });
+        child.once("message", message => {
+            const answer = taskAnswer.safeParse(message);
+            if (answer.success) captured = answer.data;
+            else childError = answer.error;
+        });
+        child.once("error", (/** @type {Error} */ err) => { childError = err; });
         child.once("exit", (code, signal) => {
             resolve({
                 output: captured,
@@ -110,6 +124,7 @@ process.stdout.write(`[bare] gc available: ${typeof globalThis.gc === "function"
 const baseline = snap();
 process.stdout.write(`[bare] baseline rss=${baseline.rss} external=${baseline.external}\n`);
 
+/** @type {{ task: string, exitCode: number | null, signal: NodeJS.Signals | null, wallMs: number, rssBefore: number, rssAfter: number, rssDelta: number, externalBefore: number, externalAfter: number, externalDelta: number, crashError: string | null }[]} */
 const perTask = [];
 
 for (let ti = 0; ti < TARGETS.length; ti++) {
@@ -160,6 +175,7 @@ process.stdout.write = makeSpy(originalStdoutWrite); // reattach so any late pos
 
 // === Verdict emission (after final snap is locked in) ===
 
+/** @param {number} bytes */
 function mb(bytes) { return (bytes / 1024 / 1024).toFixed(1); }
 
 const totalDriftMB = (finalSnap.rss - baseline.rss) / 1024 / 1024;

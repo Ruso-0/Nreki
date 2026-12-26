@@ -7,10 +7,12 @@ import { NrekiEngine } from "../src/engine.js";
 import { handleContext } from "../src/handlers/context-pack.js";
 import { searchTerms } from "../src/handlers/context-terms.js";
 import { readContextList } from "./context-list-reader.js";
-import type { NavigateParams, RouterDependencies } from "../src/router.js";
+import type { NavigateParams } from "../src/router.js";
 import { KeywordIndex, splitPassages } from "../src/search/keyword-index.js";
 import { SessionOutput } from "../src/session-output.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
+import { defined } from "./defined.js";
+import { partsOf } from "./router-parts.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
@@ -28,7 +30,7 @@ async function project(files: Record<string, string>) {
     await engine.indexDirectory(root);
     const sessionOutput = new SessionOutput();
     const ask = async (params: Partial<NavigateParams>) =>
-        (await handleContext({ action: "context", ...params }, { engine, sessionOutput } as RouterDependencies)).content[0].text;
+        (await handleContext({ action: "context", ...params }, partsOf(engine, { sessionOutput }))).content[0].text;
     return { root, engine, sessionOutput, write, ask };
 }
 
@@ -239,7 +241,7 @@ describe("context with terms", () => {
         write("src/pages/ComplaintsPage.tsx", edited); // the watcher has not seen it yet
         const text = await ask({ query: "validate the tax number", terms: ["form.ruc"] });
         expect(text).toContain("'El RUC no es valido'");
-        const [, first, last] = /\/\/ src\/pages\/ComplaintsPage\.tsx:L(\d+)-L(\d+)/.exec(text)!.map(Number);
+        const [, first, last] = defined(/\/\/ src\/pages\/ComplaintsPage\.tsx:L(\d+)-L(\d+)/.exec(text)).map(Number);
         expect(text).toContain(edited.split("\n").slice(first - 1, last).join("\n"));
         expect(text).not.toContain("receipt");
     });
@@ -481,7 +483,7 @@ describe("experimental context list", () => {
         const terms = ["ERR-4099", "ERR-5987"];
         for (const token_budget of [300, 600, 8000]) {
             const text = await ask({ query, terms, token_budget });
-            expect(named(text)).toEqual(expect.arrayContaining([alert, other]));
+            for (const file of [alert, other]) expect(named(text)).toContain(file);
             expect(estimateTokens(text)).toBeLessThanOrEqual(token_budget);
             expect(text).not.toContain("longFakePassword");
         }
@@ -511,7 +513,7 @@ describe("experimental context list", () => {
             const text = await ask({ query: "Corregir el aviso de error del modulo", terms: [term] });
             const { names, omitted } = readContextList(text);
             expect(omitted).toBeGreaterThan(0);
-            expect(named(text)).toEqual(expect.arrayContaining([...files]));
+            for (const file of files) expect(named(text)).toContain(file);
             expect(names).toHaveLength(new Set(names).size);
         }
     });

@@ -3,6 +3,7 @@ import path from "path";
 import fs from "fs";
 import os from "os";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
+import { defined } from "./defined.js";
 
 describe("Bug 1: Path normalization in Circuit Breaker", () => {
     it("should treat relative and absolute paths as the same file", () => {
@@ -53,9 +54,9 @@ describe("Bug 3: Plaintext fallback for unsupported languages", () => {
 
         // Should NOT be null - should have indexed as plaintext
         expect(result).not.toBeNull();
-        expect(result!.chunks.length).toBeGreaterThan(0);
-        expect(result!.chunks[0].nodeType).toBe("file");
-        expect(result!.chunks[0].rawCode).toContain("fn main()");
+        expect(defined(result).chunks.length).toBeGreaterThan(0);
+        expect(defined(result).chunks[0].nodeType).toBe("file");
+        expect(defined(result).chunks[0].rawCode).toContain("fn main()");
 
         // Cleanup
         engine.shutdown();

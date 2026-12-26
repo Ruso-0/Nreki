@@ -14,11 +14,41 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { z } from "zod";
+
+/** @typedef {{ name: string, prompt: string, files: (fixed: boolean) => Record<string, string>, verify: (cwd: string) => boolean }} Task */
+/** @typedef {"native" | "nreki" | "reference"} Arm */
+/** @typedef {ReturnType<typeof describeBuild>} Build */
+/** @typedef {ReturnType<typeof metrics> & { ms: number, passed: boolean }} Trial */
+
+// What is read of the stream-json events of Claude Code. A part of another shape counts as absent: one odd event must not
+// lose a paid session.
+/** @template {z.ZodType} Type @param {Type} type */
+const lax = (type) => type.optional().catch(undefined);
+const Part = lax(z.object({
+    type: lax(z.string()), id: lax(z.string()), name: lax(z.string()), input: lax(z.record(z.string(), z.json())),
+    is_error: lax(z.json()), tool_use_id: lax(z.string()),
+    content: lax(z.union([z.string(), z.array(lax(z.object({ text: lax(z.string()) })))])),
+}));
+const Event = lax(z.object({
+    type: lax(z.string()), subtype: lax(z.string()), hook_event: lax(z.string()), hook_id: lax(z.string()),
+    mcp_servers: lax(z.array(lax(z.object({ name: lax(z.string()), status: lax(z.string()) })))),
+    message: lax(z.object({ id: lax(z.string()), content: lax(z.array(Part)) })),
+    is_error: lax(z.json()), num_turns: lax(z.number()), total_cost_usd: lax(z.number()),
+    usage: lax(z.object({ input_tokens: lax(z.number()), output_tokens: lax(z.number()),
+        cache_read_input_tokens: lax(z.number()), cache_creation_input_tokens: lax(z.number()) })),
+}));
+/** @typedef {{ id: string, name: string, input: Record<string, import("../src/utils/json.js").Json> | undefined }} ToolUse */
+const Answer = z.object({ adjustment: z.number(), line: z.number() });
+const McpConfig = z.object({ mcpServers: z.record(z.string(), z.object({ args: z.array(z.string()), env: z.record(z.string(), z.string()) })) });
+const Settings = z.object({ hooks: z.object({ PreToolUse: z.array(z.json()) }) });
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const tsc = path.join(repo, "node_modules", "typescript", "bin", "tsc");
+const checks = path.join(repo, "scripts", "benchmark-agent-checks.mjs");
 const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
 const node = process.execPath;
+/** @type {Task[]} */
 const tasks = [
     {
         name: "typescript-refactor",
@@ -44,15 +74,12 @@ const tasks = [
         name: "large-javascript",
         prompt: "Fix tierFor so a value equal to the threshold qualifies for the upper tier. Keep the lookup table and all other behavior.",
         files(fixed) {
-            const rows = Array.from({ length: 6000 }, (_, i) => `  ${i + 100},`);
+            const rows = Array.from({ length: 6000 }, (/** @type {undefined} */ _, i) => `  ${i + 100},`);
             rows.splice(3719, 0, "];", `export function tierFor(value, threshold) { return value ${fixed ? ">=" : ">"} threshold ? 2 : 1; }`, "export const remaining = [");
             return { "tiers.mjs": ["export const first = [", ...rows, "];"].join("\n") };
         },
         verify(cwd) {
-            return succeeds(node, ["--input-type=module", "-e",
-                'import {first,remaining,tierFor} from "./tiers.mjs"; ' +
-                'if ([...first,...remaining].length !== 6000 || ![...first,...remaining].every((x,i)=>x===i+100) || ' +
-                '[9,10,11].map(x=>tierFor(x,10)).join() !== "1,2,2") process.exit(1);'], cwd);
+            return succeeds(node, [checks, "tiers"], cwd);
         },
     },
     {
@@ -67,13 +94,11 @@ const tasks = [
             };
         },
         verify(cwd) {
-            const read = name => fs.readFileSync(path.join(cwd, name), "utf8");
+            const read = (/** @type {string} */ name) => fs.readFileSync(path.join(cwd, name), "utf8");
             return /<button\b[^>]*\bclass=["']gallery__open["']/.test(read("index.html"))
                 && /\.gallery__open\s*\{[^}]*color:\s*blue\b/.test(read("gallery.css"))
                 && ["index.html", "gallery.css", "gallery.js"].every(name => !read(name).includes("gallery__button"))
-                && succeeds(node, ["-e", 'let open=false; global.document={body:{classList:{add:n=>open=n==="open"}},' +
-                    'querySelector:s=>s===".gallery__open"?{addEventListener:(e,fn)=>e==="click"&&fn()}:null};' +
-                    'require("./gallery.js"); if(!open)process.exit(1);'], cwd);
+                && succeeds(node, [checks, "gallery"], cwd);
         },
     },
     {
@@ -86,6 +111,7 @@ const tasks = [
 
 // Synthetic C export inspected as text. No compiler or native module is involved.
 // Keep this trial opt-in so existing commands launch the same number of model sessions.
+/** @type {string[]} */
 const exportLines = [];
 for (let k = 0; k < 48; k++) {
     const name = k === 32 ? "quote_invoice" : `quote_table_${k}`;
@@ -98,6 +124,7 @@ for (let k = 0; k < 48; k++) {
 const exportSource = exportLines.join("\n");
 const adjustment = 32 * 257 + 217;
 const returnLine = exportLines.indexOf(`        return cents + ${adjustment};`) + 1;
+/** @type {Task} */
 const exportTask = {
     name: "c-export",
     prompt: 'Inspect pricing.c without changing it. In quote_invoice, how much is added to cents for region 217? Write answer.json with two numbers, "adjustment" and "line", the 1-based line of the return statement.',
@@ -106,44 +133,55 @@ const exportTask = {
     },
     verify(cwd) {
         try {
-            const answer = JSON.parse(fs.readFileSync(path.join(cwd, "answer.json"), "utf8").replace(/^\uFEFF/, ""));
-            return answer?.adjustment === adjustment && answer.line === returnLine
+            const answer = Answer.parse(JSON.parse(fs.readFileSync(path.join(cwd, "answer.json"), "utf8").replace(/^\uFEFF/, "")));
+            return answer.adjustment === adjustment && answer.line === returnLine
                 && fs.readFileSync(path.join(cwd, "pricing.c"), "utf8") === exportSource;
         } catch { return false; }
     },
 };
 
+/** @param {string} command @param {string[]} args @param {string} cwd */
 function succeeds(command, args, cwd) {
     const result = spawnSync(command, args, { cwd, timeout: 30000, windowsHide: true, stdio: "ignore" });
     if (result.error) throw result.error;
     return result.status === 0;
 }
 
+/** @param {Task} task @param {string} cwd */
 function writeFixture(task, cwd, fixed = false) {
     for (const [name, data] of Object.entries(task.files(fixed))) fs.writeFileSync(path.join(cwd, name), data);
 }
 
 // The result event carries cumulative token counts. Assistant messages can be
 // re-emitted, so count distinct tool-use IDs across the whole transcript.
+/** @param {string} stdout */
 function metrics(stdout) {
+    /** @type {Map<string, ToolUse>} */
     const calls = new Map();
+    /** @type {Set<string>} */
     const requestIds = new Set();
+    /** @type {Set<string>} */
     const preHooks = new Set();
+    /** @type {Set<string>} */
     const excerptResults = new Set();
+    /** @type {Set<string>} */
     const multiFileResults = new Set();
+    /** @type {boolean | null} */
     let mcpConnected = null;
+    /** @type {z.infer<typeof Event> | undefined} */
     let result;
     for (const line of stdout.split(/\r?\n/).filter(Boolean)) {
-        const event = JSON.parse(line);
+        const event = Event.parse(JSON.parse(line));
+        if (!event) continue;
         if (event.type === "result") result = event;
-        if (event.type === "system" && event.subtype === "init" && Array.isArray(event.mcp_servers)) {
-            mcpConnected = event.mcp_servers.some(server => server.name === "nreki" && server.status === "connected");
+        if (event.type === "system" && event.subtype === "init" && event.mcp_servers) {
+            mcpConnected = event.mcp_servers.some(server => server?.name === "nreki" && server.status === "connected");
         }
         if (event.subtype === "hook_response" && event.hook_event === "PreToolUse" && event.hook_id) preHooks.add(event.hook_id);
         if (event.type === "user" && Array.isArray(event.message?.content)) {
             for (const part of event.message.content) {
-                if (part.type !== "tool_result" || part.is_error || !part.tool_use_id) continue;
-                const text = Array.isArray(part.content) ? part.content.map(item => item.text ?? "").join("\n") : part.content;
+                if (part?.type !== "tool_result" || part.is_error || !part.tool_use_id) continue;
+                const text = Array.isArray(part.content) ? part.content.map(item => item?.text ?? "").join("\n") : part.content;
                 const written = typeof text === "string" && /^\[OK\] (\d+) files modified:/m.exec(text);
                 if (written && Number(written[1]) >= 2) multiFileResults.add(part.tool_use_id);
                 if (typeof text === "string" && /^(?:context: [^\n]+, source excerpts for |\/\/ excerpts for )/m.test(text)) {
@@ -154,25 +192,26 @@ function metrics(stdout) {
         if (event.type === "assistant") {
             if (event.message?.id) requestIds.add(event.message.id);
             for (const part of event.message?.content ?? []) {
-                if (part.type === "tool_use" && part.id) calls.set(part.id, part);
+                if (part?.type === "tool_use" && part.id) calls.set(part.id, { id: part.id, name: part.name ?? "", input: part.input });
             }
         }
     }
-    if (result?.is_error || !Number.isFinite(result?.usage?.input_tokens) || !Number.isFinite(result?.usage?.output_tokens)) {
+    const u = result?.usage;
+    if (!result || result.is_error || u?.input_tokens === undefined || u.output_tokens === undefined) {
         throw Error("Claude did not return a successful result with token usage.");
     }
-    const u = result.usage;
     const cachedRead = u.cache_read_input_tokens ?? 0;
     const cachedWrite = u.cache_creation_input_tokens ?? 0;
     const nrekiCalls = [...calls.values()].filter(part => part.name.startsWith("mcp__nreki__"));
+    /** @type {Record<string, number>} */
     const actions = { context: 0, outline: 0, outlineInventory: 0, compress: 0, compressSearchText: 0 };
     for (const { name, input } of nrekiCalls) {
-        const action = input?.action ?? "(unspecified)";
+        const action = String(input?.action ?? "(unspecified)");
         actions[action] = (Object.hasOwn(actions, action) ? actions[action] : 0) + 1;
-        if (name.endsWith("__nreki_navigate") && action === "outline" && input.include_raw === false) {
+        if (name.endsWith("__nreki_navigate") && action === "outline" && input?.include_raw === false) {
             actions.outlineInventory = (actions.outlineInventory ?? 0) + 1;
         }
-        if (name.endsWith("__nreki_code") && action === "compress" && typeof input.search_text === "string" && input.search_text.trim()) {
+        if (name.endsWith("__nreki_code") && action === "compress" && typeof input?.search_text === "string" && input.search_text.trim()) {
             actions.compressSearchText = (actions.compressSearchText ?? 0) + 1;
         }
     }
@@ -185,11 +224,12 @@ function metrics(stdout) {
             && call.input?.action === "batch_edit" && multiFileResults.has(call.id)).length,
         contextExcerptResults: nrekiCalls.filter(call => call.name.endsWith("__nreki_navigate")
             && call.input?.action === "context" && excerptResults.has(call.id)).length,
-        turns: Number.isSafeInteger(result.num_turns) && result.num_turns >= 0 ? result.num_turns : null,
-        reportedUsd: Number.isFinite(result.total_cost_usd) && result.total_cost_usd >= 0 ? result.total_cost_usd : null,
+        turns: result.num_turns !== undefined && Number.isSafeInteger(result.num_turns) && result.num_turns >= 0 ? result.num_turns : null,
+        reportedUsd: result.total_cost_usd !== undefined && result.total_cost_usd >= 0 ? result.total_cost_usd : null,
     };
 }
 
+/** @param {number[]} values */
 function median(values) {
     const sorted = [...values].sort((a, b) => a - b);
     const middle = Math.floor(sorted.length / 2);
@@ -197,6 +237,7 @@ function median(values) {
 }
 
 // Attribute the usage of all completed attempts to the solutions that pass the verifier.
+/** @param {Trial[]} rows */
 function summarizeTrials(rows) {
     const passed = rows.filter(row => row.passed).length;
     const totalTokens = rows.reduce((sum, row) => sum + row.tokens, 0);
@@ -206,13 +247,14 @@ function summarizeTrials(rows) {
         medianTokens: median(rows.map(row => row.tokens)),
         medianCalls: median(rows.map(row => row.calls)),
         medianRequests: median(rows.map(row => row.requests)),
-        medianTurns: rows.every(row => row.turns !== null) ? median(rows.map(row => row.turns)) : null,
+        medianTurns: rows.every(row => row.turns !== null) ? median(rows.map(row => row.turns ?? 0)) : null,
         medianMs: median(rows.map(row => row.ms)),
         tokensPerVerifiedSolution: passed ? totalTokens / passed : null,
-        reportedUsdPerVerifiedSolution: passed && usdAvailable ? rows.reduce((sum, row) => sum + row.reportedUsd, 0) / passed : null,
+        reportedUsdPerVerifiedSolution: passed && usdAvailable ? rows.reduce((sum, row) => sum + (row.reportedUsd ?? 0), 0) / passed : null,
     };
 }
 
+/** @param {string} root */
 function describeBuild(root) {
     root = fs.realpathSync(root);
     for (const file of ["package.json", "dist/index.js", "dist/init/init-runner.js", "templates/CLAUDE.md", "templates/hooks/nreki-enforcer.mjs"]) {
@@ -229,17 +271,23 @@ function describeBuild(root) {
             hash.update(file + "\0" + contents + "\n");
         }
     }
-    return { root, version: JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version, distJsAndTemplatesSha256: hash.digest("hex") };
+    return { root, version: z.object({ version: z.string() }).parse(JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"))).version, distJsAndTemplatesSha256: hash.digest("hex") };
 }
 
+/** @param {number} repeat @param {boolean} threeArms @returns {Arm[]} */
 function armOrder(repeat, threeArms) {
     if (!threeArms) return repeat % 2 ? ["native", "nreki"] : ["nreki", "native"];
     // Latin square for rounds 1–3; next three use its reversed square.
+    /** @type {Arm[]} */
     const arms = repeat <= 3 ? ["native", "reference", "nreki"] : ["nreki", "reference", "native"];
     const offset = (repeat - 1) % 3;
     return [...arms.slice(offset), ...arms.slice(0, offset)];
 }
 
+/** @param {string} file @returns {Promise<typeof import("../src/init/init-runner.js")>} */
+const initRunnerAt = file => import(pathToFileURL(file).href);
+
+/** @param {string} cwd @param {string} model @param {string | undefined} build @param {boolean} useHooks */
 async function trialArgs(cwd, model, build, useHooks, batchProbe = false) {
     const args = ["-p", "--model", model, "--output-format", "stream-json", "--verbose", "--strict-mcp-config",
         "--tools", useHooks ? "Read,Edit,Write,Grep,Glob,ToolSearch" : "Read,Edit,Write,Grep,Glob", "--permission-mode", "acceptEdits", "--no-session-persistence"];
@@ -250,8 +298,9 @@ async function trialArgs(cwd, model, build, useHooks, batchProbe = false) {
         args.push("--mcp-config", JSON.stringify({ mcpServers: {} }));
         return args;
     }
-    const { runInit } = await import(pathToFileURL(path.join(build, "dist/init/init-runner.js")).href);
+    const { runInit } = await initRunnerAt(path.join(build, "dist/init/init-runner.js"));
     runInit({ cwd, home: cwd, agent: "claude", mcp: false, voyage: false });
+    /** @type {Record<string, string>} */
     const env = { NREKI_PROJECT_ROOT: cwd, NREKI_SEMANTIC: "off", NREKI_TRUST_DIR: cwd + "-trust" };
     if (batchProbe) env.NREKI_NATIVE_PREFLIGHT = "1";
     const mcp = { mcpServers: { nreki: { command: node, args: [path.join(build, "dist/index.js")], env } } };
@@ -260,6 +309,7 @@ async function trialArgs(cwd, model, build, useHooks, batchProbe = false) {
     return args;
 }
 
+/** @param {string} cwd */
 function trialEnv(cwd) {
     // Project hooks can defer to a registered user hook even when the CLI ignores user settings.
     // Keep the CLI's user directory, hook state and MCP trust database private to this trial.
@@ -270,6 +320,7 @@ function trialEnv(cwd) {
     return { ...env, CLAUDE_CONFIG_DIR: cwd + "-config", NREKI_TRUST_DIR: cwd + "-trust" };
 }
 
+/** @param {string} cwd @param {Task} task @param {string | undefined} build @param {string} model @param {string} claude @param {boolean} useHooks @param {boolean} batchProbe */
 async function trial(cwd, task, build, model, claude, useHooks, batchProbe) {
     writeFixture(task, cwd);
     const args = await trialArgs(cwd, model, build, useHooks, batchProbe);
@@ -334,9 +385,11 @@ async function main() {
                     assert.equal(task.verify(cwd), false, "A plausible answer needs the right source line");
                 }
             }
+            /** @param {string} id @param {z.input<typeof Part>[]} content */
             const assistant = (id, content) => JSON.stringify({ type: "assistant", message: { id, content } });
             const tool = assistant("msg_1", [{ type: "tool_use", id: "1", name: "Read" }]);
             const result = JSON.stringify({ type: "result", num_turns: 2, total_cost_usd: 0.04, usage: { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 3, cache_creation_input_tokens: 4 } });
+            /** @param {string} id @param {string} name @param {Record<string, string | boolean>} input */
             const nreki = (id, name, input) => ({ type: "tool_use", id, name: "mcp__nreki__nreki_" + name, input });
             const inventory = nreki("2", "navigate", { action: "outline", include_raw: false });
             const search = nreki("3", "code", { action: "compress", focus: "quote_invoice", search_text: "217" });
@@ -350,7 +403,9 @@ async function main() {
                 actions: { context: 1, outline: 1, outlineInventory: 1, compress: 1, compressSearchText: 1 },
                 requests: 2, requestIds: ["msg_1", "msg_2"], mcpConnected: true, preToolHookResponses: 1, contextExcerptResults: 1, acceptedMultiFileBatches: 0,
                 turns: 2, reportedUsd: 0.04 });
+            /** @param {string} id */
             const batchCall = id => nreki(id, "code", { action: "batch_edit" });
+            /** @param {string} id @param {number} n */
             const answer = (id, n, is_error = false) => JSON.stringify({ type: "user", message: { content: [
                 { type: "tool_result", tool_use_id: id, is_error, content: `[OK] ${n} files modified: a.ts, b.ts` },
             ] } });
@@ -367,7 +422,7 @@ async function main() {
             assert.equal(summarizeTrials([{ ...good, reportedUsd: null }]).reportedUsdPerVerifiedSolution, null);
             assert.equal(median([8, 2, 4, 6]), 5);
             for (const rounds of [3, 4, 5]) {
-                const order = Array.from({ length: rounds }, (_, i) => armOrder(i + 1, true));
+                const order = Array.from({ length: rounds }, (/** @type {undefined} */ _, i) => armOrder(i + 1, true));
                 assert.equal(new Set(order.map(row => row.join(","))).size, rounds);
                 for (const arm of ["native", "reference", "nreki"]) {
                     const counts = [0, 1, 2].map(index => order.filter(row => row[index] === arm).length);
@@ -381,16 +436,16 @@ async function main() {
                     const build = arm === "native" ? undefined : builds?.[arm].root ?? repo;
                     const args = await trialArgs(cwd, "offline", build, true, batchProbe);
                     assert.ok(!args.includes("--bare") && !args.includes("--append-system-prompt-file"));
-                    const config = JSON.parse(args[args.indexOf("--mcp-config") + 1]);
+                    const config = McpConfig.parse(JSON.parse(args[args.indexOf("--mcp-config") + 1]));
                     if (build) {
                         assert.deepEqual(config.mcpServers.nreki.args, [path.join(build, "dist/index.js")]);
                         if (batchProbe) assert.equal(config.mcpServers.nreki.env.NREKI_NATIVE_PREFLIGHT, "1");
-                        const read = file => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n").trim();
+                        const read = (/** @type {string} */ file) => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n").trim();
                         for (const [installed, template] of [["CLAUDE.md", "CLAUDE.md"], [".claude/skills/nreki-optimizer/SKILL.md", "SKILL.md"],
                             [".claude/hooks/nreki-enforcer.mjs", "hooks/nreki-enforcer.mjs"]]) {
                             assert.ok(read(path.join(cwd, installed)).includes(read(path.join(build, "templates", template))), arm + " " + installed);
                         }
-                        assert.ok(JSON.parse(read(path.join(cwd, ".claude/settings.json"))).hooks.PreToolUse.length > 0);
+                        assert.ok(Settings.parse(JSON.parse(read(path.join(cwd, ".claude/settings.json")))).hooks.PreToolUse.length > 0);
                         writeFixture(exportTask, cwd);
                         // The hook is active only with a live server marker; this offline test owns the marker PID.
                         const sessions = path.join(cwd, ".nreki/sessions");
@@ -411,13 +466,16 @@ async function main() {
             console.log("Five baselines and reference solutions verified, including the C source line. Transcript counters and cost per verified solution passed.");
             return;
         }
+        /** @type {(Trial & { task: string, repeat: number, arm: Arm })[]} */
         const trials = [];
+        const model = values.model;
+        if (!model) throw Error("Pass --model MODEL to run paid trials.");
         for (const task of selected) {
             for (let repeat = 1; repeat <= runs; repeat++) {
                 for (const arm of armOrder(repeat, threeArms)) {
                     const cwd = fs.mkdtempSync(path.join(dir, "trial-"));
                     const build = arm === "native" ? undefined : builds?.[arm].root ?? repo;
-                    const row = { task: task.name, repeat, arm, ...await trial(cwd, task, build, values.model, claude, threeArms || batchProbe, batchProbe) };
+                    const row = { task: task.name, repeat, arm, ...await trial(cwd, task, build, model, claude, threeArms || batchProbe, batchProbe) };
                     trials.push(row);
                     console.error(JSON.stringify(row));
                 }
@@ -439,4 +497,4 @@ async function main() {
     }
 }
 
-main().catch(err => { console.error(err.message); process.exitCode = 1; });
+main().catch(err => { console.error(err instanceof Error ? err.message : err); process.exitCode = 1; });

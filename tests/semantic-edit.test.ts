@@ -315,9 +315,7 @@ describe("nested function", () => {
 describe("tokens avoided", () => {
     it("should calculate token savings correctly", async () => {
         // Build a file with enough content to have meaningful token counts
-        const padding = Array(20)
-            .fill(null)
-            .map((_, i) => `function pad${i}(): void { console.log(${i}); }`)
+        const padding = Array.from({ length: 20 }, (_, i) => `function pad${i}(): void { console.log(${i}); }`)
             .join("\n\n");
 
         const file = writeTmp("tokens.ts", [
@@ -539,9 +537,7 @@ describe("topological edits (insert_before / insert_after)", () => {
 describe("performance", () => {
     it("should edit a 1000-line file in under a second", async () => {
         // Generate a large file
-        const funcs = Array(100)
-            .fill(null)
-            .map((_, i) => [
+        const funcs = Array.from({ length: 100 }, (_, i) => [
                 `function func${i}(x: number): number {`,
                 `    const a = x + ${i};`,
                 `    const b = a * ${i + 1};`,

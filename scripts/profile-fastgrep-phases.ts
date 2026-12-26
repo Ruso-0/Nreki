@@ -15,7 +15,10 @@
 
 import path from "path";
 import fs from "fs";
+import { AstSandbox } from "../src/ast-sandbox.js";
+import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { NrekiEngine } from "../src/engine.js";
+import { TokenMonitor } from "../src/monitor.js";
 import { handleFastGrep } from "../src/handlers/navigate.js";
 import type { FastGrepHit } from "../src/database.js";
 import type { RouterDependencies } from "../src/router.js";
@@ -56,7 +59,7 @@ async function main() {
     };
     await walkIdx(SRC);
 
-    const deps = { engine } as unknown as RouterDependencies;
+    const deps: RouterDependencies = { engine, monitor: new TokenMonitor(), sandbox: new AstSandbox(), circuitBreaker: new CircuitBreaker() };
 
     // Phase A: SQLite fetch only
     const phaseA: number[] = [];
@@ -299,4 +302,4 @@ async function main() {
     try { fs.unlinkSync(path.join(ROOT, ".nreki-profile-phases.vec")); } catch {}
 }
 
-main().catch(e => { console.error(e); process.exit(1); });
+try { await main(); } catch (e) { console.error(e); process.exit(1); }

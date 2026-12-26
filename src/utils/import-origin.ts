@@ -22,6 +22,7 @@ import fs from "fs";
 import path from "path";
 import * as ts from "typescript";
 import { jsonMistake, jsonProperty, readJson, readProjectConfig } from "../kernel/project-config.js";
+import { nameOf } from "./ts-nodes.js";
 
 /** One name a file imports. */
 export interface ImportBinding {
@@ -199,7 +200,7 @@ function summarize(file: string, sf: ts.SourceFile, digest: string): ImportTable
         }
         if (!table.fallback) {
             if (isDefaultExport(st)) {
-                const id = (st as ts.DeclarationStatement).name;
+                const id = nameOf(st);
                 table.fallback = { site: id && ts.isIdentifier(id) ? copy(id.text) : null };
             } else if (ts.isExportAssignment(st) && !st.isExportEquals && ts.isIdentifier(st.expression)) {
                 table.fallback = { local: copy(st.expression.text) };

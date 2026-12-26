@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import Parser from "web-tree-sitter";
+import { messageOf } from "../src/utils/errors.js";
 
 const WASM_DIR = path.resolve("node_modules/tree-sitter-wasms/out");
 
@@ -152,7 +153,7 @@ async function main() {
         const r = await runQuery("css", "tree-sitter-css.wasm", FIXTURES.css, QUERY_CSS);
         console.log(`Chunks extracted: ${r.length}`);
         for (const c of r) console.log(`  [${c.symbolName}]  byte ${c.startByte}-${c.endByte}  "${c.firstLine}"`);
-    } catch (e) { console.error("CSS FAILED:", (e as Error).message); }
+    } catch (e) { console.error("CSS FAILED:", messageOf(e)); }
 
     // JSON small — all pairs
     console.log("\n--- JSON small (all pairs, any depth) ---");
@@ -160,7 +161,7 @@ async function main() {
         const r = await runQuery("json", "tree-sitter-json.wasm", FIXTURES.json_small, QUERY_JSON_ALL);
         console.log(`Chunks extracted: ${r.length}`);
         for (const c of r) console.log(`  [${c.symbolName}]  byte ${c.startByte}-${c.endByte}`);
-    } catch (e) { console.error("JSON small FAILED:", (e as Error).message); }
+    } catch (e) { console.error("JSON small FAILED:", messageOf(e)); }
 
     // JSON nested — all pairs (measure blowup)
     console.log("\n--- JSON nested lockfile-like (all pairs) ---");
@@ -169,7 +170,7 @@ async function main() {
         console.log(`Chunks extracted: ${r.length}  [BLOWUP METRIC]`);
         console.log(`Sample first 5: ${r.slice(0, 5).map(c => c.symbolName).join(", ")}`);
         console.log(`Sample last 5:  ${r.slice(-5).map(c => c.symbolName).join(", ")}`);
-    } catch (e) { console.error("JSON nested FAILED:", (e as Error).message); }
+    } catch (e) { console.error("JSON nested FAILED:", messageOf(e)); }
 
     // JSON nested — top-level only
     console.log("\n--- JSON nested (top-level pairs only) ---");
@@ -177,7 +178,7 @@ async function main() {
         const r = await runQuery("json", "tree-sitter-json.wasm", FIXTURES.json_nested, QUERY_JSON_TOP);
         console.log(`Chunks extracted: ${r.length}`);
         for (const c of r) console.log(`  [${c.symbolName}]`);
-    } catch (e) { console.error("JSON top-level FAILED:", (e as Error).message); }
+    } catch (e) { console.error("JSON top-level FAILED:", messageOf(e)); }
 
     // HTML A — wide
     console.log("\n--- HTML WIDE (every element, tag_name as symbol) ---");
@@ -186,7 +187,7 @@ async function main() {
         console.log(`Chunks extracted: ${r.length}  [NOISE METRIC]`);
         const distinctNames = new Set(r.map(c => c.symbolName));
         console.log(`Distinct symbol names: ${distinctNames.size} → ${[...distinctNames].join(", ")}`);
-    } catch (e) { console.error("HTML wide FAILED:", (e as Error).message); }
+    } catch (e) { console.error("HTML wide FAILED:", messageOf(e)); }
 
     // HTML B — keyed (id/class only)
     console.log("\n--- HTML KEYED (only elements with id or class, attr_value as symbol) ---");
@@ -194,9 +195,9 @@ async function main() {
         const r = await runQuery("html", "tree-sitter-html.wasm", FIXTURES.html, QUERY_HTML_KEYED, { filterAttr: true });
         console.log(`Chunks extracted: ${r.length}`);
         for (const c of r) console.log(`  [${c.symbolName}]  "${c.firstLine}"`);
-    } catch (e) { console.error("HTML keyed FAILED:", (e as Error).message); }
+    } catch (e) { console.error("HTML keyed FAILED:", messageOf(e)); }
 
     console.log("\n=== DIAGNOSTIC COMPLETE ===");
 }
 
-main().catch(err => { console.error("FATAL:", err); process.exit(1); });
+try { await main(); } catch (err) { console.error("FATAL:", err); process.exit(1); }

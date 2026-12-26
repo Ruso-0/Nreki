@@ -18,6 +18,8 @@ import os from "os";
 import path from "path";
 import { logger } from "./logger.js";
 import { unsafeWriteTarget } from "./path-jail.js";
+import { codeOf, messageOf } from "./errors.js";
+import type { Json } from "./json.js";
 
 const KEY_HEX = /^[0-9a-f]{64}$/;
 const TAG_HEX = /^[0-9a-f]{64}$/;
@@ -42,7 +44,7 @@ function loadOrCreateKey(): Buffer {
             // "wx": exactly one process creates it; everyone else reads the winner's key.
             fs.writeFileSync(file, crypto.randomBytes(32).toString("hex"), { flag: "wx", mode: 0o600 });
         } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+            if (codeOf(err) !== "EEXIST") throw err;
         }
         const hex = fs.readFileSync(file, "utf8").trim();
         if (!KEY_HEX.test(hex)) throw new Error(`${file} is not a NREKI trust key`);
@@ -50,8 +52,8 @@ function loadOrCreateKey(): Buffer {
     } catch (err) {
         // Read-only home etc.: signatures still protect this process, but files
         // written now will not verify next run (they get quarantined, not trusted).
-        problem = `${path.join(dir, "trust.key")} could not be read or created: ${(err as Error).message}`;
-        logger.warn(`[NREKI] No persistent trust key (${(err as Error).message}); using a temporary one.`);
+        problem = `${path.join(dir, "trust.key")} could not be read or created: ${messageOf(err)}`;
+        logger.warn(`[NREKI] No persistent trust key (${messageOf(err)}); using a temporary one.`);
         key = crypto.randomBytes(32);
     }
     cached = { dir, key, problem };
@@ -73,7 +75,8 @@ export function signState(purpose: string, payload: string): string {
     return crypto.createHmac("sha256", loadOrCreateKey()).update(`nreki:${purpose}:v1\n`).update(payload).digest("hex");
 }
 
-export function verifyState(purpose: string, payload: string, tag: unknown): boolean {
+/** `tag`: what a file or a database holds in its place, which can be anything that they hold. */
+export function verifyState(purpose: string, payload: string, tag: Json | bigint | Uint8Array | undefined): boolean {
     if (typeof tag !== "string" || !TAG_HEX.test(tag)) return false;
     const expected = Buffer.from(signState(purpose, payload), "hex");
     const got = Buffer.from(tag, "hex");

@@ -11,26 +11,20 @@
  */
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { HOST_HOOK_TOOL } from "../hooks/host-hooks.js";
-
-type Fields = Record<string, unknown>;
-
-function isFields(value: unknown): value is Fields {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+import { isJsonObject, type Json, type JsonObject } from "./json.js";
 
 /** An `execution` that only restates the default: no task support. */
-function isDefaultExecution(value: unknown): boolean {
-    return isFields(value)
+function isDefaultExecution(value: Json | undefined): boolean {
+    return isJsonObject(value)
         && Object.keys(value).every(key => key === "taskSupport")
         && (value.taskSupport === undefined || value.taskSupport === "forbidden");
 }
 
-function slimTool(tool: unknown): unknown {
-    if (!isFields(tool)) return tool;
-    const out: Fields = {};
+function slimTool(tool: JsonObject): JsonObject {
+    const out: JsonObject = {};
     for (const [key, value] of Object.entries(tool)) {
         if (key === "execution" && isDefaultExecution(value)) continue;
-        out[key] = key === "inputSchema" && isFields(value)
+        out[key] = key === "inputSchema" && isJsonObject(value)
             ? Object.fromEntries(Object.entries(value).filter(([field]) => field !== "$schema"))
             : value;
     }
@@ -39,8 +33,10 @@ function slimTool(tool: unknown): unknown {
 
 /** The message unchanged unless it is a tools/list result; never mutates it. */
 export function slimToolList(message: JSONRPCMessage): JSONRPCMessage {
-    if (!("result" in message) || !isFields(message.result)) return message;
-    const tools: unknown = message.result.tools;
+    if (!("result" in message) || !message.result.tools) return message;
+    // As the client gets them: what JSON leaves out, such as a field that is `undefined`, is not there to look at.
+    const tools = JSON.parse(JSON.stringify(message.result.tools));
     if (!Array.isArray(tools)) return message;
-    return { ...message, result: { ...message.result, tools: tools.filter(tool => !isFields(tool) || tool.name !== HOST_HOOK_TOOL).map(slimTool) } };
+    const shown = tools.filter(tool => !isJsonObject(tool) || tool.name !== HOST_HOOK_TOOL);
+    return { ...message, result: { ...message.result, tools: shown.map(tool => (isJsonObject(tool) ? slimTool(tool) : tool)) } };
 }

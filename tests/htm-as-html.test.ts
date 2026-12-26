@@ -16,7 +16,7 @@ import { semanticEdit } from "../src/semantic-edit.js";
 const PAGE = "<main>\n  <section id=\"hero\">\n    <h1>Welcome</h1>\n  </section>\n  <footer id=\"foot\">Bye</footer>\n</main>\n";
 
 const cleanups: Array<() => void> = [];
-afterEach(() => { while (cleanups.length > 0) cleanups.pop()!(); });
+afterEach(() => { for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean(); });
 
 let parser: ASTParser;
 let sandbox: AstSandbox;

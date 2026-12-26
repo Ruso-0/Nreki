@@ -10,6 +10,7 @@ import {
     type ClassifyResult,
 } from "../src/hologram/shadow-generator.js";
 import { ParserPool } from "../src/parser-pool.js";
+import { defined } from "./defined.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmDir = path.join(__dirname, "..", "wasm");
@@ -209,7 +210,7 @@ describe("shadow generator classification", () => {
         const result = classify(`export const WIDTH = 800, HEIGHT = 600, NAME = "app";`);
         expect(result.prunable).toBe(true);
         expect(result.shadow).toBeDefined();
-        const constCount = (result.shadow!.match(/\bconst\b/g) || []).length;
+        const constCount = (defined(result.shadow).match(/\bconst\b/g) || []).length;
         expect(constCount).toBe(1);
         expect(result.shadow).not.toMatch(/,\s*const\s/);
     });

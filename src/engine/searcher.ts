@@ -326,11 +326,13 @@ export class SearchEngine {
             fused.set(c.id, (fused.get(c.id) ?? 0) + DENSE_WEIGHT / (RRF_K + rank));
             if (!byId.has(c.id)) byId.set(c.id, { ...c, rrf_score: 0 });
         });
-        return [...fused.entries()]
-            .filter(([id]) => byId.has(id))
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, limit)
-            .map(([id, score]) => ({ ...byId.get(id)!, rrf_score: score }));
+        return [...fused]
+            .flatMap(([id, rrf_score]) => {
+                const row = byId.get(id);
+                return row ? [{ ...row, rrf_score }] : [];
+            })
+            .sort((a, b) => b.rrf_score - a.rrf_score)
+            .slice(0, limit);
     }
 
     private applyTectonicRelevanceScoring(
@@ -389,7 +391,7 @@ export class SearchEngine {
                 symbolName: r.symbol_name,
                 qualifiedName: r.qualified_name,
                 topology: {
-                    tier: (tier as "core" | "logic" | "leaf" | "orphan") || "orphan",
+                    tier: tier ?? "orphan",
                     inDegree,
                     isEpicenter: epicenters.has(relPath),
                     isBlastRadius,
