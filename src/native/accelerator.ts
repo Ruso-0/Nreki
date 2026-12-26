@@ -55,7 +55,7 @@ export type Addon = Partial<NativeBinding>;
 
 const isBinding = (addon: Addon | null): addon is NativeBinding =>
     typeof addon?.abiVersion === "function" && typeof addon.dotTopK === "function"
-    && typeof addon.RegexScanner === "function" && typeof addon.RegexScanner.prototype?.scan === "function";
+    && typeof addon.RegexScanner?.prototype?.scan === "function" && typeof addon.RegexScanner === "function";
 
 /** The addon's file name for this platform, as napi-rs names it. */
 export function addonFileName(platform: string = process.platform, arch: string = process.arch): string {
