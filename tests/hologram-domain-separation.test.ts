@@ -49,6 +49,26 @@ describe("hologram domain separation", () => {
         expect(kernel.hasRootName(toPosix(path.join(dir, "api.ts")))).toBe(false);
     });
 
+    it.each<"file" | "project" | "hologram">(["file", "project", "hologram"])("uses the file's own paths and declarations in %s mode", mode => {
+        dir = createTempProject({
+            "shop/tsconfig.json": JSON.stringify({
+                compilerOptions: { paths: { "@data": ["./data.ts"] }, types: [], strict: true },
+                include: ["."],
+            }),
+            "shop/data.ts": "export interface Customer { id: number } export declare function find(): Customer;",
+            "shop/order.ts": 'import { type Customer, find } from "@data"; export const first = find(); export const zone = locationCode;',
+            "shop/env.d.ts": 'declare const locationCode: "shop";',
+            "root.d.ts": 'declare const locationCode: "root";',
+        });
+        const kernel = new NrekiKernel();
+        if (mode === "hologram") kernel.setShadows(new Map(), new Set(), ["root.d.ts"]);
+        kernel.boot(dir, mode);
+        const before = kernel.getProgram();
+        expect(kernel.getTypeShape("shop/order.ts", "first")).toBe("const first: Customer");
+        expect(kernel.getTypeShape("shop/order.ts", "zone")).toBe('const zone: "shop"');
+        expect(kernel.getProgram()).toBe(before);
+    });
+
     it("38. predictBlastRadius throws in hologram mode", () => {
         dir = createTempProject({
             "api.ts": `export function init(): void {}`,

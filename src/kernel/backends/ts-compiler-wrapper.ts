@@ -2454,15 +2454,39 @@ export class TsCompilerWrapper {
     public getTypeShape(posixPath: string, symbolName: string, hologram = false): string | null {
         if (!this.builderProgram) throw new Error("TypeScript program unavailable.");
         let program = this.builderProgram.getProgram();
-        if (hologram) {
+        // A package can use different paths or ambient declarations even when
+        // the root also includes its files. Keep the edit's config caches intact.
+        const configs = new ProjectConfigs();
+        const inspect = (options: ts.CompilerOptions, roots: readonly string[], folder: string): ts.Program => {
             // The edit host deliberately hides sources and may serve shadow declarations.
             // Ask about the disk file, its real imports and the ambient roots in isolation.
             // Never unveil a file or replace the builder used for the next transaction.
-            const host = createProjectHost(this.compilerOptions, {
-                ...ts.sys, getCurrentDirectory: () => this.projectRoot,
+            const host = createProjectHost(options, {
+                ...ts.sys, getCurrentDirectory: () => folder,
                 realpath: name => this.links.placeOf(name),
             });
-            program = ts.createProgram([...this.rootNames, posixPath], this.compilerOptions, host);
+            return ts.createProgram(roots, options, host);
+        };
+        let imported: ts.Program | undefined;
+        const own = configs.configOf(posixPath, this.projectRoot, file => {
+            if (this.isProject(file)) return program.getSourceFile(posixPath) !== undefined;
+            const { options, fileNames } = configs.project(file);
+            if (fileNames.length > MANY_FILES) {
+                return (this.importersOf(new Set([posixPath])) ?? []).some(name => configs.selects(file, name));
+            }
+            const candidate = inspect(options, fileNames, path.dirname(file));
+            if (candidate.getSourceFile(posixPath) === undefined) return false;
+            imported = candidate;
+            return true;
+        });
+        if (imported) {
+            program = imported;
+        } else if (own?.governs && this.isProject(own.file) === false) {
+            const { options, fileNames } = configs.project(own.file);
+            const roots = fileNames.length > MANY_FILES ? fileNames.filter(name => /\.d\.[cm]?ts$/i.test(name)) : fileNames;
+            program = inspect(options, [...roots, posixPath], path.dirname(own.file));
+        } else if (hologram) {
+            program = inspect(this.compilerOptions, [...this.rootNames, posixPath], this.projectRoot);
         }
         const sourceFile = program.getSourceFile(posixPath);
         if (!sourceFile) throw new Error("File unavailable in the TypeScript program.");
