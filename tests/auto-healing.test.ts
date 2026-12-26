@@ -10,7 +10,7 @@
  *   6. Clean code → healing does not activate → safe: true without heal errorText
  */
 
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -91,15 +91,88 @@ describe("NREKI L3.3 Auto-Healing", () => {
         expect(written).toContain(both);
     });
 
-    it("1c. TypeScript fails while it looks for a fix → the errors of the edit are told", async () => {
+    it("1c. TypeScript fails while it looks for a fix → the errors of the edit are told, and the kernel does not restart", async () => {
         dir = createTempProject({ "app.ts": "export {};\n" });
         kernel = new NrekiKernel();
         kernel.boot(dir);
+        const restart = vi.spyOn(kernel["tsBackend"], "purgeCache");
 
         const result = await kernel.interceptAtomicBatch([{
             targetFile: "app.ts", proposedContent: "export const run = (one: ((a: number) => void) | ((a: string) => void)): void => one(1, 2);\n",
         }]);
         expect(result.structured?.map(e => e.code)).toEqual(["TS2554"]);
+        expect(restart).not.toHaveBeenCalled();
+    });
+
+    // For an unknown function, TypeScript 5.9 also looks for a way to declare it, and fails on these two.
+    it.each([
+        ["the type of its argument", "declare function textOf(x: { content: Array<{ text?: string }> }): string;\nexport const text = async () => textOf(await load(1));\n"],
+        ["a comment, in code without semicolons", "const a = 1\nconst b = 2\nexport const sum = save({\n  a, // one\n  b,\n})\n"],
+    ])("1d. Another fix of the same error fails on %s → the missing import is added all the same", async (_place, code) => {
+        dir = createTempProject({
+            "load.ts": "export const load = async (id: number) => ({ content: [{ text: String(id) }] });\n",
+            "save.ts": "export const save = (values: { a: number; b: number }): number => values.a + values.b;\n",
+            "app.ts": "export {};\n",
+        });
+        kernel = new NrekiKernel();
+        kernel.boot(dir);
+
+        const result = await kernel.interceptAtomicBatch([{ targetFile: "app.ts", proposedContent: code }]);
+        expect(result.structured ?? []).toEqual([]);
+        expect(result.safe).toBe(true);
+        await kernel.commitToDisk();
+        const written = fs.readFileSync(path.join(dir, "app.ts"), "utf-8");
+        expect(written).toMatch(/^import { (load|save) } from "\.\/\1"/);
+        expect(written).toContain(code);
+    });
+
+    it("1e. The kernel itself fails while a fix is looked for → that is told, and the next edit starts again", async () => {
+        dir = createTempProject({ "names.ts": "export const nameOf = (id: string): string => id;\n", "app.ts": "export {};\n" });
+        kernel = new NrekiKernel();
+        kernel.boot(dir);
+        const edit = { targetFile: "app.ts", proposedContent: 'export const first = nameOf("a");\n' };
+        const backend = kernel["tsBackend"], files = backend["vfsAdapter"], restart = vi.spyOn(backend, "purgeCache");
+        if (!files) throw new Error("The kernel did not start");
+
+        const broken = vi.spyOn(files, "getScriptSnapshot").mockImplementation(() => { throw new Error("no texts"); });
+        await expect(kernel.interceptAtomicBatch([edit])).rejects.toThrow("no texts");
+        expect(restart).toHaveBeenCalledWith(true);
+        broken.mockRestore();
+        await kernel.rollbackAll();
+        expect((await kernel.interceptAtomicBatch([edit])).safe).toBe(true);
+    });
+
+    it("1f. A fix fails on an old text, that the language service did not let go → that is told too", async () => {
+        dir = createTempProject({ "app.ts": "export {};\n" });
+        kernel = new NrekiKernel();
+        kernel.boot(dir);
+        const service = kernel["tsBackend"].tsLanguageService, files = kernel["tsBackend"]["vfsAdapter"];
+        if (!service || !files) throw new Error("The kernel did not start");
+        vi.spyOn(files, "getScriptVersion").mockReturnValue("1");
+        vi.spyOn(service, "getCodeFixesAtPosition").mockImplementation(() => { throw new Error("no such place"); });
+        const edit = (text: string) => kernel.interceptAtomicBatch([{ targetFile: "app.ts", proposedContent: `export const size: number = "${text}";\n` }]);
+
+        expect((await edit("read by the service")).structured?.map(e => e.code)).toEqual(["TS2322"]);
+        await expect(edit("not read")).rejects.toThrow("no such place");
+    });
+
+    it("1g. An edit breaks a file that the language service knows by the path of a link → its errors are told", async () => {
+        dir = fs.realpathSync.native(createTempProject({
+            "tsconfig.json": JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "bundler", strict: true, noEmit: true, types: [] }, include: ["apps/*.ts"] }),
+            "apps/main.ts": 'export { first } from "names";\n',
+            "packages/names/package.json": '{ "name": "names", "types": "index.ts" }',
+            "packages/names/index.ts": 'import { nameOf } from "./name";\nexport const first = nameOf("a");\n',
+            "packages/names/name.ts": "export const nameOf = (id: string): string => id;\n",
+        }));
+        fs.mkdirSync(path.join(dir, "node_modules"));
+        fs.symlinkSync(path.join(dir, "packages", "names"), path.join(dir, "node_modules", "names"), "junction");
+        kernel = new NrekiKernel();
+        kernel.boot(dir);
+
+        const result = await kernel.interceptAtomicBatch([{
+            targetFile: "packages/names/name.ts", proposedContent: "export const nameOf = (id: number): string => String(id);\n",
+        }]);
+        expect(result.structured?.map(e => `${e.file} ${e.code}`)).toEqual(["packages/names/index.ts TS2345"]);
     });
 
     it("2. await without async → Healthy callers → safe: true", async () => {

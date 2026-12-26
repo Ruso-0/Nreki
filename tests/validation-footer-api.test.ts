@@ -123,6 +123,38 @@ describe("file mode footer: does the edit change what other files can see?", () 
         expect(text).not.toContain(REDUNDANT);
     });
 
+    it("names the tsconfig that forbids more to who uses the file", async () => {
+        const { deps } = fileModeProject({
+            "tsconfig.json": TSCONFIG.replace("src/**/*.ts", "**/src/**/*.ts"), "b/tsconfig.json": TSCONFIG.replace('"strict":true', '"strict":true,"noUncheckedIndexedAccess":true'),
+            "a/src/list.ts": "export const list: [number] = [1];\n", "b/src/first.ts": 'import { list } from "../../a/src/list";\nexport const first: number = list[0];\n',
+        }, { "a/src/list.ts": ["b/src/first.ts"] });
+
+        const res = await handleBatchEdit({ action: "batch_edit", edits: [{ path: "a/src/list.ts", mode: "patch", search_text: "list: [number]", replace_text: "list: number[]" }] }, deps);
+        expect(res.isError).not.toBe(true);
+        expect(textOf(res)).toContain("If the exported API changed, compile b/tsconfig.json too (tsc -p <config>): stricter for files that use it.");
+        expect(textOf(res)).not.toContain(REDUNDANT);
+    });
+
+    it("names the tsconfig of a test that was written after another edit", async () => {
+        const { dir, deps } = fileModeProject({
+            "tsconfig.test.json": JSON.stringify({ extends: "./tsconfig.json", include: ["src", "tests"] }),
+            "src/first.ts": "export const first = 1;\n", "src/price.ts": "export const price: number = 1;\n",
+        }, {});
+        const change = async (file: string, was: string, is: string): Promise<string> => {
+            const res = await handleBatchEdit({ action: "batch_edit", edits: [{ path: file, mode: "patch", search_text: was, replace_text: is }] }, deps);
+            expect(res.isError).not.toBe(true);
+            return textOf(res);
+        };
+        expect(await change("src/first.ts", "first = 1", "first = [1]")).not.toContain("tsconfig.test.json");
+        const test = path.join(dir, "tests/price.test.ts");
+        fs.mkdirSync(path.dirname(test));
+        fs.writeFileSync(test, 'import { price } from "../src/price";\nexport const half: number = price / 2;\n');
+        await deps.kernel?.notifyExternalChange([test]); // as the watcher does
+        const said = await change("src/price.ts", "price: number = 1", 'price: string = "1"');
+        expect(said).toContain("tsconfig.test.json");
+        expect(said).not.toContain(REDUNDANT);
+    });
+
     it("a local type behind an export changes: same export type text, still a changed API", async () => {
         // The export's type prints as "() => Totals" before and after.
         const { deps } = fileModeProject({

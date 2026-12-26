@@ -24,7 +24,7 @@ beforeAll(async () => {
 /** How many times the last tree that a callback received was freed. */
 let freed = 0;
 
-const parse = <T>(source: string, callback: (tree: Parser.Tree) => T): T => safeParse(parser, source, tree => {
+const parse = <T>(source: string, callback: (tree: Parser.Tree) => T): T | null => safeParse(parser, source, tree => {
     freed = 0;
     const free = tree.delete.bind(tree);
     tree.delete = () => { freed++; free(); };

@@ -42,6 +42,17 @@ it("checks the worktree's own consumers and ignores pre-existing errors in stand
     expect(fs.readFileSync(file, "utf8")).toBe(before.get(file));
 });
 
+it("checks a worktree with the config of the project too, when that one names it", async () => {
+    const dir = project({
+        "tsconfig.json": '{"compilerOptions":{"strict":true,"types":[]},"include":["tree"]}', "tree/.git": "gitdir: ../.git/worktrees/tree",
+        "tree/tsconfig.json": '{"compilerOptions":{"noUnusedLocals":true,"types":[]}}', "tree/a.ts": "export {};\n",
+    });
+    const kernel = new NrekiKernel();
+    kernel.boot(dir, "file");
+    const answer = await kernel.interceptAtomicBatch([{ targetFile: "tree/a.ts", proposedContent: "export {};\nfunction f(x) { return x; }\n" }]);
+    expect(answer.structured?.map(e => e.code).sort()).toEqual(["TS6133", "TS7006"]);
+});
+
 it("parses once, for the code before an edit and after it, what the edit leaves as it was", async () => {
     const files = {
         "package.json": '{"type":"commonjs"}',

@@ -38,6 +38,8 @@ export interface DependentsScope {
     otherConfigs?: string[];
     /** Other tsconfigs that could not be searched in full: what they compile is unknown. */
     unsearchedConfigs?: string[];
+    /** Other tsconfigs with stricter options for files that use the edited ones: they matter when the exported API changed. */
+    configsOfUsers?: string[];
 }
 
 export interface ValidationScope {
@@ -75,13 +77,15 @@ export interface ValidationScope {
  * the parts of the project the search for them did not reach; "" when none.
  * An unsearched entry that is not a .json path is such a part.
  */
-function otherConfigsNote(d: DependentsScope | undefined, implicitProject: boolean): string {
+function otherConfigsNote(d: DependentsScope | undefined, implicitProject: boolean, sameApi: boolean): string {
     const all = [...new Set([...(d?.otherConfigs ?? []), ...(d?.unsearchedConfigs ?? [])])];
     const toCompile = all.filter(c => /\.json$/i.test(c));
     const unreached = all.filter(c => !/\.json$/i.test(c));
+    const ofUsers = sameApi ? [] : d?.configsOfUsers ?? [];
+    const few = (configs: readonly string[]): string => configs.length > 3 ? `${configs.slice(0, 3).join(", ")} +${configs.length - 3}` : configs.join(", ");
     let note = "";
     if (toCompile.length > 0) {
-        const shown = toCompile.length > 3 ? `${toCompile.slice(0, 3).join(", ")} +${toCompile.length - 3}` : toCompile.join(", ");
+        const shown = few(toCompile);
         // In an implicit project the enclosing package has also been checked for new diagnostics.
         note += implicitProject
             ? ` Run the full project check for ${shown} (tsc -p <config>).`
@@ -89,6 +93,9 @@ function otherConfigsNote(d: DependentsScope | undefined, implicitProject: boole
     }
     if (unreached.length > 0) {
         note += ` Other tsconfigs NOT searched in ${unreached.join("; ")} — compile any there (tsc -p <config>) before finishing.`;
+    }
+    if (ofUsers.length > 0) {
+        note += ` If the exported API changed, compile ${few(ofUsers)} too (tsc -p <config>): stricter for files that use it.`;
     }
     return note;
 }
@@ -220,7 +227,7 @@ export function buildValidationBanner(scope: ValidationScope): string {
             }
         }
         if (unconfiguredTsCount > 0) complete = false;
-        const others = otherConfigsNote(scope.dependents, unconfiguredTsCount > 0);
+        const others = otherConfigsNote(scope.dependents, unconfiguredTsCount > 0, scope.exportedApiUnchanged === true);
         if (others) {
             complete = false;
             caveat += others;

@@ -1009,8 +1009,8 @@ export class ASTParser {
 
         return {
             filePath,
-            chunks,
-            truncated,
+            chunks: chunks ?? [],
+            truncated: truncated || chunks === null,
             totalLines: content.split("\n").length,
             language: ext.slice(1),
         };
@@ -1019,7 +1019,7 @@ export class ASTParser {
     /**
      * Parse a file and provide raw tree-sitter tree access via callback.
      * Guarantees WASM memory cleanup via try/finally.
-     * Returns null if the file extension is unsupported.
+     * Returns null if the file extension is unsupported or the parser does not get to the end of the content.
      */
     async parseRaw<T>(
         filePath: string,

@@ -9,8 +9,8 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import picomatch from "picomatch";
 import * as ts from "typescript";
+import { isInsidePath } from "../utils/project-filter.js";
 import { toPosix } from "../utils/to-posix.js";
 
 /** What NREKI uses of a tsconfig. */
@@ -269,6 +269,19 @@ function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScrip
     options.libReplacement = false; // done here: TypeScript 5 does not find them by a path
 }
 
+/**
+ * What a config says of its own files does not bind the others: where they are, that they are all listed, the types that
+ * they ask for. And what TypeScript 5 takes when nobody writes it is a language without `Promise`.
+ */
+function leaveOutItsFiles(options: ts.CompilerOptions): void {
+    delete options.types;
+    delete options.rootDir;
+    delete options.composite;
+    options.target ??= ts.ScriptTarget.ESNext;
+    if (options.module === undefined) options.moduleResolution ??= ts.ModuleResolutionKind.Bundler;
+    options.module ??= ts.ModuleKind.ESNext;
+}
+
 const parseConfig = (file: string, text: string | undefined, base: string, host: ts.ParseConfigHost): ts.ParsedCommandLine =>
     ts.parseJsonSourceFileConfigFileContent(ts.parseJsonText(toPosix(file), text ?? "{}"), host, base, undefined, file);
 
@@ -277,7 +290,8 @@ const UNKNOWN_OPTION = new Set([5023, 5025]);
 
 /**
  * The options and the files of a tsconfig, with what its project's TypeScript understands. `governs`: whether it is the
- * one of the files that are checked with it. When it is of others, what it leaves out forbids them nothing.
+ * one of the files that are checked with it. When it is of others, what it leaves out forbids them nothing, nor does what
+ * it says of its own files.
  */
 export function readProjectConfig(file: string, base: string, host: ts.ParseConfigHost = ts.sys, governs = true): ProjectConfig {
     const folder = path.dirname(file), version = projectTypeScript(folder), isNew = version !== undefined && version.major >= 6;
@@ -299,49 +313,202 @@ export function readProjectConfig(file: string, base: string, host: ts.ParseConf
         writeOutDefaults(config.options, version, base, governs);
         config.errors = errors.filter(e => !UNKNOWN_OPTION.has(e.code)); // it can be an option that came after TypeScript 5
     }
+    if (!governs) leaveOutItsFiles(config.options);
     return config;
 }
 
-/** The folders of packages, that a wildcard does not enter: only a path that names them does. */
-const PACKAGE_FOLDER = /(?:^|\/)(?:node_modules|bower_components|jspm_packages)\//i;
+/** Not a folder of packages, that a wildcard does not enter: only a path that names it does. */
+const NO_PACKAGES = "(?!(?:node_modules|bower_components|jspm_packages)(?:/|$))";
+/** What `*` takes of a name in `include`: not the end of `a.min.js`. */
+const OF_A_NAME = "(?:[^./]|(?:\\.(?!min\\.js$))?)*";
 
-/** Whether a config selects a file, that does not need to be there yet. It lists no folder. */
-export function selects(config: string, base: string, file: string): boolean {
-    const keyOf = (name: string): string => {
-        const posix = toPosix(path.resolve(name));
-        return ts.sys.useCaseSensitiveFileNames ? posix : posix.toLowerCase();
-    };
-    const wanted = keyOf(file), text = ts.sys.readFile(config);
-    const { fileNames } = parseConfig(config, text, base, {
-        useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
-        readFile: name => ts.sys.readFile(name),
-        fileExists: name => keyOf(name) === wanted || ts.sys.fileExists(name),
-        readDirectory: (rootDir, extensions, excludes, includes) => {
-            if (extensions.length > 0 && !extensions.some(ext => wanted.endsWith(ext.toLowerCase()))) return [];
-            const root = keyOf(rootDir).replace(/\/+$/, ""), relative = path.posix.relative(root, wanted);
-            const matches = (spec: string): boolean => {
-                const pattern = path.posix.relative(root, keyOf(path.resolve(rootDir, spec.replace(/[\\/]+$/, "") || ".")));
-                const last = path.posix.basename(pattern);
-                const isFolder = /[\\/]$/.test(spec) || pattern === "" || (!last.includes("*") && !last.includes("?") && !/\.[^.]+$/.test(last));
-                return picomatch.isMatch(relative, pattern === "" ? "**/*" : isFolder ? `${pattern}/**/*` : pattern, { dot: false });
-            };
-            const enters = PACKAGE_FOLDER.test(relative) ? includes.filter(spec => PACKAGE_FOLDER.test(`${toPosix(spec)}/`)) : includes;
-            return enters.some(matches) && !(excludes ?? []).some(matches) ? [toPosix(path.resolve(file))] : [];
-        },
-    });
-    return !jsonMistake(config, () => text) && fileNames.some(name => keyOf(path.resolve(base, name)) === wanted);
+/** A path of `include` or `exclude` as TypeScript reads it. What is excluded takes with it all that is below. */
+function patternOf(spec: string, folder: string, isExcluded: boolean): string {
+    const parts = toPosix(path.resolve(folder, toPosix(spec))).split("/");
+    if (!/[.*?]/.test(parts.at(-1) ?? "")) parts.push("**", "*");
+    const star = isExcluded ? "[^/]*" : OF_A_NAME;
+    const textOf = (part: string): string => part.replace(/[^\w\s]/g, char => char === "*" ? star : char === "?" ? "[^/]" : `\\${char}`);
+    return parts.map((part, i) => {
+        if (part === "**") return isExcluded ? "(?:/.+?)?" : `(?:/${NO_PACKAGES}[^/.][^/]*)*?`;
+        // At the start of a name, a wildcard does not take a dot.
+        const start = isExcluded ? "" : part.startsWith("*") ? `(?:[^./]${OF_A_NAME})?` : part.startsWith("?") ? "[^./]" : "";
+        const text = start + textOf(start ? part.slice(1) : part);
+        return `${i === 0 ? "" : "/"}${isExcluded || text === part ? "" : NO_PACKAGES}${text}`;
+    }).join("");
 }
 
-/** Whether a config says itself which files are its own. When it does not, they are all the ones below it. */
-function namesFiles(config: string): boolean {
-    const written = readJson(config);
-    return (jsonProperty(written, "include") ?? jsonProperty(written, "files")) !== undefined;
+/** Whether `include` and `exclude` take a file. TypeScript looks for the files on the disk, and here it can be not there yet. */
+function takerOf(folder: string, extensions: readonly string[], excludes: readonly string[], includes: readonly string[]): (file: string) => boolean {
+    const anyOf = (specs: readonly string[], isExcluded: boolean): RegExp | undefined => specs.length === 0 ? undefined
+        : new RegExp(`^(?:${specs.map(spec => patternOf(spec, folder, isExcluded)).join("|")})(?:$${isExcluded ? "|/" : ""})`, ts.sys.useCaseSensitiveFileNames ? "" : "i");
+    const included = anyOf(includes, false), excluded = anyOf(excludes, true);
+    return file => extensions.some(one => file.toLowerCase().endsWith(one)) && included?.test(file) === true && !excluded?.test(file);
 }
 
-/** Whether a config says itself that a file is its own. */
-export const isNamedBy = (config: string, file: string): boolean => namesFiles(config) && selects(config, path.dirname(config), file);
+/** The same for all the ways in which a file can be named. */
+export const keyOf = (name: string): string => {
+    const posix = toPosix(path.resolve(name));
+    return ts.sys.useCaseSensitiveFileNames ? posix : posix.toLowerCase();
+};
 
-const hasConfig = (folder: string): boolean => ["tsconfig.json", "jsconfig.json"].some(name => ts.sys.fileExists(path.posix.join(folder, name)));
+/** A config that is asked about a file. `governs`: whether it has the file. When it has not, only what it writes counts. */
+export interface Judge {
+    file: string;
+    governs: boolean;
+}
+
+/** What a config says of which files are its own. */
+interface Selection {
+    /** It and those that it extends, as they were read, and in which edit. */
+    texts: ReadonlyMap<string, string | undefined>;
+    edit: number;
+    /** Whether it says itself which files are its own. When it does not, they are all the ones below it. */
+    namesFiles: boolean;
+    /** Whether it can have any. The ones that only send to others have none. */
+    hasFiles: boolean;
+    /** Those that it names one by one. */
+    files: ReadonlySet<string>;
+    /** Whether `include` and `exclude` take a file. */
+    takes: (file: string) => boolean;
+    /** The configs that it sends to. */
+    references: readonly string[];
+}
+
+/** The config of a folder. */
+const MAIN_CONFIGS = ["tsconfig.json", "jsconfig.json"];
+
+/** The ends that a file of code can have. */
+const ENDS = [".ts", ".tsx", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts", ".js", ".jsx", ".mjs", ".cjs"];
+
+/** Which files the configs of a project have, without listing any folder. An edit asks it of many files, and of the same configs. */
+export class ProjectConfigs {
+    private readonly known = new Map<string, Selection>();
+    private readonly folders = new Map<string, readonly string[]>();
+    private readonly projects = new Map<string, ProjectConfig>();
+    private edit = 0;
+    /** Whether a file is there with the edit, of those that this one has. */
+    private there: ReadonlyMap<string, boolean> = new Map();
+
+    /** For another edit, or another look at the same one: they can have changed. `texts`: what it has of each file, `null` for one that it deletes. */
+    public readAgain(texts: ReadonlyMap<string, string | null> = new Map()): void {
+        this.there = new Map([...texts].map(([file, text]) => [keyOf(file), text !== null]));
+        this.edit++;
+        this.folders.clear();
+        this.projects.clear();
+    }
+
+    /** A config with the list of its files, that it looks for in its folders once per edit. */
+    public project(config: string): ProjectConfig {
+        const found = this.projects.get(config) ?? readProjectConfig(config, path.dirname(config));
+        this.projects.set(config, found);
+        return found;
+    }
+
+    private read(config: string): Selection {
+        const known = this.known.get(config);
+        if (known && (known.edit === this.edit || [...known.texts].every(([name, text]) => ts.sys.readFile(name) === text))) {
+            known.edit = this.edit;
+            return known;
+        }
+        const texts = new Map<string, string | undefined>();
+        const readFile = (name: string): string | undefined => {
+            const text = ts.sys.readFile(name);
+            texts.set(name, text);
+            return text;
+        };
+        const text = readFile(config), written = text === undefined ? undefined : ts.parseJsonText(toPosix(config), text).statements.at(0)?.expression;
+        let takes: ((file: string) => boolean) | undefined;
+        const { fileNames, projectReferences = [] } = parseConfig(config, text, path.dirname(config), {
+            useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames, readFile, fileExists: name => ts.sys.fileExists(name),
+            readDirectory: (folder, extensions, excludes, includes) => {
+                takes = takerOf(folder, extensions, excludes ?? [], includes);
+                return [];
+            },
+        });
+        const isRead = jsonMistake(config, () => text) === undefined;
+        const found: Selection = {
+            texts, edit: this.edit, namesFiles: (jsonProperty(written, "include") ?? jsonProperty(written, "files")) !== undefined,
+            hasFiles: isRead && (takes !== undefined || fileNames.length > 0),
+            files: new Set(isRead ? fileNames.map(keyOf) : []), takes: isRead && takes || (() => false),
+            references: isRead ? projectReferences.map(one => path.resolve(ts.resolveProjectReferencePath(one))) : [],
+        };
+        this.known.set(config, found);
+        return found;
+    }
+
+    /** Whether a config selects a file, that does not need to be there yet. */
+    public selects(config: string, file: string): boolean {
+        const { files, takes } = this.read(config), wanted = toPosix(path.resolve(file)), key = keyOf(file);
+        if (files.has(key)) return true;
+        if (!takes(wanted)) return false;
+        // Of `a.ts`, `a.d.ts` and `a.js` TypeScript takes one, and a `.json` only when `include` asks for it.
+        const name = wanted.replace(/(?:\.d)?\.[^./]+$/i, "");
+        const isThere = (one: string): boolean => this.there.get(keyOf(one)) ?? ts.sys.fileExists(one);
+        const others = ENDS.map(end => name + end).filter(one => keyOf(one) !== key && isThere(one) && takes(one));
+        if (others.length === 0 && !/\.json$/i.test(wanted)) return true;
+        const { fileNames } = parseConfig(config, ts.sys.readFile(config), path.dirname(config), {
+            useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames, readFile: one => ts.sys.readFile(one), fileExists: one => ts.sys.fileExists(one),
+            readDirectory: () => [wanted, ...others].sort(), // which one it takes depends on the order
+        });
+        return fileNames.some(one => keyOf(one) === key);
+    }
+
+    /** Whether a config says itself that a file is its own. */
+    public isNamedBy(config: string, file: string): boolean {
+        return this.read(config).namesFiles && this.selects(config, file);
+    }
+
+    /** The configs that one sends to with `references`, and those that they send to. */
+    public referencesOf(config: string, found = new Set<string>()): ReadonlySet<string> {
+        for (const one of this.read(config).references) if (!found.has(one)) this.referencesOf(one, found.add(one));
+        return found;
+    }
+
+    /**
+     * The configs of a folder in the order that an editor asks them, with those that they send to. Besides `tsconfig.json`
+     * the others (`tsconfig.spec.json`) count when they name their files, which the base of others does not. The one of
+     * ESLint is not to check types with. A `tsconfig.json` can send to others, in any folder.
+     */
+    private configsIn(folder: string): readonly string[] {
+        const known = this.folders.get(folder);
+        if (known) return known;
+        const others = ts.sys.readDirectory(folder, [".json"], undefined, ["tsconfig.*.json", "jsconfig.*.json"], 1).map(name => path.join(folder, path.basename(name)))
+            .filter(config => !/\beslint\b/i.test(path.basename(config)) && this.read(config).namesFiles).sort();
+        const main = MAIN_CONFIGS.map(name => path.join(folder, name)).filter(config => ts.sys.fileExists(config));
+        const found = [...new Set([...main, ...others, ...main.flatMap(config => [...this.referencesOf(config)])])];
+        this.folders.set(folder, found);
+        return found;
+    }
+
+    /** Whether a file is of a project that a config sends to. Of that one, TypeScript reads what it emits. */
+    public isOfReference(config: string, file: string): boolean {
+        return [...this.referencesOf(config)].some(one => this.selects(one, file));
+    }
+
+    /**
+     * The config that answers for a file, up to the root of the project: of the nearest folder where one has it. A config has
+     * the files that it selects, and those that they import: the one of an Angular application only names `src/main.ts`.
+     * `brings` says whether one has the file so. When none has it, the nearest `tsconfig.json`, that does not govern it.
+     */
+    public configOf(file: string, root: string, brings: (config: string) => boolean): Judge | undefined {
+        const top = path.resolve(root), asked = new Set<string>();
+        let nearest: string | undefined;
+        for (let folder = path.dirname(path.resolve(file)); ; folder = path.dirname(folder)) {
+            const configs = this.configsIn(folder), own = configs.find(config => this.selects(config, file));
+            // Of a file that it sends to another one, TypeScript reads there what that one emits.
+            if (own !== undefined) return { file: [...this.referencesOf(own)].find(config => this.selects(config, file)) ?? own, governs: true };
+            for (const config of configs) {
+                if (asked.has(config) || !this.read(config).hasFiles || !isInsidePath(path.dirname(config), file)) continue;
+                asked.add(config);
+                if (brings(config)) return { file: config, governs: true };
+            }
+            nearest ??= configs.find(config => MAIN_CONFIGS.some(name => config === path.join(folder, name)));
+            if (path.relative(top, folder) === "" || path.dirname(folder) === folder) return nearest === undefined ? undefined : { file: nearest, governs: false };
+        }
+    }
+}
+
+const hasConfig = (folder: string): boolean => MAIN_CONFIGS.some(name => ts.sys.fileExists(path.posix.join(folder, name)));
 
 /** Whether some files are below a config of their own, as the packages of a monorepo. The config of a project that has no files points to others. */
 export function haveOwnConfig(files: readonly string[], base: string): boolean {
@@ -367,24 +534,6 @@ export function inNewPackages(files: ReadonlySet<string>, root: string): string[
         return found;
     };
     return [...files].filter(file => isNew(path.posix.dirname(file)));
-}
-
-/**
- * The nearest config that selects a file, up to the root of the project: the one that an editor goes by when it is a
- * `tsconfig.json`. The rest of a folder (`tsconfig.spec.json`) count when they name their files, which the base of others
- * does not. The one of ESLint is not to check types with.
- */
-export function configOf(file: string, root: string): string | undefined {
-    const top = path.resolve(root);
-    for (let folder = path.dirname(path.resolve(file)); ; folder = path.dirname(folder)) {
-        const others = ts.sys.readDirectory(folder, [".json"], undefined, ["tsconfig.*.json", "jsconfig.*.json"], 1)
-            .map(name => path.basename(name)).filter(name => !/\beslint\b/i.test(name)).sort();
-        for (const name of ["tsconfig.json", "jsconfig.json", ...others]) {
-            const config = path.join(folder, name);
-            if (ts.sys.fileExists(config) && (!others.includes(name) || namesFiles(config)) && selects(config, folder, file)) return config;
-        }
-        if (path.relative(top, folder) === "" || path.dirname(folder) === folder) return undefined;
-    }
 }
 
 /** The library file that goes with some options. The others are looked for in its folder, which can be the project's. */

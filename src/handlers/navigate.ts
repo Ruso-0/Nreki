@@ -12,6 +12,7 @@ import type { McpToolResponse, NavigateParams, RouterDependencies } from "../rou
 import { estimateTokens } from "../utils/token-estimator.js";
 import { safePath } from "../utils/path-jail.js";
 import { readSource } from "../utils/read-source.js";
+import { UNFINISHED } from "../utils/safe-parse.js";
 import { readAdmittedSource, ReadChecks } from "../utils/safe-read.js";
 import { validatePath } from "../utils/path-guard.js";
 import {
@@ -642,7 +643,7 @@ export async function handleOutline(
     if (!page.length) {
         if (matches.length > 0) lines.push("End of matches at this offset.");
         else if (truncated && query) lines.push("Search the file directly with rg to check beyond the parser limit.");
-        else if (!symbols.length && !truncated) lines.push("No symbols found. File may be empty, unsupported, or contain no declarations.");
+        else if (!symbols.length) lines.push(truncated ? UNFINISHED : "No symbols found. File may be empty, unsupported, or contain no declarations.");
         const tokens = estimateTokens(lines.join("\n"));
         engine.logUsage("nreki_outline", tokens, tokens, 0);
         return { content: [{ type: "text", text: lines.join("\n") }] };
@@ -950,7 +951,7 @@ export async function handlePrepareRefactor(
         const contentLines = content.split("\n");
         const fp = filePath;
 
-        await parser.parseRaw(filePath, content, (tree: Parser.Tree) => {
+        const seen = await parser.parseRaw(filePath, content, (tree: Parser.Tree) => {
             function visit(node: Parser.SyntaxNode) {
                 if (
                     (node.type === "identifier" || node.type === "type_identifier" ||
@@ -973,7 +974,12 @@ export async function handlePrepareRefactor(
                 for (const child of node.children) visit(child);
             }
             visit(tree.rootNode);
+            return true;
         });
+        if (!seen && parser.isSupported(path.extname(filePath).toLowerCase())) {
+            const line = contentLines.findIndex(text => text.includes(symbolName));
+            reviewManually.push({ file: fp, line: line + 1, context: contentLines[line]?.trim() ?? "", reason: "the parser did not get to the end of this file" });
+        }
     }
 
     // Cross-layer HTML ↔ CSS ↔ JS selector occurrences (classes, IDs, data-* attributes).

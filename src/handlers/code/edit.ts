@@ -253,7 +253,7 @@ function inTypeScriptProgram(kernel: NonNullable<RouterDependencies["kernel"]>, 
  * handed importers outside the program: it skipped them, and they were counted
  * as checked.
  */
-type OutsideScope = Pick<DependentsScope, "notInProgram" | "otherConfigs" | "unsearchedConfigs">;
+type OutsideScope = Pick<DependentsScope, "notInProgram" | "otherConfigs" | "unsearchedConfigs" | "configsOfUsers">;
 
 /**
  * Importers the TypeScript program never checks: `outsideFromGraph` plus the
@@ -266,11 +266,11 @@ async function outsideProgramScope(kernel: NrekiKernel, codeFiles: string[], out
     if (codeFiles.length === 0) return { notInProgram: outside.size };
     const impact = typeof kernel.findOtherConfigImpact === "function"
         ? await kernel.findOtherConfigImpact(codeFiles)
-        : { configs: [], importers: [], unsearched: [] };
+        : { configs: [], importers: [], users: [], ofUsers: [], unsearched: [] };
     if (!impact) return { notInProgram: outside.size, unsearchedConfigs: ["this project (the search failed)"] };
     for (const f of impact.importers) outside.add(f);
     for (const f of codeFiles) outside.delete(f.replace(/\\/g, "/"));
-    return { notInProgram: outside.size, otherConfigs: impact.configs, unsearchedConfigs: impact.unsearched };
+    return { notInProgram: outside.size, otherConfigs: impact.configs, unsearchedConfigs: impact.unsearched, configsOfUsers: impact.ofUsers };
 }
 
 async function typeScriptImporters(

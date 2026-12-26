@@ -11,7 +11,7 @@ import { captureFileTraits, withTraits, applyModeTraits, contentDigest, readSour
 import { toPosix as toPosixUtil } from "../utils/to-posix.js";
 import { logger, setTxId, clearTxId } from "../utils/logger.js";
 import { latencyTracker } from "../utils/latency-tracker.js";
-import { TsCompilerWrapper, isAdditiveDeclarationChange } from "./backends/ts-compiler-wrapper.js";
+import { TsCompilerWrapper, isAdditiveDeclarationChange, type PackageCheck } from "./backends/ts-compiler-wrapper.js";
 import type { LspSidecarBase } from "./backends/lsp-sidecar-base.js";
 import { isJsonObject, jsonAt, type Json } from "../utils/json.js";
 import { AsyncMutex } from "./mutex.js";
@@ -20,7 +20,7 @@ import { jsonProperty, readJson } from "./project-config.js";
 import type {
     NrekiStructuredError, NrekiEdit,
     NrekiInterceptResult, LspDependentsCoverage,
-    TsHealingContext, LspHealingContext,
+    TsHealingContext, LspHealingContext, TypeRegression,
 } from "./types.js";
 import { detectFileSignatureRegressions, isToxicType } from "./ttrd.js";
 import { withoutEnvironmentErrors } from "./missing-dependencies.js";
@@ -219,9 +219,12 @@ export class NrekiKernel {
         return false;
     }
 
-    /** Whether somebody waits for one of these files, that is not code (`./data.json`). New code goes in as one more root. */
-    private isAwaited(files: Iterable<string, void, void>): boolean {
-        return [...files].some(file => !this.isTypeScriptFile(file) && this.tsBackend.waitsFor(file));
+    /**
+     * Whether an import can lead elsewhere now. A package.json says where, and somebody can wait for a file that is not code
+     * (`./data.json`). New code goes in as one more root.
+     */
+    private canMoveImports(files: Iterable<string, void, void>): boolean {
+        return [...files].some(file => !this.isTypeScriptFile(file) && (path.posix.basename(file) === "package.json" || this.tsBackend.waitsFor(file)));
     }
 
     /**
@@ -539,6 +542,8 @@ export class NrekiKernel {
         // VFS, hologram, JIT state stay in the kernel. Always.
         const self = this;
         const vfsAdapter: import("./backends/ts-compiler-wrapper.js").VfsAdapter = {
+            texts: this.vfs,
+
             readFile(fileName: string): string | undefined {
                 const posixPath = self.toPosix(path.resolve(self.projectRoot, fileName));
 
@@ -763,6 +768,17 @@ export class NrekiKernel {
                 return null;
             }
         });
+    }
+
+    /** Whether no tsconfig is left to ask about an edit. `others`: those that `findOtherConfigImpact` gives, when what it exports changed. */
+    public isAllAsked(edited: readonly string[], others: readonly string[]): boolean {
+        const inFull = (names: readonly string[]): string[] => names.map(name => this.resolvePosixPath(name));
+        return this.tsBackend.isAllAsked(inFull(edited), inFull(others));
+    }
+
+    /** Whether a file outside the program is checked before the turn ends, with the whole package of an edited one. */
+    public isOfTheirPackage(file: string, edited: readonly string[]): boolean {
+        return this.tsBackend.isOfTheirPackage(this.resolvePosixPath(file), edited.map(name => this.resolvePosixPath(name)));
     }
 
     /** The tsconfig the TypeScript program was built from (project-relative POSIX), if any. */
@@ -1209,7 +1225,7 @@ export class NrekiKernel {
             this.phase1_injectVfs(edits, rollbackState, transactionMutated, explicitlyEditedFiles);
 
             // PHASE 2: Rebuild incremental program
-            this.tsBackend.updateProgram(undefined, this.isAwaited(rollbackState.keys()));
+            this.tsBackend.updateProgram(undefined, this.canMoveImports(rollbackState.keys()));
 
             /** Notes again the errors from before the edit, and checks the edit with them. */
             const lookAgain = async (): Promise<NrekiInterceptResult> => {
@@ -1227,7 +1243,7 @@ export class NrekiKernel {
 
             // BUG 3 FIXED: Compute AI errors exactly ONCE.
             const textsBefore = new Map([...rollbackState].map(([file, { content }]) => [file, content]));
-            const originalFatalErrors = await this.errorsOf(filesToEvaluate, explicitlyEditedFiles, textsBefore);
+            const { errors: originalFatalErrors, packages } = await this.errorsOf(filesToEvaluate, explicitlyEditedFiles, textsBefore);
             /** Whether a file has errors that another session did not save: a global that it uses can have gone since. */
             const hasUnsavedErrors = (file: string): boolean => {
                 const program = buildBefore?.getProgram(), sf = program?.getSourceFile(file);
@@ -1236,19 +1252,13 @@ export class NrekiKernel {
             // What another session saved does not refuse an edit for the errors of other files.
             if (canLookAgain && this.tsBackend.hasSavedErrors && originalFatalErrors.map(e => this.toPosix(path.resolve(this.projectRoot, e.file)))
                 .some(file => !explicitlyEditedFiles.has(file) || hasUnsavedErrors(file))) return await lookAgain();
-            const subconfigCheck = await this.tsBackend.validateEnclosingSubconfigs(edits);
-            if (subconfigCheck.errors.length > 0) {
-                const seenDiag = new Set(
-                    originalFatalErrors.map(e => `${this.toPosix(path.resolve(this.projectRoot, e.file))}:${e.line}:${e.column}:${e.code}`),
-                );
-                for (const e of withoutEnvironmentErrors(subconfigCheck.errors, this.projectRoot)) {
-                    const k = `${this.toPosix(path.resolve(this.projectRoot, e.file))}:${e.line}:${e.column}:${e.code}`;
-                    if (!seenDiag.has(k)) {
-                        seenDiag.add(k);
-                        originalFatalErrors.push(e);
-                    }
-                }
-            }
+            /** The exported types that the edit weakens in some files. */
+            const weakenedBy = async (contracts: typeof preContracts, files: Set<string>, said: PackageCheck): Promise<TypeRegression[]> => [
+                ...await this.tsBackend.regressionsAsEachConfigSays(
+                    this.tsBackend.computeTypeRegressions(preContracts, contracts).filter(r => !said.judged.has(r.filePath)),
+                    new Set([...files].filter(file => !said.judged.has(file))), textsBefore),
+                ...said.regressions,
+            ];
 
             // ─── Phase 2.5: LSP Sidecar Validation (Go, Python) ─────────
             const sidecarResult = await this.phase2_validateSidecars(edits, originalFatalErrors, rollbackState, lspDependents);
@@ -1326,11 +1336,7 @@ export class NrekiKernel {
                     const finalEditedFiles = new Set(explicitlyEditedFiles);
                     for (const f of healing.newlyTouchedFiles) finalEditedFiles.add(f);
                     const postContracts = await this.tsBackend.extractCanonicalTypes(finalEditedFiles);
-                    const regressions = [
-                        ...await this.tsBackend.regressionsAsEachConfigSays(
-                            this.tsBackend.computeTypeRegressions(preContracts, postContracts), finalEditedFiles, textsBefore),
-                        ...subconfigCheck.regressions,
-                    ];
+                    const regressions = await weakenedBy(postContracts, finalEditedFiles, await this.packagesSay(finalEditedFiles, textsBefore));
                     const evaluatedDependents = collectEvaluatedDependents();
                     // The healer also edited other files: never claim an unchanged API here.
                     const { declaresGlobals, programChanged } = compareSurface();
@@ -1398,11 +1404,7 @@ export class NrekiKernel {
 
             // TTRD post-contracts (clean path)
             const postContracts = await this.tsBackend.extractCanonicalTypes(contractFiles);
-            const regressions = [
-                ...await this.tsBackend.regressionsAsEachConfigSays(
-                    this.tsBackend.computeTypeRegressions(preContracts, postContracts), contractFiles, textsBefore),
-                ...subconfigCheck.regressions,
-            ];
+            const regressions = await weakenedBy(postContracts, contractFiles, packages);
             const evaluatedDependents = collectEvaluatedDependents();
 
             // Same declarations and same program files: nothing beyond the checked
@@ -1447,12 +1449,31 @@ export class NrekiKernel {
         }
     }
 
-    /** What the edit in memory breaks. `before`: the edited files as they were, `undefined` for what the disk has. */
+    /**
+     * What the edit in memory breaks. `before`: the edited files as they were, `undefined` for what the disk has. `isHealed`:
+     * whether NREKI added something to it.
+     */
     private async errorsOf(
-        filesToEvaluate: Set<string>, editedFiles: Set<string>, before: ReadonlyMap<string, string | null | undefined>,
-    ): Promise<NrekiStructuredError[]> {
-        const errors = withoutEnvironmentErrors(await this.tsBackend.getDiagnostics(filesToEvaluate, editedFiles, this.mode), this.projectRoot);
-        return withoutEnvironmentErrors(this.tsBackend.errorsAsEachConfigSays(errors, filesToEvaluate, before), this.projectRoot);
+        filesToEvaluate: Set<string>, editedFiles: Set<string>, before: ReadonlyMap<string, string | null | undefined>, isHealed = false,
+    ): Promise<{ errors: NrekiStructuredError[]; packages: PackageCheck }> {
+        const found = withoutEnvironmentErrors(await this.tsBackend.getDiagnostics(filesToEvaluate, editedFiles, this.mode), this.projectRoot);
+        const packages = await this.packagesSay(editedFiles, before), ofPackages = withoutEnvironmentErrors(packages.errors, this.projectRoot);
+        const fileOf = (e: NrekiStructuredError) => this.toPosix(path.resolve(this.projectRoot, e.file));
+        const ofRoot = this.tsBackend.errorsAsEachConfigSays(
+            found.filter(e => !packages.judged.has(fileOf(e))), new Set([...filesToEvaluate].filter(file => !packages.judged.has(file))),
+            editedFiles, before, ofPackages.length > 0, isHealed);
+        // Two programs can tell the same one.
+        const seen = new Set<string>(), isNew = (e: NrekiStructuredError) => seen.size < seen.add(`${fileOf(e)}:${e.line}:${e.column}:${e.code}`).size;
+        return { errors: [...ofRoot, ...ofPackages].filter(isNew), packages };
+    }
+
+    /** What the configs below the root say of the edit in memory, when the project has none or the file is of another checkout. */
+    private packagesSay(editedFiles: ReadonlySet<string>, before: ReadonlyMap<string, string | null | undefined>): Promise<PackageCheck> {
+        const deleted = [...before.keys()].filter(file => this.vfs.get(file) === null);
+        return this.tsBackend.validateEnclosingSubconfigs([...new Set([...editedFiles, ...deleted])].map(file => ({
+            targetFile: file, baseContent: before.get(file),
+            proposedContent: this.vfs.has(file) ? this.vfs.get(file) ?? null : this.diskContentOrNull(file),
+        })));
     }
 
     /** Validate a native tool's exact proposal without committing or auto-healing. */
@@ -1535,6 +1556,7 @@ export class NrekiKernel {
             }
             for (const p of edited) this.pendingExternalChanges.delete(p);
             await this.flushExternalChangesLocked();
+            if (edits.some(e => e.before === null)) this.tsBackend.otherConfigsSaw([], true);
             const proposals: NrekiEdit[] = [...edited].map(p => ({ targetFile: p, proposedContent: this.diskContentOrNull(p) }));
             const mode = this.mode;
             const everything = whole && mode !== "hologram";
@@ -1571,19 +1593,35 @@ export class NrekiKernel {
     }
 
     /**
-     * The files that hold a type error as the disk is now. One without any cannot hold a new one, so only these need the
-     * comparison with the state before an edit, which checks each file twice: usually none, once the callers are updated.
+     * Of the files that use some edited ones, those that hold a type error as the disk is now, also for the tsconfig of
+     * their package. One without any cannot hold a new one, so only these need the comparison with the state before an
+     * edit, which checks each file twice: usually none, once the callers are updated.
      */
-    public async filesWithErrors(files: readonly string[]): Promise<string[]> {
+    public async filesWithErrors(files: readonly string[], edited: readonly string[]): Promise<string[]> {
         if (!this.booted || this.mode === "hologram") return [...files];
         return this.mutex.withLock(async () => {
             await this.flushExternalChangesLocked();
-            const program = this.tsBackend.tsProgram;
+            const program = this.tsBackend.tsProgram, wrong = this.wrongForTheirConfig(files, edited);
             return files.filter(file => {
-                const source = program?.getSourceFile(this.resolvePosixPath(file));
-                return !program || !source || program.getSemanticDiagnostics(source).length > 0;
+                const name = this.resolvePosixPath(file), source = program?.getSourceFile(name);
+                return !program || !source || wrong.has(name) || program.getSemanticDiagnostics(source).length > 0;
             });
         });
+    }
+
+    /** Of the files that use some edited ones, those that the tsconfig of their package finds wrong. The one of the project can let them through. */
+    public async wrongInTheirPackage(files: readonly string[], edited: readonly string[]): Promise<string[]> {
+        if (!this.booted || this.mode === "hologram") return [];
+        return this.mutex.withLock(async () => {
+            await this.flushExternalChangesLocked();
+            const wrong = this.wrongForTheirConfig(files, edited);
+            return files.filter(file => wrong.has(this.resolvePosixPath(file)));
+        });
+    }
+
+    private wrongForTheirConfig(files: readonly string[], edited: readonly string[]): ReadonlySet<string> {
+        const inFull = (names: readonly string[]): string[] => names.map(name => this.resolvePosixPath(name));
+        return this.tsBackend.wrongInTheirPackage(inFull(edited), inFull(files));
     }
 
     // ─── Extracted Phases (v8.3) ──────────────────────────────────────
@@ -1860,7 +1898,7 @@ export class NrekiKernel {
                 recompileAndEvaluate: async (evalSet, editSet) => {
                     this.logicalTime += 1000;
                     this.tsBackend.updateProgram();
-                    return await this.errorsOf(evalSet, editSet, before);
+                    return (await this.errorsOf(evalSet, editSet, before, true)).errors;
                 },
                 executeRollback: (undoLog, isMacro) => {
                     for (const [p, state] of undoLog.entries()) {
@@ -2741,6 +2779,7 @@ export class NrekiKernel {
 
     private async notifyExternalChangeLocked(filePaths: string[]): Promise<void> {
             const changed = filePaths.map(p => this.resolvePosixPath(p));
+            this.tsBackend.otherConfigsSaw(changed.filter(p => this.isTypeScriptFile(p)));
             let touchesTypeScript = false;
             let touchesConfig = false;
             for (const p of changed) {
@@ -2770,7 +2809,7 @@ export class NrekiKernel {
                 }
                 if (this.mode === "hologram") this.buildShadowLookups();
                 this.logicalTime += 1000;
-                this.tsBackend.updateProgram(this.takeCheckedBuild(), this.isAwaited(changed));
+                this.tsBackend.updateProgram(this.takeCheckedBuild(), this.canMoveImports(changed));
                 // Taken by the next edit that needs it. Taken here, it held the server 1 s after every native Edit
                 // of a 390-file project once the compiler had started, and the agent's next hook waited for it.
                 if (this.mode === "project") this.projectBaselineStale = true;

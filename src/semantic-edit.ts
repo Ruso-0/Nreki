@@ -20,6 +20,7 @@ import { ASTParser, type ParsedChunk, normalizeWebSymbol } from "./parser.js";
 import { AstSandbox } from "./ast-sandbox.js";
 import { estimateTokens } from "./utils/token-estimator.js";
 import { readSource } from "./utils/read-source.js";
+import { UNFINISHED } from "./utils/safe-parse.js";
 import { readSourceForEdit, captureFileTraits, withTraits, applyModeTraits, detectEol, renameOverOrDiscard, writeExclusiveTemp } from "./utils/file-traits.js";
 import { findNewSuppressions, antiSweepMessage } from "./utils/suppression-guard.js";
 import { explicitAnyMessage, findNewAny } from "./utils/any-guard.js";
@@ -59,6 +60,8 @@ export interface EditResult {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
+
+const NO_SYMBOLS_READ = `${UNFINISHED} Its symbols are unknown: send the change as mode:"patch" without symbol.`;
 
 /** Write `content` over `filePath` via temp+rename, keeping BOM and permissions. */
 function atomicWritePreservingTraits(filePath: string, content: string): void {
@@ -912,6 +915,10 @@ export async function batchSemanticEdit(
             }
 
             const chunk = allMatches[0] || (ext === ".css" || ext === ".rs" ? null : findChunkBySymbol(parseResult.chunks, edit.symbol));
+            if (!chunk && parseResult.truncated && parseResult.chunks.length === 0) {
+                return { success: false, editCount: edits.length, fileCount: editsByFile.size, files: [],
+                    error: `${edit.path}: ${NO_SYMBOLS_READ}` };
+            }
             if (!chunk) {
                 const available = parseResult.chunks
                     .map(c => c.symbolName || extractName(c))
@@ -1350,7 +1357,7 @@ export async function semanticEdit(
             newLines: 0,
             tokensAvoided: 0,
             syntaxValid: false,
-            error: "No symbols found in file. File may be empty or unsupported.",
+            error: parseResult.truncated ? NO_SYMBOLS_READ : "No symbols found in file. File may be empty or unsupported.",
         };
     }
 

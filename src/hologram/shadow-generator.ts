@@ -12,6 +12,7 @@ import Parser from "web-tree-sitter";
 import { ParserPool } from "../parser-pool.js";
 import fs from "fs";
 import path from "path";
+import { safeParse, UNFINISHED } from "../utils/safe-parse.js";
 import { toPosix } from "../utils/to-posix.js";
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -809,9 +810,7 @@ export function classifyAndGenerateShadow(
     language: Parser.Language,
 ): ClassifyResult {
     parser.setLanguage(language);
-    const tree = parser.parse(content);
-
-    try {
+    return safeParse(parser, content, (tree): ClassifyResult => {
         const root = tree.rootNode;
         const reasons: string[] = [];
         let hasExports = false;
@@ -842,9 +841,7 @@ export function classifyAndGenerateShadow(
         // Generate shadow .d.ts
         const shadow = generateShadow(content, tree);
         return { prunable: true, shadow, reasons, category: "explicit" };
-    } finally {
-        tree.delete(); // CRITICAL: prevent WASM memory leak
-    }
+    }) ?? { prunable: false, shadow: null, reasons: [UNFINISHED], category: "inferred" };
 }
 
 // ─── Project Scanner ─────────────────────────────────────────────────

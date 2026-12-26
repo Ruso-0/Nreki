@@ -17,6 +17,7 @@ import * as ts from "typescript";
 import { escapeRegExp } from "../../utils/imports.js";
 import { toPosix } from "../../utils/to-posix.js";
 import { CodeBefore, WORD, anonymousLabel, childrenOf, declarationName, groupBy, isAnonymousScope, sha256, withoutIndex, wordsIn } from "./ts-code-before.js";
+import { shareable } from "./ts-installed-files.js";
 
 /** What a position belongs to (see PLACES). */
 interface DiagnosticSite {
@@ -448,7 +449,7 @@ export class TsErrorBaseline {
             host: {
                 ...host,
                 fileExists: name => files.has(name) || host.fileExists(name),
-                getSourceFile: (name, ...how) => files.get(name) ?? program.getSourceFile(name) ?? host.getSourceFile(name, ...how),
+                getSourceFile: (name, ...how) => shareable(files.get(name)) ?? shareable(program.getSourceFile(name)) ?? host.getSourceFile(name, ...how),
                 // TypeScript asks for the same `node_modules` folders with each package that is not there.
                 directoryExists: name => {
                     let known = folders.get(name);

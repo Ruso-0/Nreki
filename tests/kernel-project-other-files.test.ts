@@ -338,11 +338,36 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
             "shop: (why: string) => never = why =>", "shop = (why: string): never =>", 'import { shop } from "./shop.js";\nexport function read(of?: string): string {\n    if (of === undefined) shop("no");\n    return of;\n}\n'],
         ["a function that asserts", "export const shop: (of?: string) => asserts of is string = of => {\n    if (of === undefined) throw new Error(\"no\");\n};\n",
             "shop: (of?: string) => asserts of is string = of =>", "shop = (of?: string): asserts of is string =>", 'import { shop } from "./shop.js";\nexport function read(of?: string): string {\n    shop(of);\n    return of;\n}\n'],
+        ["a method that never comes back", "export class Shop { static stop: (why: string) => never = why => { throw new Error(why); }; }\n",
+            "stop: (why: string) => never = why =>", "stop = (why: string): never =>", 'import { Shop } from "./shop.js";\nexport function read(of?: string): string {\n    if (of === undefined) Shop.stop("no");\n    return of;\n}\n'],
+        ["the types that a private member takes", "export class Shop { private first<T extends string>(of: T): T { return of; } all(): void { this.first(\"a\"); } }\n",
+            'T extends string', 'T extends "a"', 'import { Shop } from "./shop.js";\nexport const first: string = new Shop()["first"]("b");\n'],
+        ["what a private member takes when nobody wrote it", "const base = 1;\nexport class Shop { private first(of = base): number { return 1; } all(): void { this.first(); } }\n",
+            "base = 1", 'base = "1"', 'import { Shop } from "./shop.js";\nexport const first: number = new Shop()["first"](2);\n'],
+        ["a private member that can be missing", "export class Shop { private of: string = \"a\"; all(): string { return `${this.of}`; } }\n",
+            'of: string = "a"', 'of: string | undefined = "a"', 'import { Shop } from "./shop.js";\nexport const of: string = new Shop()["of"];\n'],
+        ["the type of a value that a private member takes", "const START = { size: 1 };\ntype Start = typeof START;\nexport class Shop { private of: Start = START; all(): string { return `${this.of.size}`; } }\n",
+            "size: 1", 'size: "1"', 'import { Shop } from "./shop.js";\nexport const size: number = new Shop()["of"].size;\n'],
+        ["what a function gives to a private member", "function open() { return { size: 1 }; }\nexport class Shop { private of?: ReturnType<typeof open>; all(): void { this.of = open(); } }\n",
+            "size: 1", 'size: "1"', 'import { Shop } from "./shop.js";\nexport const size: number = new Shop()["of"]?.size ?? 0;\n'],
+        ["a class for inside, in a private member", "class Till { size = 1; }\nexport class Shop { private till = new Till(); all(): string { return `${this.till.size}`; } }\n",
+            "size = 1", 'size = "1"', 'import { Shop } from "./shop.js";\nexport const size: number = new Shop()["till"].size;\n'],
+        ["what a class for inside is of, in a private member", "class Till<T> { size?: T; }\nclass Own extends Till<number> {}\nexport class Shop { private till: Own = new Own(); all(): string { return `${this.till.size}`; } }\n",
+            "Till<number>", "Till<string>", 'import { Shop } from "./shop.js";\nexport const size: number = new Shop()["till"].size ?? 0;\n'],
+        ["a namespace for inside, in a private member", "namespace Tools { export interface Size { of: number } }\nexport class Shop { private size?: Tools.Size; all(): string { return `${this.size?.of}`; } }\n",
+            "of: number", "of: string", 'import { Shop } from "./shop.js";\nexport const size: number = new Shop()["size"]?.of ?? 0;\n'],
+        ["which type of another file a private member takes", 'import type { Till } from "./first.js";\nexport class Shop { private till?: Till; all(): string { return `${this.till?.size}`; } }\n',
+            "{ Till }", "{ Other as Till }", 'import { Shop } from "./shop.js";\nexport const size: number = new Shop()["till"]?.size ?? 0;\n'],
+        ["which of two files gives its type to a private member", 'import type Till from "./first.js";\nimport type { Other } from "./second.js";\nconst all: Other[] = [];\nexport class Shop { private till?: Till; all(): string { return `${this.till?.size}${all.length}`; } }\n',
+            'Till from "./first.js";\nimport type { Other } from "./second.js"', 'Till from "./second.js";\nimport type { Other } from "./first.js"', 'import { Shop } from "./shop.js";\nexport const size: number = new Shop()["till"]?.size ?? 0;\n'],
+        ["a method of a class of inside a function that never comes back", "export function open() { return class { stop: (why: string) => never = why => { throw new Error(why); }; }; }\n",
+            "stop: (why: string) => never = why =>", "stop = (why: string): never =>", 'import type { open } from "./shop.js";\nexport function read(shop: InstanceType<ReturnType<typeof open>>, of?: string): string {\n    if (of === undefined) shop.stop("no");\n    return of;\n}\n'],
         ["a type behind another one of inside a function", "export function shop() {\n    interface Price { of?: number }\n    interface Total { price: Price }\n    const total: Total = { price: {} };\n    return total;\n}\n",
             "of?: number", "of?: string", 'import { shop } from "./shop.js";\nexport const total: number = shop().price.of ?? 0;\n'],
         ["what is only for inside", "/** @internal */\nexport const shop = 1;\n", "shop = 1", 'shop = "1"', 'import { shop } from "./shop.js";\nexport const total: number = shop;\n', { stripInternal: true }],
     ])("sees who uses %s, that the .d.ts of the file does not say", async (_what, shop, was, is, uses, more = {}) => {
-        const { root, kernel } = project({ ...options, ...more }, { "src/shop.ts": shop, "src/uses.ts": uses });
+        const till = (size: string): string => `export interface Till { size: ${size} }\nexport interface Other { size: string }\nexport default Till;\n`;
+        const { root, kernel } = project({ ...options, ...more }, { "src/shop.ts": shop, "src/uses.ts": uses, "src/first.ts": till("number"), "src/second.ts": till("string") });
         // An edit that changes nothing for the others, written: now TypeScript has the .d.ts to compare.
         const next = `${shop}// one\n`;
         expect((await kernel.previewAtomicBatch([{ targetFile: "src/shop.ts", proposedContent: next }])).safe).toBe(true);
@@ -355,6 +380,31 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
     });
 
     const addsGlobal = (name: string): string => `export {};\ndeclare global { interface Array<T> { ${name}(): T } }\n`;
+    it("does not make an error of its own by asking for the types of a file that is not checked yet", async () => {
+        // `tsc` gives one error in each, TS2345. When the type of `seen` is asked for first, TypeScript gives another one, TS2339.
+        const starts = (inside: string): string => `declare function on(call: (event: unknown) => void): void;\nexport function start(): void {\n    on(({ of }) => {\n        ${inside}\n    });\n}\n`;
+        const texts = { "src/first.ts": starts("const seen = of;\n        void seen;"), "src/second.ts": starts("void class { private seen = of; };") };
+        const { kernel } = project(options, texts);
+        for (const [name, text] of Object.entries(texts)) {
+            expect(errorsOf(await checkFile(kernel, name, `${text}// one\n`))).toEqual([]);
+            expect(errorsOf(await checkFile(kernel, name, `${text}export const one: number = "a";\n`))).toEqual([`${name} TS2322`]);
+        }
+    });
+
+    it("sees what a private member gives when a package is installed twice, that TypeScript takes for one", async () => {
+        const lib = { "package.json": '{"name":"lib","version":"1.0.0"}', "index.d.ts": "export declare class Lib { private own; }\n" };
+        const twice = ["node_modules/lib", "node_modules/other/node_modules/lib"].flatMap(at => Object.entries(lib).map(([name, text]): [string, string] => [`${at}/${name}`, text]));
+        const shop = (one: string): string => `import { Lib } from "lib";\nimport { other } from "other";\nexport class Shop { private of = ${one}; all(): Lib[] { return this.of ? [other(), new Lib()] : []; } }\n`;
+        const { kernel } = project(options, {
+            ...Object.fromEntries(twice), "node_modules/other/package.json": '{"name":"other","version":"1.0.0"}',
+            "node_modules/other/index.d.ts": 'import { Lib } from "lib";\nexport declare function other(): Lib;\n',
+            "src/shop.ts": shop("1"), "src/uses.ts": 'import { Shop } from "./shop.js";\nexport const of: number = new Shop()["of"];\n',
+        });
+        expect(errorsOf(await checkFile(kernel, "src/shop.ts", shop("2")))).toEqual([]);
+        expect(errorsOf(await checkFile(kernel, "src/shop.ts", shop('"a"')))).toEqual(["src/uses.ts TS2322"]);
+        expect(errorsOf(await checkFile(kernel, "src/shop.ts", shop("3")))).toEqual([]);
+    });
+
     it("does not take an old error for a new one after a deletion that was taken back", async () => {
         const shared = (type: string): string => `export {};\ndeclare global { interface Shared { b: ${type} } }\n`;
         const { root, kernel } = project(options, { "src/first.ts": shared("number"), "src/second.ts": shared("string"), "src/adds.ts": addsGlobal("mine"), "src/alone.ts": ALONE });
@@ -425,6 +475,28 @@ it.each(["file", "project"] as const)("finds the data that a file waits for when
     expect(await errorsWith("src/waits.ts", `${waits}export const more: number = late.n;\n`)).toEqual(["src/waits.ts TS2322"]);
 });
 
+it.each(["file", "project"] as const)("looks for the imports again when a package.json changes, in %s mode", async mode => {
+    const manifest = (exports: Readonly<Record<string, string>>): string => JSON.stringify({ name: "b", type: "module", exports });
+    const all = manifest({ "./one": "./one.ts", "./two": "./two.ts" }), less = manifest({ "./one": "./one.ts" });
+    const reads = 'import { two } from "b/two";\nexport const read: number = two;\n';
+    const { root } = project({}, { "src/reads.ts": reads, "b/package.json": all, "b/one.ts": "export const one = 1;\n", "b/two.ts": "export const two = 2;\n" });
+    fs.mkdirSync(path.join(root, "node_modules"));
+    fs.symlinkSync(path.join(root, "b"), path.join(root, "node_modules/b"), "junction");
+    const kernel = start(root, mode), errorsWith = async (targetFile: string, proposedContent: string): Promise<string[]> => {
+        const result = await kernel.interceptAtomicBatch([{ targetFile, proposedContent }], ["src/reads.ts"]);
+        await kernel.rollbackAll();
+        return errorsOf(result);
+    };
+    expect(await errorsWith("b/package.json", less)).toEqual(["src/reads.ts TS2307"]);
+    expect(await errorsWith("src/reads.ts", `${reads}// The same.\n`)).toEqual([]);
+    // Written by another: its error is not of the next edit.
+    fs.writeFileSync(path.join(root, "b/package.json"), less);
+    await kernel.notifyExternalChange([path.join(root, "b/package.json")]);
+    expect(await errorsWith("src/reads.ts", `${reads}// The same.\n`)).toEqual([]);
+    expect(await errorsWith("src/reads.ts", reads.replace("b/two", "b/one"))).toEqual(["src/reads.ts TS2305"]);
+    expect(await errorsWith("b/package.json", all)).toEqual([]);
+});
+
 /** `texts`: what each file says now, over what the disk has. */
 function backendOf(root: string, texts: ReadonlyMap<string, string> = new Map()): TsCompilerWrapper {
     const backend = new TsCompilerWrapper(), textOf = (name: string): string | undefined => texts.get(path.basename(name)) ?? ts.sys.readFile(name);
@@ -441,6 +513,7 @@ it("checks only the edited file again while nobody else can see what changed", (
     const shop = [
         "class Till { private count = 1; all(): number { return this.count; } }", "interface Total { sum: number }", "const rate = 1;",
         "export class Shop { private total(): Total { return { sum: rate + new Till().all() }; } sum(): number { return this.total().sum; } }",
+        "export const stop: () => never = () => { throw new Error(); };",
     ];
     const { root } = project({}, { "src/shop.ts": shop.join("\n"), "src/uses.ts": 'import { Shop } from "./shop.js";\nexport const sum: number = new Shop()["total"]().sum;\n' });
     const texts = new Map<string, string>(), backend = backendOf(root, texts);
@@ -455,7 +528,8 @@ it("checks only the edited file again while nobody else can see what changed", (
     };
     checked(...shop); // the first time, all of them
     checked(...shop, "// one"); // and the first change of a file, with the ones that use it
-    expect(checked(...shop, "const mine = 1, never = () => mine; interface Mine { a: 1 } class Own { private a = mine; }")).toEqual(["shop.ts"]);
+    expect(checked(...shop, "const mine = 1, own = () => mine; interface Mine { a: 1 } class Own { private a = mine; }")).toEqual(["shop.ts"]);
+    expect(checked(...shop, "function inner() { const sum = 1; return sum; }")).toEqual(["shop.ts"]);
     expect(checked(shop[0].replace("count = 1", "count: number | undefined = 1"), ...shop.slice(1))).toEqual(["shop.ts"]);
     // The type of a private member of what it exports, that a test reaches with brackets.
     expect(checked(shop[0], "interface Total { sum: number; tax?: 1 }", ...shop.slice(2))).toEqual(["shop.ts", "uses.ts"]);

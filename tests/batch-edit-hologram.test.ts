@@ -16,7 +16,7 @@ function kernelThatSays(answer: NrekiInterceptResult) {
     vi.spyOn(kernel, "commitToDisk").mockResolvedValue(undefined);
     vi.spyOn(kernel, "getSemanticCoverage").mockReturnValue({ backend: "typescript" });
     vi.spyOn(kernel, "getValidatedConfigName").mockReturnValue("tsconfig.json");
-    vi.spyOn(kernel, "findOtherConfigImpact").mockResolvedValue({ configs: [], importers: [], unsearched: [] });
+    vi.spyOn(kernel, "findOtherConfigImpact").mockResolvedValue({ configs: [], importers: [], users: [], ofUsers: [], unsearched: [] });
     return { kernel, interceptAtomicBatch: vi.spyOn(kernel, "interceptAtomicBatch").mockResolvedValue(answer) };
 }
 

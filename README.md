@@ -15,8 +15,9 @@
 
 - Projects of TypeScript 6 and 7 are checked with their own rules. NREKI read every tsconfig as TypeScript 5.9 does: with `target: es2026` it refused correct code that uses `Map` or `Promise`, and where `strict` is left out, which those versions turn on, it accepted an implicit `any`. In 10,310 edits compared with the `tsc` of 6.0.3, 7.0.2 and 7.1.2, 5,802 got the same answer before and all but one do now.
 - In a monorepo of TypeScript 6 or 7, each edited file goes by its own tsconfig. NREKI used the one at the root for all: it did not look at a rule that only the package turns on, and refused a method of a library that only the package asks for.
+- In a monorepo without a tsconfig at the root, as Turborepo leaves it, correct code is no longer refused for an alias of `paths` or for types that only its package has installed.
 - In projects of 201 to 1,000 files, an edit that breaks files it does not touch is refused. Some were accepted, above all with `isolatedModules` or `verbatimModuleSyntax` in the tsconfig, or when a refused edit was sent again.
-- On Windows, a mistake in a tsconfig no longer stops every edit of its project.
+- On Windows, a mistake in a tsconfig no longer stops every edit of its project. And a JavaScript or TypeScript file that stops halfway no longer leaves NREKI without answering.
 
 14.4.0 was tagged on GitHub but never published to npm. 14.4.1 contains all of it:
 
@@ -220,7 +221,7 @@ For static source exports, set `NREKI_SEMANTIC=off` in the MCP server environmen
 
 ### What an accepted edit was checked against
 
-Semantic checking is on whenever the project root has a `tsconfig.json`/`jsconfig.json`, a Python marker (`pyproject.toml`, `requirements.txt`, `setup.py`, `Pipfile`) or a `go.mod`; without one, edits get the syntax check only. The `[Validated: …]` footer of every edit states what ran for that edit.
+Semantic checking is on whenever the project root has a `package.json`, a `tsconfig.json`/`jsconfig.json`, a Python marker (`pyproject.toml`, `requirements.txt`, `setup.py`, `Pipfile`) or a `go.mod`; without one, edits get the syntax check only. The `[Validated: …]` footer of every edit states what ran for that edit.
 
 | Project | Checked together with the edit |
 |---------|--------------------------------|
@@ -230,7 +231,7 @@ Semantic checking is on whenever the project root has a `tsconfig.json`/`jsconfi
 | Go | the edited files, the other files of their package and the files that import them (up to 50) |
 | Python | the edited files and the files that import them (up to 50) |
 
-NREKI checks TypeScript with its own compiler, version 5.9. In a project of TypeScript 6 or 7 it applies the defaults of that version and reads its library files, but never runs it. Until the packages are installed, methods newer than 5.9 are unknown. In a monorepo of TypeScript 6 or 7, an edited file goes by the nearest tsconfig that selects it, or by the one at the root when that one names it, and the footer names any other left to compile.
+NREKI checks TypeScript with its own compiler, version 5.9. In a project of TypeScript 6 or 7 it applies the defaults of that version and reads its library files, but never runs it. Until the packages are installed, methods newer than 5.9 are unknown. In a monorepo of TypeScript 6 or 7, or without a tsconfig at the root, an edited file goes by the nearest tsconfig that has it. When the one at the root names the file, its rules count, and the footer names any other left to compile.
 
 For Go and Python only the errors an edit adds are fatal: an error that was already there does not block it. Transitive importers are not checked in any row but the second; run the compiler or the tests when the footer says so.
 

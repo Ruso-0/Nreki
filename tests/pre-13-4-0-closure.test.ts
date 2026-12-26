@@ -704,7 +704,7 @@ describe("F6: the footer names the config it checked and the ones it did not", (
         const target = [path.join(dir, "src", "internal.ts")];
 
         const full = new OtherConfigScanner(dir).impact(main, options, mainFiles, target);
-        expect(full).toEqual({ configs: ["tsconfig.test.json"], importers: ["tests/api.test.ts"], unsearched: [] });
+        expect(full).toEqual({ configs: ["tsconfig.test.json"], importers: ["tests/api.test.ts"], users: ["src/index.ts"], ofUsers: [], unsearched: [] });
 
         const capped = new OtherConfigScanner(dir, { maxProgramFiles: 0 }).impact(main, options, mainFiles, target);
         expect(capped.configs).toEqual([]);
@@ -724,7 +724,7 @@ describe("F6: the footer names the config it checked and the ones it did not", (
             ["src/internal.ts", "src/index.ts"].map(f => path.join(nsDir, f)),
             [path.join(nsDir, "src", "internal.ts")],
         );
-        expect(nsImpact).toEqual({ configs: ["tsconfig.test.json"], importers: ["tests/helpers.ts"], unsearched: [] });
+        expect(nsImpact).toEqual({ configs: ["tsconfig.test.json"], importers: ["tests/helpers.ts", "tests/api.test.ts"], users: ["src/index.ts"], ofUsers: [], unsearched: [] });
     });
 
     it("the scanner parses each file by its extension: `<T>x` in a .ts file or JSX text in a .tsx file hides no re-export", () => {
@@ -745,8 +745,10 @@ describe("F6: the footer names the config it checked and the ones it did not", (
             ["src/internal.ts", "src/index.ts", "src/view.tsx"].map(f => path.join(dir, f)),
             [path.join(dir, "src", "internal.ts")],
         );
-        expect({ ...impact, importers: [...impact.importers].sort() })
-            .toEqual({ configs: ["tsconfig.test.json"], importers: ["tests/helpers.ts", "tests/view-helpers.ts"], unsearched: [] });
+        expect({ ...impact, importers: [...impact.importers].sort() }).toEqual({
+            configs: ["tsconfig.test.json"], importers: ["tests/api.test.ts", "tests/helpers.ts", "tests/view-helpers.ts"],
+            users: ["src/index.ts", "src/view.tsx"], ofUsers: [], unsearched: [],
+        });
     });
 
     it("a search for configs cut short by depth or folder count says where, and the footer stops vouching", () => {

@@ -15,6 +15,7 @@ import * as ts from "typescript";
 import { asksForPackage, dependenciesMissing, hasNodeTypes, isGlobalOfPackage, isMemberOfNode } from "../missing-dependencies.js";
 import { groupBy, type CodeBefore } from "./ts-code-before.js";
 import { withoutSuggestion, type TsErrorBaseline } from "./ts-error-baseline.js";
+import { shareable } from "./ts-installed-files.js";
 
 /** What TypeScript gives to a thing it could not find. It has the Any flag too, but isn't the type of JSON.parse or an explicit any. */
 export function isErrorType(type: ts.Type): boolean {
@@ -593,7 +594,7 @@ export class MissingTypes {
             host: {
                 ...host,
                 getSourceFile: (name, options, ...rest) => {
-                    const file = program.getSourceFile(name), adds = file && added.get(file.fileName);
+                    const file = shareable(program.getSourceFile(name)), adds = file && added.get(file.fileName);
                     if (file && file === library) return ts.createSourceFile(name, [file.text, ...declared].join("\n"), options, true);
                     if (!file || !adds) return file ?? host.getSourceFile(name, options, ...rest);
                     let text = "", from = 0;

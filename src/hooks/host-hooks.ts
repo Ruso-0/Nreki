@@ -25,7 +25,8 @@
 import fs from "fs";
 import path from "path";
 import type { RouterDependencies } from "../router.js";
-import type { NrekiInterceptResult, NrekiStructuredError } from "../kernel/types.js";
+import type { OtherConfigImpact } from "../kernel/other-configs.js";
+import type { NrekiStructuredError } from "../kernel/types.js";
 import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
 import { explicitAnyMessage, findNewAnys } from "../utils/any-guard.js";
 import { addedSuppressions, nativeEditContent } from "./native-edit-validator.js";
@@ -161,14 +162,18 @@ interface Review {
     importers: number;
     /** Files of a typed language the checker could not cover: edited ones, and importers of a changed API. */
     unchecked: string[];
+    /** Whether a tsconfig that was not asked can find something: the one of another package that uses them, or of any package of TypeScript 5. */
+    ofOthers: boolean;
     /** Files beyond the importers can break: a re-export, an inferred type, a global, a file that entered the program. */
     reachesFurther: boolean;
 }
 
+const NO_OTHERS: OtherConfigImpact = { configs: [], importers: [], users: [], ofUsers: [], unsearched: [] };
+
 /** New errors of `edits` (project-relative file, its earlier text) as they are on disk now; `whole`: in any file of the program. */
 async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readonly [string, string | null]>, whole = false): Promise<Review> {
     const root = deps.engine.getProjectRoot();
-    const review: Review = { errors: [], checked: [], importers: 0, unchecked: [], reachesFurther: false };
+    const review: Review = { errors: [], checked: [], importers: 0, unchecked: [], ofOthers: false, reachesFurther: false };
     const typed: Array<{ targetFile: string; before: string | null }> = [];
     const kernel = await ensureKernelBooted(deps) ? deps.kernel : undefined;
     for (const [rel, before] of edits) {
@@ -197,25 +202,38 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
     // Most edits change a body. Only a changed API can break an importer, and checking 15 React pages takes 2 s more.
     // A language server does not compare the API: its importers go in from the start.
     const servers = typed.some(e => kernel.getSemanticCoverage(e.targetFile).backend === "lsp");
-    const sameApi = (r: NrekiInterceptResult) => r.exportedApiUnchanged === true || r.exportedApiAdditive === true;
     let result = servers ? null : await kernel.reviewAppliedEdits(typed, [], whole);
+    // A new file can break one too: the test that was written before it, and waits for it.
+    const isSame = result?.exportedApiUnchanged === true || result?.exportedApiAdditive === true;
+    const changed = isSame ? review.checked.filter((_rel, i) => typed[i]?.before === null) : review.checked;
     const importers = new Set<string>();
     let covered: string[] = [];
-    if (!result || (!whole && !sameApi(result))) {
+    // Who uses them by the name of their package, or through others, and the tsconfigs that forbid more than this program.
+    const others = servers || changed.length === 0 ? NO_OTHERS : await kernel.findOtherConfigImpact(changed) ?? { ...NO_OTHERS, unsearched: ["."] };
+    if (!result || (!whole && changed.length > 0)) {
         await deps.engine.initialize();
-        for (const rel of review.checked) for (const importer of await deps.engine.findDependents(rel)) importers.add(importer);
-        for (const importer of await kernel.findTypeScriptImporters(typed.map(e => e.targetFile)) ?? []) importers.add(importer);
+        for (const rel of changed) for (const importer of await deps.engine.findDependents(rel)) importers.add(importer);
+        for (const importer of await kernel.findTypeScriptImporters(changed) ?? []) importers.add(importer);
         covered = [...importers].filter(importer => {
             const c = kernel.getSemanticCoverage(importer);
             return c.backend !== null && !c.outsideProgram;
         });
-        const suspects = servers ? covered : await kernel.filesWithErrors(covered);
+        const suspects = servers ? covered : await kernel.filesWithErrors(covered, review.checked);
         if (suspects.length > 0) result = await kernel.reviewAppliedEdits(typed, suspects);
         review.unchecked.push(...[...importers].filter(importer => !covered.includes(importer))
             .map(importer => path.relative(root, path.resolve(root, importer)).replace(/\\/g, "/")));
+    } else if (changed.length > 0) {
+        // The whole project was checked with its own tsconfig. That of a package can forbid more.
+        const suspects = await kernel.wrongInTheirPackage(others.users, review.checked);
+        const { structured = [] } = suspects.length > 0 ? await kernel.reviewAppliedEdits(typed, suspects) : {};
+        const isSaid = (e: NrekiStructuredError): boolean => result?.structured?.some(one => keyOf(one) === keyOf(e) && one.line === e.line) === true;
+        result = { ...result, structured: [...result.structured ?? [], ...structured.filter(e => !isSaid(e))] };
     }
     result ??= await kernel.reviewAppliedEdits(typed);
     review.importers = covered.length;
+    review.ofOthers = !kernel.isAllAsked(review.checked, [...others.configs, ...others.ofUsers, ...others.unsearched]);
+    // Those of its package were checked with it, when no tsconfig is above them.
+    review.unchecked.push(...others.importers.filter(file => !importers.has(file) && !kernel.isOfTheirPackage(file, review.checked)));
     review.errors.push(...(result.structured ?? []).map(e => ({ ...e, file: path.relative(root, path.resolve(root, e.file)).replace(/\\/g, "/") })));
     // A weakened exported type is refused by batch_edit (TTRD): here it is an error too.
     const anyIn = new Set(review.errors.filter(e => e.code === "any" || e.code === "unsafe unknown").map(e => e.file));
@@ -232,7 +250,7 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
         }));
         review.checked = review.checked.filter(rel => !review.unchecked.includes(rel));
     }
-    review.reachesFurther = !whole && !servers && (result.declaresGlobals === true || result.programChanged === true || (importers.size > 0 && !sameApi(result)));
+    review.reachesFurther = !whole && !servers && (result.declaresGlobals === true || result.programChanged === true || importers.size > 0);
     return review;
 }
 
@@ -303,9 +321,10 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
         lines.push(hadOpen ? `NREKI: the errors it reported are fixed (${scope} type-check).`
             : `NREKI type-checked the edit in memory (${scope}): no new errors.`);
         // Said once. In the first trial the agent made six requests trying to run a tsc it did not need.
-        // tsc cannot be skipped for part of a change: the advice only when nothing it was given went unchecked.
+        // tsc cannot be skipped for part of a change: the advice only when nothing it was given went unchecked, or was
+        // checked without the rules of its own package.
         if (!session.explained) lines.push("It does this after every Edit or Write and only speaks when one breaks something" +
-            (review.unchecked.length === 0 ? ", so do not run tsc for them." : "."));
+            (review.unchecked.length === 0 && !review.ofOthers ? ", so do not run tsc for them." : "."));
         session.explained = true;
     } else if (found.size === 0 && hadOpen) {
         lines.push("NREKI: the errors it reported are fixed.");

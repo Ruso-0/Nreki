@@ -1192,6 +1192,24 @@ it("is not refused either when package.json starts with the mark that some Windo
     expect(await check({ "src/new.ts": "import { on } from \"pkg\";\non(\"a\", message => { notThere(message); });\n" })).toEqual(refusedFor("src/new.ts TS2304"));
 });
 
+it("the same, next to a folder with its packages, and one of them twice", async () => {
+    // Of two copies with the same version TypeScript keeps one, and puts a file of its own in place of the other.
+    const lib = { "package.json": '{"name":"lib","version":"1.0.0"}', "index.d.ts": "export declare class Lib { private own; }\n" };
+    const twice = ["lib", "other/node_modules/lib"].flatMap(at => Object.entries(lib).map(([name, text]): [string, string] => [`a/node_modules/${at}/${name}`, text]));
+    const was = 'import { thing } from "pkg";\nexport const id = thing.id;\nexport const check = (): void => { expect(1).toBe(1); };\n';
+    const check = await open({
+        ...Object.fromEntries(twice), "package.json": "{}", "tsconfig.json": tsconfig().replace('["src"]', '["*/src"]'),
+        "a/node_modules/other/package.json": '{"name":"other","version":"1.0.0"}', "a/node_modules/other/index.d.ts": 'import { Lib } from "lib";\nexport declare function other(): Lib;\n',
+        "a/package.json": '{"type":"module","dependencies":{"lib":"1","other":"1"}}', "a/src/uses.ts": 'import { Lib } from "lib";\nimport { other } from "other";\nexport const all: Lib[] = [other(), new Lib()];\n',
+        "b/package.json": '{"type":"module","dependencies":{"pkg":"1"},"devDependencies":{"@types/jest":"1"}}', "b/src/shop.ts": was,
+    });
+    const file = "b/src/shop.ts";
+    // The first one needs what the project had before, and the second one the types that the package would give.
+    expect(await check({ [file]: `${was}expect(2).toBe(2);\n` })).toEqual(ACCEPTED);
+    expect(await check({ [file]: `${was}export const ids = (): string[] => Object.values(thing.items).map(one => one.id);\n` })).toEqual(ACCEPTED);
+    expect(await check({ [file]: `${was}export const size: number = "a";\n` })).toEqual(refusedFor(`${file} TS2322`));
+});
+
 describe("a folder with a tsconfig of its own", () => {
     const files: Files = { "package.json": "{}", ...Object.fromEntries(Object.entries(PROJECT).map(([name, content]) => [`app/${name}`, content])) };
     const inherited = "import { EventEmitter } from \"node:events\";\nexport class Watcher extends EventEmitter { run(): void { this.emit(\"change\", 1); } }\n";
