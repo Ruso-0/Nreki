@@ -774,7 +774,7 @@ export class NrekiKernel {
         });
     }
 
-    /** Whether the files that import the edited ones go by the same tsconfig, and were held to all that it forbids. */
+    /** Whether the edited files and those that import them were held to all that their own tsconfig forbids. */
     public goByConfigsOf(edited: string[], importers: string[]): boolean {
         const inFull = (files: string[]): string[] => files.map(file => this.resolvePosixPath(file));
         return this.tsBackend.goByConfigsOf(inFull(edited), inFull(importers));
@@ -1597,19 +1597,35 @@ export class NrekiKernel {
     }
 
     /**
-     * The files that hold a type error as the disk is now. One without any cannot hold a new one, so only these need the
-     * comparison with the state before an edit, which checks each file twice: usually none, once the callers are updated.
+     * Of the files that use some edited ones, those that hold a type error as the disk is now, also for the tsconfig of
+     * their package. One without any cannot hold a new one, so only these need the comparison with the state before an
+     * edit, which checks each file twice: usually none, once the callers are updated.
      */
-    public async filesWithErrors(files: readonly string[]): Promise<string[]> {
+    public async filesWithErrors(files: readonly string[], edited: readonly string[]): Promise<string[]> {
         if (!this.booted || this.mode === "hologram") return [...files];
         return this.mutex.withLock(async () => {
             await this.flushExternalChangesLocked();
-            const program = this.tsBackend.tsProgram;
+            const program = this.tsBackend.tsProgram, wrong = this.wrongForTheirConfig(files, edited);
             return files.filter(file => {
-                const source = program?.getSourceFile(this.resolvePosixPath(file));
-                return !program || !source || program.getSemanticDiagnostics(source).length > 0;
+                const name = this.resolvePosixPath(file), source = program?.getSourceFile(name);
+                return !program || !source || wrong.has(name) || program.getSemanticDiagnostics(source).length > 0;
             });
         });
+    }
+
+    /** Of the files that use some edited ones, those that the tsconfig of their package finds wrong. The one of the project can let them through. */
+    public async wrongInTheirPackage(files: readonly string[], edited: readonly string[]): Promise<string[]> {
+        if (!this.booted || this.mode === "hologram") return [];
+        return this.mutex.withLock(async () => {
+            await this.flushExternalChangesLocked();
+            const wrong = this.wrongForTheirConfig(files, edited);
+            return files.filter(file => wrong.has(this.resolvePosixPath(file)));
+        });
+    }
+
+    private wrongForTheirConfig(files: readonly string[], edited: readonly string[]): ReadonlySet<string> {
+        const inFull = (names: readonly string[]): string[] => names.map(name => this.resolvePosixPath(name));
+        return this.tsBackend.wrongInTheirPackage(inFull(edited), inFull(files));
     }
 
     // ─── Extracted Phases (v8.3) ──────────────────────────────────────

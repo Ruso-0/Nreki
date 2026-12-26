@@ -158,7 +158,7 @@ interface Review {
     importers: number;
     /** Files of a typed language the checker could not cover: edited ones, and importers of a changed API. */
     unchecked: string[];
-    /** Whether some of the importers are of another package, whose tsconfig was not asked about them. */
+    /** Whether the tsconfig of some of them forbids more than what they were held to: importers of another package, or any package of TypeScript 5. */
     ofOthers: boolean;
     /** Files beyond the importers can break: a re-export, an inferred type, a global, a file that entered the program. */
     reachesFurther: boolean;
@@ -209,10 +209,17 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
             const c = kernel.getSemanticCoverage(importer);
             return c.backend !== null && !c.outsideProgram;
         });
-        const suspects = servers ? covered : await kernel.filesWithErrors(covered);
+        const suspects = servers ? covered : await kernel.filesWithErrors(covered, review.checked);
         if (suspects.length > 0) result = await kernel.reviewAppliedEdits(typed, suspects);
         review.unchecked.push(...[...importers].filter(importer => !covered.includes(importer))
             .map(importer => path.relative(root, path.resolve(root, importer)).replace(/\\/g, "/")));
+    } else if (!sameApi(result)) {
+        // The whole project was checked with its own tsconfig. That of a package can forbid more.
+        const users = await kernel.findTypeScriptImporters(typed.map(e => e.targetFile)) ?? [];
+        const suspects = await kernel.wrongInTheirPackage(users, review.checked);
+        const { structured = [] } = suspects.length > 0 ? await kernel.reviewAppliedEdits(typed, suspects) : {};
+        const isSaid = (e: NrekiStructuredError): boolean => result?.structured?.some(one => keyOf(one) === keyOf(e) && one.line === e.line) === true;
+        result = { ...result, structured: [...result.structured ?? [], ...structured.filter(e => !isSaid(e))] };
     }
     result ??= await kernel.reviewAppliedEdits(typed);
     review.importers = covered.length;

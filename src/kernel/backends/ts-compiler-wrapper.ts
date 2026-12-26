@@ -261,7 +261,7 @@ import { logger } from "../../utils/logger.js";
 import {
     createProjectHost, defaultLibrary, haveOwnConfig, inNewPackages, keyOf as fileKey, ProjectConfigs, readProjectConfig, type Judge, type ProjectConfig,
 } from "../project-config.js";
-import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
+import { checksDifferently, OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
 
 /** Compare exports before a syntax-only write using the same contract rules as the project kernel. */
 export async function standaloneContractError(
@@ -1728,13 +1728,54 @@ export class TsCompilerWrapper {
         return top === undefined ? undefined : this.configs.configOf(file, top, brings);
     }
 
-    /** Whether some files go by the same configs as the edited ones. Those of others are not held to all that theirs forbids. */
-    public goByConfigsOf(edited: readonly string[], files: readonly string[]): boolean {
+    /**
+     * The config that is asked about a file besides this program. `undefined`: this program is enough. `null`: its config
+     * forbids more, and nobody asks it while there is no error here.
+     */
+    private judgeBesides(file: string): Judge | null | undefined {
         const brings = (): boolean => false;
-        const configOf = (file: string): string | undefined =>
-            (this.configFile ? this.configs.configOf(file, this.projectRoot, brings) : this.judgeBelow(file, brings))?.file;
-        const own = new Set(edited.map(configOf));
-        return files.every(file => own.has(configOf(file)));
+        if (!this.configFile) return this.judgeBelow(file, brings);
+        const own = this.configs.configOf(file, this.projectRoot, brings)?.file;
+        if (own === undefined || this.isProject(own)) return undefined;
+        const isNew = this.config?.assumesNew || inNewPackages(new Set([file]), this.projectRoot).length > 0;
+        const judge = isNew ? this.judgesFor(file, false, brings).find(one => one.file === own) : undefined;
+        return judge ?? (this.forbidsMore(own) ? null : undefined);
+    }
+
+    /** Whether the config of a package can forbid what the one of the project lets through. */
+    private forbidsMore(config: string): boolean {
+        return checksDifferently(this.compilerOptions, this.configs.project(config).options);
+    }
+
+    /** Whether the edited files and some that use them were held to all that their own configs forbid. */
+    public goByConfigsOf(edited: readonly string[], files: readonly string[]): boolean {
+        const judges = edited.map(file => this.judgeBesides(file)), own = new Set(judges.map(judge => judge?.file));
+        return !judges.includes(null) && files.every(file => {
+            const judge = this.judgeBesides(file);
+            return judge !== null && (own.has(judge?.file) || this.configFile !== undefined && judge === undefined);
+        });
+    }
+
+    /**
+     * Those of some files that have an error now for the config of an edited one, when it forbids more than this program.
+     * Without a config at the root nobody needs to ask: the whole package is checked.
+     */
+    public wrongInTheirPackage(edited: readonly string[], files: readonly string[]): ReadonlySet<string> {
+        const asks = new Map<string, { judge: Judge; theirs: Set<string> }>(), wrong = new Set<string>();
+        for (const file of this.configFile ? edited : []) {
+            const judge = this.judgeBesides(file);
+            if (judge && this.forbidsMore(judge.file)) asks.set(judge.file, { judge, theirs: new Set() });
+        }
+        for (const file of asks.size > 0 ? files : []) asks.get(this.judgeBesides(file)?.file ?? "")?.theirs.add(file);
+        for (const { judge, theirs } of asks.values()) {
+            if (theirs.size === 0) continue;
+            const { now } = this.programsUnder(judge, theirs, new Map());
+            for (const name of theirs) {
+                const source = now.getSourceFile(name);
+                if (!source || now.getSemanticDiagnostics(source).length > 0) wrong.add(name);
+            }
+        }
+        return wrong;
     }
 
     /**
