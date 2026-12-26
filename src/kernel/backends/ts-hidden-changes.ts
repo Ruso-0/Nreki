@@ -32,17 +32,46 @@ export function noteFile(program: ts.Program, host: ts.CompilerHost): void {
     }), ...rest);
 }
 
+/** A declaration that can hold a value, and can have its type written. */
+const holdsValue = (node: ts.Node): node is ts.PropertyDeclaration | ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement =>
+    ts.isPropertyDeclaration(node) || ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node);
+
+/** Its value, or the body of a function: what others see of it is its type. */
+function insideOf(node: ts.Node): ts.Node | undefined {
+    if (holdsValue(node)) return node.initializer;
+    return ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isAccessor(node) || ts.isConstructorDeclaration(node) ? node.body : undefined;
+}
+
+/** Whether its text says its whole type, without anything for TypeScript to work out. */
+function isWritten(node: ts.Node): boolean {
+    if (holdsValue(node)) return !ts.isBindingElement(node) && node.type !== undefined;
+    return !ts.isFunctionLike(node) || (node.parameters.every(isWritten) && (node.type !== undefined || ts.isSetAccessor(node) || ts.isConstructorDeclaration(node)));
+}
+
+/** `typeof` each value that a declaration takes a name, a number or a base from: `[key]: string`, `enum E { a = FIRST }`, `extends mix(Base)`. */
+function valuesOf(node: ts.Node): string[] {
+    const found: string[] = [], inside = insideOf(node);
+    const look = (one: ts.Node, counts: boolean): void => {
+        if (one === inside || ts.isBlock(one)) return;
+        if (counts && ts.isIdentifier(one)) found.push(`typeof ${one.text}`);
+        ts.forEachChild(one, part => look(part, counts || ts.isComputedPropertyName(one)
+            || (ts.isEnumMember(one) && part === one.initializer) || (ts.isExpressionWithTypeArguments(one) && part === one.expression)));
+    };
+    look(node, false);
+    return found;
+}
+
 /**
- * What others can use of a file and its `.d.ts` (`shown`) does not say: the types of private members, that a test reaches
- * with `service["total"]()`, and what the names in them mean here; what is behind a name of the file that goes out in
- * another type, as the one that a function declares and returns; what `stripInternal` leaves out; and which functions that
- * never come back, or that assert something, have no written type, because then TypeScript does not take a call to them for
- * more than a call. An edit of anything else checks only its file again.
+ * What others can use of a file and its `.d.ts` (`shown`) does not say. It is the private members, that a test reaches with
+ * `service["total"]()`, and from there, each thing of the file that a text names: as it is written, without its value or its
+ * body, and with the type that TypeScript works out when nobody wrote it. So it holds all that has a say in a type, and an
+ * edit of anything else, as the body of a function that gives the same as before, checks only its file again.
  */
 function hiddenIn(file: ts.SourceFile, program: ts.Program, shown: string, checker: () => ts.TypeChecker): string {
-    if (program.getCompilerOptions().stripInternal && file.text.includes("@internal")) return file.text;
+    // JavaScript says types in its comments and in the bodies of its functions.
+    if (file.flags & ts.NodeFlags.JavaScriptFile || (program.getCompilerOptions().stripInternal && file.text.includes("@internal"))) return file.text;
     // What counts always, and what each name means here, that is worked out and counts once some text says the name.
-    const hidden: string[] = [], behind = new Map<string, (() => string)[]>(), hasEnding = /\b(?:never|asserts)\b/.test(shown);
+    const hidden: string[] = [], behind = new Map<string, (() => string)[]>();
     const note = (name: string, meaning: () => string): void => {
         const others = behind.get(name);
         if (others) others.push(meaning); else behind.set(name, [meaning]);
@@ -53,40 +82,58 @@ function hiddenIn(file: ts.SourceFile, program: ts.Program, shown: string, check
         return meanings.map(meaning => meaning());
     };
     const has = (node: ts.Declaration, flag: ts.ModifierFlags): boolean => (ts.getCombinedModifierFlags(node) & flag) !== 0;
-    /** A declaration with its type: as it is written there, or as TypeScript works it out. */
-    const withType = (node: ts.NamedDeclaration, name: ts.DeclarationName): string => {
-        const type = ts.isPropertyDeclaration(node) || ts.isParameter(node) || ts.isVariableDeclaration(node) ? node.type
-            : ts.isFunctionLike(node) && node.parameters.every(one => one.type) ? node.type : undefined;
-        if (type) return file.text.slice(name.getStart(file), type.end);
+    const isClosed = (node: ts.Node): boolean => ts.isModuleDeclaration(node) && !has(node, ts.ModifierFlags.Export);
+    /** Whether others reach it by its name. The `.d.ts` says all of it then, but the types of what is private. */
+    const goesOut = (node: ts.Declaration): boolean => has(node, ts.ModifierFlags.Export) && !ts.findAncestor(node.parent, isClosed);
+    const isInFunction = (node: ts.Node): boolean => ts.findAncestor(node.parent, ts.isFunctionLike) !== undefined;
+    /** The type of a value, with the file that each name is of: two can have a `Client`. */
+    const typeOf = (node: ts.Node): string => {
         const types = checker();
-        return `${name.getText(file)}: ${types.typeToString(types.getTypeAtLocation(node), undefined, ts.TypeFormatFlags.NoTruncation)}`;
+        return types.typeToString(types.getTypeAtLocation(node), undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
     };
+    const meaningOf = (node: ts.Node): string => {
+        const untold = (ts.isConstructorDeclaration(node) ? node.parameters : [node]).filter(one => !isWritten(one));
+        return [file.text.slice(node.getStart(file), insideOf(node)?.pos ?? node.end), ...valuesOf(node), ...untold.map(typeOf)].join("\n");
+    };
+
     const visit = (node: ts.Node): void => {
         if (ts.isClassLike(node)) {
-            const name = has(node, ts.ModifierFlags.Export) ? undefined : node.name?.text;
-            for (const member of node.members.flatMap<ts.NamedDeclaration>(one => ts.isConstructorDeclaration(one) ? [...one.parameters] : [one])) {
-                const of = member.name;
-                if (of && name) note(name, () => withType(member, of));
-                else if (of && has(member, ts.ModifierFlags.Private)) hidden.push(withType(member, of));
+            // As TypeScript calls it: a class without a name takes the one of its variable.
+            const name = ts.getNameOfDeclaration(node)?.getText(file).match(/[\p{ID_Continue}$]+/gu)?.at(-1) ?? "Anonymous", isOut = goesOut(node);
+            if (!isOut) note(name, () => [file.text.slice(node.getStart(file), node.members.pos), ...(node.heritageClauses ?? []).flatMap(valuesOf)].join("\n"));
+            for (const member of node.members) {
+                // Of a `#` member others only see whether a type parameter of the class is in it.
+                const isPrivate = has(member, ts.ModifierFlags.Private) || (member.name !== undefined && ts.isPrivateIdentifier(member.name) && node.typeParameters !== undefined);
+                if (!isOut) note(name, () => meaningOf(member)); else if (isPrivate) hidden.push(meaningOf(member));
             }
-            if (name) for (const clause of node.heritageClauses ?? []) note(name, () => clause.getText(file));
         } else if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isEnumDeclaration(node) || ts.isModuleDeclaration(node)) {
-            if (!has(node, ts.ModifierFlags.Export)) note(node.name.text, () => node.getText(file));
+            if (!goesOut(node)) note(node.name.text, () => [node.getText(file), ...valuesOf(node)].join("\n"));
+        } else if (ts.isImportEqualsDeclaration(node)) {
+            note(node.name.text, () => node.getText(file));
         } else if ((ts.isImportClause(node) || ts.isNamespaceImport(node) || ts.isImportSpecifier(node)) && node.name) {
-            const from = ts.findAncestor(node, ts.isImportDeclaration)?.moduleSpecifier.getText(file) ?? "";
+            const all = ts.findAncestor(node, ts.isImportDeclaration), from = all ? file.text.slice(all.moduleSpecifier.pos, all.end) : "";
             note(node.name.text, () => `${ts.isImportClause(node) ? "default" : node.getText(file)} ${from}`);
-        } else if ((ts.isVariableDeclaration(node) || ts.isBindingElement(node) || ts.isFunctionDeclaration(node)) && node.name && ts.isIdentifier(node.name)) {
+        } else if ((holdsValue(node) || ts.isFunctionDeclaration(node)) && node.name && ts.isIdentifier(node.name) && !ts.isPropertyDeclaration(node) && !goesOut(node)) {
             const { name } = node;
-            if (!ts.findAncestor(node.parent, ts.isFunctionLike)) note(`typeof ${name.text}`, () => withType(node, name));
+            for (let one: ts.Node | undefined = node; one; one = ts.findAncestor(one.parent, ts.isModuleDeclaration)) {
+                note(`typeof ${ts.isModuleDeclaration(one) ? one.name.text : name.text}`, () => meaningOf(node));
+            }
+        } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)) {
+            // `open.last = 1`: a member that is added to a function.
+            const { left } = node, of = left.expression;
+            if (ts.isIdentifier(of)) note(`typeof ${of.text}`, () => `${left.getText(file)}: ${typeOf(left)}`);
         }
-        if (hasEnding && !("type" in node && node.type) && (ts.isPropertyDeclaration(node) || (ts.isVariableDeclaration(node) && !ts.findAncestor(node, ts.isFunctionLike)))
-            && ts.isIdentifier(node.name)) note(node.name.text, () => "has no written type");
+        // TypeScript only takes a call for one that never comes back, or that asserts something, when a type is written for each name in it.
+        if (holdsValue(node) && !isWritten(node) && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))
+            && (ts.isPropertyDeclaration(node) || (ts.isParameter(node) ? ts.isParameterPropertyDeclaration(node, node.parent) : !isInFunction(node)))) {
+            note(node.name.text, () => "has no written type");
+        }
         ts.forEachChild(node, visit);
     };
     visit(file);
     const said = [shown, ...hidden];
     for (const text of behind.size ? said : []) {
-        for (const [, isValue, name] of text.matchAll(/(\btypeof\s+)?([\p{L}\p{N}_$]+)/gu)) said.push(...take(name), ...isValue ? take(`typeof ${name}`) : []);
+        for (const [, isValue, name] of text.matchAll(/(\btypeof\s+)?([\p{ID_Continue}$]+)/gu)) said.push(...take(name), ...isValue ? take(`typeof ${name}`) : []);
     }
     return said.slice(1).join("\n");
 }
