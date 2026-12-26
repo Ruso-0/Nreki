@@ -548,6 +548,19 @@ describe("a file that is not of the config of the project", () => {
         expect(await ofPort('export const port = { a: "1" };\n')).toEqual([["TS2322"]]);
     });
 
+    it.each<[string, Record<string, string>]>([["with a config at the root", { "tsconfig.json": JSON.stringify({ files: [], references: [{ path: "./packages/a" }] }) }], ["without one", {}]])(
+        "goes by its config when the edit gives it another name, in a project %s", async (_what, files) => {
+            const root = project({ "package.json": '{"devDependencies":{"typescript":"^7.1.2"}}', ...files, "packages/a/tsconfig.json": config({ jsx: "preserve" }), "packages/a/src/view.ts": "export const view = 1;\n" });
+            const kernel = start(root), renamed = async (text: string): Promise<string[]> => {
+                const answer = await kernel.interceptAtomicBatch([{ targetFile: "packages/a/src/view.ts", proposedContent: null }, { targetFile: "packages/a/src/view.tsx", proposedContent: text }]);
+                await kernel.rollbackAll();
+                return (answer.structured ?? []).map(e => `${e.file} ${e.code}`);
+            };
+            expect(await renamed("export const view = 2;\n")).toEqual([]);
+            // Of `view.ts` and `view.tsx` TypeScript takes the first one, and the disk still has it.
+            expect(await renamed("export function view(x) { return x; }\n")).toEqual(["packages/a/src/view.tsx TS7006"]);
+        });
+
     it("is selected as TypeScript does, there or not yet", () => {
         const files = [
             "src/a.ts", "src/b.tsx", "src/c.js", "src/d.d.ts", "src/a.test.ts", "src/data.json", "src/made/e.ts", "src/.hidden/f.ts", "src/deep/er/g.mts",

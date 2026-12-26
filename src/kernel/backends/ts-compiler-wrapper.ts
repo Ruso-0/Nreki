@@ -928,7 +928,7 @@ export class TsCompilerWrapper {
     private lookAgain(edit = this.vfsAdapter?.texts): void {
         this.installed.readAgain();
         this.links.readAgain(edit);
-        this.configs.readAgain();
+        this.configs.readAgain(edit);
         this.looseConfigs.clear();
         // Between edits, a few of them: the one of the edited file, the one of who imports it, and those that turned out not to have it.
         this.judges = this.judges.slice(0, 4).map(known => ({ ...known, asked: undefined }));

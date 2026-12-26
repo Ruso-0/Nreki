@@ -385,9 +385,12 @@ export class ProjectConfigs {
     private readonly folders = new Map<string, readonly string[]>();
     private readonly projects = new Map<string, ProjectConfig>();
     private edit = 0;
+    /** Whether a file is there with the edit, of those that this one has. */
+    private there: ReadonlyMap<string, boolean> = new Map();
 
-    /** For another edit, or another look at the same one: they can have changed. */
-    public readAgain(): void {
+    /** For another edit, or another look at the same one: they can have changed. `texts`: what it has of each file, `null` for one that it deletes. */
+    public readAgain(texts: ReadonlyMap<string, string | null> = new Map()): void {
+        this.there = new Map([...texts].map(([file, text]) => [keyOf(file), text !== null]));
         this.edit++;
         this.folders.clear();
         this.projects.clear();
@@ -439,7 +442,8 @@ export class ProjectConfigs {
         if (!takes(wanted)) return false;
         // Of `a.ts`, `a.d.ts` and `a.js` TypeScript takes one, and a `.json` only when `include` asks for it.
         const name = wanted.replace(/(?:\.d)?\.[^./]+$/i, "");
-        const others = ENDS.map(end => name + end).filter(one => keyOf(one) !== key && ts.sys.fileExists(one) && takes(one));
+        const isThere = (one: string): boolean => this.there.get(keyOf(one)) ?? ts.sys.fileExists(one);
+        const others = ENDS.map(end => name + end).filter(one => keyOf(one) !== key && isThere(one) && takes(one));
         if (others.length === 0 && !/\.json$/i.test(wanted)) return true;
         const { fileNames } = parseConfig(config, ts.sys.readFile(config), path.dirname(config), {
             useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames, readFile: one => ts.sys.readFile(one), fileExists: one => ts.sys.fileExists(one),
