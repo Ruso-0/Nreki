@@ -9,7 +9,8 @@
  * nothing unless it has something to say.
  *
  *   PreToolUse (Edit, Write, MultiEdit)   `pre`        refuse newly added unsafe types and suppressions.
- *   PreToolUse (Bash, PowerShell)         `shell`      refuse a script that rewrites a source file: it would skip all this.
+ *   PreToolUse (Bash, PowerShell)         `shell`      refuse a script that rewrites a source file of the project: it would skip
+ *                                                      all this (shell-places.ts tells where a command writes).
  *   PostToolUse (Edit, Write, MultiEdit)  `edited`     remember the file as it was before.
  *   PostToolBatch                         `batch`      check what those edits left on disk. Parallel edits are checked
  *                                                      once, together: the callers changed in the same message count.
@@ -37,6 +38,7 @@ import { logger } from "../utils/logger.js";
 import { sessionMemory } from "../session-memory.js";
 import { messageOf } from "../utils/errors.js";
 import { dropOldest } from "../utils/drop-oldest.js";
+import { SOURCE, SOURCE_NAME, writesOutside, type ScriptFiles } from "./shell-places.js";
 
 /** The tool Claude Code's hooks call. Kept out of tools/list: no agent calls it. */
 export const HOST_HOOK_TOOL = "nreki_hook";
@@ -437,8 +439,6 @@ async function refuseLazyEdit(args: JsonObject, deps: RouterDependencies): Promi
     return deny(reason);
 }
 
-/** A source file, by its extension. */
-const SOURCE = String.raw`\.(?:[cm]?[jt]sx?|pyi?|go|rs|java|kt|cs|rb|php|swift|vue|svelte)\b(?!\.[\w-])`;
 /** Shell commands that write a source file: they would skip every check above. */
 const SHELL_WRITES: readonly RegExp[] = [
     new RegExp(String.raw`\b(?:sed|perl)(?:\.exe)?\b[^|;&\n]*\s-(?:[a-zA-Z]*i|-in-place)\b[^|;&\n]*` + SOURCE),
@@ -468,8 +468,10 @@ const OTHER_EFFECTS = new RegExp([
 ].join("|"));
 /** One literal that names a source file or a glob of them: no space, a source extension at its end. */
 const SOURCE_PATH = new RegExp(String.raw`^[^\s'"\`|;&<>]*` + SOURCE + "$");
-/** A file name with a source extension at its end, spaces allowed. */
-const SOURCE_NAME = new RegExp(SOURCE + "$");
+/** One literal that is a full path, of a file or a folder. */
+const FULL_PATH = /^(?:[A-Za-z]:[\\/]|\/)[^\s'"`|;&<>]*$/;
+/** Imports, and calls that only read the file they name, in a script's code (see scriptCode). */
+const READ_CALLS = /\b(?:import|require|(?:read\w*|exists|stat)(?:Sync)?)\s*\((?:[^()]|\([^()]*\))*\)|\b(?:from|import)\s*\u0000\d+\u0000|\bopen\s*\(\s*\u0000\d+\u0000\s*(?:,\s*(?:encoding|errors|newline)\s*=\s*[^(),]*)*\)/g;
 /** A document or data file, which none of NREKI's checks read: what a notes or report script writes. */
 const DOC_NAME = /\.(?:md|markdown|txt|rst|adoc|json|jsonc|jsonl|ndjson|csv|tsv|html?|css|scss|xml|svg|ya?ml|toml|ini|cfg|conf|log|diff|patch|lock|tex|bib|srt|vtt)$/i;
 /** Calls whose value is the file their last argument names: Path(d, 'a.md'), path.join(d, 'a.md'), p.with_suffix('.md'). */
@@ -764,20 +766,47 @@ function scriptWritesSource(command: string): boolean {
     return writes > 0 ? false : asBefore;
 }
 
-/** Before a Bash or PowerShell command: refuse one that writes a source file, which Edit, Write and batch_edit check. */
-function refuseShellWrite(args: JsonObject): HookOutput {
+/** The files a script writes, when it spells out every one (`p = 'C:/notes/a.mjs'`, `open(p, 'w')`), and the paths it names. */
+function scriptFiles(text: string, js: boolean): ScriptFiles {
+    if (!SCRIPT_WRITE.test(text)) return { files: [], names: [] };
+    const code = scriptCode(text, js);
+    // What it imports or only reads is not edited.
+    const used = code.skeleton.replace(READ_CALLS, " ");
+    const names = [...used.matchAll(LITERAL_MARK)].map(m => code.literals[Number(m[1])].trim()).filter(t => SOURCE_PATH.test(t) || FULL_PATH.test(t));
+    if (code.unterminated || OTHER_EFFECTS.test(code.skeleton)) return { files: null, names };
+    const spelled = (expr: string | null, depth: number): Array<string | null> => {
+        const literal = /^[rbu]{0,2}\u0000(\d+)\u0000$/i.exec(expr?.trim() ?? "");
+        if (literal) {
+            const name = code.literals[Number(literal[1])];
+            return [name.includes("${") ? null : name];
+        }
+        const name = /^[A-Za-z_$][\w$]*$/.exec(expr?.trim() ?? "")?.[0];
+        const values = name !== undefined && depth < 2 ? plainValues(name, code) : null;
+        return values?.flatMap(v => spelled(v, depth + 1)) ?? [null];
+    };
+    const files = [...new Set(writeTargets(code))].flatMap(target => spelled(target, 0));
+    return { files: files.length > 0 && files.every(f => f !== null) ? files.filter(f => !DOC_NAME.test(f)) : null, names };
+}
+
+/** Before a Bash or PowerShell command: refuse one that writes a source file of the project, which Edit, Write and batch_edit check. */
+function refuseShellWrite(args: JsonObject, root: string): HookOutput {
     const command = text(args.command);
     // A quoted search for 'git apply' is data. The same is true of separators in a sed expression, spaces in a quoted
     // path and `r=>r.ts` in the code an interpreter runs, which the shell never reads. Script bodies are judged apart.
     const shellText = new RegExp(INTERPRETER).test(command) ? scriptBodies(command).shell : command;
     const words = shellText.replace(/'[^'\n]*'|"(?:\\[^\n]|[^"\\\n])*"/g, quoted => quoted.replace(/[ |;&<>\t]/g, "_"));
     const nested = /\b(?:bash|zsh|sh|pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-(?:[il]*c|command)\s/i.test(command);
-    const writes = SHELL_WRITES.some(re => re.test(words) || (nested && re.test(command)))
-        || ((SCRIPT_RUN.test(words) || (nested && SCRIPT_RUN.test(command))) && SCRIPT_WRITE.test(command) && scriptWritesSource(command));
-    if (!writes) return {};
+    const inScript = (SCRIPT_RUN.test(words) || (nested && SCRIPT_RUN.test(command))) && SCRIPT_WRITE.test(command) && scriptWritesSource(command);
+    // Where each write was seen: its command and the file.
+    const places = SHELL_WRITES.flatMap(re => [...words.matchAll(new RegExp(re, `g${re.flags}`))]
+        .flatMap(m => [m.index + m[0].search(/[\w>]/), m.index + m[0].length - 1]))
+        .concat(inScript ? [...command.matchAll(new RegExp(SCRIPT_WRITE, "g"))].map(m => m.index) : []);
+    if (nested ? places.length === 0 && !SHELL_WRITES.some(re => re.test(command))
+        : places.length === 0 || writesOutside(command, places, root, scriptFiles)) return {};
     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason:
         "NREKI refused this command: it writes a source file from the shell, which skips the checks for `any`, suppressions and types. " +
-        "Use Edit or Write (several in one message are checked together) or nreki_code batch_edit." } };
+        "Use Edit or Write (several in one message are checked together) or nreki_code batch_edit. " +
+        "Files outside the project go through when the command, and any script that it writes and runs, gives their full paths." } };
 }
 
 /** One hook event. The answer is the JSON Claude Code reads from a hook; `{}`: nothing to say. Never throws. */
@@ -795,7 +824,7 @@ export async function handleHostHook(args: JsonObject, deps: RouterDependencies)
             case "pre":
                 return await refuseLazyEdit(args, deps);
             case "shell":
-                return refuseShellWrite(args);
+                return refuseShellWrite(args, deps.engine.getProjectRoot());
             case "stop":
                 // stop_hook_active is not a reason to let errors through: reviewAtStop bounds the holds itself.
                 return await reviewAtStop(deps, sessionFor(deps, id));
