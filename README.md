@@ -11,27 +11,29 @@
 
 **NREKI checks `edit` and `batch_edit` in memory before writing files.** Use `nreki_code` with `batch_edit` to change a signature and its callers together. A validation error rejects the batch. Read the `[Validated]` footer for the checks performed and the work left to run.
 
-## What's new in 14.4.1
+## What's new in 14.5.0
 
-- Projects of TypeScript 6 and 7 are checked with their own rules. NREKI read every tsconfig as TypeScript 5.9 does: with `target: es2026` it refused correct code that uses `Map` or `Promise`, and where `strict` is left out, which those versions turn on, it accepted an implicit `any`. In 10,310 edits compared with the `tsc` of 6.0.3, 7.0.2 and 7.1.2, 5,802 got the same answer before and all but one do now.
-- In a monorepo of TypeScript 6 or 7, each edited file goes by its own tsconfig. NREKI used the one at the root for all: it did not look at a rule that only the package turns on, and refused a method of a library that only the package asks for.
-- In a monorepo without a tsconfig at the root, as Turborepo leaves it, correct code is no longer refused for an alias of `paths` or for types that only its package has installed.
-- In projects of 201 to 1,000 files, an edit that breaks files it does not touch is refused. Some were accepted, above all with `isolatedModules` or `verbatimModuleSyntax` in the tsconfig, or when a refused edit was sent again.
-- On Windows, a mistake in a tsconfig no longer stops every edit of its project. And a JavaScript or TypeScript file that stops halfway no longer leaves NREKI without answering.
+- `fast_grep` and `context` say how many matches there are. When there were many, the number was that of the ones NREKI had looked at: in the code of the TypeScript 7 compiler, 5,203 Go files, `fast_grep` found 341 lines with `Transform`, and there are 1,419. With `limit: 1`, the total was right in 17 of 48 searches compared with ripgrep, and now it is in all.
+- Edits sent at once all go in. When more than ten came together, or two for the same file, some were refused without being looked at, and the agent was then told to stop and ask the human. They now wait their turn.
+- `nreki_guard report` and `audit` count the errors that `tsc -p` finds. The report could say that a project without errors had four, or that one with fifty had none. When it cannot count them, it says so and why.
+- The shell hook lets a command write source files outside the project, such as a scratch script. Of 1,388 commands from real sessions that 14.4.1 refuses, 835 now go through. What may write inside the project is refused as before.
+- `edit` and `batch_edit` put in a missing `override` or `Promise<void>`, as they do with a missing import. `type_shape` works in projects of more than 1,000 files.
 
-14.4.0 was tagged on GitHub but never published to npm. 14.4.1 contains all of it:
-
-- `context`, `fast_grep`, `search` and `definition` keep the passwords, tokens and keys of settings files, data and documents out of the conversation, and show `<redacted>` in their place. Earlier versions could show them beside the lines an agent asked for, Kubernetes Secrets included. The code NREKI indexes (`.ts`, `.py` and others) is shown as it is, and so is a file read on purpose. This is a precaution, not access control.
-- A patch copied with another indentation goes where it belongs. Before, `edit` and `batch_edit` could leave some of its lines in the wrong column and answer success: of 6,600 statements put back into public Python projects, 1,832 ended up broken or with another meaning, and 5 do now. Patches that do not touch one another go in one `batch_edit`, a Python line out of its place is refused, and files marked `// @flow` can be edited.
-- Correct edits are no longer refused for an error that was already there and that TypeScript now words in another way, nor, in a clone without its packages, for types it cannot see. Of 297 correct renames beside an old error, 87 were refused; of 120 commits of this repository checked without its packages, 14 were. None is now. What an edit takes from a missing package cannot be checked until the packages are installed.
-- A long run of good edits is no longer taken for a loop. After five edits of one file NREKI refused the next one without looking at it: 582 of 6,679 edits replayed from 100 recorded sessions, and none now. An agent whose edits keep being refused is still warned, and one that keeps making the same change is told so.
-- Huge projects no longer run out of memory while NREKI indexes them, which could happen from around 30,000 files. In the TypeScript compiler repository the keyword index takes 105 MB instead of 1,018. NREKI now keeps that index between sessions, except in the very largest projects. In a copy of this repository, the first question after a restart takes half a second instead of three.
-- `context` with `terms` also reads the text files NREKI does not index, such as `.sql`, `.yaml` and `.vue`, and names every file that a term names. Files that Git tracks are found even when an ignore rule names them, and code outside functions is no longer left out in files with Windows line endings.
-
-**Upgrade in the same scope you already use.** Run `npx nreki@14.4.1 init --project` in each project installation or `npx nreki@14.4.1 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
+**Upgrade in the same scope you already use.** Run `npx nreki@14.5.0 init --project` in each project installation or `npx nreki@14.5.0 init --global` for a user installation. Restart the editors and agent sessions that use NREKI so they pick up the new server and hook registrations. Use Node.js 22.x from 22.13, or 24 or later.
 
 <details>
 <summary>Earlier releases</summary>
+
+**v14.4 — Projects of TypeScript 6 and 7, secrets kept out of the answers, and patches that go where they belong.**
+
+- Projects of TypeScript 6 and 7 are checked with their own rules, and in a monorepo each edited file goes by its own tsconfig. In 10,310 edits compared with the `tsc` of 6.0.3, 7.0.2 and 7.1.2, 5,802 got the same answer before and all but one do since then.
+- In projects of 201 to 1,000 files, an edit that breaks files it does not touch is refused.
+- `context`, `fast_grep`, `search` and `definition` keep the passwords, tokens and keys of settings files, data and documents out of the conversation, and show `<redacted>` in their place. Earlier versions could show them beside the lines an agent asked for, Kubernetes Secrets included. The code NREKI indexes (`.ts`, `.py` and others) is shown as it is, and so is a file read on purpose. This is a precaution, not access control.
+- A patch copied with another indentation goes where it belongs. Before, `edit` and `batch_edit` could leave some of its lines in the wrong column and answer success. Patches that do not touch one another go in one `batch_edit`, and files marked `// @flow` can be edited.
+- Correct edits are no longer refused for an error that was already there, for types of packages that are not installed, or because a file had already been edited five times.
+- Projects of more than 30,000 files no longer run out of memory while NREKI indexes them, and the keyword index is kept between sessions. `context` with `terms` also reads the text files NREKI does not index, such as `.sql`, `.yaml` and `.vue`.
+- On Windows, a mistake in a tsconfig no longer stops every edit of its project. A JavaScript or TypeScript file that stops halfway no longer leaves NREKI without answering.
+- 14.4.0 was tagged on GitHub but never published to npm; 14.4.1 contains all of it.
 
 **v14.3 — A Windows watcher fix, faster `fast_grep` regex searches and a page audit that takes folders and addresses.**
 
