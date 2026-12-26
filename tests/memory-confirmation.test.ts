@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
 import { handleEngram, handleMemorize, handleSetPlan } from "../src/handlers/guard.js";
@@ -98,11 +99,7 @@ describe("memory tools confirm a change only once it is on disk", () => {
     it("a saved note can be read back by another process at once", async () => {
         const { deps } = await open();
         expect(textOf(await handleMemorize({ action: "memorize", text: "durable note" }, deps))).toContain("## Memory Saved");
-        const reader = spawnSync(process.execPath, ["-e", [
-            "const { DatabaseSync } = require('node:sqlite');",
-            "const db = new DatabaseSync(process.argv[1], { readOnly: true });",
-            "process.stdout.write(String(db.prepare(\"SELECT value FROM notes WHERE key = 'nreki_scratchpad'\").get().value));",
-        ].join("\n"), memoryFile], { encoding: "utf8", timeout: 30_000 });
+        const reader = spawnSync(process.execPath, [fileURLToPath(new URL("./programs/print-note.cjs", import.meta.url)), memoryFile], { encoding: "utf8", timeout: 30_000 });
         expect(reader.stdout, reader.stderr).toBe("durable note");
     });
 

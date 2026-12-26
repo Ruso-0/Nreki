@@ -176,22 +176,8 @@ it("keeps the merged process's new ids, scores, permissions and order across res
         await db.prepareKeywordIndex();
         roundTrip(db);
         compare(db, queries, "before merge");
-        const peer = `
-            import fs from "node:fs";
-            import path from "node:path";
-            import { NrekiEngine } from "./src/engine.ts";
-            const root = process.argv[1];
-            const other = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, "shared.db") });
-            try {
-                await other.ensureIndexed();
-                for (const [name, body] of [["peer.ts", "amber"], ["denied.ts", "restricted"]]) {
-                    const file = path.join(root, name);
-                    fs.writeFileSync(file, "export const " + body + " = 'settle invoice';\\n");
-                    await other.indexFile(file);
-                }
-            } finally { other.shutdown(); }
-        `;
-        execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", peer, root], {
+        execFileSync(process.execPath, ["--import", "tsx", "tests/programs/index-from-another-process.ts", root,
+            "peer.ts", "export const amber = 'settle invoice';\n", "denied.ts", "export const restricted = 'settle invoice';\n"], {
             cwd: new URL("../", import.meta.url), stdio: "pipe",
             env: { ...process.env, NREKI_SEMANTIC: "off", NREKI_VOYAGE_API_KEY: "", VOYAGE_API_KEY: "" },
         });

@@ -157,16 +157,8 @@ describe("M5: warm workspaces (built server)", () => {
 
     it("a workspace the pool closes shuts its parser sandbox down", async () => {
         // Counts AstSandbox.shutdown() calls in the server, on its stderr.
-        const preload = path.join(parent, "count-sandbox-shutdowns.mjs");
-        fs.writeFileSync(preload, [
-            "import path from \"node:path\";",
-            "import { pathToFileURL } from \"node:url\";",
-            "const { AstSandbox } = await import(pathToFileURL(path.join(path.dirname(process.argv[1]), \"ast-sandbox.js\")).href);",
-            "const shutdown = AstSandbox.prototype.shutdown;",
-            "AstSandbox.prototype.shutdown = function (...args) { process.stderr.write(\"[t3-test] sandbox shutdown\\n\"); return shutdown.apply(this, args); };",
-            "",
-        ].join("\n"));
-        const server = await startServer(dirs.a, [dirs.a, dirs.b, dirs.c], { NREKI_MAX_WORKSPACES: "2" }, ["--import", pathToFileURL(preload).href]);
+        const preload = new URL("./programs/count-sandbox-shutdowns.mjs", import.meta.url).href;
+        const server = await startServer(dirs.a, [dirs.a, dirs.b, dirs.c], { NREKI_MAX_WORKSPACES: "2" }, ["--import", preload]);
         const shutdowns = (): number => server.log().split("[t3-test] sandbox shutdown").length - 1;
         try {
             await read(server.client, path.join(dirs.a, "a.ts"));

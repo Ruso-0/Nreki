@@ -164,23 +164,7 @@ describe("batch_edit: a file-scope patch with a named insert or replace", () => 
         const source = "\n// first declaration\nexport function first() { return 1; }\n\n// footer\n";
         const file = write(source);
         // The regression blocked the event loop. A child timeout stays effective even then.
-        const program = `
-            import path from "node:path";
-            import { ASTParser } from "./src/parser.ts";
-            import { AstSandbox } from "./src/ast-sandbox.ts";
-            import { batchSemanticEdit } from "./src/semantic-edit.ts";
-            const file = process.argv[1];
-            const parser = new ASTParser();
-            const sandbox = new AstSandbox();
-            await parser.initialize();
-            await sandbox.initialize();
-            const result = await batchSemanticEdit([
-                { path: file, symbol: "first", mode: "replace", new_code: "export function first() { return 2; }" },
-                { path: file, symbol: "", mode: "patch", search_text: "// footer", replace_text: "// end" },
-            ], parser, sandbox, path.dirname(file));
-            if (!result.success) throw new Error(result.error);
-        `;
-        execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", program, file], {
+        execFileSync(process.execPath, ["--import", "tsx", "tests/programs/replace-beside-a-footer.ts", file], {
             cwd: new URL("../", import.meta.url), timeout: 20_000, windowsHide: true, stdio: "pipe",
         });
         expect(fs.readFileSync(file, "utf8")).toBe(source.replace("return 1", "return 2").replace("// footer", "// end"));

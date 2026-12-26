@@ -149,18 +149,7 @@ it("keeps multiple passages, ties, deletes, reinsertions and bigram scores acros
 it("ignores a temporary left by a process interrupted before publication", async () => {
     const { file, open, matches, build } = await fixture();
     fs.unlinkSync(file); // No previous generation to reuse.
-    const child = `
-        import { writeKeywords } from "./src/search/keyword-snapshot.ts";
-        import { KeywordIndex } from "./src/search/keyword-index.ts";
-        const index = new KeywordIndex();
-        index.insert(1, "interrupted", "pending.ts");
-        const writer = writeKeywords(process.argv[1], {
-            root: "test", owner: "test", schema: "test", generation: "test", rows: "test",
-        }, index.freeze(), () => true, () => false);
-        if (writer.next().done) process.exit(1);
-        process.exit(0); // Do not unwind the generator or publish the signature.
-    `;
-    execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", child, file], {
+    execFileSync(process.execPath, ["--import", "tsx", "tests/programs/stop-while-saving-keywords.ts", file], {
         cwd: new URL("../", import.meta.url), stdio: "pipe",
         env: { ...process.env, NREKI_SEMANTIC: "off", NREKI_VOYAGE_API_KEY: "", VOYAGE_API_KEY: "" },
     });

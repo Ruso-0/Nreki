@@ -563,17 +563,7 @@ describe("built MCP server — global launch folder + MCP roots/list", () => {
         fs.writeFileSync(path.join(projectA, "alpha.ts"), ALPHA);
         fs.writeFileSync(path.join(projectB, "beta.ts"), BETA);
         // Preload before the built CLI starts. This process has no network transport.
-        const preload = path.join(home, "voyage-fixture.cjs");
-        fs.writeFileSync(preload, `globalThis.fetch = async (url, options) => {
-            const body = JSON.parse(options.body);
-            if (url === "https://api.voyageai.com/v1/embeddings" && body.model === "fixture-embed") {
-                if (body.input_type === "query" && body.input[0].includes("rate limited")) {
-                    return new Response("", {status: 429});
-                }
-                return Response.json({data: body.input.map((_, index) => ({index, embedding: [1, 0]}))});
-            }
-            throw new Error("unexpected fixture request");
-        };`);
+        const preload = path.join(repoRoot, "tests", "programs", "voyage-fixture.cjs");
         const byRoots = binding === "roots/list";
         const server = await startBuiltServer(launch, byRoots ? [projectA] : null, preload);
         const status = async () => toolText(await server.client.callTool({ name: "nreki_guard", arguments: { action: "status" } }));

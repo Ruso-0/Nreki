@@ -238,20 +238,7 @@ describe("context exact prefilter agrees with SQLite", () => {
             await one.ensureIndexed();
             one["db"].save();
             expect(await lookup("FirstValue")).toBeGreaterThan(0);
-            const program = `
-                import { NrekiEngine } from "./src/engine.ts";
-                import fs from "node:fs";
-                import path from "node:path";
-                const root = process.argv[1];
-                const two = new NrekiEngine({ watchPaths: [root], dbPath: path.join(root, "shared.db") });
-                try {
-                    await two.ensureIndexed();
-                    const file = path.join(root, "real.ts");
-                    fs.writeFileSync(file, "export const SecondValue = 22;\\n");
-                    await two.indexFile(file);
-                } finally { two.shutdown(); }
-            `;
-            execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", program, root], {
+            execFileSync(process.execPath, ["--import", "tsx", "tests/programs/index-from-another-process.ts", root, "real.ts", "export const SecondValue = 22;\n"], {
                 cwd: new URL("../", import.meta.url), stdio: "pipe",
                 env: { ...process.env, NREKI_SEMANTIC: "off", NREKI_VOYAGE_API_KEY: "", VOYAGE_API_KEY: "" },
             });
