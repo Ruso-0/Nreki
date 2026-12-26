@@ -317,6 +317,24 @@ describe("a file that is not of the config of the project", () => {
         }
     });
 
+    it.each(["^7.1.2", "^5.9.3"])("reads the sources of a referenced project without holding them to where its own files are, with TypeScript %s", async version => {
+        const own = { rootDir: "src", composite: true, outDir: "dist", strict: true, module: "esnext", moduleResolution: "bundler" };
+        const root = project({
+            "package.json": JSON.stringify({ name: "x", type: "module", devDependencies: { typescript: version } }), ...TYPES,
+            "tsconfig.json": JSON.stringify({
+                compilerOptions: { ...own, types: [], paths: { "@x/*": ["./packages/*/src/index.ts"] } }, include: ["src"], references: [{ path: "packages/b" }],
+            }),
+            ...Object.fromEntries(["b", "c"].flatMap(name => [
+                [`packages/${name}/tsconfig.json`, JSON.stringify({ compilerOptions: { ...own, types: ["one"] }, include: ["src"] })],
+                [`packages/${name}/src/index.ts`, `export const ${name}: number = one;\n`],
+            ])),
+        });
+        const text = 'import { b } from "@x/b";\nexport const a: number = b;\n';
+        expect(await saysOf(root, "src/a.ts", text)).toEqual(both());
+        for (const said of await saysOf(root, "src/a.ts", text.replace("number", "string"))) expect(said).toContain("TS2322");
+        for (const said of await saysOf(root, "src/a.ts", text.replace("{ b }", "{ c }").replace("x/b", "x/c").replace("= b", "= c"))) expect(said).toEqual(expect.arrayContaining(["TS6059", "TS6307"]));
+    });
+
     it("tells of the type that it weakens after its config was asked about another file", async () => {
         const root = project({ "package.json": SEVEN, "tsconfig.json": config({}), "scripts/a.ts": "export {};\n", "scripts/b.ts": 'export const b: string = "b";\n', ...TYPES });
         const edits = [["scripts/a.ts", "export const a = one;\n"], ["scripts/b.ts", 'export const b: unknown = "b";\n']].map(([targetFile, proposedContent]) => ({ targetFile, proposedContent }));
@@ -681,6 +699,20 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
         const edits = [["packages/a/src/a.ts", "export const a: number = timer();\n"], ["packages/a/tool.config.ts", "export const t = timer().ref();\nexport const n: number = one;\n"]]
             .map(([targetFile, proposedContent]) => ({ targetFile, proposedContent }));
         for (const batch of [edits.slice(0, 1), edits.slice(1), edits, [...edits].reverse()]) expect((await start(root).interceptAtomicBatch(batch)).structured ?? []).toEqual([]);
+    });
+
+    it("reads the sources of a referenced project without checking them with it", async () => {
+        const own = { rootDir: "src", composite: true, noEmit: false, outDir: "dist" };
+        const packages = (references: object[]): Record<string, string> => ({
+            "packages/a/tsconfig.json": JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { ...own, types: [] }, include: ["src"], references }),
+            "packages/b/tsconfig.json": JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { ...own, types: ["one"] }, include: ["src"] }),
+        });
+        const root = monorepo({ ...packages([{ path: "../b" }]), ...typesIn(""), "packages/b/src/b.ts": "export const b: number = one;\n" }), text = 'import { b } from "@x/b";\nexport const a: number = b;\n';
+        expect(await says(root, "packages/a/src/a.ts", text)).toEqual([]);
+        expect(await says(root, "packages/a/src/a.ts", text.replace("number", "string"))).toEqual(["TS2322"]);
+        expect(await says(root, "packages/b/src/b.ts", "export const b: string = one;\n")).toEqual(["TS2322"]);
+        write(root, packages([]));
+        expect(await says(root, "packages/a/src/a.ts", text)).toEqual(expect.arrayContaining(["TS2304", "TS6059", "TS6307"]));
     });
 
     it("tells of what a package forbids after it adds an import", async () => {

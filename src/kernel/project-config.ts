@@ -475,6 +475,11 @@ export class ProjectConfigs {
         return found;
     }
 
+    /** Whether a file is of a project that a config sends to. Of that one, TypeScript reads what it emits. */
+    public isOfReference(config: string, file: string): boolean {
+        return [...this.referencesOf(config)].some(one => this.selects(one, file));
+    }
+
     /**
      * The config that answers for a file, up to the root of the project: of the nearest folder where one has it. A config has
      * the files that it selects, and those that they import: the one of an Angular application only names `src/main.ts`.

@@ -1707,6 +1707,15 @@ export class TsCompilerWrapper {
         return top === undefined ? undefined : this.configs.configOf(file, top, brings);
     }
 
+    /**
+     * Whether an error says that a file is outside `rootDir`, or in no list, and the file is of a project that the config
+     * references. These programs read its sources. TypeScript reads what it emits, and does not say it.
+     */
+    private isAboutReference(config: string | undefined, diag: ts.Diagnostic): boolean {
+        const file = diag.code === 6059 || diag.code === 6307 ? /^File '(.+?)' is not (?:under|listed)/.exec(errorText(diag))?.[1] : undefined;
+        return config !== undefined && file !== undefined && this.configs.isOfReference(path.resolve(config), file);
+    }
+
     private isProject(config: string): boolean {
         return this.configFile !== undefined && path.relative(path.resolve(this.configFile), config) === "";
     }
@@ -1764,7 +1773,7 @@ export class TsCompilerWrapper {
             const { backend, old, now } = this.programsUnder(judge, files, before), baseline = new TsErrorBaseline(this.projectRoot, old);
             const errorsIn = (program: ts.Program): ts.Diagnostic[][] => program.getSourceFiles()
                 .filter(sf => files.has(this.toPosix(sf.fileName)))
-                .map(sf => [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)].filter(countsForEdit));
+                .map(sf => [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)].filter(d => countsForEdit(d) && !this.isAboutReference(judge.file, d)));
             for (const diag of errorsIn(old).flat()) baseline.add(diag);
             const added = errorsIn(now).flatMap(baseline.compare(now));
             const left = new MissingTypes(now, backend.host, this.projectRoot, baseline).without(added).map(d => this.toStructured(d));
@@ -1970,7 +1979,9 @@ export class TsCompilerWrapper {
             for (const sf of postProg.getSourceFiles().filter(one => isAsked(one, postProg))) {
                 left.push(...added([...postProg.getSyntacticDiagnostics(sf), ...postBuilder.getSemanticDiagnostics(sf)].filter(countsForEdit)));
             }
-            errors.push(...new MissingTypes(postProg, subWrapper.host, this.projectRoot, baseline).without(left).map(d => this.toStructured(d)));
+            // The sources of a project that it references are not checked with it.
+            const own = left.filter(d => !this.isAboutReference(cfgPath, d) && !(d.file && this.configs.isOfReference(cfgPath, d.file.fileName)));
+            errors.push(...new MissingTypes(postProg, subWrapper.host, this.projectRoot, baseline).without(own).map(d => this.toStructured(d)));
 
             const postContracts = await subWrapper.extractCanonicalTypes(targetSet);
             regressions.push(...subWrapper.computeTypeRegressions(preContracts, postContracts));
@@ -2124,7 +2135,7 @@ export class TsCompilerWrapper {
             d.file !== undefined && withoutSuggestion(d).code === 2304 && isModuleSource(d.file);
         /** The diagnostics of one file (or the global ones) the baseline does not account for. */
         const newDiagnostics = (diags: readonly ts.Diagnostic[]): ts.Diagnostic[] => {
-            const left = added(diags.filter(d => (d.file !== undefined || touchedEnvironment) && countsForEdit(d)));
+            const left = added(diags.filter(d => (d.file !== undefined || touchedEnvironment) && countsForEdit(d) && !this.isAboutReference(this.configFile, d)));
             if (this.unreported.size === 0) return left;
             const news = new Set(broughtOut(left.filter(d => !isMissingImport(d))));
             return left.filter(d => news.has(d) || isMissingImport(d));
