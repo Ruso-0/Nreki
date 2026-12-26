@@ -10,12 +10,8 @@
  * the client can call a tool the list does not show.
  */
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
 import { HOST_HOOK_TOOL } from "../hooks/host-hooks.js";
 import { isJsonObject, type Json, type JsonObject } from "./json.js";
-
-/** The tools of a tools/list answer, each with its fields in the order in which the SDK wrote them: some are `undefined`. */
-const TOOLS = z.array(z.record(z.string(), z.json().optional()));
 
 /** An `execution` that only restates the default: no task support. */
 function isDefaultExecution(value: Json | undefined): boolean {
@@ -37,8 +33,10 @@ function slimTool(tool: JsonObject): JsonObject {
 
 /** The message unchanged unless it is a tools/list result; never mutates it. */
 export function slimToolList(message: JSONRPCMessage): JSONRPCMessage {
-    if (!("result" in message) || !("tools" in message.result)) return message;
-    const listed = TOOLS.safeParse(message.result.tools);
-    if (!listed.success) return message;
-    return { ...message, result: { ...message.result, tools: listed.data.filter(tool => tool.name !== HOST_HOOK_TOOL).map(slimTool) } };
+    if (!("result" in message) || !message.result.tools) return message;
+    // As the client gets them: what JSON leaves out, such as a field that is `undefined`, is not there to look at.
+    const tools = JSON.parse(JSON.stringify(message.result.tools));
+    if (!Array.isArray(tools)) return message;
+    const shown = tools.filter(tool => !isJsonObject(tool) || tool.name !== HOST_HOOK_TOOL);
+    return { ...message, result: { ...message.result, tools: shown.map(tool => (isJsonObject(tool) ? slimTool(tool) : tool)) } };
 }

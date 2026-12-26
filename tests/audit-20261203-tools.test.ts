@@ -16,6 +16,7 @@ import { describe, expect, it } from "vitest";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { slimToolList } from "../src/utils/tool-list-slim.js";
 import type { JsonObject } from "../src/utils/json.js";
+import { HOST_HOOK_TOOL } from "../src/hooks/host-hooks.js";
 
 const TEMPLATES = path.resolve(__dirname, "..", "templates");
 
@@ -58,6 +59,14 @@ describe("F16: tools/list without the SDK's no-op fields", () => {
     it("keeps an execution that asks for task support", () => {
         const slim = slimToolList({ jsonrpc: "2.0", id: 2, result: { tools: [tool({ execution: { taskSupport: "optional" } })] } });
         expect(slim).toMatchObject({ result: { tools: [{ execution: { taskSupport: "optional" } }] } });
+    });
+
+    it("reads the list as the client gets it: a field without a value does not leave it as it came", () => {
+        const listed = [tool({ inputSchema: { type: "object", $schema: "http://json-schema.org/draft-07/schema#", description: undefined } }), tool({ name: HOST_HOOK_TOOL })];
+        const slim = slimToolList({ jsonrpc: "2.0", id: 6, result: { tools: listed } });
+        expect(JSON.stringify(slim)).toBe(JSON.stringify({
+            jsonrpc: "2.0", id: 6, result: { tools: [{ name: "nreki_code", description: "read, edit", inputSchema: { type: "object" } }] },
+        }));
     });
 
     it("passes every other message through untouched", () => {
