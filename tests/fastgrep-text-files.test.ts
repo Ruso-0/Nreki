@@ -23,6 +23,7 @@ const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
 afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     for (let engine = engines.pop(); engine; engine = engines.pop()) { try { engine.shutdown(); } catch { /* closed */ } }
     for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
@@ -119,6 +120,55 @@ describe("totals beyond the preview", () => {
         const text = await grep(deps, "ManyFiles");
         expect(text).toContain("Found 44 match(es)");
         expect(text.match(/f\d+\.md L1/g)).toHaveLength(44);
+    });
+});
+
+describe("compact fast_grep", () => {
+    it("retains every line past the text limit and disambiguates numeric file names", async () => {
+        const { deps } = await indexedDeps({
+            "3.md": "anchor\nanchor\n", "other.md": "anchor\n",
+            "src/a.ts": "export function pick() { return 'anchor'; }\nexport const b = 'anchor';\n",
+        });
+        const normal = await grep(deps, "anchor", { limit: 1 });
+        const count = await grep(deps, "anchor", { group_by: "count" });
+        vi.stubEnv("NREKI_EXP_GREP_COMPACT", "1");
+        const output = await grep(deps, "anchor", { limit: 1 });
+        expect(output).not.toContain("Found ");
+        expect(output).toContain("src/a.ts\n");
+        expect(output).toContain("more lines:\n");
+        expect(output).toContain("./3.md 1,2");
+        expect(output).toContain("other.md 1");
+        expect(output).toContain("src/a.ts 2");
+        const folded = await grep(deps, "ANCHOR", { limit: 1 });
+        expect(folded).toContain("No exact-case match");
+        expect(folded).toContain("other.md 1");
+        expect(folded).toContain("./3.md 1,2");
+        expect(await grep(deps, "anchor", { group_by: "count" })).toBe(count);
+        vi.stubEnv("NREKI_EXP_GREP_COMPACT", "0");
+        expect(await grep(deps, "anchor", { limit: 1 })).toBe(normal);
+    });
+
+    it("redacts every occurrence before sharing a repeated preview, including neighbours", async () => {
+        const secret = "not-a-real-credential-98452";
+        const file = `port: 8012\npassword: ${secret}\nmode: debug\n`;
+        const { deps } = await indexedDeps({ "a/config.yml": file, "b/config.yml": file, "c/config.yml": file });
+        vi.stubEnv("NREKI_EXP_GREP_COMPACT", "1");
+        const password = await grep(deps, "password");
+        expect(password).not.toContain(secret);
+        expect(password.match(/password: <redacted>/g)).toHaveLength(1);
+        expect(password).toContain("= password: <redacted>");
+        for (const name of ["a", "b", "c"]) expect(password).toContain(name + "/config.yml 2");
+        const near = await grep(deps, "port", { context_lines: 1, glob: "b/*.yml" });
+        expect(near).toContain("L2 | password: <redacted>");
+        expect(near).not.toContain(secret);
+    });
+
+    it("keeps symbol spans, regular expressions and multiline locations", async () => {
+        const { deps } = await indexedDeps({ "src/range.ts": "export function first() {\n  return 123;\n}\n" });
+        vi.stubEnv("NREKI_EXP_GREP_COMPACT", "1");
+        const text = await grep(deps, "retur[n]", { regex: true, symbol_ranges: true });
+        expect(text).toContain("2 return 123; [L1-L3]");
+        expect(await grep(deps, "first() {\n  return")).toContain("1 [match spans multiple lines]");
     });
 });
 
