@@ -316,10 +316,3 @@ export function detectFileSignatureRegressions(
     }
     return out;
 }
-
-export function isToxicType(typeStr: string): boolean {
-    const s = typeStr.trim();
-    if (s === "object" || s.replace(/\s/g, "") === "{}") return true;
-    if (/\b(any|unknown|Function)\b/.test(s)) return true;
-    return false;
-}
