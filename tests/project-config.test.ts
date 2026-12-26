@@ -732,6 +732,23 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
         expect(await says(root, "packages/a/src/a.ts", text)).toEqual(expect.arrayContaining(["TS2304", "TS6059", "TS6307"]));
     });
 
+    it("holds JavaScript to its package when that one checks it, and else to what is surely wrong", async () => {
+        const root = monorepo({ "packages/a/build.mjs": "export const build = 1;\n", "packages/a/src/plain.js": "export const plain = 1;\n" });
+        for (const file of ["packages/a/build.mjs", "packages/a/src/plain.js"]) {
+            expect(await says(root, file, "export const made = nmae;\n")).toEqual(["TS2304"]);
+            expect(await says(root, file, "/** @type {number} */\nexport const made = '';\n")).toEqual([]);
+        }
+        // Only `strict`, that the package has, forbids this.
+        const text = "/** @param {string} s */\nexport function f(s) { return s.length; }\nf(undefined);\n", ofPlain = (first = ""): Promise<string[]> => says(root, "packages/a/src/plain.js", first + text);
+        const isChecked = async (options: Record<string, boolean>, first?: string): Promise<boolean> => {
+            write(root, { "packages/a/tsconfig.json": config(options, { extends: "../../tsconfig.base.json" }) });
+            return (await ofPlain(first)).join() === "TS2345";
+        };
+        expect([await isChecked({ allowJs: true }), await isChecked({ allowJs: true }, "// @ts-check\n"), await isChecked({ allowJs: true }, "// @ts-check\n// @ts-nocheck: not yet\n")]).toEqual([false, true, false]);
+        expect([await isChecked({ checkJs: true }), await isChecked({ checkJs: true }, "/* a note */ // @ts-nocheck\n"), await isChecked({ checkJs: true }, "// @ts-nochecked\n")]).toEqual([true, false, true]);
+        expect(await isChecked({ allowJs: false, checkJs: true }, "// @ts-check\n")).toBe(false);
+    });
+
     it("tells of what a package forbids after it adds an import", async () => {
         const root = monorepo({}), kernel = start(root), file = path.join(root, "packages/a/src/a.ts");
         const edit = (targetFile: string, proposedContent: string) => kernel.interceptAtomicBatch([{ targetFile, proposedContent }]);

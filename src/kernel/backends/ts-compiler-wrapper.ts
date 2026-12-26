@@ -418,6 +418,13 @@ export interface PackageCheck {
 
 const isSameJudge = (one: Judge, other: Judge): boolean => one.file === other.file && one.governs === other.governs;
 
+/** Whether a config checks the types of a file. One of JavaScript can ask for it, or for none, in its first comments. */
+function checksTypes({ allowJs, checkJs = false }: ts.CompilerOptions, file: string, text: string): boolean {
+    if (/\.[cm]?tsx?$/i.test(file)) return true;
+    const asks = (ts.getLeadingCommentRanges(text, 0) ?? []).flatMap(({ pos, end }) => /^\/\/\/?\s*@ts-(?:no)?check(?![^\s:])/.exec(text.slice(pos, end)) ?? []);
+    return (allowJs ?? checkJs) && (asks.length > 0 ? !asks[asks.length - 1].includes("@ts-no") : checkJs);
+}
+
 /** With more files than these, a program takes seconds to make. */
 const MANY_FILES = 1000;
 
@@ -469,6 +476,8 @@ export class TsCompilerWrapper {
     private installed = new InstalledFiles();
     private links = new LinkedFiles();
     private readonly configs = new ProjectConfigs();
+    /** The nearest config of some files that none has, until the next edit. */
+    private readonly looseConfigs = new Map<string, ProjectConfig>();
     public implicitJsMode = false;
     public projectRoot = "";
     private dtsBaseline = new TsErrorBaseline("");
@@ -919,6 +928,7 @@ export class TsCompilerWrapper {
         this.installed.readAgain();
         this.links.readAgain();
         this.configs.readAgain();
+        this.looseConfigs.clear();
         // Between edits, a few of them: the one of the edited file, the one of who imports it, and those that turned out not to have it.
         this.judges = this.judges.slice(0, 4).map(known => ({ ...known, asked: undefined }));
     }
@@ -1723,6 +1733,14 @@ export class TsCompilerWrapper {
         return config !== undefined && file !== undefined && this.configs.isOfReference(path.resolve(config), file);
     }
 
+    /** The options of a config that is asked about some files, and the ones that it has. */
+    private configFor({ file, governs }: Judge): ProjectConfig {
+        if (governs) return this.configs.project(file);
+        const found = this.looseConfigs.get(file) ?? this.parseEffectiveConfig(file, false).parsed;
+        this.looseConfigs.set(file, found);
+        return found;
+    }
+
     private isProject(config: string): boolean {
         return this.configFile !== undefined && path.relative(path.resolve(this.configFile), config) === "";
     }
@@ -1828,7 +1846,9 @@ export class TsCompilerWrapper {
             const usesTypes = (): boolean => uses ??= this.usesInstalledGlobals(source, program);
             // The config of the project says nothing new of a file that is right here, unless this program has types that it does not ask for.
             const canTell = (config: string): boolean => broken.has(name) || !this.isProject(config) || this.hasAllTypes && usesTypes();
-            const asked = this.judgesFor(name, broken.has(name), config => canTell(config) && this.brings(config, name, before));
+            // Without a config at the root, this program looks at plain JavaScript, which that of a package does not have to do.
+            const asked = this.judgesFor(name, broken.has(name), config => canTell(config) && this.brings(config, name, before))
+                .filter(judge => !this.implicitJsMode || checksTypes(this.configFor(judge).options, name, source.text));
             const isOfOther = ({ file, governs }: Judge): boolean => governs && (file !== this.configFile || usesTypes());
             if (!broken.has(name) && build.getSemanticDiagnostics(source).length === 0 && !asked.some(isOfOther)) continue;
             for (const judge of asked) {
@@ -1861,8 +1881,7 @@ export class TsCompilerWrapper {
         const known = this.judges.find(one => isSameJudge(one.judge, judge)), asked = known?.asked, isDeclaration = /\.d\.[cm]?ts$/i;
         const isThere = (name: string): boolean => asked?.files.has(name) || !isDeclaration.test(name) && asked?.now.getSourceFile(name) !== undefined;
         if (known && asked && [...asks].every(isThere)) return { backend: known.backend, ...asked };
-        const { file, governs } = judge, base = path.dirname(file), files = new Set([...asked?.files ?? [], ...asks]);
-        const config = governs ? this.configs.project(file) : this.parseEffectiveConfig(file, false).parsed;
+        const { file } = judge, base = path.dirname(file), files = new Set([...asked?.files ?? [], ...asks]), config = this.configFor(judge);
         const options: ts.CompilerOptions = {
             ...config.options, noEmit: true, incremental: false,
             ...([...files].some(name => isDeclaration.test(name)) ? { skipLibCheck: false, skipDefaultLibCheck: true } : {}),
@@ -1951,10 +1970,8 @@ export class TsCompilerWrapper {
         }
 
         for (const { judge, targetSet } of groups) {
-            const { file: cfgPath, governs } = judge, configDir = path.dirname(cfgPath);
-            const parsed = governs ? this.configs.project(cfgPath) : this.parseEffectiveConfig(cfgPath, false).parsed;
-            const isChecked = (file: string): boolean => /\.[cm]?tsx?$/i.test(file) || !!(parsed.options.allowJs && parsed.options.checkJs);
-            if (![...targetSet].some(isChecked)) continue;
+            const { file: cfgPath, governs } = judge, configDir = path.dirname(cfgPath), parsed = this.configFor(judge);
+            if (![...targetSet].some(file => checksTypes(parsed.options, file, after.readFile(file) ?? ""))) continue;
             const hasEditedDts = [...targetSet].some(f => /\.d\.[cm]?ts$/i.test(f));
             const options: ts.CompilerOptions = {
                 ...parsed.options,
@@ -1963,7 +1980,6 @@ export class TsCompilerWrapper {
                 ...(hasEditedDts && parsed.options.skipLibCheck ? { skipLibCheck: false, skipDefaultLibCheck: true } : {}),
             };
             const configured = [...parsed.fileNames.map(f => this.toPosix(path.resolve(configDir, f))), ...this.newFilesOf(cfgPath, before.keys())];
-            for (const file of this.implicitJsMode ? [...governs ? configured : [], ...targetSet] : []) if (isChecked(file)) judged.add(file);
             const known = this.packages.find(one => isSameJudge(one.judge, judge)) ?? { judge, backend: this.backendOf() };
             this.packages = [known, ...this.packages.filter(one => one !== known)].slice(0, 2);
             const subWrapper = known.backend;
@@ -1986,6 +2002,9 @@ export class TsCompilerWrapper {
 
             const postBuilder = snapshot(afterOverlay);
             const postProg = postBuilder.getProgram();
+            for (const file of this.implicitJsMode ? [...governs ? configured : [], ...targetSet] : []) {
+                if (checksTypes(parsed.options, file, postProg.getSourceFile(file)?.text ?? "")) judged.add(file);
+            }
             const added = baseline.compare(postProg), left: ts.Diagnostic[] = [];
             for (const sf of postProg.getSourceFiles().filter(one => isAsked(one, postProg))) {
                 left.push(...added([...postProg.getSyntacticDiagnostics(sf), ...postBuilder.getSemanticDiagnostics(sf)].filter(countsForEdit)));
