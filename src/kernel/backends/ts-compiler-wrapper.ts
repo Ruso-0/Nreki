@@ -2177,11 +2177,6 @@ export class TsCompilerWrapper {
         return this.isStateCorrupted;
     }
 
-    // ─── Bridge for attemptAutoHealing (deleted in Act 5) ───
-    get tsLastDiagnostics(): ts.Diagnostic[] {
-        return this.lastRawDiagnostics;
-    }
-
     get baselineCount(): number {
         return this.baseline.size;
     }
