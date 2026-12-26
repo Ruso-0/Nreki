@@ -40,6 +40,8 @@ export class LinkedFiles {
 
     /** Where a link leads, below the root of the project when it is there. */
     public placeOf(name: string): string {
+        // Of a file that only the edit has, the disk gives back the name that it was asked for.
+        if (this.movesImports && IS_INSTALLED.test(name) && !ts.sys.fileExists(name) && !ts.sys.directoryExists(name)) return this.nameOf(name);
         const real = realPath(name);
         return this.isLink && isInsidePath(this.realRoot, real) ? toPosix(path.join(this.root, path.relative(this.realRoot, real))) : real;
     }

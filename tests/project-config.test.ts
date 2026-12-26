@@ -883,6 +883,28 @@ describe.each<[string, ("file" | "project")[]]>([["with a tsconfig at the root",
         expect(await says(root, { [B]: null, [A]: uses("string") })).toEqual(modes.map(() => []));
     });
 
+    it("has one file for each that the edit makes, in this edit and in the next ones", async () => {
+        const root = monorepo({}), BOX = "packages/b/src/box.ts", ALL = JSON.stringify({ name: "@x/b", type: "module", exports: { ".": "./src/index.ts", "./*": "./src/*.ts" } });
+        const box = (type: string, value: string): string => `export const box: ${type} = ${value};\n`, use = 'import { box } from "@x/b/box";\nexport const main: number = box;\n';
+        write(root, { "packages/b/package.json": ALL, [A]: use });
+        for (const mode of modes) for (const isNative of [false, true]) {
+            const kernel = start(root, mode), made = [{ targetFile: BOX, proposedContent: box("number", "1") }];
+            const answer = isNative ? await kernel.previewAtomicBatch(made, [A]) : await kernel.interceptAtomicBatch(made, [A]);
+            expect(answer.structured ?? []).toEqual([]);
+            if (isNative) {
+                write(root, { [BOX]: box("number", "1") });
+                await kernel.notifyExternalChange([path.join(root, BOX)]);
+            } else await kernel.commitToDisk();
+            const next = await kernel.interceptAtomicBatch([{ targetFile: BOX, proposedContent: box("string", '""') }], [A]);
+            expect((next.structured ?? []).map(e => `${e.file} ${e.code}`)).toEqual([`${A} TS2322`]);
+            fs.rmSync(path.join(root, BOX));
+        }
+        // With a private member, the class of two files with the same text is not the same one.
+        const twoWays = 'import { box } from "@x/b";\nimport { Box } from "@x/b/box";\nexport const main: Box = box;\n';
+        const made = { [BOX]: "export class Box { private size = 1; }\n", [B]: 'import { Box } from "./box";\nexport const box = new Box();\n', [A]: twoWays };
+        expect(await says(root, made)).toEqual(modes.map(() => []));
+    });
+
     it("is read with the edit when the project is open through a link", async () => {
         const root = monorepo({}), link = `${root}-link`;
         fs.symlinkSync(root, link, "junction");
