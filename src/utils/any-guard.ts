@@ -284,12 +284,6 @@ function typeRisks(filePath: string, text: string, kind: ts.ScriptKind, trackInp
  * Compare counts within each declaration, so moving or formatting an existing
  * annotation is allowed and removing one cannot hide a new one elsewhere.
  */
-export function firstAddedAny(before: readonly AnyReference[], after: readonly AnyReference[]): AnyLocation | null {
-    const first = addedAnys(before, after)[0];
-    return first ? { line: first.line, column: first.column } : null;
-}
-
-/** Every reference of `after` that `before` does not account for, by the same count as firstAddedAny. */
 export function addedAnys(before: readonly AnyReference[], after: readonly AnyReference[]): AnyReference[] {
     const baseline = new Map<string, { count: number; lines: Map<string, number> }>();
     for (const ref of before) {
