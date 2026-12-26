@@ -5,7 +5,8 @@
 
 /** @param {Json} asked @returns {asked is { model: string, input: string[], input_type?: string }} */
 const wantsEmbeddings = (asked) => typeof asked === "object" && asked !== null && !Array.isArray(asked) && typeof asked.model === "string"
-    && Array.isArray(asked.input) && asked.input.every((text) => typeof text === "string");
+    && (asked.input_type === undefined || typeof asked.input_type === "string")
+    && Array.isArray(asked.input) && asked.input.length > 0 && asked.input.every((text) => typeof text === "string");
 
 /** @type {typeof fetch} */
 const answer = async (url, options) => {
