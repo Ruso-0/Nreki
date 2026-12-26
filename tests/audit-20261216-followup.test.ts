@@ -7,7 +7,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleRead } from "../src/handlers/code/read.js";
@@ -19,6 +19,7 @@ import { filterTerminalOutput } from "../src/terminal-filter.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
 import { CognitiveEnforcer } from "../src/hooks/cognitive-enforcer.js";
 import { partsOf, routerParts } from "./router-parts.js";
+import { atAgentPace } from "./agent-pace.js";
 import type { JsonObject } from "../src/utils/json.js";
 import { toolText } from "./tool-text.js";
 import { ChronosMemory } from "../src/chronos-memory.js";
@@ -303,6 +304,7 @@ describe("filter_output tells failures from prose", () => {
     });
 
     it("the warning of a tripped breaker stays out of the code block cut before it", async () => {
+        onTestFinished(atAgentPace());
         const filter = breaker();
         const log = [...noise(120, i => `  ✓ tests/unit-${i}.test.ts (3 tests) ${i}ms`), "FAIL tests/cart.test.ts",
             ...noise(60, i => `    ${i}| const value_${i} = compute(${i}, "argument number ${i}");`)].join("\n");

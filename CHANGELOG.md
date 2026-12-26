@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Many edits sent at once all go in.** When more than ten came together, or two for the same file, NREKI refused some without looking at them. It then took those refusals for a loop: it told the agent to stop and ask the human, and refused the next good edit of any file. The edits of a project now wait their turn, in the order they came. An edit that waits for 45 seconds, or that the client cancels while it waits, is not written, and its answer says so.
+- **Wrong edits sent together count as one failure.** Twelve edits with the same mistake in one turn also ended in "stop and ask the human", before the agent had read the first answer. What fails before the agent can have read the last failure now counts with it. An agent that repeats a mistake after it was told is still stopped.
 - **`init` leaves a settings file of another shape alone.** With a `.claude/settings.json` that held a list, a text or a number, `nreki init` wrote over it, or said that it had added its hooks when it had not. With a `hooks` entry that Claude Code does not read, it stopped halfway. It now leaves both as they are and says so. Taking the hooks out removes only NREKI's own entries.
 - **A `package.json` that starts with a byte order mark is read.** Some Windows programs write that mark. The project then seemed to declare no packages, and NREKI refused edits that use one that is not installed yet.
 - **An error that a language server sends without its place is reported.** It raised an exception inside NREKI. It is now shown at the start of the file. A quick fix that cannot be read is left out whole.

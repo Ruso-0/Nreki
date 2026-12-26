@@ -13,6 +13,7 @@ import { validatePath } from "../../utils/path-guard.js";
 import { checkGeneratedEdit } from "../../utils/generated-guard.js";
 import { semanticEdit, batchSemanticEdit, detectSignatureChange, EDIT_MODES, type BatchEditOp } from "../../semantic-edit.js";
 import { acquireFileLock, releaseFileLock } from "../../middleware/file-lock.js";
+import { notStarted } from "../../middleware/circuit-breaker.js";
 import { logger } from "../../utils/logger.js";
 import { ensureKernelBooted, processKernelResult } from "./kernel-bridge.js";
 import { buildValidationBanner, describeKernelUnavailable, type DependentsScope } from "./validation-banner.js";
@@ -385,16 +386,11 @@ export async function handleEdit(
 
     const lockResult = acquireFileLock(resolvedPath, "nreki_code:edit");
     if (!lockResult.acquired) {
-        return {
-            content: [{
-                type: "text" as const,
-                text:
-                    `## Semantic Edit: BLOCKED\n\n` +
-                    `File is currently locked by a concurrent edit (${lockResult.heldBy}, ${lockResult.heldForMs}ms ago).\n` +
-                    `Wait for the current edit to complete and retry.`,
-            }],
-            isError: true,
-        };
+        return notStarted(
+            `## Semantic Edit: BLOCKED\n\n` +
+            `File is currently locked by a concurrent edit (${lockResult.heldBy}, ${lockResult.heldForMs}ms ago).\n` +
+            `Wait for the current edit to complete and retry.`,
+        );
     }
 
     // A patch is matched against the current source: it needs no full read first
@@ -791,14 +787,11 @@ export async function handleBatchEdit(
         const lock = acquireFileLock(p, "nreki_code:batch_edit");
         if (!lock.acquired) {
             for (const rp of acquiredLocks) releaseFileLock(rp);
-            return {
-                content: [{ type: "text" as const, text:
-                    `## Batch Edit: BLOCKED\n\n` +
-                    `File \`${path.relative(engine.getProjectRoot(), p)}\` is locked by another edit (${lock.heldBy}, ${lock.heldForMs}ms).\n` +
-                    `Wait for it to finish, then resend the full batch.`
-                }],
-                isError: true,
-            };
+            return notStarted(
+                `## Batch Edit: BLOCKED\n\n` +
+                `File \`${path.relative(engine.getProjectRoot(), p)}\` is locked by another edit (${lock.heldBy}, ${lock.heldForMs}ms).\n` +
+                `Wait for it to finish, then resend the full batch.`,
+            );
         }
         acquiredLocks.push(p);
     }

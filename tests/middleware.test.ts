@@ -12,6 +12,7 @@ import {
     resetMiddlewareState,
 } from "../src/middleware/circuit-breaker.js";
 import type { McpToolResponse } from "../src/router.js";
+import { atAgentPace } from "./agent-pace.js";
 
 // ─── Circuit Breaker Middleware ─────────────────────────────────────
 
@@ -21,6 +22,7 @@ describe("Circuit Breaker Middleware", () => {
     beforeEach(() => {
         cb = new CircuitBreaker();
         resetMiddlewareState();
+        return atAgentPace();
     });
 
     it("should pass through successful handler responses", async () => {

@@ -39,6 +39,8 @@ import { handleContext } from "./handlers/context-pack.js";
 import * as code from "./handlers/code.js";
 import * as guard from "./handlers/guard.js";
 import { sessionMemory } from "./session-memory.js";
+import { AsyncMutex } from "./kernel/mutex.js";
+import { notStarted } from "./middleware/circuit-breaker.js";
 
 // ─── Types (consumed by handlers via `import type`) ─────────────────
 
@@ -291,38 +293,23 @@ export function applyContextHeartbeat(
     return response;
 }
 
-// ─── Rate Limiter (Token Bucket) ────────────────────────────────────
+// ─── Edits take turns ───────────────────────────────────────────────
 //
-// Prevents hyperactive agents from overwhelming the kernel with
-// rapid-fire edits. Only applied to mutating operations (edit, batch_edit).
-// Reads and navigation are unrestricted.
+// An agent may send many edits in one turn, and agents that work at the same
+// time share this server. In each project one edit runs at a time, in the order
+// they came, and is checked against what the last one wrote. Reads do not wait.
 
-class TokenBucket {
-    private tokens: number;
-    private lastRefill: number;
-    constructor(
-        private readonly capacity: number,
-        private readonly refillRate: number, // tokens per second
-    ) {
-        this.tokens = capacity;
-        this.lastRefill = Date.now();
-    }
+const WRITING_ACTIONS = new Set(["edit", "batch_edit", "undo"]);
+const turns = new WeakMap<NrekiEngine, AsyncMutex>();
+/** Many clients give up on a call after a minute: before that, an edit says that it has not started. */
+const TURN_WAIT_MS = 45_000;
 
-    tryConsume(): boolean {
-        const now = Date.now();
-        const elapsed = (now - this.lastRefill) / 1000;
-        this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.refillRate);
-        this.lastRefill = now;
-        if (this.tokens >= 1) {
-            this.tokens -= 1;
-            return true;
-        }
-        return false;
-    }
+/** Wait for the project's other edits. What ends the turn, or null when it did not come in time. */
+async function takeTurn(engine: NrekiEngine): Promise<(() => void) | null> {
+    const queue = turns.get(engine) ?? new AsyncMutex();
+    turns.set(engine, queue);
+    return queue.lock(TURN_WAIT_MS).catch(() => null);
 }
-
-const editBucket = new TokenBucket(10, 3); // 10 burst, 3/sec sustained
-const RATE_LIMITED_ACTIONS = new Set(["edit", "batch_edit"]);
 
 // ─── Facade: nreki_navigate ─────────────────────────────────────────
 
@@ -412,6 +399,8 @@ export async function handleCode(
     action: string,
     params: CodeParams,
     deps: RouterDependencies,
+    /** Aborted when the client cancels the call. */
+    signal?: AbortSignal,
 ): Promise<McpToolResponse> {
     await deps.engine.initialize();
 
@@ -444,17 +433,21 @@ export async function handleCode(
         }
     }
 
-    // Rate limit mutating operations to prevent agent flooding
-    if (RATE_LIMITED_ACTIONS.has(action) && !editBucket.tryConsume()) {
-        return {
-            content: [{
-                type: "text" as const,
-                text: `Rate limit: too many edits per second. Wait briefly and retry.`,
-            }],
-            isError: true,
-        };
+    if (!WRITING_ACTIONS.has(action)) return runCode(action, params, deps);
+    const endTurn = await takeTurn(deps.engine);
+    if (!endTurn) {
+        return notStarted(`${action}: not started. The project's other edits took ${TURN_WAIT_MS / 1000} seconds. Nothing was checked or written. Send it again.`);
     }
+    try {
+        if (signal?.aborted) return notStarted(`${action}: not started. It was cancelled while it waited. Nothing was checked or written.`);
+        return await runCode(action, params, deps);
+    } finally {
+        endTurn();
+    }
+}
 
+/** What the action does, once nothing keeps it waiting. */
+async function runCode(action: string, params: CodeParams, deps: RouterDependencies): Promise<McpToolResponse> {
     let response: McpToolResponse;
     switch (action) {
         case "read": response = await code.handleRead(params, deps); break;
