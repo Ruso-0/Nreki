@@ -1441,16 +1441,19 @@ export class NrekiKernel {
         }
     }
 
-    /** What the edit in memory breaks. `before`: the edited files as they were, `undefined` for what the disk has. */
+    /**
+     * What the edit in memory breaks. `before`: the edited files as they were, `undefined` for what the disk has. `isHealed`:
+     * whether NREKI added something to it.
+     */
     private async errorsOf(
-        filesToEvaluate: Set<string>, editedFiles: Set<string>, before: ReadonlyMap<string, string | null | undefined>,
+        filesToEvaluate: Set<string>, editedFiles: Set<string>, before: ReadonlyMap<string, string | null | undefined>, isHealed = false,
     ): Promise<{ errors: NrekiStructuredError[]; packages: PackageCheck }> {
         const found = withoutEnvironmentErrors(await this.tsBackend.getDiagnostics(filesToEvaluate, editedFiles, this.mode), this.projectRoot);
         const packages = await this.packagesSay(editedFiles, before), ofPackages = withoutEnvironmentErrors(packages.errors, this.projectRoot);
         const fileOf = (e: NrekiStructuredError) => this.toPosix(path.resolve(this.projectRoot, e.file));
         const ofRoot = this.tsBackend.errorsAsEachConfigSays(
             found.filter(e => !packages.judged.has(fileOf(e))), new Set([...filesToEvaluate].filter(file => !packages.judged.has(file))),
-            editedFiles, before, ofPackages.length > 0);
+            editedFiles, before, ofPackages.length > 0, isHealed);
         // Two programs can tell the same one.
         const seen = new Set<string>(), isNew = (e: NrekiStructuredError) => seen.size < seen.add(`${fileOf(e)}:${e.line}:${e.column}:${e.code}`).size;
         return { errors: [...ofRoot, ...ofPackages].filter(isNew), packages };
@@ -1872,7 +1875,7 @@ export class NrekiKernel {
                 recompileAndEvaluate: async (evalSet, editSet) => {
                     this.logicalTime += 1000;
                     this.tsBackend.updateProgram();
-                    return (await this.errorsOf(evalSet, editSet, before)).errors;
+                    return (await this.errorsOf(evalSet, editSet, before, true)).errors;
                 },
                 executeRollback: (undoLog, isMacro) => {
                     for (const [p, state] of undoLog.entries()) {

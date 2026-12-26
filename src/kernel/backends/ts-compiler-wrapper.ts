@@ -1765,12 +1765,14 @@ export class TsCompilerWrapper {
      * the options of the project's, which are not for the files of others: with TypeScript 6 or 7, a package of a monorepo
      * that asks for the types of Node had `process` refused because the config of the root does not. `isRefused`: whether
      * the edit has an error already. Then only the configs of the edited files are asked, which takes a program for each.
+     * `isHealed`: whether something was added to them for the errors that they had. It can be what their config forbids.
      */
     public errorsAsEachConfigSays(
-        errors: NrekiStructuredError[], evaluated: ReadonlySet<string>, edited: ReadonlySet<string>, before: TextsBefore, isRefused: boolean,
+        errors: NrekiStructuredError[], evaluated: ReadonlySet<string>, edited: ReadonlySet<string>, before: TextsBefore, isRefused: boolean, isHealed: boolean,
     ): NrekiStructuredError[] {
         const nameOf = (e: NrekiStructuredError): string => this.toPosix(path.resolve(this.projectRoot, e.file));
-        const { judges, judged } = this.judgesOf(new Set(errors.map(nameOf)), evaluated, edited, before);
+        const healed = isHealed ? [...edited].filter(name => evaluated.has(name)) : [];
+        const { judges, judged } = this.judgesOf(new Set([...errors.map(nameOf), ...healed]), evaluated, edited, before);
         const out = errors.filter(e => !judged.has(nameOf(e)));
         for (const { judge, files } of judges) {
             if ((isRefused || out.length > 0) && ![...files].some(name => edited.has(name))) {

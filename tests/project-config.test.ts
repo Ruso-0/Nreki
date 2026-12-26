@@ -335,6 +335,23 @@ describe("a file that is not of the config of the project", () => {
         for (const said of await saysOf(root, "src/a.ts", text.replace("{ b }", "{ c }").replace("x/b", "x/c").replace("= b", "= c"))) expect(said).toEqual(expect.arrayContaining(["TS6059", "TS6307"]));
     });
 
+    it.each(["^7.1.2", "^5.9.3"])("is not given an import that its config forbids, with TypeScript %s", async version => {
+        const options = { noEmit: true, strict: true, module: "esnext", moduleResolution: "bundler", target: "es2022" };
+        const root = project({
+            "package.json": JSON.stringify({ name: "x", type: "module", devDependencies: { typescript: version } }), "tsconfig.json": JSON.stringify({ compilerOptions: options }),
+            "packages/a/src/helper.ts": "export const helper = (x: number): number => x;\n", "packages/a/src/b.ts": "export {};\n",
+        });
+        const heal = async (own: Record<string, string>): Promise<string[]> => {
+            write(root, { "packages/a/tsconfig.json": config({ ...options, ...own }) });
+            const kernel = start(root), text = "export const b: number = helper(1);\n";
+            expect((await kernel.interceptAtomicBatch([{ targetFile: "packages/a/src/b.ts", proposedContent: text.replace("helper", "") }])).safe).toBe(true);
+            const answer = await kernel.interceptAtomicBatch([{ targetFile: "packages/a/src/b.ts", proposedContent: text }]);
+            return answer.safe ? ["healed"] : (answer.structured ?? []).map(e => e.code);
+        };
+        expect(await heal({})).toEqual(["healed"]);
+        expect(await heal({ module: "nodenext", moduleResolution: "nodenext" })).toEqual(["TS2304"]); // it asks for the extension
+    });
+
     it("tells of the type that it weakens after its config was asked about another file", async () => {
         const root = project({ "package.json": SEVEN, "tsconfig.json": config({}), "scripts/a.ts": "export {};\n", "scripts/b.ts": 'export const b: string = "b";\n', ...TYPES });
         const edits = [["scripts/a.ts", "export const a = one;\n"], ["scripts/b.ts", 'export const b: unknown = "b";\n']].map(([targetFile, proposedContent]) => ({ targetFile, proposedContent }));
