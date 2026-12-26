@@ -140,7 +140,7 @@ The codebase follows a strict **Directed Acyclic Graph** — no circular imports
 | `memory-store.ts` | Stores signed engrams, notes and the plan pointer in `.nreki/memory.sqlite` with one SQLite transaction per change. When importing legacy rows, it attaches `memory.sqlite.migration.sqlite` and commits the rows and a signed receipt for that source image together. The receipt survives a reset of the memory file, and is opened read-write so that SQLite rolls back an import a crash interrupted. Ordinary writes run with the receipt database detached. |
 | `parser-pool.ts` | Thread-safe parser pool with backpressure for web-tree-sitter |
 | `middleware/circuit-breaker.ts` | 3-level escalation middleware (Rewrite → Decompose → Hard Stop) |
-| `middleware/file-lock.ts` | Synchronous file mutex with immediate rejection (no queuing) |
+| `middleware/file-lock.ts` | File mutex with immediate rejection, for a file that two open projects share; the edits of one project take turns in `router.ts` |
 | `hooks/cognitive-enforcer.ts` | Blocks blind replace-mode edits (symbol not seen yet); signed passport state |
 | `templates/hooks/nreki-enforcer.mjs` | Claude Code PreToolUse hook: steers only large whole-file reads (outline in the message) |
 | `utils/*` | Path jail, logger, BOM stripping, POSIX normalization, Porter stemmer, `trust.ts` (HMAC-signed memory files), `safe-exec.ts`, `file-traits.ts`, `engram-identity.ts`, `suppression-guard.ts`, `any-guard.ts` (no new explicit `any`/`Any`, shared by every edit path) |
@@ -161,7 +161,7 @@ Agent sends edit
        │
        ▼
 ┌──────────────────┐
-│  2. FILE LOCK    │  ← Mutex: reject if another edit is in progress
+│  2. TURN + LOCK  │  ← Wait for the project's other edits; lock the files
 └──────┬───────────┘
        │
        ▼
@@ -258,14 +258,16 @@ Detects 4 failure patterns:
 3. **Write-Test-Fail:** Edit → test → fail → edit cycle
 4. **Per-File Failure:** Single file accumulating failures
 
+Calls that an agent sends together are one attempt: a failure counts only if its call came after the agent could read the last one.
+
 3-level escalation: Rewrite → Decompose → Hard Stop
 
 Handler exceptions (ENOENT, timeouts, etc.) are caught by the wrapper and converted to error responses, ensuring the breaker always records failures.
 
-### 5. File Lock (`middleware/file-lock.ts`)
-- Per-file synchronous mutex
-- Immediate rejection (not queued) to prevent deadlock
-- Prevents concurrent edits to the same file
+### 5. Turns and File Lock (`router.ts`, `middleware/file-lock.ts`)
+- The edits of one project run one at a time, in the order they came; one whose turn does not come in 45 seconds is told that it has not started
+- Per-file synchronous mutex for a file that two open projects share, with immediate rejection (not queued) to prevent deadlock
+- The circuit breaker counts neither of the two: they say nothing about the edit
 - Case-insensitive lock keys on Windows and macOS (NTFS and APFS default)
 
 ---

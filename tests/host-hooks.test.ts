@@ -712,6 +712,10 @@ describe("an edit that adds an any or a suppression is refused before it is writ
             "python -c \"open('src/a.py', 'r+').write(x)\"",
             "[IO.File]::WriteAllText('src/price.ts', $text)",
             "bash -c 'git apply fix.diff'",
+            // The mark that ends a text of several lines in PowerShell opens no quote.
+            "@\"\nexport const a = 1;\n\"@ | Set-Content -Encoding utf8 \"src/price.ts\"",
+            "$text = @\"\nexport const a = 1;\n\"@; $text | Out-File \"src/price.ts\"",
+            "@\"\nexport const a = 1;\n\"@ > \"src/price.ts\"",
         ]) expect(refused(await shell(command)), command).toContain("writes a source file");
         for (const command of [
             "npx tsc --noEmit -p . 2>&1 | tail -20",
@@ -808,6 +812,210 @@ describe("an edit that adds an any or a suppression is refused before it is writ
             // The shell never reads the code it hands to node: `r=>r.ts` is an arrow function, not a redirect.
             "node -e \"\nconst rows = [{ ts: 1 }];\nconsole.log(rows.map(r=>r.ts));\n\"",
         ]) expect(await shell(command), command).toEqual({});
+    });
+
+    /** A project, a folder outside it, both as a shell writes them, and what the hook answers to a command. */
+    async function besideAProject() {
+        const s = await session({ "src/price.ts": PRICE }, "syntax");
+        const away = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "nreki-scratch-")));
+        cleanups.push(() => fs.rmSync(away, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }));
+        const slashes = (p: string) => p.replace(/\\/g, "/");
+        return { away, OUT: slashes(away), IN: slashes(s.root), NAME: path.basename(s.root), shell: (command: string) => s.send("shell", { command }) };
+    }
+    const doc = (target: string, body = "export const a = rows.map(r=>r.ts);") => `cat > ${target} <<'EOF'\n${body}\nEOF`;
+
+    // Nobody checks a native edit outside the project, so refusing the shell there only made the agent write the command
+    // twice: 83 of the 85 refusals logged by 2026-12-26 were scratch files, other checkouts and notes.
+    it("lets a command write source files outside the project", async () => {
+        const { away, OUT, shell } = await besideAProject();
+        const made = (name: string, code: string) => doc(`"${OUT}/${name}"`, code);
+        for (const command of [
+            doc(`"${OUT}/x.mjs"`),
+            `${doc(`${OUT}/x.mjs`)}\nnode ${OUT}/x.mjs src/price.ts`,
+            `S="${OUT}"; mkdir -p "$S/a"; ${doc("\"$S/a/x.mjs\"")}\nnode "$S/a/x.mjs"`,
+            `S=${OUT} && D="$S/deep"\n${doc("\"${D}/it's here.ts\"")}`,
+            `cd "${OUT}" && ${doc("x.mjs")}`,
+            `cd "${OUT}"\n${doc("x.mjs")}\n${doc("./sub/y.py", "print(1)")}`,
+            `mkdir -p "${OUT}/new" && cd "${OUT}/new" && printf 'x' > a.ts; echo y >> b.ts`,
+            `mkdir -p "${OUT}/new/deep"; cd "${OUT}/new"; echo x > a.ts`,
+            `mkdir "${OUT}/one"; cd "${OUT}/one"; echo x > a.ts`,
+            `git show HEAD:src/price.ts > "${OUT}/before.ts" 2>/dev/null; diff "${OUT}/before.ts" src/price.ts`,
+            `S="${OUT}"; sed -i 's/src\\/a.ts/b/; s/x > y/z/' "$S/x.mjs" "$S/y.mjs" && grep -c b "$S/x.mjs"`,
+            `echo x | tee -a "${OUT}/x.ts" "${OUT}/y.ts"`,
+            `cd "${OUT}" && git apply fix.diff`,
+            `cd "${OUT}" && python - <<'EOF'\nimport glob\nfor f in glob.glob('*.ts'):\n    s = open(f).read()\n    open(f, 'w').write(s)\nEOF`,
+            `cd "${OUT}" && node -e "const fs = require('fs'); fs.writeFileSync('src/a.ts', 'x')"`,
+            `S="${OUT}"; cat > "$S/run.mjs" <<'EOF'\nimport fs from "node:fs";\nfs.writeFileSync("notes.ts", "x");\nEOF\nnode -e "console.log(1)"`,
+            // The text of a file is not a command: what it names is written by nobody.
+            doc(`"${OUT}/fix.mjs"`, "// It's run by hand: cat > src/x.ts, sed -i 's/a/b/' src/price.ts"),
+            // One that writes a script and runs it, when the script writes outside or a document, or names no source file that it writes.
+            `${made("probe.mjs", `import { a } from "./a.mjs";\nfs.writeFileSync(path.join(import.meta.dirname, "out.json"), fs.readFileSync("src/price.ts"));`)}\nnode "${OUT}/probe.mjs"`,
+            `${made("fix.py", `p = '${OUT}/x.ts'\nopen(p, 'w').write('x')`)}\npython "${OUT}/fix.py" src/price.ts`,
+            `${made("notes.py", "open('NOTES.md', 'w').write('see src/price.ts')")}\npython "${OUT}/notes.py"`,
+            `${made("notes.py", "open('Makefile', 'w').write('see src/price.ts')")}\npython "${OUT}/notes.py"`,
+            `${made("fix.py", "import sys\nopen(sys.argv[1], 'w').write('x')")}\ncd "${OUT}" && python fix.py x.ts`,
+            // And one that only writes it: a native Write of that script is not refused either.
+            `${made("fix.py", "open('src/price.ts', 'w').write('x')")}\ngrep -c open "${OUT}/fix.py"`,
+            // What a `$(…)` holds between quotes has its own quotes.
+            `echo "a $(grep "b\\|c" x.txt | head -1) d" > "${OUT}/x.ts"`,
+            `${doc(`"${OUT}/x.ts"`)}\ngit commit -m "$(cat <<'EOF'\nIt's (the "first\nEOF\n)"`,
+            // PowerShell.
+            `$s = "${away}"; Set-Content -Path "$s${path.sep}x.ts" -Value $text -Encoding utf8`,
+            `$s = '${away}'\n"export const a = 1" | Out-File "$s${path.sep}x.ts"`,
+            `[IO.File]::WriteAllText("${OUT}/x.ts", $text)`,
+            `Set-Location "${OUT}"; "x" > a.ts`,
+            `Set-Location "${OUT}"; & node build.mjs > a.ts; if (Test-Path b) { "y" > b.ts }`,
+            `$s = "${away}"; @'\nconst a = 1;\n'@ | Set-Content -NoNewline -Encoding utf8 "$s${path.sep}x.mjs"`,
+            // A copy that stays outside, or that is no source file, and a file that a variable names.
+            `F="${OUT}/x.ts"; ${doc(`"${OUT}/y.ts"`)}\necho x > "$F"; cp "$F" "${OUT}/y.ts" && mv "${OUT}/y.ts" "${OUT}/new/"`,
+            `${doc(`"${OUT}/x.mjs"`)}\nnode "${OUT}/x.mjs" > "${OUT}/x.json"; cp "${OUT}/x.json" data.json; cp "${OUT}"/*.wasm wasm/`,
+            `$f = "${OUT}/x.ts"; "x" > "${OUT}/y.ts"; [IO.File]::WriteAllText($f,$text); Copy-Item $f -Destination "${OUT}/z.ts" -Force`,
+            `"x" > "${OUT}/y.ts"; node build.mjs > $null 2> "$log.txt"; $n = 1`,
+            // What was written before a file was sourced was settled.
+            `S="${OUT}"; ${doc("\"$S/x.mjs\"")}\nsource "$S/env.sh"; node "$S/x.mjs"`,
+            // A document whose new text names a source file.
+            "sed -i 's/(`old.mjs`)/(`new.mjs`)/' NOTES.md && grep -c new.mjs NOTES.md",
+            // A script that spells out the files it writes, wherever it runs and whatever its text says.
+            `python - <<'EOF'\np = '${OUT}/x.mjs'\ns = open(p, encoding='utf-8').read()\nopen(p, 'w', encoding='utf-8').write(s.replace('../a.ts', '../b.ts'))\nEOF`,
+            `cd "${OUT}" && node -e 'const fs = require("fs"); const f = "x.mjs"; fs.writeFileSync(f, fs.readFileSync(f, "utf8") + "process.env.X ?? path.join(dir, \`..\`)")'`,
+        ]) expect(await shell(command), command).toEqual({});
+    });
+
+    it("refuses a command that writes in the project from another folder, or that does not settle where it writes", async () => {
+        const { away, OUT, IN, NAME, shell } = await besideAProject();
+        const made = (name: string, code: string) => doc(`"${OUT}/${name}"`, code);
+        fs.symlinkSync(IN, path.join(away, "link"), "junction");
+        for (const command of [
+            doc(`"${IN}/src/x.ts"`),
+            `cd "${OUT}" && ${doc(`"${IN}/src/x.ts"`)}`,
+            `cd "${OUT}" && ${doc(`"../${NAME}/src/x.ts"`)}`,
+            `cd "${OUT}" && cd "../${NAME}" && ${doc("src/x.ts")}`,
+            `cd "${OUT}"; cd "${IN}"; ${doc("src/x.ts")}`,
+            // Through a link that leads into the project.
+            doc(`"${OUT}/link/src/x.ts"`),
+            `cd "${OUT}/link" && ${doc("src/x.ts")}`,
+            // One of two.
+            `sed -i 's/a/b/' "${OUT}/x.ts" src/price.ts`,
+            `${doc(`"${OUT}/x.ts"`)}\n${doc("src/y.ts")}`,
+            `cd "${OUT}" && ${doc("x.ts")}\ncd - && ${doc("src/y.ts")}`,
+            // A `cd` that may not happen, or that happens in another shell.
+            `cd "${OUT}/missing"; ${doc("src/x.ts")}`,
+            `mkdir "${OUT}/missing/deep"; cd "${OUT}/missing/deep"; ${doc("src/x.ts")}`,
+            `mkdir "${OUT}" && cd "${OUT}"; ${doc("src/x.ts")}`,
+            `test -f "${OUT}/x" && cd "${OUT}"; ${doc("src/x.ts")}`,
+            `x=\`ls; cd "${OUT}"; pwd\`; ${doc("src/x.ts")}`,
+            // The folder ends in a bar in PowerShell; in Bash the bar takes the semicolon.
+            `cd "${OUT}"; cd ${IN}\\; echo x > a.ts`,
+            `if true; then cd "${OUT}"; fi; ${doc("src/x.ts")}`,
+            `if (true); then\ncd "${OUT}"\nfi\n${doc("src/x.ts")}`,
+            `test -f x && echo $(echo y) && cd "${OUT}"; ${doc("src/x.ts")}`,
+            `cd "${OUT}"; put() { echo x > src/x.ts; }; cd "${IN}"; put`,
+            `(cd "${OUT}" && ls); ${doc("src/x.ts")}`,
+            `cd "${OUT}" | cat; ${doc("src/x.ts")}`,
+            `echo "cd ${OUT}"; ${doc("src/x.ts")}`,
+            `echo "$(echo "a; cd ${OUT}; b")"; ${doc("src/x.ts")}`,
+            `# cd "${OUT}"\n${doc("src/x.ts")}`,
+            // A name whose value the text does not settle.
+            doc("\"$NREKI_UNSET/x.ts\""),
+            doc("\"$(git rev-parse --show-toplevel)/src/x.ts\""),
+            doc("\"${S:-src}/x.ts\""),
+            `S="${OUT}"; S="${IN}"; ${doc("\"$S/x.ts\"")}`,
+            `S="${OUT}"; for S in src lib; do echo x > "$S/x.ts"; done`,
+            `S="${OUT}"; read -r S < where.txt; echo x > "$S/x.ts"`,
+            `S="${OUT}"; [ -f a ] && S="${IN}"; [ -f b ] && S="${OUT}"; echo x > "$S/x.ts"`,
+            `S='$HOME/../src'; ${doc("\"$S/x.ts\"")}`,
+            `S="${OUT}"; export A=1 S="${IN}"; ${doc("\"$S/x.ts\"")}`,
+            `S="${OUT}"; export S="${IN}" A=1; ${doc("\"$S/x.ts\"")}`,
+            `export A=1 HOME="${IN}"; ${doc("\"$HOME/src/x.ts\"")}`,
+            `S="${OUT}"; source set-s.sh; ${doc("\"$S/x.ts\"")}`,
+            `cd "${OUT}"; eval "$GO"; ${doc("src/x.ts")}`,
+            `sed -i 's/a/b/' "${OUT}"/*.ts $FILES`,
+            // A script outside the project that names it, climbs to it, or is told the file.
+            `cd "${OUT}" && python - <<'EOF'\nopen('${IN}/src/x.ts', 'w').write('x')\nEOF`,
+            `cd "${OUT}" && python - <<'EOF'\nimport os\nopen(os.path.join('..', '${NAME}', 'src', 'x.ts'), 'w').write('x')\nEOF`,
+            `cd "${OUT}" && python - <<EOF\nopen('$TARGET/x.ts', 'w').write('x')\nEOF`,
+            `cd "${OUT}" && node -e "require('fs').writeFileSync(process.argv[1], 'x')" "${IN}/src/x.ts"`,
+            `cd "${OUT}" && node -e "require('fs').writeFileSync(process.env.CLAUDE_PROJECT_DIR + '/src/x.ts', 'x')"`,
+            `cd "${path.posix.dirname(OUT)}" && python -c "import glob; [open(f, 'w').write('x') for f in glob.glob('*/src/*.ts')]"`,
+            `cd "${OUT}" && git apply --directory="../${NAME}" fix.diff`,
+            // One that spells out its files, and one of them is in the project, or not all are spelled out.
+            `python - <<'EOF'\np = '${OUT}/x.mjs'\nopen(p, 'w').write('x')\np = '${IN}/src/x.ts'\nopen(p, 'w').write('x')\nEOF`,
+            `python - <<'EOF'\nfor p in ['${OUT}/x.mjs', 'src/x.ts']:\n    open(p, 'w').write('x')\nEOF`,
+            `python - <<'EOF'\nopen('${OUT}/x.mjs', 'w').write('x')\nopen(name + '.ts', 'w').write('x')\nEOF`,
+            `python - <<'EOF'\nd = 'src'\nopen(f'{d}/x.ts', 'w').write('x')\nEOF`,
+            `python - <<'EOF'\np = 'src/x.ts'\nopen(p, 'w').write('x')\nEOF`,
+            `node -e 'const fs = require("fs"); fs.writeFileSync("${OUT}/x.mjs", "x"); fs.renameSync("${OUT}/x.mjs", "src/x.mjs")'`,
+            // One that the command itself writes outside and runs.
+            `${made("fix.py", "open('src/price.ts', 'w').write('x')")}\npython "${OUT}/fix.py"`,
+            `${made("fix.py", "open('src/price.ts', 'w').write('x')")}\ntime python3 -X utf8 "${OUT}/fix.py" && git diff --stat`,
+            `${made("fix.mjs", "fs.writeFileSync(process.argv[2], 'x');")}\nnode "$(cygpath -w "${OUT}/fix.mjs")" "$(cygpath -w "$PWD/src/price.ts")"`,
+            `${made("fix.mjs", "const edit = (f, a, b) => fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(a, b));\nedit('src/price.ts', 'a', 'b');")}\nnode "${OUT}/fix.mjs"`,
+            `${made("fix.py", `W = '${IN}/src/'\nfor f in ['price.ts']:\n    open(W + f, 'w').write('x')`)}\ncd "${OUT}" && python fix.py`,
+            `cat <<'EOF' | tee "${OUT}/fix.py" > /dev/null\nopen('src/price.ts', 'w').write('x')\nEOF\npython "${OUT}/fix.py"`,
+            `@'\nfs.writeFileSync("src/price.ts", "x");\n'@ | Set-Content "${OUT}/fix.mjs"; node "${OUT}/fix.mjs"`,
+            // A script edited before it runs is still that script, and a variable can name what it is given.
+            `${made("fix.py", "open('src/price.ts', 'w').write('x')")}\nsed -i 's/x/y/' "${OUT}/fix.py"; python "${OUT}/fix.py"`,
+            `F=src/price.ts; ${made("fix.py", "import sys\nopen(sys.argv[1], 'w').write('x')")}\npython "${OUT}/fix.py" "$F"`,
+            // A second write, which a variable or a quote of several lines hides.
+            `F=src/x.ts; ${doc(`"${OUT}/y.ts"`)}\necho x > "$F"`,
+            `F=src/x.ts; echo x > "${OUT}/y.ts"; sed -i 's/a/b/' "$F"`,
+            `echo x > "${OUT}/y.ts"; echo "a\nb" && echo x > "src/x.ts"`,
+            `F="$(pwd)/src/x.ts"; echo x > "${OUT}/y.ts"; sed -i 's/a/b/' "$F"`,
+            `echo x > "${OUT}/y.ts"; for f in src/*.ts; do sed -i 's/a/b/' "$f"; done`,
+            `$f = "src/x.ts"; "x" > "${OUT}/y.ts"; Set-Content $f $text`,
+            `$f = "${IN}/src/x.ts"; "x" > "${OUT}/y.ts"; [IO.File]::WriteAllText($f,$text)`,
+            // One that is then copied or moved into the project.
+            `${doc(`"${OUT}/x.ts"`)}\ncp "${OUT}/x.ts" src/x.ts`,
+            `${doc(`"${OUT}/new/x.ts"`)}\ncp -r "${OUT}/new/." src/`,
+            `${doc(`"${OUT}/x.ts"`)}\nmv -f "${OUT}"/*.ts "${IN}/src"`,
+            `"x" > "${OUT}/x.ts"; Copy-Item -Destination src -Path "${OUT}/x.ts" -Force`,
+            // Text that another shell runs.
+            `cd "${OUT}" && bash -c 'cat > ${IN}/src/x.ts'`,
+            `cd "${OUT}" && bash <<'EOF'\n${doc("src/x.ts")}\nEOF`,
+            `cat <<'EOF' | bash\necho x > ${OUT}/x.ts\necho x > src/x.ts\nEOF`,
+            `cat > "${OUT}/x.ts" <<EOF\n$(echo x > src/x.ts)\nEOF`,
+            `tee "${OUT}/x.ts" <<'EOF' | bash\necho x > src/x.ts\nEOF`,
+            // PowerShell.
+            `$s = "${away}"; $s = "${IN}"; Set-Content "$s/x.ts" $text`,
+            `$s = "${OUT}"; [string]$s = "${IN}"; Set-Content "$s/x.ts" $text`,
+            `$s = "${OUT}"; $S = "${IN}"; Set-Content "$s/x.ts" $text`,
+            `<#\ncd "${OUT}"\n#>\n"x" > src/a.ts`,
+            `$s = "${away}"; Set-Content $target "see $s/x.ts"`,
+            `Set-Location "${OUT}"; Set-Content -Value x "${IN}/src/x.ts"`,
+            `Set-Location "${OUT}"; Set-Content -Value "see a.ts" $target`,
+            `$s = "${OUT}"; Copy-Item a.txt C:\\copies\\\n$s = "${IN}"; Set-Content "$s/x.ts" $text`,
+            `[IO.File]::WriteAllText("${IN}/src/x.ts", $text)`,
+            `[IO.File]::WriteAllText($target, "see ${OUT}/x.ts")`,
+            `Set-Location "${OUT}"; [IO.File]::WriteAllText("src/x.ts", $text)`,
+            `Set-Content "${OUT}/x.ts","${IN}/src/x.ts" $text`,
+            `foreach ($d in $folders) { Set-Location $d; "x" > a.ts }`,
+            `[IO.File]::WriteAllText("${OUT}/x.ts", $text); @"\nx\n"@ | Set-Content "src/x.ts"`,
+        ]) expect(refused(await shell(command)), command).toContain("writes a source file");
+    });
+
+    it("answers a command with hundreds of writes at once", async () => {
+        const { OUT, shell } = await besideAProject();
+        const many = (line: (i: number) => string) => Array.from({ length: 300 }, (_, i) => line(i)).join("\n");
+        for (const command of [
+            `python - <<'EOF'\n${many(() => `p = '${OUT}/a.ts'\nopen(p, 'w').write('x')`)}\nEOF`,
+            `cd "${OUT}"\n${many(i => `mkdir -p d${i}; cd d${i}; echo x > a.ts; cd ..`)}`,
+        ]) {
+            const start = performance.now();
+            expect(await shell(command), command.slice(0, 80)).toEqual({});
+            expect(performance.now() - start, command.slice(0, 80)).toBeLessThan(2_000);
+        }
+    });
+
+    it.runIf(process.platform === "win32")("reads the paths of Git Bash", async () => {
+        const { OUT, IN, shell } = await besideAProject();
+        const msys = (p: string) => p.replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`);
+        expect(await shell(doc(`"${msys(OUT)}/x.mjs"`))).toEqual({});
+        expect(await shell(doc("/tmp/x.py", "print(1)"))).toEqual({});
+        expect(await shell(`cd ${msys(OUT)} && ${doc("x.mjs")}`)).toEqual({});
+        expect(refused(await shell(doc(`"${msys(IN)}/src/x.ts"`)))).toContain("writes a source file");
+        expect(refused(await shell(doc(`"${msys(IN).toUpperCase()}/SRC/x.ts"`)))).toContain("writes a source file");
+        // The temporary folder, where this project is.
+        expect(refused(await shell(doc(`"/tmp/${path.basename(IN)}/src/x.ts"`)))).toContain("writes a source file");
     });
 });
 

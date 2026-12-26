@@ -2,8 +2,10 @@
  * file-lock.ts - Synchronous file-level mutex for edit operations.
  *
  * Prevents concurrent edits to the same file from corrupting it.
- * Non-queuing: if the file is already locked, the caller gets an
- * immediate rejection (the LLM should retry on the next turn).
+ * The edits of one project already take turns in the router: this is for a
+ * file that two open projects share. Non-queuing: if the file is already
+ * locked, the caller gets an immediate rejection (the LLM should retry on
+ * the next turn).
  *
  * Usage:
  *   const lock = acquireFileLock(filePath, "nreki_code:edit");

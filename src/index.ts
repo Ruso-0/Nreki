@@ -1370,7 +1370,7 @@ server.registerTool(
             activeDeps.circuitBreaker,
             "nreki_code",
             args.action,
-            () => handleCode(args.action, params, activeDeps),
+            () => handleCode(args.action, params, activeDeps, extra.signal),
             args.path ?? args.edits?.[0]?.path,
             args.symbol ?? args.edits?.[0]?.symbol,
             activeDeps.chronos,
