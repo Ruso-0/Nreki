@@ -23,7 +23,7 @@ import { TokenMonitor } from "../src/monitor.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { batchSemanticEdit, semanticEdit } from "../src/semantic-edit.js";
 import { findNewAny, findNewExplicitAny } from "../src/utils/any-guard.js";
-import { detectSignatureRegression, extractRawSignatures } from "../src/kernel/ttrd.js";
+import { detectSignatureRegression, extractRawSignatureLists } from "../src/kernel/ttrd.js";
 import { validateNativeEdit } from "../src/hooks/native-edit-validator.js";
 import type { NrekiInterceptResult } from "../src/kernel/types.js";
 import type { RouterDependencies } from "../src/router.js";
@@ -272,9 +272,9 @@ describe("M1: TTRD judges what the edit wrote", () => {
     });
 
     it("Go: generic functions are extracted, so their signatures are checked", () => {
-        const sigs = extractRawSignatures("func Map[T any](xs []T) []T {\n}\nfunc Sum[S ~[]E, E any](s S) E {\n}\n", ".go");
-        expect(sigs.get("Map")).toBe("func Map[T any](xs []T) []T");
-        expect(sigs.get("Sum")).toBe("func Sum[S ~[]E, E any](s S) E");
+        const sigs = extractRawSignatureLists("func Map[T any](xs []T) []T {\n}\nfunc Sum[S ~[]E, E any](s S) E {\n}\n", ".go");
+        expect(sigs.get("Map")).toEqual(["func Map[T any](xs []T) []T"]);
+        expect(sigs.get("Sum")).toEqual(["func Sum[S ~[]E, E any](s S) E"]);
     });
 });
 
