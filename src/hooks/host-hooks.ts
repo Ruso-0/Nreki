@@ -183,6 +183,11 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
     const review: Review = { errors: [], checked: [], importers: 0, unchecked: [], ofOthers: false, reachesFurther: false };
     const typed: Array<{ targetFile: string; before: string | null }> = [];
     const kernel = await ensureKernelBooted(deps) ? deps.kernel : undefined;
+    // Let reviewBatch keep the pending texts for Stop, just as when a running
+    // compiler fails mid-review. Syntax-only projects never promised types.
+    if (!kernel && deps.nrekiMode && deps.nrekiMode !== "syntax") {
+        throw new Error("Kernel unavailable for native edit review.");
+    }
     for (const [rel, before] of edits) {
         const file = path.resolve(root, rel);
         const now = currentText(file);
@@ -827,6 +832,13 @@ export async function handleHostHook(args: JsonObject, deps: RouterDependencies)
         }
     } catch (err) {
         logger.warn(`Hook ${String(args.event)} skipped: ${messageOf(err)}`);
+        // The host has already written the files. Silence would be taken as a
+        // successful review. Keep the technical exception in the log.
+        const notice = "NREKI could not check the native edits. Run the project's type checker before finishing.";
+        if (args.event === "batch") {
+            return { hookSpecificOutput: { hookEventName: "PostToolBatch", additionalContext: notice } };
+        }
+        if (args.event === "stop") return { systemMessage: notice };
         return {};
     }
 }

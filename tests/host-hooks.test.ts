@@ -454,7 +454,7 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.send("stop")).toEqual({});
         vi.spyOn(defined(s.kernel), "reviewAppliedEdits").mockRejectedValueOnce(new Error("temporary outage"));
         await s.edit("src/price.ts", "return unit;", "return String(unit);");
-        expect(await s.batch()).toBe("");
+        expect(await s.batch()).toContain("could not check");
         expect((await s.send("stop")).reason).toContain("TS2322");
     });
 
@@ -572,7 +572,16 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.batch()).toBe("");
         vi.spyOn(defined(s.kernel), "reviewAppliedEdits").mockRejectedValue(new Error("compiler crashed"));
         await s.edit("src/price.ts", "return unit;", "return unit + 1;");
-        expect(await s.batch()).toBe("");
+        expect(await s.batch()).toContain("could not check");
+        expect((await s.send("stop")).systemMessage).toContain("could not check");
+    });
+
+    it("calls out an unavailable kernel instead of announcing a clean native review", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE });
+        vi.spyOn(defined(s.kernel), "boot").mockImplementation(() => { throw new Error("invalid config"); });
+        await s.edit("src/price.ts", "return unit;", "return String(unit);");
+        expect(await s.batch()).toContain("could not check");
+        expect((await s.send("stop")).systemMessage).toContain("could not check");
     });
 });
 
