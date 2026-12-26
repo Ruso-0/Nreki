@@ -24,6 +24,12 @@ const listOf = (value) => {
     if (!Array.isArray(value)) throw new Error("not a vitest JSON report: a list was expected");
     return value;
 };
+/** @param {Json | undefined} value @returns {string} */
+const textOf = (value) => {
+    if (value === undefined || value === null) return "";
+    if (typeof value !== "string") throw new Error("not a vitest JSON report: a text was expected");
+    return value;
+};
 
 /** @param {Json} s */
 const escData = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
@@ -49,7 +55,7 @@ for (const file of files) {
     }
     const report = objectOf(JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")));
     for (const suite of listOf(report.testResults).map(objectOf)) {
-        const relFile = path.relative(process.cwd(), typeof suite.name === "string" ? suite.name : "").split(path.sep).join("/");
+        const relFile = path.relative(process.cwd(), textOf(suite.name)).split(path.sep).join("/");
         const failedTests = listOf(suite.assertionResults).map(objectOf).filter((a) => a.status === "failed");
         for (const t of failedTests) {
             annotate(relFile, t.fullName ?? t.title ?? "test", listOf(t.failureMessages).join("\n") || "(no message)");
