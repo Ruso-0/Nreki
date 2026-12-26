@@ -332,7 +332,29 @@ describe("a file that is not of the config of the project", () => {
         const text = 'import { b } from "@x/b";\nexport const a: number = b;\n';
         expect(await saysOf(root, "src/a.ts", text)).toEqual(both());
         for (const said of await saysOf(root, "src/a.ts", text.replace("number", "string"))) expect(said).toContain("TS2322");
-        for (const said of await saysOf(root, "src/a.ts", text.replace("{ b }", "{ c }").replace("x/b", "x/c").replace("= b", "= c"))) expect(said).toEqual(expect.arrayContaining(["TS6059", "TS6307"]));
+        for (const said of await saysOf(root, "src/a.ts", text.replace("{ b }", "{ c }").replace("x/b", "x/c").replace("= b", "= c"))) {
+            expect(["TS6059", "TS6307"].filter(code => !said.includes(code))).toEqual([]);
+        }
+        // Nor does the config of a package.
+        write(root, {
+            "tsconfig.json": '{"files":[],"references":[{"path":"packages/a"}]}', "packages/a/src/a.ts": "export {};\n",
+            "packages/a/tsconfig.json": JSON.stringify({ compilerOptions: { ...own, types: [], paths: { "@x/*": ["../*/src/index.ts"] } }, include: ["src"], references: [{ path: "../b" }] }),
+        });
+        expect(await saysOf(root, "packages/a/src/a.ts", text)).toEqual(both());
+        for (const said of await saysOf(root, "packages/a/src/a.ts", text.replace("number", "string"))) expect(said).toContain("TS2322");
+    });
+
+    it("is looked at with the others of its config once that one is asked, in TypeScript 5", async () => {
+        const root = project({
+            "package.json": SEVEN.replace("^7.1.2", "^5.9.3"), "tsconfig.json": "{}", ...TYPES,
+            "packages/a/tsconfig.json": '{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","noUnusedLocals":true,"paths":{"@/*":["./src/*"]}}}',
+            "packages/a/src/a.ts": "export {};\n", "packages/a/src/b.ts": "export const b = 1;\n", "packages/a/src/c.ts": "export {};\n",
+        });
+        const answer = await start(root).interceptAtomicBatch([
+            { targetFile: "packages/a/src/a.ts", proposedContent: 'import { b } from "@/b.js";\nexport const a: number = b;\n' },
+            { targetFile: "packages/a/src/c.ts", proposedContent: "export {};\nconst unused = 1;\n" },
+        ]);
+        expect((answer.structured ?? []).map(e => `${e.file} ${e.code}`)).toEqual(["packages/a/src/c.ts TS6133"]);
     });
 
     it.each(["^7.1.2", "^5.9.3"])("is not given an import that its config forbids, with TypeScript %s", async version => {
@@ -474,21 +496,26 @@ describe("a file that is not of the config of the project", () => {
         const outside = project({
             "tsconfig.json": "{}", "inside/tsconfig.json": config({}), "inside/tsconfig.base.json": JSON.stringify({ compilerOptions: { strict: true } }),
             "inside/packages/a/tsconfig.json": config({}, { exclude: ["src/made"] }), "inside/packages/a/tsconfig.lib.json": config({}, { include: ["lib"] }),
+            "inside/packages/b/tsconfig.lib.json": config({}, { include: ["lib"] }),
         });
         const root = path.join(outside, "inside");
         const said = (file: string): string | undefined => ownerOf(path.join(root, file), root);
         expect(["src/a.ts", "packages/a/src/b.ts", "packages/a/lib/b.ts"].map(said)).toEqual(["tsconfig.json", "packages/a/tsconfig.json", "packages/a/tsconfig.lib.json"]);
         expect(["scripts/a.ts", "packages/a/src/made/b.ts", "packages/a/b.ts"].map(said)).toEqual(["none: tsconfig.json", "none: packages/a/tsconfig.json", "none: packages/a/tsconfig.json"]);
+        expect(["packages/b/lib/b.ts", "packages/b/b.ts"].map(said)).toEqual(["packages/b/tsconfig.lib.json", "none: tsconfig.json"]);
     });
 
     it("goes by a config that the one of the root sends to, in any folder", async () => {
         const root = project({
-            "tsconfig.json": '{"files":[],"references":[{"path":"./.made/tsconfig.app.json"},{"path":"./.made/server"},{"path":"./not/there"},{"path":1},"./other",{}]}',
+            "tsconfig.json": '{"files":[],"references":[{"path":"./.made/tsconfig.app.json"},{"path":"./.made/server"},{"path":"./.made/more"},{"path":"./not/there"},{"path":1},"./other",{}]}',
+            ".made/more/tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.deep.json"}]}', ".made/more/tsconfig.deep.json": config({}, { include: ["../../deep"] }),
+            "tools/tsconfig.json": '{"references":[{"path":"./tsconfig.lib.json"}]}', "tools/tsconfig.lib.json": config({}, { include: ["lib"] }),
             ".made/tsconfig.app.json": config({ types: ["one"] }, { include: ["./all.d.ts", "../app/**/*"] }), ".made/all.d.ts": "declare const made: 1;\n",
             ".made/server/tsconfig.json": config({}, { include: ["../../server"] }), "app/b.ts": "export {};\n", "server/b.ts": "export {};\n", ...TYPES,
         });
         const said = (file: string): string | undefined => ownerOf(path.join(root, file), root);
         expect(["app/b.ts", "app/not/yet.ts", "server/b.ts", "src/a.ts"].map(said)).toEqual([".made/tsconfig.app.json", ".made/tsconfig.app.json", ".made/server/tsconfig.json", "none: tsconfig.json"]);
+        expect(["deep/a.ts", "tools/a.ts", "tools/lib/a.ts"].map(said)).toEqual([".made/more/tsconfig.deep.json", "tools/tsconfig.json", "tools/tsconfig.lib.json"]);
         write(root, { "tsconfig.more.json": '{"files":[],"references":1}', "app/tsconfig.json": '{"files":[],"references":1}' });
         expect(said("app/b.ts")).toBe(".made/tsconfig.app.json");
         for (const manifest of [SEVEN, SEVEN.replace("^7.1.2", "^5.9.3")]) {
@@ -667,6 +694,9 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
             expect(await says(root, "packages/a/tool.config.ts", "export const t: number = one;\nfunction f(x) { return x; }\n")).toEqual([]);
             expect(await says(root, "packages/a/tool.config.ts", "export const t: string = one;\n")).toEqual(["TS2322"]);
         }
+        // The same kernel sees what the config writes now.
+        fs.writeFileSync(path.join(root, "packages/a/tsconfig.json"), config({ noUnusedLocals: true }));
+        expect(await says(root, "packages/a/tool.config.ts", "export {};\nconst unused = 1;\n")).toEqual(["TS6133"]);
     });
 
     it("goes by the config whose files import it", async () => {
@@ -685,8 +715,9 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
     it("does not hold a file of no config to where the files of its package are, nor to a language without Promise", async () => {
         const root = monorepo({
             "packages/a/tsconfig.json": JSON.stringify({ compilerOptions: { rootDir: "src", composite: true, outDir: "dist", types: ["one"] }, include: ["src"] }), "packages/a/tests/helper.ts": "export const helper = 1;\n",
+            "packages/a/node_modules/tool/package.json": '{"name":"tool","version":"1.0.0","exports":{"./setup":"./made/setup.d.ts"}}', "packages/a/node_modules/tool/made/setup.d.ts": "export declare const setup: number;\n",
         });
-        const text = 'import { helper } from "./helper.js";\nimport { a } from "../src/a.js";\nexport const t = async (): Promise<number> => helper + a + one;\nawait t();\n';
+        const text = 'import { helper } from "./helper.js";\nimport { a } from "../src/a.js";\nimport { setup } from "tool/setup";\nexport const t = async (): Promise<number> => helper + a + one + setup;\nawait t();\n';
         expect(await says(root, "packages/a/tests/a.test.ts", text)).toEqual([]);
         expect(await says(root, "packages/a/tests/a.test.ts", text.replace("<number>", "<string>"))).toEqual(["TS2322"]);
         write(root, { "packages/a/tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.lib.json"}]}', "packages/a/tsconfig.lib.json": config({ types: [] }) });
@@ -729,7 +760,8 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
         expect(await says(root, "packages/a/src/a.ts", text.replace("number", "string"))).toEqual(["TS2322"]);
         expect(await says(root, "packages/b/src/b.ts", "export const b: string = one;\n")).toEqual(["TS2322"]);
         write(root, packages([]));
-        expect(await says(root, "packages/a/src/a.ts", text)).toEqual(expect.arrayContaining(["TS2304", "TS6059", "TS6307"]));
+        const said = await says(root, "packages/a/src/a.ts", text);
+        expect(["TS2304", "TS6059", "TS6307"].filter(code => !said.includes(code))).toEqual([]);
     });
 
     it("holds JavaScript to its package when that one checks it, and else to what is surely wrong", async () => {
@@ -738,13 +770,18 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
             expect(await says(root, file, "export const made = nmae;\n")).toEqual(["TS2304"]);
             expect(await says(root, file, "/** @type {number} */\nexport const made = '';\n")).toEqual([]);
         }
+        // Also when the config has the file and does not check it, beside one that it checks.
+        write(root, { "packages/a/tsconfig.json": config({ allowJs: true }, { extends: "../../tsconfig.base.json" }) });
+        const texts = { "packages/a/src/a.ts": "export const a = 2;\n", "packages/a/src/plain.js": "export const made = nmae;\n" };
+        const answer = await start(root).interceptAtomicBatch(Object.entries(texts).map(([targetFile, proposedContent]) => ({ targetFile, proposedContent })));
+        expect((answer.structured ?? []).map(e => `${e.file} ${e.code}`)).toEqual(["packages/a/src/plain.js TS2304"]);
         // Only `strict`, that the package has, forbids this.
         const text = "/** @param {string} s */\nexport function f(s) { return s.length; }\nf(undefined);\n", ofPlain = (first = ""): Promise<string[]> => says(root, "packages/a/src/plain.js", first + text);
         const isChecked = async (options: Record<string, boolean>, first?: string): Promise<boolean> => {
             write(root, { "packages/a/tsconfig.json": config(options, { extends: "../../tsconfig.base.json" }) });
             return (await ofPlain(first)).join() === "TS2345";
         };
-        expect([await isChecked({ allowJs: true }), await isChecked({ allowJs: true }, "// @ts-check\n"), await isChecked({ allowJs: true }, "// @ts-check\n// @ts-nocheck: not yet\n")]).toEqual([false, true, false]);
+        expect([await isChecked({ allowJs: true }), await isChecked({ allowJs: true }, "// @ts-check\n"), await isChecked({ allowJs: true }, "// @ts-nocheck: not yet\n// @ts-check\n")]).toEqual([false, true, true]);
         expect([await isChecked({ checkJs: true }), await isChecked({ checkJs: true }, "/* a note */ // @ts-nocheck\n"), await isChecked({ checkJs: true }, "// @ts-nochecked\n")]).toEqual([true, false, true]);
         expect(await isChecked({ allowJs: false, checkJs: true }, "// @ts-check\n")).toBe(false);
     });
@@ -821,9 +858,12 @@ describe.each<[string, ("file" | "project")[]]>([["with a tsconfig at the root",
         expect(await says(root, { ...other, [A]: `${uses("number")}export {};\n` })).toEqual(modes.map(() => [`${A} TS2322`]));
         expect(await says(root, other, [A])).toEqual(modes.map(() => [`${A} TS2322`]));
         expect(await says(root, { [MANIFEST]: sends({}) }, [A])).toEqual(modes.map(() => [`${A} TS2307`]));
-        const fresh = { "packages/b/src/fresh.ts": "export const fresh = 1;\n", [MANIFEST]: sends({ ".": "./src/index.ts", "./*": "./src/*.ts" }) };
-        expect(await says(root, { ...fresh, [A]: 'import { fresh } from "@x/b/fresh";\nexport const main: number = fresh;\n' })).toEqual(modes.map(() => []));
         expect(await says(root, { [B]: null }, [A])).toEqual(modes.map(() => [`${A} TS2307`]));
+        write(root, { [MANIFEST]: sends({ ".": "./src/index.ts", "./*": "./src/*.ts" }) });
+        expect(await says(root, { "packages/b/src/fresh.ts": "export const fresh = 1;\n", [A]: 'import { fresh } from "@x/b/fresh";\nexport const main: number = fresh;\n' })).toEqual(modes.map(() => []));
+        // In the place of a file that goes, TypeScript finds another.
+        write(root, { [MANIFEST]: '{"name":"@x/b","type":"module","main":"./src/index"}', "packages/b/src/index.d.ts": "export declare const b: string;\n" });
+        expect(await says(root, { [B]: null, [A]: uses("string") })).toEqual(modes.map(() => []));
     });
 
     it("is read with the edit when the project is open through a link", async () => {
