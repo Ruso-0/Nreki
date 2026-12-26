@@ -73,6 +73,9 @@ const preview = (source: ShownText, from: number, to: number, lead = ""): LinePr
     ({ raw: lead + source.text.slice(from, to), show: () => lead + source.slice(from, to) });
 /** A line repeated this often is printed once, with every location. */
 const FAST_GREP_GROUP_MIN = 3;
+/** Files named beside a repeated line, and after the preview. The totals always count them all. */
+const FAST_GREP_GROUP_FILES = 100;
+const FAST_GREP_REST_FILES = 40;
 /** Definitions shown with their body; the others are listed as locations. */
 const DEFINITION_BODIES = 3;
 
@@ -1432,7 +1435,7 @@ const grepDir = (file: string) => file.slice(0, file.lastIndexOf("/") + 1);
 
 /** A directory prefix applies only to the following basenames. A full path
  * clears it. Escape root files that look like line numbers or other records. */
-function grepPaths(files: Iterable<string>): (file: string) => string {
+function grepPaths(files: Iterable<string, void, void>): (file: string) => string {
     const folders = groupGrepRows([...files], grepDir);
     let directory = "";
     return file => {
@@ -1778,7 +1781,7 @@ async function completeFastGrep(
     let totalOccurrenceCount = 0;
     let shownCount = 0;
     let coveredCount = 0;
-    const overflow: Array<{ relPath: string; count: number }> = [];
+    const overflow = new Map<string, number>();
     type GrepHit = { relPath: string; line: number; text: () => string; context?: LinePreview };
     const compactRows: CompactLine[] = [];
     const hitsByFile: Array<{ relPath: string; hits: GrepHit[]; occurrenceCount: number }> = [];
@@ -2037,19 +2040,18 @@ async function completeFastGrep(
             coveredCount += group.length;
             const files = new Map<string, number[]>();
             for (const h of group) files.set(h.relPath, [...(files.get(h.relPath) ?? []), h.line]);
-            const where = [...files].map(([file, at]) => `${file} L${at.join(",")}`).join("; ");
-            lines.push(`[${group.length}× same line] ${context.show()} — ${where}`);
+            const where = [...files].slice(0, FAST_GREP_GROUP_FILES).map(([file, at]) => `${file} L${at.join(",")}`).join("; ");
+            const moreFiles = files.size > FAST_GREP_GROUP_FILES ? `; +${files.size - FAST_GREP_GROUP_FILES} more files` : "";
+            lines.push(`[${group.length}× same line] ${context.show()} — ${where}${moreFiles}`);
         }
-        if (hidden > 0) overflow.push({ relPath, count: hidden });
+        if (hidden > 0) overflow.set(relPath, hidden);
     }
 
     for (const [relPath, rows] of remaining) {
         if (!rows.size) continue;
         truncated = true;
         matchCount += rows.size;
-        const existing = overflow.find(entry => entry.relPath === relPath);
-        if (existing) existing.count += rows.size;
-        else overflow.push({ relPath, count: rows.size });
+        overflow.set(relPath, (overflow.get(relPath) ?? 0) + rows.size);
     }
     if (sources.some(source => source.hid)) lines.push(HIDDEN_NOTE);
     if (omittedContext) lines.push("[Neighbouring lines capped at 80. Narrow the query or path for more.]");
@@ -2057,9 +2059,12 @@ async function completeFastGrep(
     const summary = truncated || regexFailure ? "" : ` within ${symbolsHit.size} AST symbol(s)${inTextFiles}`;
     lines.splice(1, 0, `Found ${regexFailure ? "at least " : ""}${matchCount} match(es)${summary}.\n`);
     if (regexFailure) lines.push(`[Incomplete search: ${regexFailure}. Narrow the scope or simplify the pattern.]`);
-    if (overflow.length > 0) {
+    if (overflow.size > 0) {
         const hidden = matchCount - coveredCount;
-        const listed = overflow.map(o => `${o.relPath} (${o.count})`).join(", ");
+        // A name per file would fill the answer in a large project. A small limit asks for a short one.
+        const named = [...overflow].slice(0, Math.min(FAST_GREP_REST_FILES, Math.max(10, limit)));
+        const unnamed = overflow.size > named.length ? `, +${overflow.size - named.length} more files` : "";
+        const listed = named.map(([file, count]) => `${file} (${count})`).join(", ") + unnamed;
         const cap = truncated && shownCount < maxLines ? `Showing first ${chunks.length} chunks (limit=${limit})` : `Output capped at ${shownCount} lines`;
         lines.push(
             `\n[${cap}. ${hidden} more match(es) in: ${listed}. ` +

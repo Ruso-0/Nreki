@@ -121,6 +121,28 @@ describe("totals beyond the preview", () => {
         expect(text).toContain("Found 44 match(es)");
         expect(text.match(/f\d+\.md L1/g)).toHaveLength(44);
     });
+
+    it("counts the files of a large project without naming each one", async () => {
+        const { deps } = await indexedDeps({
+            ...Object.fromEntries(Array.from({ length: 260 }, (_, i) => [`src/f${i}.ts`, `export const needle${i} = ${i};\n`])),
+            ...Object.fromEntries(Array.from({ length: 130 }, (_, i) => [`docs/p${i}.md`, "Same line\n"])),
+        });
+        const rest = (text: string) => text.match(/src\/f\d+\.ts \(1\)/g);
+        const short = await grep(deps, "needle", { limit: 5 });
+        expect(short).toContain("Found 260 match(es)");
+        expect(short).toContain("255 more match(es)");
+        expect(rest(short)).toHaveLength(10);
+        expect(short).toContain(", +245 more files");
+        const full = await grep(deps, "needle");
+        expect(full).toContain("Found 260 match(es)");
+        expect(full).toContain("140 more match(es)");
+        expect(rest(full)).toHaveLength(40);
+        expect(full).toContain(", +100 more files");
+        const same = await grep(deps, "Same line");
+        expect(same).toContain("Found 130 match(es)");
+        expect(same.match(/docs\/p\d+\.md L1/g)).toHaveLength(100);
+        expect(same).toContain("; +30 more files");
+    });
 });
 
 describe("compact fast_grep", () => {
