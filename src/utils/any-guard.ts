@@ -60,18 +60,7 @@ function isMixinRestElement(node: ts.Node): boolean {
 
 /** The `any` type keywords of a TypeScript text, in source order. */
 function tsAnyReferences(filePath: string, text: string, kind: ts.ScriptKind): AnyReference[] {
-    const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, kind);
-    const lines = text.split(/\r?\n/);
-    const found: AnyReference[] = [];
-    const visit = (node: ts.Node): void => {
-        if (node.kind === ts.SyntaxKind.AnyKeyword && !isMixinRestElement(node)) {
-            found.push(referenceTo(sf, lines, node));
-            return;
-        }
-        ts.forEachChild(node, visit);
-    };
-    ts.forEachChild(sf, visit);
-    return found;
+    return typeRisks(filePath, text, kind).explicit;
 }
 
 function jsScriptKindFor(filePath: string): ts.ScriptKind | null {
