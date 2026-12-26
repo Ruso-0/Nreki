@@ -58,11 +58,6 @@ function isMixinRestElement(node: ts.Node): boolean {
         && signature.parameters.length === 1;
 }
 
-/** The `any` type keywords of a TypeScript text, in source order. */
-function tsAnyReferences(filePath: string, text: string, kind: ts.ScriptKind): AnyReference[] {
-    return typeRisks(filePath, text, kind).explicit;
-}
-
 function jsScriptKindFor(filePath: string): ts.ScriptKind | null {
     const lower = filePath.toLowerCase();
     if (lower.endsWith(".jsx")) return ts.ScriptKind.JSX;
@@ -368,8 +363,8 @@ function jsDocAnyReferences(filePath: string, text: string, kind: ts.ScriptKind)
 export function findNewExplicitAny(filePath: string, original: string | null, proposed: string): AnyLocation | null {
     const kind = tsScriptKindFor(filePath);
     if (kind === null) return null;
-    const after = tsAnyReferences(filePath, proposed, kind);
-    return after.length === 0 ? null : firstAddedAny(original ? tsAnyReferences(filePath, original, kind) : [], after);
+    const after = typeRisks(filePath, proposed, kind).explicit;
+    return after.length === 0 ? null : firstAddedAny(original ? typeRisks(filePath, original, kind).explicit : [], after);
 }
 
 export interface NewAny extends AnyLocation {
