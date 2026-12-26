@@ -36,6 +36,7 @@ import { safePath } from "../utils/path-jail.js";
 import { logger } from "../utils/logger.js";
 import { sessionMemory } from "../session-memory.js";
 import { messageOf } from "../utils/errors.js";
+import { isFlowSource } from "../utils/syntax-second-opinion.js";
 import { dropOldest } from "../utils/drop-oldest.js";
 
 /** The tool Claude Code's hooks call. Kept out of tools/list: no agent calls it. */
@@ -204,7 +205,9 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
         review.errors.push(...await lazinessIn(deps, file, rel, language, before, now));
         const coverage = kernel ? kernel.getSemanticCoverage(file, { treatAsExisting: before === null }) : { backend: null };
         if (coverage.backend === null) {
-            if (kernel && /\.(?:[cm]?[jt]sx?|pyi?|go)$/i.test(rel)) review.unchecked.push(rel);
+            // Flow is intentionally syntax-only even in a mixed JS project.
+            if (kernel && /\.(?:[cm]?[jt]sx?|pyi?|go)$/i.test(rel)
+                && !(/\.[cm]?jsx?$/i.test(rel) && isFlowSource(now))) review.unchecked.push(rel);
             continue;
         }
         if (coverage.outsideProgram) {
