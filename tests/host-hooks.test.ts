@@ -134,10 +134,10 @@ describe("native edits are type-checked without a tool call", () => {
             expect(await change({})).toContain("price.ts and 1 file(s) that import them): no new errors. It does this after every Edit or Write and only speaks when one breaks something, so do not run tsc for them.");
             const uses = 'import { quoteCents } from "../../a/src/price";\nexport const rate: number = quoteCents(3);\n';
             expect(await change({ "packages/b/tsconfig.json": STRICTER, "packages/b/src/rate.ts": uses })).toContain("price.ts and 2 file(s) that import them): no new errors. It does this after every Edit or Write and only speaks when one breaks something.");
-            // One of no package goes by the config of the project, that is always asked, when there is one.
+            // One of no package goes by the config of the project, that is always asked. Without it no tsconfig has the file, and nobody is left to ask.
             const said = await change({ "package.json": '{"devDependencies":{"typescript":"^7.1.2"}}', "packages/rate.ts": uses.replace("../../a", "./a") });
             expect(said).toContain("price.ts and 2 file(s) that import them): no new errors.");
-            expect(said.includes("do not run tsc")).toBe("tsconfig.json" in root);
+            expect(said).toContain("do not run tsc");
         });
 
     it.each(["file", "project"] as const)("says whom a rule of its package breaks, and does not advise against tsc when nobody asked it (%s mode)", async mode => {
@@ -171,6 +171,104 @@ describe("native edits are type-checked without a tool call", () => {
         }
     });
 
+    describe("in a monorepo", () => {
+        const FIVE = '{"devDependencies":{"typescript":"^5.9.3"}}', SEVEN = '{"devDependencies":{"typescript":"^7.1.2"}}';
+        const WHOLE = JSON.stringify({ compilerOptions: OPTIONS, include: ["packages/*/src"] });
+        const LIST = "export const list: [number] = [1];\n", BROKEN = "packages/a/src/uses.ts:2:14 TS2322";
+        const usesOf = (from: string): string => `import { list } from "${from}";\nexport const first: number = list[0];\n`;
+        const reasonOf = async (s: Awaited<ReturnType<typeof session>>): Promise<unknown> => (await s.send("stop", { active: "false" })).reason;
+
+        it.each(["file", "project"] as const)("says before the turn ends whom a rule of its package breaks through another file (%s mode)", async mode => {
+            const s = await session({
+                "package.json": SEVEN, "tsconfig.json": WHOLE, "packages/a/tsconfig.json": STRICTER,
+                "packages/a/src/list.ts": LIST, "packages/a/src/index.ts": 'export * from "./list";\n', "packages/a/src/uses.ts": usesOf("./index"),
+            }, mode);
+            await s.edit("packages/a/src/list.ts", "[number]", "number[]");
+            expect(await s.batch()).toContain("no new errors");
+            expect(await reasonOf(s)).toContain(BROKEN);
+        });
+
+        it("a tsconfig that only names its entry counts for all that it imports", async () => {
+            const files = {
+                "tsconfig.json": WHOLE, "packages/a/tsconfig.json": STRICTER.replace('"include":["src"]', '"files":["src/main.ts"]'),
+                "packages/a/src/main.ts": 'import "./uses";\n', "packages/a/src/uses.ts": usesOf("./list"), "packages/a/src/list.ts": LIST,
+            };
+            const seven = await session({ ...files, "package.json": SEVEN });
+            await seven.edit("packages/a/src/list.ts", "[number]", "number[]");
+            expect(await seven.batch()).toContain(BROKEN);
+            // With TypeScript 5 it is only asked about the errors that the root gives, also when what others see is the same.
+            for (const [from, to] of [["[number]", "number[]"], ["[1]", "[2]"]]) {
+                const five = await session({ ...files, "package.json": FIVE });
+                await five.edit("packages/a/src/list.ts", from, to);
+                const said = await five.batch();
+                expect(said).toContain("no new errors");
+                expect(said).not.toContain("do not run tsc");
+            }
+        });
+
+        it("does not advise against tsc when the package asks for fewer types than the root", async () => {
+            const s = await session({
+                "package.json": FIVE, "tsconfig.json": JSON.stringify({ compilerOptions: { ...OPTIONS, types: ["node"] }, include: ["packages/*/src"] }),
+                "node_modules/@types/node/package.json": '{"name":"@types/node","version":"24.0.0","types":"index.d.ts"}',
+                "node_modules/@types/node/index.d.ts": "declare const process: { pid: number };\n",
+                "packages/a/tsconfig.json": TSCONFIG, "packages/a/src/pid.ts": "export const pid = (): number => 1;\n",
+            });
+            await s.edit("packages/a/src/pid.ts", "=> 1", "=> process.pid");
+            const said = await s.batch();
+            expect(said).toContain("no new errors");
+            expect(said).not.toContain("do not run tsc");
+        });
+
+        it("does not advise against tsc when the edit that fixes an error breaks a rule of another package", async () => {
+            const s = await session({
+                "package.json": SEVEN, "tsconfig.json": WHOLE, "packages/a/tsconfig.json": TSCONFIG, "packages/b/tsconfig.json": STRICTER,
+                "packages/a/src/list.ts": `${LIST}export const size: number = 1;\n`, "packages/a/src/uses.ts": 'import { size } from "./list";\nexport const half: number = size / 2;\n',
+                "packages/b/src/other.ts": usesOf("../../a/src/list"),
+            });
+            await s.edit("packages/a/src/list.ts", "number = 1", 'string = "1"');
+            expect(await s.batch()).toContain("packages/a/src/uses.ts:2:");
+            await s.edit("packages/a/src/list.ts", 'string = "1"', "number = 1");
+            await s.edit("packages/a/src/list.ts", "[number]", "number[]");
+            const said = await s.batch();
+            expect(said).toContain("the errors it reported are fixed");
+            expect(said).not.toContain("do not run tsc");
+        });
+
+        it.each<[string, Record<string, string>]>([
+            ["a tsconfig at the root that leaves it out", { "tsconfig.json": JSON.stringify({ compilerOptions: OPTIONS, include: ["packages/a/src"] }) }], ["no tsconfig at the root", {}],
+        ])("names who imports what changed by the name of its package, with %s", async (_what, root) => {
+            const s = await session({
+                ...root, "packages/a/package.json": '{"name":"@x/a","type":"module","exports":{".":"./src/price.ts"}}', "packages/a/tsconfig.json": TSCONFIG, "packages/a/src/price.ts": PRICE,
+                "packages/b/package.json": '{"name":"@x/b","type":"module"}', "packages/b/tsconfig.json": TSCONFIG,
+                "packages/b/src/rate.ts": 'import { quoteCents } from "@x/a";\nexport const rate: number = quoteCents(3);\n',
+            });
+            fs.mkdirSync(s.at("node_modules/@x"), { recursive: true });
+            fs.symlinkSync(s.at("packages/a"), s.at("node_modules/@x/a"), "junction");
+            await s.edit("packages/a/src/price.ts", "unit: number)", "unit: number, count: number)");
+            const said = await s.batch();
+            expect(said).toContain("did not check the types of rate.ts");
+            expect(said).not.toContain("do not run tsc");
+        });
+
+        it("without a tsconfig at the root, says before the turn ends whom it breaks through an alias of its package", async () => {
+            const s = await session({
+                "packages/a/tsconfig.json": TSCONFIG.replace('"types":[]', '"types":[],"paths":{"shop/*":["./src/*"]}'),
+                "packages/a/src/price.ts": PRICE, "packages/a/src/cart.ts": CART.replace('"./price"', '"shop/price"'),
+            });
+            await s.edit("packages/a/src/price.ts", "unit: number)", "unit: number, count: number)");
+            expect(await s.batch()).not.toContain("did not check");
+            expect(await reasonOf(s)).toContain("packages/a/src/cart.ts:4:");
+        });
+
+        it("does not advise against tsc when it cannot read a tsconfig", async () => {
+            const s = await session({ "tsconfig.json": WHOLE, "package.json": SEVEN, "packages/a/src/price.ts": PRICE, "packages/b/tsconfig.json": '{ "compilerOptions": {' });
+            await s.edit("packages/a/src/price.ts", "unit: number)", "unit: number, count?: number)");
+            const said = await s.batch();
+            expect(said).toContain("no new errors");
+            expect(said).not.toContain("do not run tsc");
+        });
+    });
+
     it("names each file of another tsconfig once, also one edited later", async () => {
         const s = await session({
             "tsconfig.json": JSON.stringify({ files: [], references: [{ path: "./packages/a" }] }),
@@ -184,6 +282,12 @@ describe("native edits are type-checked without a tool call", () => {
         expect(later).not.toContain("price.ts");
         await s.edit("packages/a/src/price.ts", "return unit + 0;", "return unit + 1;");
         expect(await s.batch()).toBe("");
+    });
+
+    it("checks only the edited file when what others see of it is the same", async () => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART });
+        await s.edit("src/price.ts", "return unit;", "return unit + 0;");
+        expect(await s.batch()).toContain("in memory (price.ts): no new errors");
     });
 
     it("explains its silence once, and then keeps silent", async () => {
@@ -215,6 +319,30 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.batch()).toContain("are fixed");
         await s.edit("src/cart.ts", "quoteCents(unit)", "quoteCents(String(unit))", { before: "null" });
         expect(await s.batch()).toContain("src/cart.ts:4:23 TS2345");
+    });
+
+    it.each(["file", "project"] as const)("says whom a new file breaks that was waiting for it, also through another file (%s mode)", async mode => {
+        const s = await session({
+            "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/index.ts": 'export * from "./size";\n', "src/far.ts": 'import { size } from "./index";\nexport const far: number = size;\n',
+            "src/uses.ts": 'import { size } from "./size";\nexport const half: number = size;\n',
+        }, mode);
+        s.write("src/size.ts", 'export const size: string = "1";\n');
+        await s.send("edited", { file: s.at("src/size.ts"), kind: "create", before: "" });
+        await s.edit("src/price.ts", "return unit;", "return unit + 0;");
+        expect(await s.batch()).toContain("src/uses.ts:2:14 TS2322");
+        expect((await s.send("stop", { active: "false" })).reason).toContain("src/far.ts:2:14 TS2322");
+    });
+
+    it.each([["", "../src/size"], [", through another file", "../src/index"]])("names the test of another tsconfig that waited for a new file, also when it looked for others before%s", async (_how, from) => {
+        const s = await session({
+            "tsconfig.json": TSCONFIG, "tsconfig.test.json": JSON.stringify({ extends: "./tsconfig.json", include: ["src", "tests"] }), "src/price.ts": PRICE,
+            "src/index.ts": 'export * from "./size";\n', "tests/size.test.ts": `import { size } from "${from}";\nexport const half: number = size;\n`,
+        });
+        await s.edit("src/price.ts", "unit: number)", "unit: number, count?: number)");
+        expect(await s.batch()).not.toContain("size.test.ts");
+        s.write("src/size.ts", 'export const size: string = "1";\n');
+        await s.send("edited", { file: s.at("src/size.ts"), kind: "create", before: "" });
+        expect(await s.batch()).toContain("did not check the types of size.test.ts");
     });
 
     it("leaves the compiler on the disk: batch_edit then sees the native edit", async () => {

@@ -1643,6 +1643,12 @@ export class TsCompilerWrapper {
 
     private otherConfigs?: OtherConfigScanner;
 
+    /** Files that changed outside: one that nobody knew is new. What the other configs had looked up before one came or went does not hold. */
+    public otherConfigsSaw(files: readonly string[], areNew = false): void {
+        const isKnown = (file: string): boolean => this.builderProgram?.getProgram().getSourceFile(file) !== undefined || this.otherConfigs?.selects(file) === true;
+        if (areNew || files.some(file => !ts.sys.fileExists(file) || !isKnown(file))) this.otherConfigs?.forgetFiles();
+    }
+
     /**
      * The project's other tsconfigs that compile `targets` under stricter
      * options or hold their importers outside this program (audit 2026-12-03 F6).
@@ -1733,7 +1739,8 @@ export class TsCompilerWrapper {
      * forbids more, and nobody asks it while there is no error here.
      */
     private judgeBesides(file: string): Judge | null | undefined {
-        const brings = (): boolean => false;
+        // A config has too what its own files import. Nobody makes a program here to know it: the nearest one with files counts.
+        const brings = (config: string): boolean => !this.isProject(config);
         if (!this.configFile) return this.judgeBelow(file, brings);
         const own = this.configs.configOf(file, this.projectRoot, brings)?.file;
         if (own === undefined || this.isProject(own)) return undefined;
@@ -1747,13 +1754,19 @@ export class TsCompilerWrapper {
         return checksDifferently(this.compilerOptions, this.configs.project(config).options);
     }
 
-    /** Whether the edited files and some that use them were held to all that their own configs forbid. */
-    public goByConfigsOf(edited: readonly string[], files: readonly string[]): boolean {
-        const judges = edited.map(file => this.judgeBesides(file)), own = new Set(judges.map(judge => judge?.file));
-        return !judges.includes(null) && files.every(file => {
-            const judge = this.judgeBesides(file);
-            return judge !== null && (own.has(judge?.file) || this.configFile !== undefined && judge === undefined);
-        });
+    /**
+     * Whether nobody else has to be asked about an edit: its files were held to all that their own configs forbid, and `others`,
+     * the configs that can find something in them or in who uses them, are the same ones.
+     */
+    public isAllAsked(edited: readonly string[], others: readonly string[]): boolean {
+        const judges = edited.map(file => this.judgeBesides(file));
+        return !judges.includes(null) && others.every(config => judges.some(judge => judge && path.relative(judge.file, config) === ""));
+    }
+
+    /** Whether a file that this program does not have is of the package of an edited one. Without a config at the root, the whole package is checked. */
+    public isOfTheirPackage(file: string, edited: readonly string[]): boolean {
+        const own = this.configFile ? undefined : this.judgeBesides(file)?.file;
+        return own !== undefined && edited.some(one => this.judgeBesides(one)?.file === own);
     }
 
     /**

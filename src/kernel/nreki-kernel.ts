@@ -774,10 +774,15 @@ export class NrekiKernel {
         });
     }
 
-    /** Whether the edited files and those that import them were held to all that their own tsconfig forbids. */
-    public goByConfigsOf(edited: string[], importers: string[]): boolean {
-        const inFull = (files: string[]): string[] => files.map(file => this.resolvePosixPath(file));
-        return this.tsBackend.goByConfigsOf(inFull(edited), inFull(importers));
+    /** Whether no tsconfig is left to ask about an edit. `others`: those that `findOtherConfigImpact` gives, when what it exports changed. */
+    public isAllAsked(edited: readonly string[], others: readonly string[]): boolean {
+        const inFull = (names: readonly string[]): string[] => names.map(name => this.resolvePosixPath(name));
+        return this.tsBackend.isAllAsked(inFull(edited), inFull(others));
+    }
+
+    /** Whether a file outside the program is checked before the turn ends, with the whole package of an edited one. */
+    public isOfTheirPackage(file: string, edited: readonly string[]): boolean {
+        return this.tsBackend.isOfTheirPackage(this.resolvePosixPath(file), edited.map(name => this.resolvePosixPath(name)));
     }
 
     /** The tsconfig the TypeScript program was built from (project-relative POSIX), if any. */
@@ -1559,6 +1564,7 @@ export class NrekiKernel {
             }
             for (const p of edited) this.pendingExternalChanges.delete(p);
             await this.flushExternalChangesLocked();
+            if (edits.some(e => e.before === null)) this.tsBackend.otherConfigsSaw([], true);
             const proposals: NrekiEdit[] = [...edited].map(p => ({ targetFile: p, proposedContent: this.diskContentOrNull(p) }));
             const mode = this.mode;
             const everything = whole && mode !== "hologram";
@@ -2794,6 +2800,7 @@ export class NrekiKernel {
 
     private async notifyExternalChangeLocked(filePaths: string[]): Promise<void> {
             const changed = filePaths.map(p => this.resolvePosixPath(p));
+            this.tsBackend.otherConfigsSaw(changed.filter(p => this.isTypeScriptFile(p)));
             let touchesTypeScript = false;
             let touchesConfig = false;
             for (const p of changed) {

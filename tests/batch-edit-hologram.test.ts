@@ -55,7 +55,7 @@ describe("batch_edit hologram path normalization", () => {
                 commitToDisk: vi.fn(async () => {}),
                 getSemanticCoverage: () => ({ backend: "typescript" }),
                 getValidatedConfigName: () => "tsconfig.json",
-                findOtherConfigImpact: async () => ({ configs: [], importers: [], unsearched: [] }),
+                findOtherConfigImpact: async () => ({ configs: [], importers: [], users: [], ofUsers: [], unsearched: [] }),
             },
             nrekiMode: "hologram",
         } as unknown as RouterDependencies;
@@ -103,7 +103,7 @@ describe("batch_edit hologram path normalization", () => {
                 commitToDisk: vi.fn(async () => {}),
                 getSemanticCoverage: () => ({ backend: "typescript" }),
                 getValidatedConfigName: () => "tsconfig.json",
-                findOtherConfigImpact: async () => ({ configs: [], importers: [], unsearched: [] }),
+                findOtherConfigImpact: async () => ({ configs: [], importers: [], users: [], ofUsers: [], unsearched: [] }),
             },
             nrekiMode: "hologram",
         } as unknown as RouterDependencies;
@@ -165,7 +165,7 @@ describe("batch_edit hologram path normalization", () => {
                 commitToDisk: vi.fn(async () => {}),
                 getSemanticCoverage: () => ({ backend: "typescript" }),
                 getValidatedConfigName: () => "tsconfig.json",
-                findOtherConfigImpact: async () => ({ configs: [], importers: [], unsearched: [] }),
+                findOtherConfigImpact: async () => ({ configs: [], importers: [], users: [], ofUsers: [], unsearched: [] }),
             },
             nrekiMode: "file",
         } as unknown as RouterDependencies;

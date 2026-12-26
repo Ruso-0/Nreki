@@ -11,9 +11,10 @@
  * Each other config is parsed by TypeScript itself, and the imports of its
  * files outside the main program are resolved with ITS options (paths,
  * baseUrl, moduleResolution), so an alias import counts like a relative one.
- * An outside file is affected when it imports an edited file or a file of the
- * main program that imports one, directly or through others: tests/api.test.ts
- * imports src/index.ts, which does `export * from "./internal.js"`.
+ * A file is affected when it imports an edited one, directly or through others:
+ * tests/api.test.ts imports src/index.ts, which does `export * from
+ * "./internal.js"`. One of the main program is too, and a config of its own can
+ * forbid what the main one lets through.
  * What cannot be searched within the limits is reported, never assumed fine:
  * a config by name, a part of the project the search for configs did not
  * reach by a note (an entry that is not a .json path).
@@ -26,8 +27,12 @@ import { readProjectConfig } from "./project-config.js";
 export interface OtherConfigImpact {
     /** Project-relative POSIX paths of configs to compile too: importers outside the main program, or the edited files under stricter options. */
     configs: string[];
-    /** Project-relative POSIX paths of files outside the main program that import an edited file (directly or through the main program). */
+    /** Project-relative POSIX paths of files outside the main program that import an edited file, directly or through others. */
     importers: string[];
+    /** Those of the main program that do. Only looked for when another config has files outside it, or stricter options. */
+    users: string[];
+    /** The other configs with stricter options for some of those `users`, that matter when what the edited files export changes. */
+    ofUsers: string[];
     /**
      * Configs that could not be searched in full (unreadable, too many files, time limit): their importers are unknown.
      * An entry that is not a .json path names a part of the project the search for configs did not reach.
@@ -76,7 +81,8 @@ const STRICT_FAMILY = [
 const EXTRA_CHECKS = [
     "exactOptionalPropertyTypes", "noUncheckedIndexedAccess", "noImplicitReturns", "noImplicitOverride",
     "noPropertyAccessFromIndexSignature", "noFallthroughCasesInSwitch", "noUnusedLocals", "noUnusedParameters",
-    "isolatedModules", "verbatimModuleSyntax", "erasableSyntaxOnly",
+    "isolatedModules", "verbatimModuleSyntax", "erasableSyntaxOnly", "isolatedDeclarations", "checkJs",
+    "noUncheckedSideEffectImports", "rewriteRelativeImportExtensions",
 ] as const;
 /** Options under which the same file resolves or type-checks differently whichever way they change. */
 const SAME_VALUE_OPTIONS = [
@@ -84,7 +90,18 @@ const SAME_VALUE_OPTIONS = [
     "customConditions", "resolvePackageJsonExports", "resolvePackageJsonImports", "allowImportingTsExtensions",
     "allowArbitraryExtensions", "resolveJsonModule", "esModuleInterop", "allowSyntheticDefaultImports",
     "experimentalDecorators", "emitDecoratorMetadata", "useDefineForClassFields", "noLib",
+    "pathsBasePath", "moduleSuffixes", "typeRoots",
 ] as const;
+/** What lets code through that is an error without it. */
+const PERMISSIONS = ["allowJs", "allowUmdGlobalAccess"] as const;
+
+const typesOf = new WeakMap<ts.CompilerOptions, readonly string[]>();
+/** The packages of types that a config brings in by itself: those that it names, or else all the installed. */
+function automaticTypes(options: ts.CompilerOptions): readonly string[] {
+    const found = options.types ?? typesOf.get(options) ?? ts.getAutomaticTypeDirectiveNames(options, ts.sys);
+    typesOf.set(options, found);
+    return found;
+}
 
 /** True when `other` can report an error `main` does not for the same file. */
 export function checksDifferently(main: ts.CompilerOptions, other: ts.CompilerOptions): boolean {
@@ -93,6 +110,10 @@ export function checksDifferently(main: ts.CompilerOptions, other: ts.CompilerOp
     // Unreachable code / unused labels are errors only when explicitly false.
     for (const k of ["allowUnreachableCode", "allowUnusedLabels"]) if (other[k] === false && main[k] !== false) return true;
     for (const k of SAME_VALUE_OPTIONS) if (JSON.stringify(other[k] ?? null) !== JSON.stringify(main[k] ?? null)) return true;
+    for (const k of PERMISSIONS) if (main[k] === true && other[k] !== true) return true;
+    // Fewer types can remove a name that the file uses.
+    const { types } = other;
+    if (types && automaticTypes(main).some(name => !types.includes(name))) return true;
     // More libraries add declarations; fewer can remove one the file uses.
     if (JSON.stringify(other.lib ?? null) !== JSON.stringify(main.lib ?? null)) {
         const mainLibs = new Set((main.lib ?? []).map(l => l.toLowerCase()));
@@ -101,6 +122,10 @@ export function checksDifferently(main: ts.CompilerOptions, other: ts.CompilerOp
     }
     return false;
 }
+
+/** The config is read again after each native edit, and says the same nearly always. */
+const sameOptions = (one: ts.CompilerOptions, other: ts.CompilerOptions): boolean => one === other || textOf(one) === textOf(other);
+const textOf = (options: ts.CompilerOptions): string => JSON.stringify(options, (key, value: ts.CompilerOptionsValue) => key === "configFile" ? undefined : value);
 
 interface ParsedConfig {
     mtimeMs: number;
@@ -114,7 +139,6 @@ interface ParsedConfig {
 interface ResolvedImport {
     key: string;
     file: string;
-    external: boolean;
 }
 
 interface FileImports {
@@ -145,6 +169,19 @@ export class OtherConfigScanner {
 
     constructor(private readonly projectRoot: string, limits: Partial<OtherConfigLimits> = {}) {
         this.limits = { ...DEFAULT_LIMITS, ...limits };
+    }
+
+    /** Whether some other config selects a file, by what was read of them. */
+    selects(file: string): boolean {
+        const key = this.key(file);
+        return [...this.parsed.values()].some(config => config.fileKeys.has(key));
+    }
+
+    /** A file came or went: the files that each config selects, and where the imports led, are looked for again. */
+    forgetFiles(): void {
+        this.parsed.clear();
+        this.imports.clear();
+        this.mainResolution = null;
     }
 
     private key(p: string): string {
@@ -246,12 +283,12 @@ export class OtherConfigScanner {
             const r = ts.resolveModuleName(spec, file, config.options, ts.sys, config.cache).resolvedModule;
             if (r) {
                 const abs = path.resolve(r.resolvedFileName);
-                resolved.push({ key: this.key(abs), file: abs, external: r.isExternalLibraryImport === true });
+                resolved.push({ key: this.key(abs), file: abs });
             }
         }
         for (const ref of info.referencedFiles) {
             const abs = path.resolve(path.dirname(file), ref.fileName);
-            resolved.push({ key: this.key(abs), file: abs, external: false });
+            resolved.push({ key: this.key(abs), file: abs });
         }
         if (this.imports.size >= MAX_IMPORT_ENTRIES) this.imports.clear();
         this.imports.set(id, { mtimeMs: stat.mtimeMs, size: stat.size, at: now, resolved });
@@ -261,7 +298,7 @@ export class OtherConfigScanner {
     /** The main config's options and resolution cache, as the other configs have theirs. */
     private mainEntry(mainConfig: string, mainOptions: ts.CompilerOptions): { cacheId: string; entry: ParsedConfig } {
         const known = this.mainResolution;
-        if (!known || known.file !== mainConfig || known.options !== mainOptions) {
+        if (!known || known.file !== mainConfig || !sameOptions(known.options, mainOptions)) {
             this.mainGeneration++;
             const entry: ParsedConfig = {
                 mtimeMs: 0,
@@ -312,7 +349,8 @@ export class OtherConfigScanner {
                 const list = importedBy.get(dep.key);
                 if (list) list.push(fileKey);
                 else importedBy.set(dep.key, [fileKey]);
-                if (!dep.external && !seenMain.has(dep.key) && !/\/node_modules\//.test(dep.key)) {
+                // A package of the project that `node_modules` links to has here its real path.
+                if (!seenMain.has(dep.key) && !/\/node_modules\//.test(dep.key)) {
                     seenMain.add(dep.key);
                     queue.push([dep.key, dep.file]);
                 }
@@ -348,9 +386,9 @@ export class OtherConfigScanner {
         const targetKeys = new Set([...targets].map(t => this.key(t)));
         const mainKey = this.key(mainConfig);
         const { configs, overflow, partial } = this.discover(started);
-        const out: OtherConfigImpact = { configs: [], importers: [], unsearched: [...partial, ...overflow.map(f => this.rel(f))] };
+        const out: OtherConfigImpact = { configs: [], importers: [], users: [], ofUsers: [], unsearched: [...partial, ...overflow.map(f => this.rel(f))] };
 
-        const others: Array<{ name: string; cacheId: string; config: ParsedConfig; outside: string[] }> = [];
+        const others: Array<{ name: string; folder: string; cacheId: string; config: ParsedConfig; outside: string[]; isStricter: boolean }> = [];
         for (const configFile of configs) {
             if (this.key(configFile) === mainKey) continue;
             const name = this.rel(configFile);
@@ -364,26 +402,32 @@ export class OtherConfigScanner {
             for (const [fileKey, file] of config.fileKeys) {
                 if (!mainByKey.has(fileKey) && !targetKeys.has(fileKey) && !/\/node_modules\//.test(fileKey)) outside.push(file);
             }
-            others.push({ name, cacheId: `${configFile}:${config.mtimeMs}`, config, outside });
+            others.push({
+                name, folder: this.key(path.dirname(configFile)), cacheId: `${configFile}:${config.mtimeMs}`, config, outside,
+                isStricter: checksDifferently(mainOptions, config.options),
+            });
         }
 
-        // An outside file is affected through any file of the main program that
-        // imports an edited one: only worth following when some config has one.
+        // A file is affected through any file of the main program that imports an edited one:
+        // only worth following when some config has files outside it, or stricter options.
         let affected: ReadonlySet<string> = targetKeys;
         let closureComplete = true;
-        if (others.some(o => o.outside.length > 0)) {
+        if (others.some(o => o.outside.length > 0 || o.isStricter)) {
             const closure = this.importerClosure(mainConfig, mainOptions, mainByKey, targetKeys, started);
             affected = closure.keys;
             closureComplete = closure.complete;
         }
 
-        const importers = new Set<string>();
+        const importers = new Set<string>(), userKeys = [...affected].filter(k => !targetKeys.has(k));
         let searched = 0;
-        for (const { name, cacheId, config, outside } of others) {
-            let needed = [...targetKeys].some(k => config.fileKeys.has(k) && (!mainByKey.has(k) || checksDifferently(mainOptions, config.options)));
+        for (const { name, folder, cacheId, config, outside, isStricter } of others) {
+            // Its options hold who uses the edited files, and those too when they are below it: it can name only its entry.
+            const holdsUsers = isStricter && userKeys.some(k => config.fileKeys.has(k));
+            const needed = [...targetKeys].some(k => config.fileKeys.has(k) ? isStricter || !mainByKey.has(k) : holdsUsers && k.startsWith(`${folder}/`));
             let complete = closureComplete;
             const seenOutside = new Set<string>(outside.map(f => this.key(f)));
             const queue = [...outside];
+            const reached = new Set<string>(), usersOf = new Map<string, string[]>();
             for (let qi = 0; qi < queue.length; qi++) {
                 const file = queue[qi];
                 if (searched >= this.limits.maxFiles || overBudget()) {
@@ -396,24 +440,30 @@ export class OtherConfigScanner {
                     complete = false;
                     continue;
                 }
-                let hit = false;
                 for (const dep of resolved) {
                     if (affected.has(dep.key)) {
-                        hit = true;
-                    } else if (!dep.external && !mainByKey.has(dep.key) && !targetKeys.has(dep.key) && !/\/node_modules\//.test(dep.key) && !seenOutside.has(dep.key)) {
+                        reached.add(file);
+                    } else if (!mainByKey.has(dep.key) && !/\/node_modules\//.test(dep.key)) {
+                        const users = usersOf.get(dep.key);
+                        if (users) users.push(file);
+                        else usersOf.set(dep.key, [file]);
+                        if (seenOutside.has(dep.key)) continue;
                         seenOutside.add(dep.key);
                         queue.push(dep.file);
                     }
                 }
-                if (hit) {
-                    importers.add(this.rel(file));
-                    needed = true;
-                }
             }
-            if (needed) out.configs.push(name);
-            else if (!complete && queue.length > 0) out.unsearched.push(name);
+            for (const file of reached) for (const user of usersOf.get(this.key(file)) ?? []) reached.add(user);
+            for (const file of reached) importers.add(this.rel(file));
+            if (needed || reached.size > 0) out.configs.push(name);
+            else if (!complete && (queue.length > 0 || isStricter)) out.unsearched.push(name);
+            else if (holdsUsers) out.ofUsers.push(name);
         }
         out.importers = [...importers];
+        for (const key of userKeys) {
+            const file = mainByKey.get(key);
+            if (file !== undefined) out.users.push(this.rel(file));
+        }
         return out;
     }
 }
