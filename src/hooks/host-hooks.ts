@@ -264,7 +264,7 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
             const weakened = (result.regressions ?? []).filter(r =>
                 r.filePath === file && r.oldType !== r.newType && !/^\(new (file|export)\)$/.test(r.oldType)
                 && contracts.get(r.symbol) === r.newType);
-            deps.chronos.assessDebtPayments(file, contracts);
+            deps.chronos.assessDebtPayments(file, result.postTypes?.get(file) ?? contracts);
             deps.chronos.recordRegressions(file, weakened);
         }
     }

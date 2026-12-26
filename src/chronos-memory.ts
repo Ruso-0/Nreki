@@ -12,13 +12,81 @@ import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
 import { sawSymbol } from "./utils/qualified-name.js";
 import { messageOf } from "./utils/errors.js";
-import type { ProjectErrorCount } from "./kernel/types.js";
+import type { PreEditContract, ProjectErrorCount, TypeRegression } from "./kernel/types.js";
+import { weakenedContract } from "./kernel/contract-comparison.js";
+
+/** A portable baseline for the comparison. Tuples keep symbol names out of JSON object keys.
+ * A null arity denotes an unbounded rest parameter, which JSON cannot encode as Infinity. */
+interface SavedContract {
+    toxicity: number;
+    hardToxicity: number;
+    isUntyped: boolean;
+    opaque: boolean;
+    members: Array<[key: string, type: string, toxicity: number, risk: number, path: string, branch: string]>;
+    inputs: Array<[key: string, nullish: number | null, toxicity: number]>;
+    arity: Array<[key: string, max: number | null]>;
+}
+
+function saveContract(contract: PreEditContract): SavedContract {
+    const { toxicity, hardToxicity, isUntyped, opaque } = contract;
+    return {
+        toxicity, hardToxicity, isUntyped, opaque,
+        members: [...contract.members].map(([key, m]) =>
+            [key, m.typeStr, m.toxicity, m.outputRisk ?? 0, m.path ?? key, m.branch ?? ""]),
+        inputs: [...contract.objectInputs ?? []].map(([key, input]) => [key, input?.nullish ?? null, input?.toxicity ?? 0]),
+        arity: [...contract.inputArity ?? []].map(([key, max]) => [key, Number.isFinite(max) ? max : null]),
+    };
+}
+
+function savedContractIn(value: Json | undefined): SavedContract | undefined {
+    if (!isJsonObject(value)) return;
+    const { toxicity, hardToxicity, isUntyped, opaque, members, inputs, arity } = value;
+    if (typeof toxicity !== "number" || typeof hardToxicity !== "number" || typeof isUntyped !== "boolean"
+        || typeof opaque !== "boolean" || !Array.isArray(members) || !Array.isArray(inputs) || !Array.isArray(arity)) return;
+    const saved: SavedContract = { toxicity, hardToxicity, isUntyped, opaque, members: [], inputs: [], arity: [] };
+    for (const row of members) {
+        if (!Array.isArray(row)) return;
+        const [key, type, score, risk, field, branch] = row;
+        if (typeof key !== "string" || typeof type !== "string" || typeof score !== "number"
+            || typeof risk !== "number" || typeof field !== "string" || typeof branch !== "string") return;
+        saved.members.push([key, type, score, risk, field, branch]);
+    }
+    for (const row of inputs) {
+        if (!Array.isArray(row)) return;
+        const [key, nullish, score] = row;
+        if (typeof key !== "string" || (nullish !== null && typeof nullish !== "number") || typeof score !== "number") return;
+        saved.inputs.push([key, nullish, score]);
+    }
+    for (const row of arity) {
+        if (!Array.isArray(row)) return;
+        const [key, max] = row;
+        if (typeof key !== "string" || (max !== null && typeof max !== "number")) return;
+        saved.arity.push([key, max]);
+    }
+    return saved;
+}
+
+/** Before this information was saved, only the displayed type survived. For those ledgers use
+ * a strict baseline without allowances for pre-existing unsafe members. */
+function originalContract(debt: TypeDebtRecord): PreEditContract {
+    const b = debt.baseline;
+    return {
+        typeStr: debt.strictType, toxicity: b?.toxicity ?? 0, hardToxicity: b?.hardToxicity ?? 0,
+        isUntyped: b?.isUntyped ?? false, opaque: b?.opaque ?? false,
+        members: new Map(b?.members.map(([key, typeStr, toxicity, outputRisk, path, branch]) =>
+            [key, { typeStr, toxicity, outputRisk, path, branch, optionalUnknown: 0 }])),
+        objectInputs: new Map(b?.inputs.map(([key, nullish, toxicity]) =>
+            [key, nullish === null ? null : { nullish, toxicity, broad: false }])),
+        inputArity: new Map(b?.arity.map(([key, max]) => [key, max ?? Infinity])),
+    };
+}
 
 export interface TypeDebtRecord {
     symbol: string;
     strictType: string;
     degradedType: string;
     sessionIntroduced: number;
+    baseline?: SavedContract;
 }
 
 export interface FileFragility {
@@ -51,7 +119,7 @@ function debtIn(value: Json): TypeDebtRecord | null {
     if (!isJsonObject(value)) return null;
     const { symbol, strictType, degradedType, sessionIntroduced } = value;
     return typeof symbol === "string" && typeof strictType === "string" && typeof degradedType === "string"
-        ? { symbol, strictType, degradedType, sessionIntroduced: numberIn(sessionIntroduced) } : null;
+        ? { symbol, strictType, degradedType, sessionIntroduced: numberIn(sessionIntroduced), baseline: savedContractIn(value.baseline) } : null;
 }
 
 /**
@@ -267,7 +335,7 @@ export class ChronosMemory {
     }
 
     /** Repeated reviews of the same on-disk change must not charge it again. */
-    public recordRegressions(filePath: string, regressions: Array<{ symbol: string; oldType: string; newType: string }>): void {
+    public recordRegressions(filePath: string, regressions: ReadonlyArray<Omit<TypeRegression, "filePath">>): void {
         if (!regressions || regressions.length === 0) return;
         const f = this.getFile(filePath);
 
@@ -285,6 +353,7 @@ export class ChronosMemory {
                     strictType: reg.oldType.substring(0, 150),
                     degradedType: reg.newType.substring(0, 150),
                     sessionIntroduced: this.state.currentSessionId,
+                    baseline: reg.before && saveContract(reg.before),
                 };
                 f.unpaidTypeDebts.push(debt);
                 bySymbol.set(reg.symbol, debt);
@@ -307,7 +376,7 @@ export class ChronosMemory {
      * If the symbol was deleted entirely: debt cancelled (demolition is valid).
      * Returns list of symbols that were resolved.
      */
-    public assessDebtPayments(filePath: string, currentContracts: Map<string, string> | undefined): string[] {
+    public assessDebtPayments(filePath: string, currentContracts: ReadonlyMap<string, string | PreEditContract> | undefined): string[] {
         const norm = this.normalize(filePath);
         const f = this.state.files[norm];
         if (!f || !f.unpaidTypeDebts || f.unpaidTypeDebts.length === 0) return [];
@@ -319,25 +388,30 @@ export class ChronosMemory {
         const paidSymbols: string[] = [];
 
         f.unpaidTypeDebts = f.unpaidTypeDebts.filter(debt => {
-            const currentType = currentContracts ? currentContracts.get(debt.symbol) : undefined;
+            const current = currentContracts.get(debt.symbol);
 
             // If the symbol no longer exists in the file exports,
             // it was deleted. Deletion is a valid way to remove debt.
-            if (!currentType) {
+            if (current === undefined) {
                 paidSymbols.push(`${debt.symbol} (removed)`);
                 return false;
             }
 
-            // Only exact restoration clears debt. The previous
-            // `!isToxicType` branch allowed gaming: UserConfig → any → string
-            // cleared the debt because isToxicType("string") = false.
-            // The agent must restore the ORIGINAL type to clear the penalty.
-            if (currentType.trim() === debt.strictType.trim()) {
+            // A direct edit to this type would incur no debt. Older clients
+            // sending only display strings can still prove an exact repair.
+            const displayed = typeof current === "string" ? current : current.typeStr;
+            const paid = typeof current === "string" || !debt.baseline && displayed === debt.strictType
+                ? displayed.trim() === debt.strictType.trim()
+                : !weakenedContract(originalContract(debt), current);
+            if (paid) {
                 paidSymbols.push(debt.symbol);
-                return false; // Debt cleared: exact type restored
+                return false;
             }
-
-            return true; // Still toxic, debt remains
+            if (debt.degradedType !== displayed) {
+                debt.degradedType = displayed;
+                this.schedulePersist();
+            }
+            return true;
         });
 
         if (paidSymbols.length > 0) {

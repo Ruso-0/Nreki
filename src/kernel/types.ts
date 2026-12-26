@@ -19,6 +19,8 @@ export interface TypeRegression {
     symbol: string;
     oldType: string;
     newType: string;
+    /** Facts about the original export, including risks hidden by a named type. */
+    before?: PreEditContract;
 }
 
 export interface NrekiInterceptResult {
@@ -27,6 +29,8 @@ export interface NrekiInterceptResult {
     healedFiles?: string[];
     regressions?: TypeRegression[];
     postContracts?: Map<string, Map<string, string>>;
+    /** The full contracts behind the short strings in postContracts. */
+    postTypes?: Map<string, Map<string, PreEditContract>>;
     warnings?: string[];
     architectureDiff?: string;
     /** LSP languageIds whose semantic check did NOT run (sidecar offline / failed). */

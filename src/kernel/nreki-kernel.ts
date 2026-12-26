@@ -1345,6 +1345,7 @@ export class NrekiKernel {
                             fixSummary +
                             patchNotice,
                         regressions: regressions.length > 0 ? regressions : undefined,
+                        postTypes: postContracts,
                         postContracts: postContracts.size > 0
                             ? new Map([...postContracts].map(([file, syms]) =>
                                 [file, new Map([...syms].map(([sym, contract]) => [sym, contract.typeStr]))]
@@ -1409,6 +1410,7 @@ export class NrekiKernel {
                 exitCode: 0,
                 latencyMs: (() => { const l = (performance.now() - t0).toFixed(2); latencyTracker.record("intercept", parseFloat(l)); return l; })(),
                 regressions: regressions.length > 0 ? regressions : undefined,
+                postTypes: postContracts,
                 postContracts: postContracts.size > 0
                     ? new Map([...postContracts].map(([file, syms]) =>
                         [file, new Map([...syms].map(([sym, contract]) => [sym, contract.typeStr]))]

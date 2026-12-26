@@ -238,7 +238,7 @@ export async function processKernelResult(
         let totalCfiDiscount = 0;
         for (const fp of committedFiles) {
             const posixPath = kernel.resolvePosixPath(fp);
-            const fileContracts = kernelResult.postContracts.get(posixPath);
+            const fileContracts = kernelResult.postTypes?.get(posixPath) ?? kernelResult.postContracts.get(posixPath);
 
             const cfiBefore = deps.chronos.getFileCFI(fp);
             const paid = deps.chronos.assessDebtPayments(fp, fileContracts);
