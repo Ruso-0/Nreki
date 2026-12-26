@@ -251,6 +251,7 @@ import { dependenciesMissing, withoutEnvironmentErrors } from "../missing-depend
 import { TsErrorBaseline, errorText, withoutSuggestion } from "./ts-error-baseline.js";
 import { countHidden, noteFile } from "./ts-hidden-changes.js";
 import { InstalledFiles, shareable } from "./ts-installed-files.js";
+import { LinkedFiles, type ReadHost } from "./ts-links.js";
 import { MissingTypes, isErrorType } from "./ts-missing-types.js";
 import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
@@ -405,9 +406,6 @@ const isFlowFile = (file: ts.SourceFile | undefined): boolean => {
  */
 const countsForEdit = (diag: ts.Diagnostic): boolean => !isThirdPartyDiagnostic(diag) && !isFlowFile(diag.file);
 
-/** What a program reads. */
-type ReadHost = Pick<ts.System, "readFile" | "fileExists" | "directoryExists">;
-
 /** The edited files as they were: `null` when there was none, `undefined` for what the disk has. */
 type TextsBefore = ReadonlyMap<string, string | null | undefined>;
 
@@ -469,6 +467,7 @@ export class TsCompilerWrapper {
     private judges: { judge: Judge; backend: TsCompilerWrapper; asked?: { files: ReadonlySet<string>; old: ts.Program; now: ts.Program } }[] = [];
     /** What the programs of the other configs read of the installed packages, the same for all. */
     private installed = new InstalledFiles();
+    private links = new LinkedFiles();
     private readonly configs = new ProjectConfigs();
     public implicitJsMode = false;
     public projectRoot = "";
@@ -552,6 +551,7 @@ export class TsCompilerWrapper {
 
     public initConfig(projectRoot: string): void {
         this.projectRoot = this.toPosix(path.resolve(projectRoot));
+        this.links.open(this.projectRoot);
         // Never climb above projectRoot: a parent ../tsconfig.json must not hijack a child workspace or override local jsconfig.json.
         const localTs = path.join(projectRoot, "tsconfig.json");
         const localJs = path.join(projectRoot, "jsconfig.json");
@@ -671,12 +671,14 @@ export class TsCompilerWrapper {
         vfsAdapter: VfsAdapter,
     ): void {
         this.projectRoot = projectRoot;
+        this.links.open(projectRoot);
         this.vfsAdapter = vfsAdapter;
 
         // Create base host from TS, pinned to projectRoot (never process.cwd(), which M5 switches).
         this.host = createProjectHost(this.compilerOptions, {
             ...ts.sys,
             getCurrentDirectory: () => projectRoot,
+            realpath: name => this.links.placeOf(name),
         });
 
         // Disk fallbacks for the kernel's VFS closures. Straight from ts.sys, NOT
@@ -688,17 +690,21 @@ export class TsCompilerWrapper {
         this.originalReadFile = (fileName: string) => ts.sys.readFile(fileName);
         this.originalFileExists = (fileName: string) => ts.sys.fileExists(fileName);
 
+        const eyes: ReadHost = {
+            readFile: file => vfsAdapter.readFile(file), fileExists: file => vfsAdapter.fileExists(file), directoryExists: folder => vfsAdapter.directoryExists(folder),
+        };
+        const followed = this.links.follow(eyes), files = (): ReadHost => this.compilerOptions.preserveSymlinks ? followed : eyes;
         // Override with VfsAdapter (kernel's eyes)
         this.host.readFile = (fileName: string): string | undefined => {
             // .tsbuildinfo bypasses VFS — it's infrastructure
             if (fileName.endsWith(".tsbuildinfo")) {
                 return this.originalReadFile.call(this.host, fileName);
             }
-            return vfsAdapter.readFile(fileName);
+            return files().readFile(fileName);
         };
 
         this.host.fileExists = (fileName: string): boolean => {
-            return vfsAdapter.fileExists(fileName);
+            return files().fileExists(fileName);
         };
 
         // Patch 7 (v10.6.1): ts.CompilerHost doesn't declare getModifiedTime
@@ -712,7 +718,7 @@ export class TsCompilerWrapper {
         };
 
         this.host.directoryExists = (dirName: string): boolean => {
-            return vfsAdapter.directoryExists(dirName);
+            return files().directoryExists(dirName);
         };
 
         countHidden(this.host);
@@ -911,6 +917,7 @@ export class TsCompilerWrapper {
     /** For another edit, or another look at the same one: what the disk said can have changed. */
     private lookAgain(): void {
         this.installed.readAgain();
+        this.links.readAgain();
         this.configs.readAgain();
         // Between edits, a few of them: the one of the edited file, the one of who imports it, and those that turned out not to have it.
         this.judges = this.judges.slice(0, 4).map(known => ({ ...known, asked: undefined }));
@@ -1894,13 +1901,15 @@ export class TsCompilerWrapper {
         const backend = new TsCompilerWrapper();
         backend.projectRoot = this.projectRoot;
         backend.installed = this.installed;
+        backend.links = this.links;
         return backend;
     }
 
     /** A program with the options of another config, that reads the files through `read` and parses again only what changed. */
     private programUnder(folder: string, options: ts.CompilerOptions, roots: readonly string[], read: ReadHost, old?: ts.Program): ts.Program {
         this.compilerOptions = options;
-        this.host = createProjectHost(options, { ...ts.sys, getCurrentDirectory: () => folder, ...read });
+        const files = options.preserveSymlinks ? this.links.follow(read) : read;
+        this.host = createProjectHost(options, { ...ts.sys, getCurrentDirectory: () => folder, realpath: name => this.links.placeOf(name), ...files });
         this.installed.shareWith(this.host, options);
         countHidden(this.host);
         this.installSourceFileCache();

@@ -750,6 +750,46 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
     });
 });
 
+describe.each<[string, ("file" | "project")[]]>([["with a tsconfig at the root", ["file", "project"]], ["without one", ["file"]]])("a package that is a link in node_modules, in a monorepo %s", (_what, modes) => {
+    const B = "packages/b/src/index.ts", A = "packages/a/src/main.ts", STRING = 'export const b: string = "";\n';
+    const uses = (type: string): string => `import { b } from "@x/b";\nexport const main: ${type} = b;\n`;
+    const monorepo = (options: Record<string, boolean>): string => {
+        const own = JSON.stringify({ compilerOptions: { noEmit: true, strict: true, module: "esnext", moduleResolution: "bundler", target: "es2022", types: [], ...options } });
+        const root = project({
+            ...(modes.includes("project") ? { "tsconfig.json": own } : {}), "packages/a/tsconfig.json": own, "packages/b/tsconfig.json": own, [A]: uses("number"),
+            [B]: "export const b: number = 1;\n", "packages/b/package.json": '{"name":"@x/b","type":"module","exports":{".":"./src/index.ts"}}', "node_modules/@x/.keep": "",
+        });
+        fs.symlinkSync(path.join(root, "packages/b"), path.join(root, "node_modules/@x/b"), "junction");
+        return root;
+    };
+    const says = async (root: string, texts: Record<string, string>, usedBy: string[] = []): Promise<string[][]> => {
+        const said: string[][] = [];
+        for (const mode of modes) {
+            const answer = await start(root, mode).interceptAtomicBatch(Object.entries(texts).map(([targetFile, proposedContent]) => ({ targetFile, proposedContent })), usedBy);
+            said.push((answer.structured ?? []).map(e => `${e.file} ${e.code}`));
+        }
+        return said;
+    };
+    const isReadWithTheEdit = async (root: string): Promise<void> => {
+        expect(await says(root, { [B]: STRING, [A]: uses("string") })).toEqual(modes.map(() => []));
+        expect(await says(root, { [B]: STRING, [A]: `${uses("number")}export {};\n` })).toEqual(modes.map(() => [`${A} TS2322`]));
+        expect(await says(root, { [B]: STRING }, [A])).toEqual(modes.map(() => [`${A} TS2322`]));
+    };
+
+    it("is read with the edit when it keeps that name", () => isReadWithTheEdit(monorepo({ preserveSymlinks: true })));
+
+    it("is read with the edit when the project is open through a link", async () => {
+        const root = monorepo({}), link = `${root}-link`;
+        fs.symlinkSync(root, link, "junction");
+        try {
+            await isReadWithTheEdit(link);
+        } finally {
+            started.clear();
+            fs.unlinkSync(link);
+        }
+    });
+});
+
 describe("the libraries of a project of TypeScript 6 or 7", () => {
     it.each([["ES6", "lib.es2015.d.ts"], ["es7", "lib.es2016.d.ts"], ["esnext.regexp", "lib.es2024.regexp.d.ts"]])("%s is in %s", (name, library) => {
         const root = project({ "tsconfig.json": config({ lib: [name] }) });
