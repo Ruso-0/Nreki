@@ -45,6 +45,7 @@ const Settings = z.object({ hooks: z.object({ PreToolUse: z.array(z.json()) }) }
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const tsc = path.join(repo, "node_modules", "typescript", "bin", "tsc");
+const checks = path.join(repo, "scripts", "benchmark-agent-checks.mjs");
 const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
 const node = process.execPath;
 /** @type {Task[]} */
@@ -78,10 +79,7 @@ const tasks = [
             return { "tiers.mjs": ["export const first = [", ...rows, "];"].join("\n") };
         },
         verify(cwd) {
-            return succeeds(node, ["--input-type=module", "-e",
-                'import {first,remaining,tierFor} from "./tiers.mjs"; ' +
-                'if ([...first,...remaining].length !== 6000 || ![...first,...remaining].every((x,i)=>x===i+100) || ' +
-                '[9,10,11].map(x=>tierFor(x,10)).join() !== "1,2,2") process.exit(1);'], cwd);
+            return succeeds(node, [checks, "tiers"], cwd);
         },
     },
     {
@@ -100,9 +98,7 @@ const tasks = [
             return /<button\b[^>]*\bclass=["']gallery__open["']/.test(read("index.html"))
                 && /\.gallery__open\s*\{[^}]*color:\s*blue\b/.test(read("gallery.css"))
                 && ["index.html", "gallery.css", "gallery.js"].every(name => !read(name).includes("gallery__button"))
-                && succeeds(node, ["-e", 'let open=false; global.document={body:{classList:{add:n=>open=n==="open"}},' +
-                    'querySelector:s=>s===".gallery__open"?{addEventListener:(e,fn)=>e==="click"&&fn()}:null};' +
-                    'require("./gallery.js"); if(!open)process.exit(1);'], cwd);
+                && succeeds(node, [checks, "gallery"], cwd);
         },
     },
     {
