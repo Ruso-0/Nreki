@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
+import { TsCompilerWrapper } from "../src/kernel/backends/ts-compiler-wrapper.js";
 
 function createTempProject(files: Record<string, string>): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-holo-domain-"));
@@ -67,6 +68,44 @@ describe("hologram domain separation", () => {
         expect(kernel.getTypeShape("shop/order.ts", "first")).toBe("const first: Customer");
         expect(kernel.getTypeShape("shop/order.ts", "zone")).toBe('const zone: "shop"');
         expect(kernel.getProgram()).toBe(before);
+    });
+
+    it("includes ambient declarations even when the inspected file imports nothing", () => {
+        dir = createTempProject({
+            "env.d.ts": 'declare const release: "stable";',
+            "app.ts": "export const channel = release;",
+        });
+        const kernel = new NrekiKernel();
+        kernel.setShadows(new Map(), new Set(), ["env.d.ts"]);
+        kernel.boot(dir, "hologram");
+        expect(kernel.getTypeShape("app.ts", "channel")).toBe('const channel: "stable"');
+    });
+
+    it("keeps one symbol identity for a linked package in a workspace opened through another link", () => {
+        dir = createTempProject({
+            "real/tsconfig.json": '{"compilerOptions":{"module":"CommonJS","types":[]}}',
+            "real/pkg/index.ts": 'export declare const key: unique symbol;',
+            "real/app.ts": [
+                'import { key } from "./pkg";',
+                'import { key as installed } from "linked";',
+                'declare function match(value: typeof key): "same";',
+                'declare function match(value: symbol): "different";',
+                'export const identity = match(installed);',
+            ].join("\n"),
+        });
+        const real = path.join(dir, "real"), opened = path.join(dir, "opened");
+        fs.mkdirSync(path.join(real, "node_modules"));
+        fs.symlinkSync(path.join(real, "pkg"), path.join(real, "node_modules", "linked"), "junction");
+        fs.symlinkSync(real, opened, "junction");
+        const kernel = new NrekiKernel();
+        kernel.setShadows(new Map(), new Set(), []);
+        kernel.boot(opened, "hologram");
+        expect(kernel.getTypeShape("app.ts", "identity")).toBe('const identity: "same"');
+    });
+
+    it("distinguishes missing compiler state from a missing declaration", () => {
+        const compiler = new TsCompilerWrapper();
+        expect(() => compiler.getTypeShape("app.ts", "price")).toThrow("TypeScript program unavailable");
     });
 
     it("38. predictBlastRadius throws in hologram mode", () => {

@@ -83,6 +83,17 @@ it("the file-mode handler checks compiler-only importers and reports stricter co
     expect(good.content[0].text).toContain("tsconfig.extra.json");
 });
 
+it("reports the unavailable file separately from an absent symbol", async () => {
+    const { deps } = await fixture();
+    const request = { action: "type_shape", symbol: "missing" };
+    const unavailable = await handleTypeShape({ ...request, path: "unavailable.ts" }, deps);
+    expect(unavailable.isError).toBe(true);
+    expect(unavailable.content[0].text).toContain("Cannot inspect unavailable.ts with TypeScript: File unavailable");
+    const absent = await handleTypeShape({ ...request, path: "total.ts" }, deps);
+    expect(absent.isError).toBe(true);
+    expect(absent.content[0].text).toContain("not found in total.ts");
+});
+
 it("uses the compiler for a type shape before the first edit", async () => {
     const { deps } = await fixture();
     const answer = await handleTypeShape({ action: "type_shape", path: "total.ts", symbol: "count" }, deps);
