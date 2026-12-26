@@ -2519,7 +2519,7 @@ export class TsCompilerWrapper {
             const members = this.describeMembers(checker, checker.getDeclaredTypeOfSymbol(symbol), classDecl);
             const ctorType = checker.getTypeOfSymbolAtLocation(symbol, classDecl);
             for (const sig of ctorType.getConstructSignatures()) {
-                members.push(`new ${checker.signatureToString(sig, classDecl, full, ts.SignatureKind.Construct)}`);
+                members.push(checker.signatureToString(sig, classDecl, full, ts.SignatureKind.Construct));
             }
             for (const prop of ctorType.getProperties()) {
                 if (prop.getName() === "prototype" || this.isHiddenMember(prop)) continue;

@@ -381,7 +381,8 @@ describe("type_shape resolves values, not only types", () => {
         expect(box).toContain("class Box");
         expect(box).toContain("size: number");
         expect(box).toContain("grow(by: number): Box");
-        expect(box).toContain("new (size: number)");
+        expect(box).toContain("new (size: number): Box");
+        expect(box).not.toContain("new new");
         for (const s of ["total", "LIMIT", "label", "counter", "Box"]) expect(shape(s)).not.toMatch(/=\s*any\b|:\s*any\b/);
     });
 
