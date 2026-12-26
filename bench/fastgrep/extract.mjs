@@ -117,10 +117,11 @@ async function* events(file, host, coverage) {
     for await (const line of rows(file)) {
         if (!line.trim()) continue;
         if (host === "codex" && !/session_meta|turn_context|item_completed|function_call|custom_tool_call|mcp_tool_call_/.test(line)) continue;
-        /** @type {Json} */
+        /** @type {Json | undefined} */
         let row;
         try { row = JSON.parse(line); }
-        catch {
+        catch { /* It counts below, with the lines that hold something else. */ }
+        if (!isJsonObject(row)) {
             coverage.invalidRows++;
             if (/\\?"action\\?"\s*:\s*\\?"fast_grep\\?"/.test(line)) coverage.invalidGrepRows++;
             continue;

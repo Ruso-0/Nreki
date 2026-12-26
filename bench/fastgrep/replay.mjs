@@ -39,11 +39,13 @@ const dist = mode === "base" ? path.join(local, "phase1/dist") : path.resolve("d
 const root = readFileSync(path.join(local, "root.txt"), "utf8").trim();
 const input = readFileSync(path.join(local, "queries.jsonl"), "utf8");
 const digest = createHash("sha256").update(root).update("\0").update(input).digest("hex");
-const original = input.trimEnd().split("\n").map(line => {
+const recorded = input.trimEnd().split("\n").map(line => {
     const query = JSON.parse(line);
     if (!isJsonObject(query)) throw Error("queries.jsonl holds a line that is not an object");
     return query;
 });
+// The server refuses a call with a value of another type, such as limit: "20", so there is no answer to repeat.
+const original = recorded.filter(query => Call.safeParse(query).success);
 const expanded = original.filter(q => q.path || q.glob).map(({ path, glob, ...query }) => query);
 const queries = original.concat(expanded);
 const baseFile = path.join(local, "replay-base.jsonl");
@@ -92,8 +94,9 @@ try {
         // project_root belongs to the MCP router. Only this fixed root is
         // available. Keep path verbatim so absolute paths hit the normal jail.
         const { project_root, ...args } = params;
+        const call = Call.parse({ ...args, ...extra });
         const start = performance.now();
-        const result = await handleFastGrep(Call.parse({ ...args, ...extra }), { engine }).catch(() => {
+        const result = await handleFastGrep(call, { engine }).catch(() => {
             throw Error("Handler exception at replay row " + (i + 1));
         });
         const ms = performance.now() - start;
@@ -119,8 +122,8 @@ function summarize(group) {
         engineCalls: group.reduce((sum, row) => sum + row.calls, 0),
         p50p95Ms: percentiles(group), scanned: scanned.length, scannedP50p95Ms: percentiles(scanned) };
 }
-/** @type {Record<string, string | Record<string, boolean> | Record<"regex" | "literal", ReturnType<typeof summarize>>>} */
-const summary = { mode, extra };
+/** @type {Record<string, string | number | Record<string, boolean> | Record<"regex" | "literal", ReturnType<typeof summarize>>>} */
+const summary = { mode, extra, refused: recorded.length - original.length };
 /** @type {[string, Row[]][]} */
 const blocks = [["original", rows.slice(0, original.length)], ["expanded", rows.slice(original.length)], ["all", rows]];
 for (const [label, group] of blocks) {

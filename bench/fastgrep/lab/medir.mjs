@@ -10,21 +10,15 @@ for (const f of ['dist/index.js', 'dist/engine.js', 'src', 'tests', 'scripts',
     'node_modules/@modelcontextprotocol/sdk', 'crates/nreki-core/src/scan.rs']) {
     if (!existsSync(source(f))) throw Error('Falta ' + source(f));
 }
-// The same folders as in this checkout: the programs import two of its modules by their relative path.
-const work = mkdtempSync(path.join(tmpdir(), 'nreki-medicion-'));
-const lab = path.join(work, 'bench/fastgrep/lab');
+const lab = mkdtempSync(path.join(tmpdir(), 'nreki-medicion-'));
 console.log('Carpeta de trabajo', lab);
 const target = (/** @type {string} */ name) => path.join(lab, name);
-mkdirSync(target('src'), { recursive: true });
+mkdirSync(target('src'));
 mkdirSync(target('corpus'));
-for (const f of ['bench/built.mjs', 'dist/utils/chunks.js']) {
-    mkdirSync(path.dirname(path.join(work, f)), { recursive: true });
-    copyFileSync(path.resolve(import.meta.dirname, '../../..', f), path.join(work, f));
-}
 for (const f of ['src', 'tests', 'scripts']) {
     cpSync(source(f), target(path.join('corpus', f)), { recursive: true, dereference: false });
 }
-for (const f of ['study.mjs', 'mcp.mjs', 'measure.mjs', 'wrapper.mjs',
+for (const f of ['study.mjs', 'mcp.mjs', 'measure.mjs', 'wrapper.mjs', 'comun.mjs',
     'Cargo.toml', 'Cargo.lock', 'src/main.rs']) {
     copyFileSync(from(f), target(f));
 }

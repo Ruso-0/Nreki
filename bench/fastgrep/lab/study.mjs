@@ -3,7 +3,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { registerHooks } from 'node:module'
 import assert from 'node:assert/strict'
-import { load } from '../../built.mjs'
+import { load } from './comun.mjs'
 const dir = import.meta.dirname, root=path.join(dir, 'corpus')
 /** @typedef {{ mode: string, subset: Set<string>, texts: Map<string,string>, filter?: (query: string) => Set<string> }} Study */
 const main=pathToFileURL(path.resolve('dist','engine.js')).href

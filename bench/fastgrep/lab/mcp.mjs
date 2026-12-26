@@ -2,8 +2,7 @@ import {pathToFileURL} from 'node:url'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import {load} from '../../built.mjs'
-import {onText} from '../../../dist/utils/chunks.js'
+import {load,onText} from './comun.mjs'
 const packages=pathToFileURL(path.resolve('node_modules')+path.sep)
 const {Client}=await load(packages,'@modelcontextprotocol/sdk/dist/esm/client/index.js')
 const {StdioClientTransport}=await load(packages,'@modelcontextprotocol/sdk/dist/esm/client/stdio.js')

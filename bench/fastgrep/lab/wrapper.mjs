@@ -3,7 +3,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { registerHooks } from 'node:module'
 import assert from 'node:assert/strict'
-import { load } from '../../built.mjs'
+import { load } from './comun.mjs'
 const dir = import.meta.dirname, root=path.join(dir, 'corpus')
 /** @typedef {import("./study.mjs").Study} Study */
 const main=new URL('engine.js',process.argv[2]).href

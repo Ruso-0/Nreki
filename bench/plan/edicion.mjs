@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -104,7 +103,10 @@ async function worker(kind) {
         process.send({ initial: initial.digest, ...memory(engine) });
         while (true) {
             /** @type {z.infer<typeof Order>} */
-            const i = await new Promise(resolve => process.once("message", message => resolve(Order.parse(message))));
+            const i = await new Promise((resolve, reject) => process.once("message", message => {
+                const order = Order.safeParse(message);
+                if (order.success) resolve(order.data); else reject(order.error);
+            }));
             if (i === "fin") break;
             if (i === "exacta") {
                 // Sonda posterior a las mediciones. Comparar contra el SQL directo
@@ -156,12 +158,12 @@ function launch(kind) {
     return fork(script, ["--worker", kind], { env, cwd: root, windowsHide: true });
 }
 
-/** @template T @param {ChildProcess} child @param {(message: import("node:child_process").Serializable) => T} read @returns {Promise<T>} */
-function receive(child, read) {
+/** @param {ChildProcess} child @returns {Promise<import("node:child_process").Serializable>} */
+function receive(child) {
     return new Promise((resolve, reject) => {
         const quit = (/** @type {number | null} */ code) => reject(Error("Terminó el motor, código " + code));
         child.once("exit", quit);
-        child.once("message", result => { child.off("exit", quit); resolve(read(result)); });
+        child.once("message", result => { child.off("exit", quit); resolve(result); });
     });
 }
 
@@ -202,7 +204,7 @@ async function main() {
         const before = [];
         for (const kind of Object.keys(samples)) {
             children[kind] = launch(kind);
-            const ready = await receive(children[kind], Before.parse);
+            const ready = Before.parse(await receive(children[kind]));
             before.push(ready);
             console.log(kind, "listo", ready.rss);
         }
@@ -212,9 +214,9 @@ async function main() {
             if (i % 2) order.reverse();
             for (const kind of order) {
                 const child = children[kind];
-                const pending = receive(child, Sample.parse);
+                const pending = receive(child);
                 child.send(i);
-                samples[kind].push(await pending);
+                samples[kind].push(Sample.parse(await pending));
             }
             console.log(i + 1, ...Object.values(samples).map(rows => rows[i].totalMs));
         }
@@ -222,9 +224,9 @@ async function main() {
         /** @type {Record<string, z.infer<typeof Exact>>} */
         const exacta = {};
         for (const [kind, child] of Object.entries(children)) {
-            const pending = receive(child, Exact.parse);
+            const pending = receive(child);
             child.send("exacta");
-            exacta[kind] = await pending;
+            exacta[kind] = Exact.parse(await pending);
         }
         const summary = { control: summarize(samples.control), candidato: summarize(samples.candidato), mismatches, exacta };
         const file = path.join(data, "edicion-" + n + ".json");
