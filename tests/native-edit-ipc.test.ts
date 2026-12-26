@@ -152,10 +152,10 @@ describe("native-edit local IPC", () => {
         expect(result.stderr).toContain("validation failed");
     });
 
-    it("does not silently allow a malformed response from a connected server", async () => {
+    it.each(["{", JSON.stringify({ status: "allow", lspOffline: "false" })])("rejects malformed validator reply %s", async reply => {
         const root = project();
         const endpoint = nativeEditEndpoint(root);
-        const server = net.createServer(socket => { socket.on("error", () => {}); socket.once("data", () => socket.end("{\n")); });
+        const server = net.createServer(socket => { socket.on("error", () => {}); socket.once("data", () => socket.end(reply + "\n")); });
         await new Promise<void>(resolve => server.listen(endpoint, resolve));
         cleanups.push(() => server.close());
         marker(root, "a".repeat(64));
