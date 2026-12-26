@@ -1,122 +1,96 @@
 /**
  * Tests for safe-parse.ts — WASM-safe Tree-sitter parsing.
  *
- * Verifies that tree.delete() is ALWAYS called:
+ * Verifies that tree.delete() is ALWAYS called, once and never before the callback has finished:
  * - On successful callback
  * - On callback that throws
  * - On callback that returns a Promise (resolved)
  * - On callback that returns a Promise (rejected)
  */
 
-import { describe, it, expect, vi } from "vitest";
+import { fileURLToPath } from "node:url";
+import { beforeAll, describe, expect, it } from "vitest";
+import Parser from "web-tree-sitter";
 import { safeParse } from "../src/utils/safe-parse.js";
 
-// Mock a Tree-sitter Parser + Tree
-function createMockParser(treeOverrides: Record<string, any> = {}) {
-    const mockTree = {
-        rootNode: {
-            type: "program",
-            text: "mock source",
-            childCount: 0,
-            children: [],
-        },
-        delete: vi.fn(),
-        ...treeOverrides,
-    };
+let parser: Parser;
 
-    const mockParser = {
-        parse: vi.fn().mockReturnValue(mockTree),
-    };
+beforeAll(async () => {
+    await Parser.init();
+    parser = new Parser();
+    parser.setLanguage(await Parser.Language.load(fileURLToPath(new URL("../wasm/tree-sitter-typescript.wasm", import.meta.url))));
+});
 
-    return { mockParser, mockTree };
-}
+/** How many times the last tree that a callback received was freed. */
+let freed = 0;
+
+const parse = <T>(source: string, callback: (tree: Parser.Tree) => T): T | null => safeParse(parser, source, tree => {
+    freed = 0;
+    const free = tree.delete.bind(tree);
+    tree.delete = () => { freed++; free(); };
+    return callback(tree);
+});
 
 describe("safeParse", () => {
     it("should return callback result on success", () => {
-        const { mockParser, mockTree } = createMockParser();
-
-        const result = safeParse(mockParser as any, "const x = 1;", (tree) => {
-            expect(tree).toBe(mockTree);
+        const result = parse("const x = 1;", tree => {
+            expect(tree.rootNode.text).toBe("const x = 1;");
+            expect(freed).toBe(0);
             return 42;
         });
 
         expect(result).toBe(42);
-        expect(mockParser.parse).toHaveBeenCalledWith("const x = 1;");
-        expect(mockTree.delete).toHaveBeenCalledOnce();
+        expect(freed).toBe(1);
     });
 
     it("should call tree.delete() even when callback throws", () => {
-        const { mockParser, mockTree } = createMockParser();
-
-        expect(() => {
-            safeParse(mockParser as any, "broken", () => {
-                throw new Error("callback exploded");
-            });
-        }).toThrow("callback exploded");
-
-        expect(mockTree.delete).toHaveBeenCalledOnce();
+        expect(() => parse("broken", () => { throw new Error("callback exploded"); })).toThrow("callback exploded");
+        expect(freed).toBe(1);
     });
 
-    it("should handle callback returning a resolved Promise", async () => {
-        const { mockParser, mockTree } = createMockParser();
-
-        const result = safeParse(mockParser as any, "async code", async (tree) => {
-            expect(tree).toBe(mockTree);
-            return "async result";
+    it("should keep the tree until a returned Promise resolves", async () => {
+        const result = parse("const x = 1;", async tree => {
+            await Promise.resolve();
+            return tree.rootNode.text;
         });
 
         // safeParse returns the Promise directly
         expect(result).toBeInstanceOf(Promise);
-        const resolved = await result;
-        expect(resolved).toBe("async result");
-        expect(mockTree.delete).toHaveBeenCalledOnce();
+        expect(freed).toBe(0);
+        expect(await result).toBe("const x = 1;");
+        expect(freed).toBe(1);
     });
 
     it("should call tree.delete() when Promise rejects", async () => {
-        const { mockParser, mockTree } = createMockParser();
-
-        const result = safeParse(mockParser as any, "failing async", async () => {
+        const result = parse("failing async", async () => {
+            await Promise.resolve();
             throw new Error("async failure");
         });
 
         expect(result).toBeInstanceOf(Promise);
+        expect(freed).toBe(0);
         await expect(result).rejects.toThrow("async failure");
-        expect(mockTree.delete).toHaveBeenCalledOnce();
+        expect(freed).toBe(1);
     });
 
-    it("should pass source string to parser.parse()", () => {
-        const { mockParser } = createMockParser();
+    it("should give the callback the tree of the source", () => {
+        const declared = parse("function hello() {}", tree => tree.rootNode.namedChildren.map(node => node.type));
 
-        safeParse(mockParser as any, "function hello() {}", () => "ok");
-
-        expect(mockParser.parse).toHaveBeenCalledWith("function hello() {}");
+        expect(declared).toEqual(["function_declaration"]);
     });
 
     it("should handle callback returning null", () => {
-        const { mockParser, mockTree } = createMockParser();
-
-        const result = safeParse(mockParser as any, "null return", () => null);
-
-        expect(result).toBeNull();
-        expect(mockTree.delete).toHaveBeenCalledOnce();
+        expect(parse("const x = 1;", () => null)).toBeNull();
+        expect(freed).toBe(1);
     });
 
     it("should handle callback returning undefined", () => {
-        const { mockParser, mockTree } = createMockParser();
-
-        const result = safeParse(mockParser as any, "void return", () => undefined);
-
-        expect(result).toBeUndefined();
-        expect(mockTree.delete).toHaveBeenCalledOnce();
+        expect(parse("const x = 1;", () => undefined)).toBeUndefined();
+        expect(freed).toBe(1);
     });
 
     it("should handle empty source string", () => {
-        const { mockParser, mockTree } = createMockParser();
-
-        const result = safeParse(mockParser as any, "", (tree) => tree.rootNode.type);
-
-        expect(result).toBe("program");
-        expect(mockParser.parse).toHaveBeenCalledWith("");
-        expect(mockTree.delete).toHaveBeenCalledOnce();
+        expect(parse("", tree => tree.rootNode.type)).toBe("program");
+        expect(freed).toBe(1);
     });
 });

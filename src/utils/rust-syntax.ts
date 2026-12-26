@@ -1,6 +1,6 @@
 import type Parser from "web-tree-sitter";
 import type { AstError } from "../ast-sandbox.js";
-import { safeParse } from "./safe-parse.js";
+import { safeParse, UNFINISHED } from "./safe-parse.js";
 import { normalizeRust2024 } from "./rust-lexer.js";
 
 interface RustError { error: AstError; start: number; end: number; rows: [number, number]; item: string }
@@ -32,7 +32,7 @@ function collect(parser: Parser, source: string): RustError[] {
             });
         }
         return problems.reverse();
-    });
+    }) ?? [{ error: { line: 1, column: 1, nodeType: "ERROR", context: UNFINISHED }, start: 0, end: source.length, rows: [0, 0], item: UNFINISHED }];
 }
 
 /** Line diffs past this many compared line pairs are skipped (the unchanged-line rule then does not apply). */

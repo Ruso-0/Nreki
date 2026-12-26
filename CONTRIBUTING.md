@@ -84,7 +84,7 @@ src/
 │   └── file-lock.ts         # File-level mutex for edits
 └── utils/
     ├── path-jail.ts         # Path traversal protection
-    ├── safe-parse.ts        # WASM memory-safe parsing
+    ├── safe-parse.ts        # WASM memory-safe parsing, with a time limit
     ├── file-filter.ts       # File size/extension filtering
     ├── read-source.ts       # BOM-safe file reader
     ├── code-tokenizer.ts    # Code-aware identifier tokenizer

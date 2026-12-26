@@ -12,7 +12,7 @@
 import Parser from "web-tree-sitter";
 import path from "path";
 import { fileURLToPath } from "url";
-import { safeParse } from "./utils/safe-parse.js";
+import { safeParse, UNFINISHED } from "./utils/safe-parse.js";
 import { rustSyntaxErrors } from "./utils/rust-syntax.js";
 import { MIXED_TABS, pythonIndentationErrors } from "./utils/python-indentation.js";
 import { balancedCss, isFlowSource, scriptSyntaxErrors } from "./utils/syntax-second-opinion.js";
@@ -351,7 +351,7 @@ export class AstSandbox {
 
                 const suggestion = this.generateSuggestion(errors);
                 return { valid: false, errors, suggestion };
-            });
+            }) ?? { valid: false, errors: [{ line: 1, column: 1, nodeType: "ERROR", context: UNFINISHED }], suggestion: "" };
         } finally {
             this.pool.release(language, parser);
         }
