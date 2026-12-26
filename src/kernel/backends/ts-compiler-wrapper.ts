@@ -450,6 +450,10 @@ const importFixModule = (description: string): string => {
     const m = /from ["']([^"']+)["']/.exec(description);
     return (m ? m[1] : description).replace(/^node:/, "");
 };
+/** Errors for which TypeScript 5.9 looks for a missing import and for other fixes too. */
+const IMPORT_AMONG_OTHERS = new Set([2304, 2311, 2552, 2662, 2663, 2689, 2833, 18004]);
+/** "Cannot find namespace": it looks for the same import, and for nothing else. */
+const IMPORT_ALONE = 2503;
 
 export class TsCompilerWrapper {
     readonly name = "TypeScript-Strada";
@@ -2340,17 +2344,23 @@ export class TsCompilerWrapper {
         const formatOptions = ts.getDefaultFormatCodeSettings();
         const preferences: ts.UserPreferences = {};
 
-        let tsFixes: readonly ts.CodeFixAction[];
-        try {
-            tsFixes = this.languageService.getCodeFixesAtPosition(
-                posixPath, rawDiag.start, rawDiag.start + rawDiag.length,
-                [errorCode], formatOptions, preferences
-            );
-        } catch (err) {
-            // For one argument too many in a call to a union of functions, for instance. The edit still has its errors to tell.
-            logger.warn(`TypeScript failed while it looked for a fix of ${error.code} in ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
-            return [];
-        }
+        const service = this.languageService, start = rawDiag.start, end = start + rawDiag.length;
+        const fixesFor = (code: number): readonly ts.CodeFixAction[] | undefined => {
+            try {
+                return service.getCodeFixesAtPosition(posixPath, start, end, [code], formatOptions, preferences);
+            } catch (err) {
+                // The kernel has failed, and not a fix, when the service cannot read the texts of the edit (then this
+                // fails again) or has an old text of the file.
+                const known = service.getProgram()?.getSourceFile(posixPath);
+                if (known && known.text !== this.host.readFile(posixPath)) throw err;
+                // For one argument too many in a call to a union of functions, for instance, or in a file that the
+                // service knows by the path of a link. The edit still has its errors to tell.
+                logger.warn(`TypeScript failed while it looked for a fix of ${error.code} in ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+                return undefined;
+            }
+        };
+        // TypeScript looks for all the fixes of an error at once, and one that fails takes the import with it.
+        const tsFixes = fixesFor(errorCode) ?? (IMPORT_AMONG_OTHERS.has(errorCode) ? fixesFor(IMPORT_ALONE) : undefined) ?? [];
 
         // NREKI-GAR-04: when several modules export the missing name (e.g. two
         // `parseConfig` in ./a and ./b), TS offers one import per module and

@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **A missing import is added although another fix of TypeScript fails.** When an edit uses a name without importing it, NREKI adds the import. For the same error TypeScript looks for other fixes too, and one of them can fail, for instance on a comment inside an object in code without semicolons. The edit was then refused with "Cannot find name"; now it gets its import. When what fails is NREKI's own checker, and not a fix, the answer says so again, and the checker starts anew.
+
 ## [14.4.1] - 2026-12-25
 
 **Upgrade.** For a project installation, run `npx nreki@14.4.1 init --project` in that project. For a user installation, run `npx nreki@14.4.1 init --global`. Restart the editors and agent sessions that use NREKI. 14.4.0 was tagged on GitHub but not published to npm; 14.4.1 contains all of 14.4.0. From 14.3.0 or earlier, upgrade soon: the notes of 14.4.0 say why.
