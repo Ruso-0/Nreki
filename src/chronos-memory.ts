@@ -272,19 +272,22 @@ export class ChronosMemory {
         const f = this.getFile(filePath);
 
         let added = 0;
-        // Debt ledger: store the original strict type so future agents
-        // know exactly what to restore, instead of guessing.
+        // Only the displayed warnings are capped. Truncating unpaid symbols
+        // would charge them as new on every review of the same change.
         if (!f.unpaidTypeDebts) f.unpaidTypeDebts = [];
+        const bySymbol = new Map(f.unpaidTypeDebts.map(debt => [debt.symbol, debt]));
         for (const reg of regressions) {
-            const existing = f.unpaidTypeDebts.find(d => d.symbol === reg.symbol);
+            const existing = bySymbol.get(reg.symbol);
             if (!existing) {
                 added++;
-                f.unpaidTypeDebts.push({
+                const debt = {
                     symbol: reg.symbol,
                     strictType: reg.oldType.substring(0, 150),
                     degradedType: reg.newType.substring(0, 150),
                     sessionIntroduced: this.state.currentSessionId,
-                });
+                };
+                f.unpaidTypeDebts.push(debt);
+                bySymbol.set(reg.symbol, debt);
             } else if (existing.degradedType !== reg.newType.substring(0, 150)) {
                 // If degraded further, update current state but keep the original strict type
                 existing.degradedType = reg.newType.substring(0, 150);
@@ -294,13 +297,7 @@ export class ChronosMemory {
         if (added === 0) return;
         f.cfiScore += this.W_ERROR * Math.pow(added, 1.2);
 
-        // A-04: Cap debt ledger at 50 entries per file to prevent unbounded growth
-        if (f.unpaidTypeDebts.length > 50) {
-            f.unpaidTypeDebts.sort((a, b) => a.sessionIntroduced - b.sessionIntroduced);
-            f.unpaidTypeDebts = f.unpaidTypeDebts.slice(-50);
-        }
-
-        f.lastErrorPattern = `[TYPE DEBT] ${regressions.length} symbol(s) weakened`;
+        f.lastErrorPattern = `[TYPE DEBT] ${added} symbol(s) weakened`;
         this.schedulePersist();
     }
 
