@@ -113,6 +113,7 @@ export class NrekiKernel {
     private vfs = new Map<string, string | null>();
     private vfsDirectories = new Set<string>();
     private vfsClock = new Map<string, Date>();
+    /** It numbers the texts of the files in memory. It never goes back: two texts with one number are the same for TypeScript. */
     private logicalTime = Date.now();
 
     private mutex = new AsyncMutex();
@@ -876,8 +877,6 @@ export class NrekiKernel {
                 wasInRoot: boolean;
             }>();
 
-            // B6: Save logicalTime for rollback
-            const savedLogicalTime = this.logicalTime;
             this.logicalTime += 1000;
             const explicitlyEditedFiles = new Set<string>();
             // A-02: Snapshot vfsDirectories for rollback
@@ -1218,8 +1217,6 @@ export class NrekiKernel {
                     this.mutatedFiles.delete(file);
                     this.diskExpectations.delete(file);
                 }
-                // B6: Restore logicalTime on rollback
-                this.logicalTime = savedLogicalTime;
                 // A-02: Restore vfsDirectories
                 this.vfsDirectories = savedDirectories;
                 // FIX: Clear hologram edit targets to prevent ghost unpruning

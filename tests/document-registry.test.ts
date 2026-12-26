@@ -7,7 +7,7 @@
  * - Kernel functions correctly after a commit and after a rollback
  * - The language service still answers after a file is deleted, created or taken back
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
 import * as fs from "fs";
 import * as path from "path";
@@ -163,4 +163,48 @@ describe("The language service keeps its own count of the documents", () => {
             }
         });
     }
+});
+
+/**
+ * Each text that a file has in memory gets a number, by which the language service knows that it changed. A refused edit put
+ * the clock of those numbers back, so a later text could get the number of one that the service had already seen, and the
+ * service went on with the old text.
+ */
+describe("A refused edit leaves nothing behind in the language service", () => {
+    let root: string, server: NrekiKernel;
+    const check = (targetFile: string, proposedContent: string) => server.interceptAtomicBatch([{ targetFile, proposedContent }]);
+
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-docreg-"));
+        fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
+        fs.writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({
+            compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "bundler", strict: true, noEmit: true, types: [] },
+            include: ["*.ts"],
+        }));
+        for (const name of ["alpha", "beta"]) fs.writeFileSync(path.join(root, `${name}.ts`), `export function ${name}(x: number): number { return x; }\n`);
+        fs.writeFileSync(path.join(root, "user.ts"), 'import { alpha } from "./alpha";\nexport const user = alpha(1);\n');
+        fs.writeFileSync(path.join(root, "other.ts"), "export const other = 1;\n");
+        server = new NrekiKernel();
+        server.boot(root, "project");
+    });
+    afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+    it("adds the import that the next edit of the same file lacks", async () => {
+        // Two names to import, each added in memory, and one that no file has.
+        expect((await check("user.ts", "export const a = alpha(1);\nexport const b = beta(1);\nexport const c = nobodyHasIt(1);\n")).safe).toBe(false);
+        await server.rollbackAll();
+        expect((await check("other.ts", "export const other = 2;\n")).safe).toBe(true);
+        await server.commitToDisk();
+
+        expect(await check("user.ts", "// what the file does now\nexport const user = beta(1);\n")).toMatchObject({ safe: true });
+        await server.commitToDisk();
+        expect(fs.readFileSync(path.join(root, "user.ts"), "utf-8")).toMatch(/^[^]*import \{ beta \} from ".\/beta";[^]*beta\(1\);\n$/);
+    });
+
+    it("looks for the uses of a symbol in the text that the file has, not in the refused one", async () => {
+        const users = () => server.predictBlastRadius(path.join(root, "alpha.ts"), "alpha").report.match(/^\w+\.ts(?= \()/gm) ?? [];
+        expect(users()).toEqual(["user.ts"]);
+        expect((await check("user.ts", "export const user: number = nobodyHasIt(1);\n")).safe).toBe(false);
+        expect(users()).toEqual(["user.ts"]);
+    });
 });

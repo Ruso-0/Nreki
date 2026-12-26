@@ -10,6 +10,8 @@
 - **A good edit is not refused for the errors of another change.** After an `npm install`, a file that another program had just written, or another `type` in package.json, the errors that came with the change could count as errors of the next edit. NREKI now notes them before it refuses anything.
 - **An edit with a mistake gets its errors, not "KERNEL ERROR".** TypeScript itself can fail while it looks for a fix, for instance of one argument too many in a call to a union of functions. Also, when an edit lacks two imports, both are added.
 - **On Windows, a mistake in a tsconfig no longer stops every edit.** While a tsconfig was half written, or had the marks of a Git conflict, `edit` and `batch_edit` answered "Fatal tool error: Debug Failure" to any edit of its project. NREKI now goes on with what can be read of it.
+- **On Linux, NREKI goes on adding missing imports after a file is deleted.** An edit that uses a name without importing it gets its import added. Once a TypeScript file was deleted, that stopped until the server started again: those edits were refused, and `prepare_refactor` looked for the uses of a symbol without the compiler. It happened when the whole path of the file was in lower case, unless the project's modules are NodeNext.
+- **A refused edit no longer spoils the next one of the same file.** NREKI took the refused text back, but TypeScript could go on with what it had read of it. After an edit of another file, a correct edit of the first one could then be refused with "Cannot find name" for a function whose import NREKI adds. `prepare_refactor` could also look for the uses of a symbol in the refused text.
 
 ## [14.4.0] - 2026-12-25
 
