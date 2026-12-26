@@ -34,6 +34,21 @@ describe("hologram domain separation", () => {
         }
     });
 
+    it("resolves a hidden source and its imports without changing the edit program", () => {
+        dir = createTempProject({
+            "api.ts": 'import { label } from "./data"; export const title = label;',
+            "data.ts": 'export const label = "visible";',
+        });
+        const kernel = new NrekiKernel();
+        kernel.setShadows(new Map(), new Set(), []);
+        kernel.boot(dir, "hologram");
+        const before = kernel.getProgram();
+        expect(kernel.getTypeShape("api.ts", "title")).toContain("visible");
+        expect(kernel.getTypeShape("api.ts", "absent")).toBeNull();
+        expect(kernel.getProgram()).toBe(before);
+        expect(kernel.hasRootName(toPosix(path.join(dir, "api.ts")))).toBe(false);
+    });
+
     it("38. predictBlastRadius throws in hologram mode", () => {
         dir = createTempProject({
             "api.ts": `export function init(): void {}`,

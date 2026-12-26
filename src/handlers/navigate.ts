@@ -1209,7 +1209,15 @@ export async function handleTypeShape(
         };
     }
 
-    const shape = deps.kernel.getTypeShape(resolvedPath, symbol);
+    let shape: string | null;
+    try {
+        shape = deps.kernel.getTypeShape(resolvedPath, symbol);
+    } catch (err) {
+        return {
+            content: [{ type: "text", text: `Cannot inspect ${file} with TypeScript: ${messageOf(err)}` }],
+            isError: true,
+        };
+    }
     if (!shape) {
         return {
             content: [{ type: "text" as const, text: `Oracle: type shape for \`${symbol}\` not found in ${file}. Ensure the symbol is exported or declared at the top level.` }],

@@ -2400,12 +2400,22 @@ export class TsCompilerWrapper {
      * answers the error type, printed as `any`: a false contract. Values are
      * resolved with getTypeOfSymbolAtLocation instead.
      */
-    public getTypeShape(posixPath: string, symbolName: string): string | null {
-        if (!this.builderProgram) return null;
-        const program = this.builderProgram.getProgram();
-        const checker = program.getTypeChecker();
+    public getTypeShape(posixPath: string, symbolName: string, hologram = false): string | null {
+        if (!this.builderProgram) throw new Error("TypeScript program unavailable.");
+        let program = this.builderProgram.getProgram();
+        if (hologram) {
+            // The edit host deliberately hides sources and may serve shadow declarations.
+            // Ask about the disk file, its real imports and the ambient roots in isolation.
+            // Never unveil a file or replace the builder used for the next transaction.
+            const host = createProjectHost(this.compilerOptions, {
+                ...ts.sys, getCurrentDirectory: () => this.projectRoot,
+                realpath: name => this.links.placeOf(name),
+            });
+            program = ts.createProgram([...this.rootNames, posixPath], this.compilerOptions, host);
+        }
         const sourceFile = program.getSourceFile(posixPath);
-        if (!sourceFile) return null;
+        if (!sourceFile) throw new Error("File unavailable in the TypeScript program.");
+        const checker = program.getTypeChecker();
 
         const unalias = (s: ts.Symbol): ts.Symbol =>
             s.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s;

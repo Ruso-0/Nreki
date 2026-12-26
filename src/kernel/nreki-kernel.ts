@@ -2847,7 +2847,7 @@ export class NrekiKernel {
     public getTypeShape(targetFile: string, symbolName: string): string | null {
         if (!this.booted) throw new Error("Kernel not booted.");
         const posixPath = this.resolvePosixPath(targetFile);
-        return this.tsBackend.getTypeShape(posixPath, symbolName);
+        return this.tsBackend.getTypeShape(posixPath, symbolName, this.mode === "hologram");
     }
 
     /** Files staged in the VFS. Read by tests only. */
