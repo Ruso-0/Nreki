@@ -26,7 +26,7 @@
 import fs from "fs";
 import path from "path";
 import type { RouterDependencies } from "../router.js";
-import type { OtherConfigImpact } from "../kernel/other-configs.js";
+import { OtherConfigScanner, type OtherConfigImpact } from "../kernel/other-configs.js";
 import type { NrekiStructuredError } from "../kernel/types.js";
 import { ensureKernelBooted } from "../handlers/code/kernel-bridge.js";
 import { explicitAnyMessage, findNewAnys } from "../utils/any-guard.js";
@@ -382,7 +382,15 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
         lines.push("NREKI: the errors it reported are fixed.");
     }
     if (session.startupNotice) lines.push(session.startupNotice);
-    const unsaid = review.unchecked.filter(rel => !session.saidUnchecked.has(rel));
+    // JavaScript outside every config is intentionally syntax-only. This applies to importers too.
+    let selected: ((file: string) => boolean) | undefined;
+    const unsaid = review.unchecked.filter(rel => {
+        if (session.saidUnchecked.has(rel)) return false;
+        if (/\.[cm]?jsx?$/i.test(rel) === false) return true;
+        const root = deps.engine.getProjectRoot();
+        selected ??= new OtherConfigScanner(root).projectSelection();
+        return selected(path.resolve(root, rel));
+    });
     if (unsaid.length > 0) {
         for (const rel of unsaid) session.saidUnchecked.add(rel);
         lines.push(`NREKI did not check the types of ${names(unsaid)}: files outside this project's root tsconfig (a package or the tests with their own), ` +

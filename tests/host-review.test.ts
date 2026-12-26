@@ -137,3 +137,66 @@ describe("native review while the compiler cannot start", () => {
         expect(boot).toHaveBeenCalledTimes(1);
     });
 });
+
+describe("JavaScript coverage notices", () => {
+    const js = "export const size = 1;\n";
+    const next = js.replace("1", "2");
+
+    it("omits files outside every config, including importers, and still names excluded TypeScript", async () => {
+        const s = fixture({
+            "scripts/build.mjs": js, "eslint.config.js": js, "src/also.js": js, "tools/loose.ts": before,
+            "tests/tsconfig.json": config, "tests/src/job.test.ts": before,
+        });
+        for (const file of ["scripts/build.mjs", "eslint.config.js", "src/also.js"]) {
+            await s.edit(file, next);
+            expect(await s.batch()).toBe("");
+        }
+        vi.spyOn(s.kernel, "findTypeScriptImporters").mockResolvedValue(["scripts/build.mjs", "tools/loose.ts"]);
+        await s.edit("src/a.ts", "export const size = 'new';\n");
+        const answer = await s.batch();
+        expect(answer).toContain("loose.ts");
+        expect(answer).not.toContain("build.mjs");
+        await s.edit("tests/src/job.test.ts", wrong);
+        expect(await s.batch()).toContain("job.test.ts");
+    });
+
+    it("finds named configs, including one in a sibling folder, and respects Flow and excludes", async () => {
+        const flow = "// @flow\n";
+        const compilerOptions = { allowJs: true, checkJs: true };
+        const s = fixture({
+            "tsconfig.js.json": JSON.stringify({ compilerOptions, include: ["scripts"], exclude: ["scripts/skip.js"] }),
+            "checks/tsconfig.tools.json": JSON.stringify({ compilerOptions, include: ["../tools"] }),
+            "scripts/clean.mjs": js, "scripts/skip.js": js, "scripts/flow.js": flow + js, "tools/note.cjs": js,
+        });
+        await s.edit("scripts/clean.mjs", next);
+        await s.edit("tools/note.cjs", next);
+        await s.edit("scripts/flow.js", flow + next);
+        await s.edit("scripts/skip.js", next);
+        const answer = await s.batch();
+        expect(answer).toContain("clean.mjs");
+        expect(answer).toContain("note.cjs");
+        expect(answer).not.toContain("flow.js");
+        expect(answer).not.toContain("skip.js");
+    });
+
+    it("treats unchecked JavaScript inside a config differently from scripts its include leaves out", async () => {
+        const s = fixture({
+            "tsconfig.json": JSON.stringify({ compilerOptions: { allowJs: true }, include: ["src"] }),
+            "src/also.js": js, "tools/skip.js": js,
+        });
+        await s.edit("src/also.js", next);
+        await s.edit("tools/skip.js", next);
+        const answer = await s.batch();
+        expect(answer).toContain("also.js");
+        expect(answer).not.toContain("skip.js");
+    });
+
+    it("does not report a script outside the program even when checkJs is enabled", async () => {
+        const s = fixture({
+            "tsconfig.json": JSON.stringify({ compilerOptions: { allowJs: true, checkJs: true }, include: ["src"] }),
+            "tools/skip.js": js,
+        });
+        await s.edit("tools/skip.js", next);
+        expect(await s.batch()).toBe("");
+    });
+});
