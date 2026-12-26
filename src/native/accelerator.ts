@@ -50,8 +50,8 @@ interface NativeBinding {
 /** What an addon has. One built for another NREKI version may lack any of it. */
 export type Addon = Partial<NativeBinding>;
 
-const isBinding = (addon: Addon): addon is NativeBinding =>
-    typeof addon.abiVersion === "function" && typeof addon.RegexScanner === "function" && typeof addon.dotTopK === "function";
+const isBinding = (addon: Addon | null): addon is NativeBinding =>
+    typeof addon?.abiVersion === "function" && typeof addon.RegexScanner === "function" && typeof addon.dotTopK === "function";
 
 /** The addon's file name for this platform, as napi-rs names it. */
 export function addonFileName(platform: string = process.platform, arch: string = process.arch): string {
@@ -81,9 +81,9 @@ function loadBinding(): NativeBinding | null {
     } catch {
         return null; // not built for this platform
     }
-    let mod: Addon;
+    let mod: Addon | null;
     try {
-        const load: (addon: string) => Addon = createRequire(import.meta.url);
+        const load: (addon: string) => Addon | null = createRequire(import.meta.url);
         mod = load(file);
     } catch (err) {
         logger.warn(`Native accelerator ${file} failed to load (JavaScript runs): ${messageOf(err)}`);
