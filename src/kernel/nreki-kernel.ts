@@ -769,6 +769,12 @@ export class NrekiKernel {
         });
     }
 
+    /** Whether the files that import the edited ones go by the same tsconfig, and were held to all that it forbids. */
+    public goByConfigsOf(edited: string[], importers: string[]): boolean {
+        const inFull = (files: string[]): string[] => files.map(file => this.resolvePosixPath(file));
+        return this.tsBackend.goByConfigsOf(inFull(edited), inFull(importers));
+    }
+
     /** The tsconfig the TypeScript program was built from (project-relative POSIX), if any. */
     public getValidatedConfigName(): string | undefined {
         return this.booted ? this.tsBackend.validatedConfigName() : undefined;

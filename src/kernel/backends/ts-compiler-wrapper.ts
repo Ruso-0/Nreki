@@ -1724,6 +1724,15 @@ export class TsCompilerWrapper {
         return top === undefined ? undefined : this.configs.configOf(file, top, brings);
     }
 
+    /** Whether some files go by the same configs as the edited ones. Those of others are not held to all that theirs forbids. */
+    public goByConfigsOf(edited: readonly string[], files: readonly string[]): boolean {
+        const brings = (): boolean => false;
+        const configOf = (file: string): string | undefined =>
+            (this.configFile ? this.configs.configOf(file, this.projectRoot, brings) : this.judgeBelow(file, brings))?.file;
+        const own = new Set(edited.map(configOf));
+        return files.every(file => own.has(configOf(file)));
+    }
+
     /**
      * Whether an error says that a file is outside `rootDir`, or in no list, and the file is of a project that the config
      * references. These programs read its sources. TypeScript reads what it emits, and does not say it.

@@ -158,6 +158,8 @@ interface Review {
     importers: number;
     /** Files of a typed language the checker could not cover: edited ones, and importers of a changed API. */
     unchecked: string[];
+    /** Whether some of the importers are of another package, whose tsconfig was not asked about them. */
+    ofOthers: boolean;
     /** Files beyond the importers can break: a re-export, an inferred type, a global, a file that entered the program. */
     reachesFurther: boolean;
 }
@@ -165,7 +167,7 @@ interface Review {
 /** New errors of `edits` (project-relative file, its earlier text) as they are on disk now; `whole`: in any file of the program. */
 async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readonly [string, string | null]>, whole = false): Promise<Review> {
     const root = deps.engine.getProjectRoot();
-    const review: Review = { errors: [], checked: [], importers: 0, unchecked: [], reachesFurther: false };
+    const review: Review = { errors: [], checked: [], importers: 0, unchecked: [], ofOthers: false, reachesFurther: false };
     const typed: Array<{ targetFile: string; before: string | null }> = [];
     const usable = !!deps.kernel && deps.nrekiMode !== "syntax" && await ensureKernelBooted(deps);
     for (const [rel, before] of edits) {
@@ -214,6 +216,7 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
     }
     result ??= await kernel.reviewAppliedEdits(typed);
     review.importers = covered.length;
+    review.ofOthers = !kernel.goByConfigsOf(review.checked, covered);
     review.errors.push(...(result.structured ?? []).map(e => ({ ...e, file: path.relative(root, path.resolve(root, e.file)).replace(/\\/g, "/") })));
     // A weakened exported type is refused by batch_edit (TTRD): here it is an error too.
     const anyIn = new Set(review.errors.filter(e => e.code === "any" || e.code === "unsafe unknown").map(e => e.file));
@@ -301,9 +304,10 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
         lines.push(hadOpen ? `NREKI: the errors it reported are fixed (${scope} type-check).`
             : `NREKI type-checked the edit in memory (${scope}): no new errors.`);
         // Said once. In the first trial the agent made six requests trying to run a tsc it did not need.
-        // tsc cannot be skipped for part of a change: the advice only when nothing it was given went unchecked.
+        // tsc cannot be skipped for part of a change: the advice only when nothing it was given went unchecked, or was
+        // checked without the rules of its own package.
         if (!session.explained) lines.push("It does this after every Edit or Write and only speaks when one breaks something" +
-            (review.unchecked.length === 0 ? ", so do not run tsc for them." : "."));
+            (review.unchecked.length === 0 && !review.ofOthers ? ", so do not run tsc for them." : "."));
         session.explained = true;
     } else if (found.size === 0 && hadOpen) {
         lines.push("NREKI: the errors it reported are fixed.");

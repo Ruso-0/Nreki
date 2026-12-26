@@ -121,6 +121,19 @@ describe("native edits are type-checked without a tool call", () => {
         expect(said).not.toContain("do not run tsc");
     });
 
+    it.each<[string, Record<string, string>]>([["with a tsconfig at the root", { "tsconfig.json": TSCONFIG.replace('["src"]', '["packages"]') }], ["without one", {}]])(
+        "does not advise against tsc when another package uses what changed, %s", async (_what, root) => {
+            const files = { ...root, "packages/a/tsconfig.json": TSCONFIG, "packages/a/src/price.ts": PRICE, "packages/a/src/cart.ts": CART };
+            const change = async (more: Record<string, string>): Promise<string> => {
+                const s = await session({ ...files, ...more });
+                await s.edit("packages/a/src/price.ts", "unit: number)", "unit: number, count?: number)");
+                return s.batch();
+            };
+            expect(await change({})).toContain("price.ts and 1 file(s) that import them): no new errors. It does this after every Edit or Write and only speaks when one breaks something, so do not run tsc for them.");
+            const uses = 'import { quoteCents } from "../../a/src/price";\nexport const rate: number = quoteCents(3);\n';
+            expect(await change({ "packages/b/tsconfig.json": TSCONFIG, "packages/b/src/rate.ts": uses })).toContain("price.ts and 2 file(s) that import them): no new errors. It does this after every Edit or Write and only speaks when one breaks something.");
+        });
+
     it("names each file of another tsconfig once, also one edited later", async () => {
         const s = await session({
             "tsconfig.json": JSON.stringify({ files: [], references: [{ path: "./packages/a" }] }),
