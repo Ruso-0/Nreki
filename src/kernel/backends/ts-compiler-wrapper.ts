@@ -256,7 +256,7 @@ import { toPosix as toPosixUtil } from "../../utils/to-posix.js";
 import { isFlowSource } from "../../utils/syntax-second-opinion.js";
 import { logger } from "../../utils/logger.js";
 import {
-    configOf, createProjectHost, defaultLibrary, haveOwnConfig, inNewPackages, isNamedBy, readProjectConfig, selects, type ProjectConfig,
+    createProjectHost, defaultLibrary, haveOwnConfig, inNewPackages, ProjectConfigs, readProjectConfig, type ProjectConfig,
 } from "../project-config.js";
 import { OtherConfigScanner, type OtherConfigImpact } from "../other-configs.js";
 
@@ -473,6 +473,7 @@ export class TsCompilerWrapper {
     private judges: { judge: Judge; backend: TsCompilerWrapper; asked?: { old: ts.Program; now: ts.Program } }[] = [];
     /** What the programs of the other configs read of the installed packages, the same for all. */
     private installed = new InstalledFiles();
+    private readonly configs = new ProjectConfigs();
     public implicitJsMode = false;
     public projectRoot = "";
     private dtsBaseline = new TsErrorBaseline("");
@@ -651,7 +652,7 @@ export class TsCompilerWrapper {
             return false;
         }
         if (!treatAsExisting) return false;
-        try { return selects(this.configFile, this.configBase, posixPath); } catch { return false; }
+        try { return this.configs.selects(this.configFile, posixPath); } catch { return false; }
     }
 
     /** The config of the project, if it has to be read again. */
@@ -880,6 +881,7 @@ export class TsCompilerWrapper {
         // Between edits, two of them: the one of the edited file, and the one of who imports it.
         this.judges = this.judges.slice(0, 2).map(known => ({ ...known, asked: undefined }));
         this.installed.readAgain();
+        this.configs.readAgain();
         this.builderProgram = from;
         if (this.implicitJsMode) {
             const hasTsRoot = Array.from(this.rootNames).some(f => /\.(?:d\.ts|d\.mts|d\.cts|tsx?|mts|cts)$/i.test(f));
@@ -1679,9 +1681,9 @@ export class TsCompilerWrapper {
             const judge = this.judgeBelow(file);
             return judge ? [judge] : [];
         }
-        const project: Judge = { file: configFile, base: configBase, governs: true }, isNamed = isNamedBy(configFile, file);
+        const project: Judge = { file: configFile, base: configBase, governs: true }, isNamed = this.configs.isNamedBy(configFile, file);
         if (isNamed && !this.hasAllTypes) return [];
-        const own = configOf(file, this.projectRoot);
+        const own = this.configs.configOf(file, this.projectRoot);
         // Nobody does: the options that the project writes, and not what it leaves out.
         if (own === undefined) return this.config?.assumesNew ? [{ ...project, governs: false }] : [];
         if (path.relative(path.resolve(configFile), own) === "") return this.hasAllTypes ? [project] : [];
@@ -1704,7 +1706,7 @@ export class TsCompilerWrapper {
                 break;
             }
         }
-        const own = top && configOf(file, top), config = own ?? (top && nearest);
+        const own = top && this.configs.configOf(file, top), config = own ?? (top && nearest);
         return config ? { file: config, base: path.dirname(config), governs: own !== undefined } : undefined;
     }
 
@@ -1811,7 +1813,7 @@ export class TsCompilerWrapper {
         const selected = config.fileNames.map(name => this.toPosix(path.resolve(base, name)));
         const roots = [...new Set([
             ...selected.length > 1000 ? selected.filter(name => /\.d\.[cm]?ts$/i.test(name)) : selected,
-            ...files, ...[...before.keys()].filter(name => !ts.sys.fileExists(name) && selects(file, base, name)),
+            ...files, ...[...before.keys()].filter(name => !ts.sys.fileExists(name) && this.configs.selects(file, name)),
         ])];
         const read: ReadHost = {
             readFile: name => this.installed.read(name, file => this.host.readFile(file)), fileExists: name => this.host.fileExists(name),

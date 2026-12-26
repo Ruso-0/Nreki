@@ -1,12 +1,12 @@
 /** Projects written for TypeScript 6 or 7, checked by the TypeScript 5 inside NREKI. */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as ts from "typescript";
 import { standaloneContractError } from "../src/kernel/backends/ts-compiler-wrapper.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
-import { configOf, createProjectHost, readProjectConfig, selects } from "../src/kernel/project-config.js";
+import { createProjectHost, ProjectConfigs, readProjectConfig } from "../src/kernel/project-config.js";
 
 const folders: string[] = [];
 /** The kernels of `saysOf`, by mode and folder, until a file is written: each one reads the libraries of TypeScript. */
@@ -396,7 +396,7 @@ describe("a file that is not of the config of the project", () => {
             "inside/packages/a/tsconfig.json": config({}, { exclude: ["src/made"] }), "inside/packages/a/tsconfig.lib.json": config({}, { include: ["lib"] }),
         });
         const root = path.join(outside, "inside");
-        const said = (file: string): string | undefined => configOf(path.join(root, file), root)?.slice(root.length + 1).replaceAll("\\", "/");
+        const said = (file: string): string | undefined => new ProjectConfigs().configOf(path.join(root, file), root)?.slice(root.length + 1).replaceAll("\\", "/");
         expect(["src/a.ts", "packages/a/src/b.ts", "packages/a/lib/b.ts"].map(said)).toEqual(["tsconfig.json", "packages/a/tsconfig.json", "packages/a/tsconfig.lib.json"]);
         expect(["scripts/a.ts", "packages/a/src/made/b.ts", "packages/a/b.ts"].map(said)).toEqual([undefined, undefined, undefined]);
     });
@@ -407,7 +407,7 @@ describe("a file that is not of the config of the project", () => {
             ".made/tsconfig.app.json": config({ types: ["one"] }, { include: ["./all.d.ts", "../app/**/*"] }), ".made/all.d.ts": "declare const made: 1;\n",
             ".made/server/tsconfig.json": config({}, { include: ["../../server"] }), "app/b.ts": "export {};\n", "server/b.ts": "export {};\n", ...TYPES,
         });
-        const said = (file: string): string | undefined => configOf(path.join(root, file), root)?.slice(root.length + 1).replaceAll("\\", "/");
+        const said = (file: string): string | undefined => new ProjectConfigs().configOf(path.join(root, file), root)?.slice(root.length + 1).replaceAll("\\", "/");
         expect(["app/b.ts", "app/not/yet.ts", "server/b.ts", "src/a.ts"].map(said)).toEqual([".made/tsconfig.app.json", ".made/tsconfig.app.json", ".made/server/tsconfig.json", undefined]);
         write(root, { "tsconfig.more.json": '{"files":[],"references":1}', "app/tsconfig.json": '{"files":[],"references":1}' });
         expect(said("app/b.ts")).toBe(".made/tsconfig.app.json");
@@ -444,20 +444,22 @@ describe("a file that is not of the config of the project", () => {
     it("is selected as TypeScript does, there or not yet", () => {
         const files = [
             "src/a.ts", "src/b.tsx", "src/c.js", "src/d.d.ts", "src/a.test.ts", "src/data.json", "src/made/e.ts", "src/.hidden/f.ts", "src/deep/er/g.mts",
-            "h.ts", "out/i.ts", "node_modules/pkg/j.ts", "bower_components/k.ts", "../shared/l.ts",
+            "h.ts", "out/i.ts", "node_modules/pkg/j.ts", "bower_components/k.ts", "../shared/l.ts", "src/lib.min.js", "src/__tests__/m.ts", "src/__tests__/deep/n.ts",
+            "src/(group)/o.ts", "src/both.js", "src/both.d.ts",
         ];
         const root = path.join(project({}), "inside"), at = (name: string): string => path.join(root, name), file = at("tsconfig.json");
         const options = (compilerOptions: Record<string, string | boolean>, extra: Record<string, string[]> = {}): string => JSON.stringify({ compilerOptions, ...extra });
         const configs = [
             "{}", ...[["src"], ["src/"], ["./src"], ["src/**/*"], ["src/*"], ["src/*.ts"], ["src/?.ts"], ["**/*.test.ts"], ["../shared", "src/made"], ["src/a.ts"], ["."], ["**/deep/**/*"], ["src/data.json", "src/*.json"], ["node_modules/pkg"], ["node_modules/**/*", "h.ts"]]
                 .map(include => JSON.stringify({ include })),
-            ...[["src/made"], ["src/made/"], ["**/*.test.ts"], ["./src/deep", "**/made"], ["src/*/e.ts"], []].map(exclude => JSON.stringify({ include: ["src"], exclude })),
+            ...[["src/made"], ["src/made/"], ["**/*.test.ts"], ["./src/deep", "**/made"], ["src/*/e.ts"], [], ["src/**/__tests__/*"], ["**/deep/*"], ["src/*"], ["src/d*"], ["src/(group)/**"]].map(exclude => JSON.stringify({ include: ["src"], exclude })),
+            ...[["src/*.js"], ["src/lib.*"], ["src/*.min.js"], ["src"], ["src/(group)"]].map(include => options({ allowJs: true }, { include })),
             '{"files":["src/a.ts","src/not.ts"]}', '{"files":["src/made/e.ts"],"include":["src/*"]}', options({ allowJs: true }), options({ outDir: "out" }), options({ outDir: "out", declarationDir: "src/made" }),
             options({ resolveJsonModule: true }, { include: ["src", "src/*.json"] }), "{ not json",
         ];
         const answers = (): string[] => configs.map(text => {
             write(root, { "tsconfig.json": text });
-            return `${text}: ${files.filter(name => selects(file, root, at(name))).join(" ")}`;
+            return `${text}: ${files.filter(name => new ProjectConfigs().selects(file, at(name))).join(" ")}`;
         });
         write(root, Object.fromEntries(files.map(name => [name, name.endsWith("json") ? "{}" : "export {};\n"])));
         const expected = configs.map(text => {
@@ -468,6 +470,24 @@ describe("a file that is not of the config of the project", () => {
         expect(answers()).toEqual(expected);
         for (const name of files) fs.rmSync(at(name));
         expect(answers()).toEqual(expected);
+    });
+
+    it("is read once for all the files of an edit, and again for the next one", () => {
+        const root = project({ "tsconfig.json": '{"extends":"./base.json","files":[],"references":[{"path":"./tsconfig.app.json"}]}', "base.json": "{}", "tsconfig.app.json": config({}) });
+        const configs = new ProjectConfigs(), read = vi.spyOn(ts.sys, "readFile");
+        const said = (): (string | undefined)[] => ["src/a.ts", "src/b.ts", "src/deep/c.ts", "lib/d.ts"].map(file => configs.configOf(path.join(root, file), root)).map(found => found && path.basename(found));
+        const times = (): number[] => ["tsconfig.json", "base.json", "tsconfig.app.json"].map(name => read.mock.calls.filter(([file]) => path.resolve(file) === path.join(root, name)).length);
+        try {
+            expect([said(), times()]).toEqual([["tsconfig.app.json", "tsconfig.app.json", "tsconfig.app.json", undefined], [1, 1, 1]]);
+            configs.readAgain();
+            expect([said(), times()]).toEqual([["tsconfig.app.json", "tsconfig.app.json", "tsconfig.app.json", undefined], [2, 2, 2]]);
+            write(root, { "tsconfig.app.json": config({}, { include: ["lib"] }) });
+            expect(said()).toEqual(["tsconfig.app.json", "tsconfig.app.json", "tsconfig.app.json", undefined]);
+            configs.readAgain();
+            expect(said()).toEqual([undefined, undefined, undefined, "tsconfig.app.json"]);
+        } finally {
+            read.mockRestore();
+        }
     });
 });
 
