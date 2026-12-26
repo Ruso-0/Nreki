@@ -2309,13 +2309,13 @@ export class TsCompilerWrapper {
     // REMOVED (NREKI-GAR-04): fixMissingProperties — fabricates values for missing
     // required fields (0, "", false, and `throw new Error("Function not implemented.")`
     // for methods): it compiles and silently changes business data.
-    // KEPT: fixPromiseResolve only adds a `<void>` type argument; fixAddOverrideModifier
-    // only adds the `override` keyword. Neither changes runtime behavior.
+    // The same TS action also offers to remove an override or widen an explicit
+    // Promise<T> to Promise<T | void>. Only accept the two missing annotations.
     private static readonly SAFE_FIXES = new Set([
         "import",
         "fixMissingImport",
-        "fixPromiseResolve",
-        "fixAddOverrideModifier",
+        "addVoidToPromise",
+        "fixOverrideModifier",
     ]);
 
     async getAutoFixes(filePath: string, error: NrekiStructuredError): Promise<BackendFix[]> {
@@ -2372,6 +2372,13 @@ export class TsCompilerWrapper {
         const results: BackendFix[] = [];
         for (const fix of tsFixes) {
             if (!TsCompilerWrapper.SAFE_FIXES.has(fix.fixName)) continue;
+            if (fix.fixName === "fixOverrideModifier" || fix.fixName === "addVoidToPromise") {
+                const insert = fix.fixName === "fixOverrideModifier" ? "override" : "<void>";
+                const [file] = fix.changes;
+                if (fix.changes.length !== 1 || this.toPosix(file.fileName) !== posixPath ||
+                    file.textChanges.length !== 1 || file.textChanges[0].span.length !== 0 ||
+                    file.textChanges[0].newText.trim() !== insert) continue;
+            }
             if (ambiguousImport && fix.fixName === "import") continue;
 
             results.push({
