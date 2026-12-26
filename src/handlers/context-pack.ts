@@ -915,6 +915,7 @@ function chunkLocation(c: ChunkRecord): string {
 /** Lines listed per literal term, and literal terms per task. */
 const LITERAL_LINES_MAX = 40;
 const LITERAL_TERMS_MAX = 3;
+interface LiteralMention { head: string; full: string; short: string }
 const RENAME_VERB = new RegExp(
     "(?:^|[^\\p{L}])(?:rename|replace|change|cambiar|cambia|cambie|cambiá|reemplazar|reemplaza|reemplace|" +
     "renombrar|renombra|renombre|sustituir|sustituye|sustituya)\\s+" +
@@ -932,10 +933,10 @@ const RENAME_VERB = new RegExp(
  */
 export function extractLiteralTerms(task: string): string[] {
     const terms: string[] = [];
-    const add = (t: string) => {
+    const add = (t: string, explicit = false) => {
         const term = t.trim();
         if (term.length < 3 || term.length > 60) return;
-        if (GENERIC_WORDS.has(term.toLowerCase()) || TASK_WORDS.has(term.toLowerCase())) return;
+        if (!explicit && (GENERIC_WORDS.has(term.toLowerCase()) || TASK_WORDS.has(term.toLowerCase()))) return;
         if (!terms.some(x => x.toLowerCase() === term.toLowerCase())) terms.push(term);
     };
     // A quoted value in a bug report ('"status" is "pending" instead of "paid"')
@@ -946,7 +947,7 @@ export function extractLiteralTerms(task: string): string[] {
     const asksForTextChange = RENAME_VERB.test(task) || TEXT_CHANGE.test(task);
     RENAME_VERB.lastIndex = 0;
     const distinctive = (t: string) => /[\p{Lu}\d\s]|[^\x20-\x7e]/u.test(t);
-    const quoted = (t: string) => { if (asksForTextChange || distinctive(t)) add(t); };
+    const quoted = (t: string) => { if (asksForTextChange || distinctive(t)) add(t, asksForTextChange); };
     for (const m of task.matchAll(/["“«]([^"”»\n]{3,60})["”»]/g)) quoted(m[1]);
     for (const m of task.matchAll(/(?<![\p{L}\p{N}])'([^'\n]{3,60})'(?![\p{L}\p{N}])/gu)) quoted(m[1]);
     for (const m of task.matchAll(RENAME_VERB)) if (/\p{Lu}|\d/u.test(m[1])) add(m[1]);
@@ -964,10 +965,12 @@ const TEXT_CHANGE = /\b(?:should (?:say|read|show)|must (?:say|read|show))\b|deb
  */
 async function literalMentions(
     engine: NrekiEngine, root: string, term: string, inScope: (file: string) => boolean, scopePath?: string,
-): Promise<{ full: string; short: string } | null> {
-    const hits = await engine.fastGrep(term, 400, { ignoreCase: true, scopePath });
+): Promise<LiteralMention | null> {
+    const remaining = new Map<string, Set<number>>();
+    const hits = await engine.fastGrep(term, 400, { ignoreCase: true, scopePath, accepts: inScope, text: true, tally: { lines: remaining } });
     const anyCase = new RegExp(escapeRegExp(term), "i");
     const byFile = new Map<string, Set<number>>();
+    for (const [file, lines] of remaining) byFile.set(relOf(root, file), lines);
     for (const h of hits) {
         if (!inScope(h.path)) continue;
         const rel = relOf(root, h.path);
@@ -992,12 +995,13 @@ async function literalMentions(
         shown.push(`${rel}:${sorted.map(l => `L${l}`).join(",")}${sorted.length < lines.size ? ",…" : ""}`);
     }
     const more = listed < total
-        ? ` … (${total - listed} more: fast_grep query:"${term}" ignore_case:true lists every line)`
+        ? ` … (${total - listed} more: fast_grep query:"${term}" ignore_case:true for a preview)`
         : "";
     const head = `"${term}" (any case): ${total} line(s) in ${files.length} file(s)`;
     return {
+        head,
         full: `${head} — ${shown.join("; ")}${more}`,
-        short: `${head}: fast_grep query:"${term}" ignore_case:true lists them`,
+        short: `${head}: fast_grep query:"${term}" ignore_case:true for a preview`,
     };
 }
 
@@ -1378,6 +1382,16 @@ async function completeContext(
     const shownBodies = new Map<string, string>();
     let hasPartialBlocks = false, hides = false;
     const literalTerms = extractLiteralTerms(task);
+    // The totals must survive even if the final budget drops a whole row of
+    // locations. Reserve them before admitting code covered by a read receipt.
+    const literalCounts: LiteralMention[] = [];
+    for (const term of literalTerms) {
+        const mention = await literalMentions(engine, root, term, inScope, target.scopePath);
+        if (mention) literalCounts.push(mention);
+    }
+    const literalHeads = literalCounts.map(mention => mention.head);
+    const reserved = strict && literalCounts.length ? estimateTokens(literalHeads.join("\n")) + 1 : 0;
+    used += reserved;
     const preferImplementation = !schemaIntent.test(task) &&
         kept.some(p => p.chunk.node_type === "func" || p.chunk.node_type === "method");
     const excerptTerms = [...new Set([...literalTerms, ...strong.filter(term => !capitalized.includes(term))])];
@@ -1666,9 +1680,8 @@ async function completeContext(
     // Text the task asks to change wherever it appears: every line holding it, any
     // case, within token_budget (over it, one line saying where to get the list).
     const literals: string[] = [];
-    for (const term of literalTerms) {
-        const mention = await literalMentions(engine, root, term, inScope, target.scopePath);
-        if (!mention) continue;
+    used -= reserved;
+    for (const mention of literalCounts) {
         const fullCost = estimateTokens(mention.full) + 1;
         const line = used + fullCost <= budget || (blocks.length === 0 && literals.length === 0) ? mention.full : mention.short;
         used += estimateTokens(line) + 1;
@@ -1763,6 +1776,7 @@ async function completeContext(
     if (fallbackNotice) parts.push(fallbackNotice);
     const firstNote = parts.length;
     if (occurrences.length > 0) parts.push(occurrences.join("\n"));
+    const literalIndex = parts.length;
     if (literals.length > 0) parts.push(literals.join("\n"));
     if (pointers.length > 0) parts.push(`over budget, not shown: ${pointers.join("; ")}`);
     // Say which issues have no evidence, instead of a package that reads as complete.
@@ -1794,7 +1808,9 @@ async function completeContext(
     if (strict && tokens > budget && firstNote < afterNotes) {
         // Long lists of field locations, literals and unresolved symbols may overflow the
         // estimate. Keep source and receipts intact. Admit only complete rows of notes.
-        const notes = parts.slice(firstNote, afterNotes).join("\n").split("\n");
+        const notes = parts.slice(firstNote, afterNotes).flatMap((part, i) =>
+            literals.length && firstNote + i === literalIndex ? [] : part.split("\n"));
+        notes.unshift(...literalHeads);
         const base = ["context: partial coverage (notes omitted to fit budget)", ...parts.slice(1, firstNote)];
         const tail = parts.slice(afterNotes);
         let left = 0, right = notes.length;

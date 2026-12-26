@@ -12,6 +12,8 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { NrekiEngine } from "../src/engine.js";
+import { handleContext } from "../src/handlers/context-pack.js";
+import { RegexExecutionTimeout } from "../src/utils/regex-worker.js";
 import { handleFastGrep, handlePrepareRefactor, handleReferences } from "../src/handlers/navigate.js";
 import { estimateTokens } from "../src/utils/token-estimator.js";
 import type { NavigateParams, RouterDependencies } from "../src/router.js";
@@ -21,6 +23,7 @@ const cleanups: Array<() => void> = [];
 const engines: NrekiEngine[] = [];
 afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     for (let engine = engines.pop(); engine; engine = engines.pop()) { try { engine.shutdown(); } catch { /* closed */ } }
     for (let clean = cleanups.pop(); clean; clean = cleanups.pop()) clean();
 });
@@ -43,6 +46,131 @@ const grep = async (deps: RouterDependencies, query: string, extra: Partial<Navi
     textOf(await handleFastGrep({ action: "fast_grep", query, ...extra }, deps));
 const escape = (q: string) => q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const lines = (t: string) => [...t.matchAll(/(\S+) :: \S+ \(L(\d+)\)/g)].map(m => `${m[1]}:${m[2]}`).sort();
+
+describe("totals beyond the preview", () => {
+    it("counts each physical line once across chunks, files, filters and alternatives", async () => {
+        const { deps } = await indexedDeps({
+            "src/a.ts": "export const a = 'needle needle';\nexport const b = 'needle';\nexport const c = 'other';\n",
+            "src/b.ts": "export const d = 'NEEDLE';\nexport const e = 'needle other';\n",
+            "src/z.md": "needle\nneedle\n",
+            "outside.ts": "export const ignored = 'needle';\n",
+        });
+        const options = { path: "src", limit: 1 };
+        for (const regex of [false, true]) {
+            const text = await grep(deps, regex ? "nee[d]le" : "needle", { ...options, regex });
+            expect(text).toContain("Found 5 match(es)");
+            expect(text).toContain("src/z.md (2)");
+            expect(text).toContain("4 more match(es)");
+            expect(await grep(deps, "needle", { ...options, regex, glob: "**/*.ts", ignore_case: true })).toContain("Found 4 match(es)");
+        }
+        expect(await grep(deps, "needle|other", options)).toContain("Found 6 match(es)");
+    });
+
+    it("counts a quoted keyword in context even after 400 chunks", async () => {
+        const code = Array.from({ length: 420 }, (_, i) => `export function f${i}() { return ${i}; }\n`).join("");
+        const { deps } = await indexedDeps({ "src/many.ts": code });
+        const text = textOf(await handleContext({ action: "context", query: 'cambia el texto "return" por "otro" en toda la app' }, deps));
+        expect(text).toContain('"return" (any case): 420 line(s) in 1 file(s)');
+        expect(text).not.toContain("lists every line");
+        expect(await grep(deps, "return")).toContain("Found 420 match(es)");
+    });
+
+    it("includes declarations and documentation in the same scope as fast_grep", async () => {
+        const { deps } = await indexedDeps({
+            "src/lib.ts": "export const ticket = 'Awaitable';\n",
+            "src/lib.d.ts": "export type Awaitable = string;\n",
+            "src/help.md": "an awaitable\n",
+            "outside.md": "Awaitable\n",
+        });
+        const text = textOf(await handleContext({ action: "context", path: "src", query: 'rename "Awaitable"' }, deps));
+        expect(text).toContain('"Awaitable" (any case): 3 line(s) in 3 file(s)');
+    });
+
+    it("keeps literal totals when the context budget cannot fit the locations", async () => {
+        const code = Array.from({ length: 110 }, (_, i) => `    const refCount${i} = ${i};\n`).join("");
+        const { deps } = await indexedDeps({ "src/many.ts": `export function measure() {\n${code}}\n` });
+        const text = textOf(await handleContext({ action: "context", query: 'cambia el texto "refCount" por "otro" en toda la app', token_budget: 300 }, deps));
+        expect(text).toContain('"refCount" (any case): 110 line(s) in 1 file(s)');
+        expect(estimateTokens(text)).toBeLessThanOrEqual(300);
+    });
+
+    it("gives only a lower bound if the worker reaches its deadline", async () => {
+        const { engine, deps } = await indexedDeps({ "file.ts": "export const x = 1;\n" });
+        vi.spyOn(engine, "fastGrep").mockRejectedValueOnce(new RegexExecutionTimeout());
+        const text = await grep(deps, "x+", { regex: true });
+        expect(text).toContain("at least 0 match(es)");
+        expect(text).toContain("timeout");
+    });
+
+    it("keeps the completed batches when the next regex batch times out", async () => {
+        const { engine, deps } = await indexedDeps({ "file.ts": "export const token = 1;\n" });
+        vi.spyOn(engine, "fastGrep").mockImplementationOnce(async (_query, _limit, opts) => {
+            if (opts?.tally) opts.tally.interrupted = new RegexExecutionTimeout().message;
+            return [{ path: path.join(engine.getProjectRoot(), "file.ts"), raw_code: "token token", start_line: 1,
+                symbol_name: "token", regex_matches: [{ at: 0, len: 5 }, { at: 6, len: 5 }] }];
+        });
+        const text = await grep(deps, "token", { regex: true });
+        expect(text).toContain("Found at least 1 match(es)");
+        expect(text).toContain("timeout");
+        expect(text).not.toContain("Found 1");
+    });
+
+    it("names all the files in a repeated line even beyond the fortieth", async () => {
+        const { deps } = await indexedDeps(Object.fromEntries(Array.from({ length: 44 }, (_, i) => [`f${i}.md`, "ManyFiles\n"])));
+        const text = await grep(deps, "ManyFiles");
+        expect(text).toContain("Found 44 match(es)");
+        expect(text.match(/f\d+\.md L1/g)).toHaveLength(44);
+    });
+});
+
+describe("compact fast_grep", () => {
+    it("retains every line past the text limit and disambiguates numeric file names", async () => {
+        const { deps } = await indexedDeps({
+            "3.md": "anchor\nanchor\n", "other.md": "anchor\n",
+            "src/a.ts": "export function pick() { return 'anchor'; }\nexport const b = 'anchor';\n",
+        });
+        const normal = await grep(deps, "anchor", { limit: 1 });
+        const count = await grep(deps, "anchor", { group_by: "count" });
+        vi.stubEnv("NREKI_EXP_GREP_COMPACT", "1");
+        const output = await grep(deps, "anchor", { limit: 1 });
+        expect(output).not.toContain("Found ");
+        expect(output).toContain("src/a.ts\n");
+        expect(output).toContain("more lines:\n");
+        expect(output).toContain("./3.md 1,2");
+        expect(output).toContain("other.md 1");
+        expect(output).toContain("src/a.ts 2");
+        const folded = await grep(deps, "ANCHOR", { limit: 1 });
+        expect(folded).toContain("No exact-case match");
+        expect(folded).toContain("other.md 1");
+        expect(folded).toContain("./3.md 1,2");
+        expect(await grep(deps, "anchor", { group_by: "count" })).toBe(count);
+        vi.stubEnv("NREKI_EXP_GREP_COMPACT", "0");
+        expect(await grep(deps, "anchor", { limit: 1 })).toBe(normal);
+    });
+
+    it("redacts every occurrence before sharing a repeated preview, including neighbours", async () => {
+        const secret = "not-a-real-credential-98452";
+        const file = `port: 8012\npassword: ${secret}\nmode: debug\n`;
+        const { deps } = await indexedDeps({ "a/config.yml": file, "b/config.yml": file, "c/config.yml": file });
+        vi.stubEnv("NREKI_EXP_GREP_COMPACT", "1");
+        const password = await grep(deps, "password");
+        expect(password).not.toContain(secret);
+        expect(password.match(/password: <redacted>/g)).toHaveLength(1);
+        expect(password).toContain("= password: <redacted>");
+        for (const name of ["a", "b", "c"]) expect(password).toContain(name + "/config.yml 2");
+        const near = await grep(deps, "port", { context_lines: 1, glob: "b/*.yml" });
+        expect(near).toContain("L2 | password: <redacted>");
+        expect(near).not.toContain(secret);
+    });
+
+    it("keeps symbol spans, regular expressions and multiline locations", async () => {
+        const { deps } = await indexedDeps({ "src/range.ts": "export function first() {\n  return 123;\n}\n" });
+        vi.stubEnv("NREKI_EXP_GREP_COMPACT", "1");
+        const text = await grep(deps, "retur[n]", { regex: true, symbol_ranges: true });
+        expect(text).toContain("2 return 123; [L1-L3]");
+        expect(await grep(deps, "first() {\n  return")).toContain("1 [match spans multiple lines]");
+    });
+});
 
 const FILES: Record<string, string | Buffer> = {
     "src/app.ts": "export const SHARED_WORD = 1; // in code\nexport function app(): number { return SHARED_WORD; }\n",

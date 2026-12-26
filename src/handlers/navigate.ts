@@ -43,7 +43,7 @@ import { findUnreferencedMediaAssets, findWebSelectorReferences, looksLikeWebSel
 import { asError, messageOf } from "../utils/errors.js";
 import type { FastGrepHit } from "../database.js";
 import { present } from "../utils/present.js";
-import type { NrekiEngine } from "../engine.js";
+import type { GrepTally, NrekiEngine } from "../engine.js";
 
 /** Shown once when references lists a word that only appears inside a JS string. */
 const WEAK_JS_REF_NOTE = "[JS?] = the name only appears as a word inside a JS string: it may be data, not a class.";
@@ -73,7 +73,6 @@ const preview = (source: ShownText, from: number, to: number, lead = ""): LinePr
     ({ raw: lead + source.text.slice(from, to), show: () => lead + source.slice(from, to) });
 /** A line repeated this often is printed once, with every location. */
 const FAST_GREP_GROUP_MIN = 3;
-const FAST_GREP_GROUP_FILES = 40;
 /** Definitions shown with their body; the others are listed as locations. */
 const DEFINITION_BODIES = 3;
 
@@ -1415,6 +1414,131 @@ export async function handleFastGrep(
     groupBy ? warming => completeFastGrep(params, engine, root, scopeRel, scopePath, groupBy, warming) : undefined);
 }
 
+interface GrepCoordinate { relPath: string; line: number }
+interface CompactLine extends GrepCoordinate { body: string; name: string; original: string }
+
+function groupGrepRows<T>(rows: readonly T[], keyOf: (row: T) => string): Map<string, T[]> {
+    const grouped = new Map<string, T[]>();
+    for (const row of rows) {
+        const key = keyOf(row);
+        const group = grouped.get(key);
+        if (group) group.push(row);
+        else grouped.set(key, [row]);
+    }
+    return grouped;
+}
+
+const grepDir = (file: string) => file.slice(0, file.lastIndexOf("/") + 1);
+
+/** A directory prefix applies only to the following basenames. A full path
+ * clears it. Escape root files that look like line numbers or other records. */
+function grepPaths(files: Iterable<string>): (file: string) => string {
+    const folders = groupGrepRows([...files], grepDir);
+    let directory = "";
+    return file => {
+        const dir = grepDir(file), name = file.slice(dir.length);
+        if (!dir || (folders.get(dir)?.length ?? 0) < 2 || /^[\d =]/.test(name)) {
+            const escape = (!dir && directory) || /^[\d =]/.test(file);
+            directory = "";
+            return escape ? "./" + file : file;
+        }
+        const prefix = directory === dir ? "" : dir + "\n";
+        directory = dir;
+        return (/^[\d =]/.test(prefix) ? "./" : "") + prefix + name;
+    };
+}
+
+function grepCoordinates(rows: readonly GrepCoordinate[]): string {
+    const files = groupGrepRows(rows, row => row.relPath);
+    const show = grepPaths(files.keys());
+    return [...files].map(([file, lines]) => show(file) + " " + lines.map(h => h.line).join(",") + "\n").join("");
+}
+
+const grepName = (row: CompactLine) => row.relPath + "\0" + row.name;
+
+/** Only masked text can enter a repeated group. A line occurring across
+ * files moves to the end when sharing saves the cost of another path. */
+function renderGrep(rows: readonly CompactLine[], names?: ReadonlySet<string>): string {
+    const byText = groupGrepRows(rows, row => row.body);
+    const byFile = groupGrepRows(rows, row => row.relPath);
+    const shared = new Set<string>();
+    for (const [body, group] of byText) {
+        if (group.length < 3 || body.includes("\n")) continue;
+        const files = new Set(group.map(row => row.relPath));
+        if (files.size < 2) continue;
+        let overhead = files.size + 1 + estimateTokens(body + "\n");
+        for (const file of files) {
+            if (byFile.get(file)?.some(row => row.body !== body)) overhead += estimateTokens(path.posix.basename(file)) + 1;
+        }
+        if (files.size * estimateTokens(" " + body + "\n") > overhead) shared.add(body);
+    }
+    const local = groupGrepRows(rows.filter(row => !shared.has(row.body)), row => row.relPath);
+    const show = grepPaths(local.keys());
+    const name = (row: CompactLine) => !names || names.has(grepName(row)) ? row.name : "";
+    let out = "";
+    for (const [file, lines] of local) {
+        out += show(file) + "\n";
+        let last = "";
+        for (const group of groupGrepRows(lines, row => name(row) + "\0" + row.body).values()) {
+            const current = name(group[0]);
+            if (last !== current) {
+                out += " " + (current === "-" ? "\\-" : current || "-") + "\n";
+                last = current;
+            }
+            out += group.map(row => row.line).join(",") + " " + group[0].body + "\n";
+            if (group[0].body.includes("\n")) last = "\0"; // repeat the symbol after neighbouring lines
+        }
+    }
+    for (const body of shared) out += "= " + body + "\n" + grepCoordinates(byText.get(body) ?? []);
+    return out;
+}
+
+/** Reserve every coordinate first. Pay for names with the difference
+ * between our answer and rg -n. Use the original lines only to price rg. */
+function compactGrep(rows: CompactLine[], extra: GrepCoordinate[], options: boolean, notice: string): string {
+    let budget = 6000 - estimateTokens(notice);
+    const more = (rest: GrepCoordinate[]) => rest.length ? "more lines:\n" + grepCoordinates(rest) : "";
+    const suffix = more(extra);
+    if (estimateTokens(suffix) >= budget) return more([...rows, ...extra]);
+    if (!options) {
+        // Price in batches and stop at the budget. For the unseen tail even
+        // charging only the path and line number gives a conservative bound.
+        let cap = 0;
+        for (let i = 0; i < rows.length && cap < budget; i += 128) {
+            cap += estimateTokens(rows.slice(i, i + 128).map(row => row.relPath + ":" + row.line + ":" + row.original + "\n").join(""));
+        }
+        if (cap < budget && extra.length) cap += estimateTokens(extra.map(row => row.relPath + ":" + row.line + ":\n").join(""));
+        budget = Math.min(budget, cap);
+    }
+    const full = renderGrep(rows) + suffix;
+    if (estimateTokens(full) <= budget) return full;
+    const names = new Set<string>();
+    let answer = renderGrep(rows, names) + suffix;
+    if (estimateTokens(answer) <= budget) {
+        const groups = groupGrepRows(rows.filter(row => row.name), grepName);
+        const ranked = [...groups].map(([key, hits]) => ({
+            key, score: hits.length / estimateTokens(" " + hits[0].name + "\n"),
+        })).sort((a, b) => b.score - a.score);
+        // Only a few names normally need to be dropped. Bound the work for a file
+        // that declares a different short symbol on every line.
+        for (const { key } of ranked.slice(0, 96)) {
+            names.add(key);
+            const candidate = renderGrep(rows, names) + suffix;
+            if (estimateTokens(candidate) <= budget) answer = candidate;
+            else names.delete(key);
+        }
+        return answer;
+    }
+    const prefix = (n: number) => renderGrep(rows.slice(0, n)) + more([...rows.slice(n), ...extra]);
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (estimateTokens(prefix(mid)) <= budget) lo = mid;
+        else hi = mid - 1;
+    }
+    return prefix(lo);
+}
+
 type FastGrepGrouping = "match" | "file" | "count" | undefined;
 /** With `warming` (grouped answers only), it counts only the verified files, and finding
  *  nothing there gives null. */
@@ -1429,7 +1553,8 @@ async function completeFastGrep(
     // A grouped answer counts every hit up to GROUP_BY_HIT_CAP (inventories such as 309 colors
     // across 27 files are whole). One hit more is asked for, so a search that reached the cap is
     // told from one that ended there.
-    const limit = groupBy ? GROUP_BY_HIT_CAP : (explicitLimit ?? 200);
+    const compact = !groupBy && process.env.NREKI_EXP_GREP_COMPACT === "1";
+    const limit = groupBy ? GROUP_BY_HIT_CAP : (explicitLimit ?? (compact ? 2000 : 200));
     const fetchLimit = limit + 1;
     const accepts = grepGlob(root, params.glob);
     let regexFailure: string | undefined;
@@ -1438,15 +1563,17 @@ async function completeFastGrep(
     // index's rules (examined -1: not reported). Every search reads the same files: the largest
     // counts stand.
     const readCoverage = { examined: -1, skipped: 0, text: 0 };
+    const tally: GrepTally = { lines: new Map() };
     const runGrep = async (q: string, ignoreCase: boolean) => {
         const pattern = useRegex ? new RegExp(q, ignoreCase ? "im" : "m") : undefined;
         const coverage = { examined: -1, skipped: 0, text: 0 };
         try {
             // The project's text files NREKI does not index are searched too, after the code.
-            const hits = await navigationStage("searchMs", () => engine.fastGrep(q, fetchLimit, {
+            const hits = await navigationStage("searchMs", () => engine.fastGrep(q, groupBy ? fetchLimit : limit, {
                 ignoreCase, scopePath, regex: useRegex, pattern, ...(warming ? { onlyFiles: warming.files } : {}),
-                text: true, coverage, accepts,
+                text: true, coverage, accepts, tally: groupBy ? undefined : tally,
             }));
+            if (tally.interrupted) regexFailure = tally.interrupted;
             readCoverage.examined = Math.max(readCoverage.examined, coverage.examined);
             readCoverage.skipped = Math.max(readCoverage.skipped, coverage.skipped);
             readCoverage.text = Math.max(readCoverage.text, coverage.text);
@@ -1495,6 +1622,7 @@ async function completeFastGrep(
         const pipeTerms = [...new Set(terms.map(t => t.trim()))];
         if (pipeTerms.length >= 2 && pipeTerms.length <= 12 &&
             pipeTerms.every(t => t.length >= 2) && pipeTerms.some(t => t.length >= 3)) {
+            tally.all = true;
             const seenChunk = new Set<string>();
             const merged: typeof chunks = [];
             const matchedTerms: string[] = [];
@@ -1554,7 +1682,7 @@ async function completeFastGrep(
         if (regexFailure) {
             return {
                 isError: true,
-                content: [{ type: "text" as const, text: `Error: ${regexFailure}. Narrow the scope or simplify the pattern.` }],
+                content: [{ type: "text" as const, text: `Error: ${regexFailure}. ${groupBy ? "" : "Incomplete search: at least 0 match(es). "}Narrow the scope or simplify the pattern.` }],
             };
         }
         const tried = ignoreCase || query.toLowerCase() !== query.toUpperCase() ? " (in any case)" : "";
@@ -1573,7 +1701,9 @@ async function completeFastGrep(
             ? `Nothing searched in "${scopeRel}": fast_grep reads no indexed code or text file there; use your own grep.`
             : `Searched ${files} indexed code file${files === 1 ? "" : "s"} and ${texts} text file${texts === 1 ? "" : "s"}${skipped}. ` +
               "Not searched: other file types, ignored or generated files, lockfiles, binary or sensitive files, files over 500 KB.";
-        const missText = `No matches found for ${useRegex ? "regex" : "substring"}: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}`;
+        const missText = compact && !skipped && !regexHint && (files || texts)
+            ? `No matches${tried ? " (any case)" : ""} in ${files} code and ${texts} text files. Not searched: other types, ignored, generated, lockfiles, binary, sensitive, >500 KB.`
+            : `No matches found for ${useRegex ? "regex" : "substring"}: "${query}"${scopeSuffix}${tried}.\n${coverage}${regexHint}`;
         const missTok = estimateTokens(missText);
         engine.logUsage?.("nreki_fast_grep", missTok, missTok, 0);
         return {
@@ -1633,6 +1763,11 @@ async function completeFastGrep(
         byFile.set(c.path, arr);
     }
 
+    // Chunks can overlap each other and the first file past the preview limit.
+    // Subtract every physical line we actually list before adding the remainder.
+    const remaining = new Map<string, Set<number>>();
+    for (const [file, rows] of tally.lines) remaining.set(path.relative(root, file).replace(/\\/g, "/"), rows);
+
     const skippedFiles = readCoverage.skipped > 0 ? `${readCoverage.skipped} file(s) skipped: ${SKIP_WHY}` : "";
     // A grouped total is partial while the index warms, past the hit cap, or over skipped files.
     const capNote = truncated ? `stopped at ${GROUP_BY_HIT_CAP.toLocaleString("en-US")} hits: narrow the query or path` : "";
@@ -1645,6 +1780,7 @@ async function completeFastGrep(
     let coveredCount = 0;
     const overflow: Array<{ relPath: string; count: number }> = [];
     type GrepHit = { relPath: string; line: number; text: () => string; context?: LinePreview };
+    const compactRows: CompactLine[] = [];
     const hitsByFile: Array<{ relPath: string; hits: GrepHit[]; occurrenceCount: number }> = [];
     // The symbols the listed lines are attributed to. The candidate chunks around a match overlap
     // (a class and its method), so counting them made "within M AST symbol(s)" exceed the matches.
@@ -1754,10 +1890,21 @@ async function completeFastGrep(
 
                 if (!reportedLines.has(exactLine)) {
                     reportedLines.add(exactLine);
+                    if (remaining.size) remaining.get(relPath)?.delete(exactLine);
                     matchCount++;
                     if (chunk.text_file) textFilesHit.add(relPath);
                     else symbolsHit.add(`${relPath}\u0000${symName}`);
 
+                    if (compact) {
+                        const at = (inSource ?? 0) + scanPos;
+                        const nl = shown.text.indexOf("\n", at);
+                        const original = shown.text.slice(shown.text.lastIndexOf("\n", at - 1) + 1, nl < 0 ? undefined : nl).replace(/\r$/, "");
+                        const body = isMultiLine
+                            ? "[match spans multiple lines] " + physicalLinePreview(shown, at, match.len).show()
+                            : physicalLinePreview(shown, at, match.len).show();
+                        compactRows.push({ relPath, line: exactLine, original, body: body + range,
+                            name: chunk.text_file ? "" : shown.hideIn(chunk.symbol_name ?? "").replace(/[\r\n]/g, " ") });
+                    }
                     if (isMultiLine) {
                         fileHits.push({
                             relPath, line: exactLine,
@@ -1837,6 +1984,32 @@ async function completeFastGrep(
         return { content: [{ type: "text" as const, text: outText }] };
     }
 
+    if (compact && !regexFailure) {
+        // Sort within files, preserving production, secondary and text file order.
+        const order = new Map(orderedFiles.map((file, i) => [file.relPath, i]));
+        compactRows.sort((a, b) => (order.get(a.relPath) ?? 0) - (order.get(b.relPath) ?? 0) || a.line - b.line);
+        if (radius) {
+            const neighbours = hitsByFile.flatMap(file => file.hits);
+            compactRows.forEach((row, i) => {
+                const lines = neighbours[i].text().split("\n").filter(line => /^  L\d+ \| /.test(line));
+                if (lines.length) row.body += "\n" + lines.join("\n");
+            });
+        }
+        const extra: GrepCoordinate[] = [];
+        for (const [relPath, numbers] of remaining) {
+            for (const line of [...numbers].sort((a, b) => a - b)) extra.push({ relPath, line });
+        }
+        // Notes precede the first file. A coordinate list consumes all rows
+        // until the next list, so trailing notes would look like file names.
+        const notice = [caseNote.trim(), skippedFiles, sources.some(source => source.hid) ? HIDDEN_NOTE : "",
+            omittedContext ? "Neighbouring lines capped at 80. Narrow the query or path for more." : ""]
+            .filter(Boolean).map(note => "  [" + note + "]\n").join("");
+        const answer = notice + compactGrep(compactRows, extra, Boolean(radius || params.symbol_ranges || isMultiLine), notice);
+        const tokens = estimateTokens(answer);
+        engine.logUsage?.("nreki_fast_grep", tokens, tokens, 0);
+        return { content: [{ type: "text", text: answer }] };
+    }
+
     // Shared page furniture (a header logo copied into every page) repeats one
     // line dozens of times: print it once with every location instead.
     const repeated = new Map<string, GrepHit[]>();
@@ -1864,24 +2037,32 @@ async function completeFastGrep(
             coveredCount += group.length;
             const files = new Map<string, number[]>();
             for (const h of group) files.set(h.relPath, [...(files.get(h.relPath) ?? []), h.line]);
-            const where = [...files].slice(0, FAST_GREP_GROUP_FILES).map(([file, at]) => `${file} L${at.join(",")}`).join("; ");
-            const moreFiles = files.size > FAST_GREP_GROUP_FILES ? `; +${files.size - FAST_GREP_GROUP_FILES} more files` : "";
-            lines.push(`[${group.length}× same line] ${context.show()} — ${where}${moreFiles}`);
+            const where = [...files].map(([file, at]) => `${file} L${at.join(",")}`).join("; ");
+            lines.push(`[${group.length}× same line] ${context.show()} — ${where}`);
         }
         if (hidden > 0) overflow.push({ relPath, count: hidden });
     }
 
+    for (const [relPath, rows] of remaining) {
+        if (!rows.size) continue;
+        truncated = true;
+        matchCount += rows.size;
+        const existing = overflow.find(entry => entry.relPath === relPath);
+        if (existing) existing.count += rows.size;
+        else overflow.push({ relPath, count: rows.size });
+    }
     if (sources.some(source => source.hid)) lines.push(HIDDEN_NOTE);
     if (omittedContext) lines.push("[Neighbouring lines capped at 80. Narrow the query or path for more.]");
     const inTextFiles = textFilesHit.size > 0 ? ` and ${textFilesHit.size} text file(s)` : "";
-    lines.splice(1, 0, `Found ${matchCount} match(es) within ${symbolsHit.size} AST symbol(s)${inTextFiles}.\n`);
+    const summary = truncated || regexFailure ? "" : ` within ${symbolsHit.size} AST symbol(s)${inTextFiles}`;
+    lines.splice(1, 0, `Found ${regexFailure ? "at least " : ""}${matchCount} match(es)${summary}.\n`);
+    if (regexFailure) lines.push(`[Incomplete search: ${regexFailure}. Narrow the scope or simplify the pattern.]`);
     if (overflow.length > 0) {
         const hidden = matchCount - coveredCount;
-        const listed = overflow.slice(0, 40).map(o => `${o.relPath} (${o.count})`).join(", ");
-        const more = overflow.length > 40 ? `, +${overflow.length - 40} more files` : "";
-        const chunkCap = truncated ? ` across first ${chunks.length} chunks (limit=${limit})` : "";
+        const listed = overflow.map(o => `${o.relPath} (${o.count})`).join(", ");
+        const cap = truncated && shownCount < maxLines ? `Showing first ${chunks.length} chunks (limit=${limit})` : `Output capped at ${shownCount} lines`;
         lines.push(
-            `\n[Output capped at ${shownCount} lines${chunkCap}. ${hidden} more match(es) in: ${listed}${more}. ` +
+            `\n[${cap}. ${hidden} more match(es) in: ${listed}. ` +
             `Pass limit (up to 500), group_by:"count"|"match", or refine query.]`,
         );
     } else if (truncated) {
