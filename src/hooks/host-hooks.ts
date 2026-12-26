@@ -67,6 +67,10 @@ interface EditedSession {
     first: Map<string, string | null>;
     /** The same, since the last check. */
     pending: Map<string, string | null>;
+    /** Retry against the original text on the next edit, or once another tool starts the compiler. */
+    deferred: boolean;
+    /** Tell the user once at Stop, even when syntax errors hold the turn. */
+    startupNotice?: string;
     /** Errors already told to the agent and not fixed yet, by key. */
     open: Map<string, NrekiStructuredError>;
     /** The open errors Stop last held the turn for, and how many times in a row; holds in this turn. */
@@ -88,7 +92,7 @@ function sessionFor(deps: RouterDependencies, id: string): EditedSession {
     if (!sessions) sessionsOf.set(deps, sessions = new Map());
     let session = sessions.get(id);
     if (!session) {
-        session = { first: new Map(), previews: new Map(), pending: new Map(), open: new Map(), heldFor: "", holds: 0, turnHolds: 0, explained: false, saidUnchecked: new Set(), whole: false };
+        session = { first: new Map(), previews: new Map(), pending: new Map(), deferred: false, open: new Map(), heldFor: "", holds: 0, turnHolds: 0, explained: false, saidUnchecked: new Set(), whole: false };
         sessions.set(id, session);
         if (sessions.size > SESSIONS_MAX) dropOldest(sessions);
     }
@@ -165,6 +169,8 @@ interface Review {
     importers: number;
     /** Files of a typed language the checker could not cover: edited ones, and importers of a changed API. */
     unchecked: string[];
+    /** The compiler did not start. Syntax and forbidden changes are still checked. */
+    unavailable: string[];
     /** Whether a tsconfig that was not asked can find something: the one of another package that uses them, or of any package of TypeScript 5. */
     ofOthers: boolean;
     /** Files beyond the importers can break: a re-export, an inferred type, a global, a file that entered the program. */
@@ -183,14 +189,11 @@ const NO_OTHERS: OtherConfigImpact = { configs: [], importers: [], users: [], of
 async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readonly [string, string | null]>, everywhere = false): Promise<Review> {
     const whole = everywhere && holdsAll(deps);
     const root = deps.engine.getProjectRoot();
-    const review: Review = { errors: [], checked: [], importers: 0, unchecked: [], ofOthers: false, reachesFurther: false };
+    const review: Review = { errors: [], checked: [], importers: 0, unchecked: [], unavailable: [], ofOthers: false, reachesFurther: false };
     const typed: Array<{ targetFile: string; before: string | null }> = [];
     const kernel = await ensureKernelBooted(deps) ? deps.kernel : undefined;
-    // Let reviewBatch keep the pending texts for Stop, just as when a running
-    // compiler fails mid-review. Syntax-only projects never promised types.
-    if (!kernel && deps.nrekiMode && deps.nrekiMode !== "syntax") {
-        throw new Error("Kernel unavailable for native edit review.");
-    }
+    const startupFailed = !kernel && deps.nrekiMode && deps.nrekiMode !== "syntax";
+    if (startupFailed) warmups.set(deps, "attempted");
     for (const [rel, before] of edits) {
         const file = path.resolve(root, rel);
         const now = currentText(file);
@@ -199,10 +202,11 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
         if (now === null || (now === before && !deps.chronos?.hasTypeDebt(file))) continue;
         const language = deps.sandbox.detectLanguage(file);
         if (!language) continue;
+        if (startupFailed && /\.(?:[cm]?[jt]sx?|pyi?|go)$/i.test(rel)) review.unavailable.push(rel);
         const syntax = await deps.sandbox.validateCode(now, language, before ?? undefined);
         if (!syntax.valid) {
             review.errors.push(...syntax.errors.slice(0, 3).map(e => ({ file: rel, line: e.line, column: e.column, code: "syntax", message: errorText(e) })));
-            continue;
+            if (!startupFailed) continue;
         }
         review.errors.push(...await lazinessIn(deps, file, rel, language, before, now));
         const coverage = kernel ? kernel.getSemanticCoverage(file, { treatAsExisting: before === null }) : { backend: null };
@@ -306,16 +310,27 @@ function errorLines(errors: readonly NrekiStructuredError[]): string {
 const names = (files: readonly string[]): string =>
     files.slice(0, 3).map(f => path.posix.basename(f)).join(", ") + (files.length > 3 ? ` +${files.length - 3}` : "");
 
-const warmed = new WeakSet<RouterDependencies>();
+const warmups = new WeakMap<RouterDependencies, "scheduled" | "attempted">();
 /**
  * The compiler takes 2 to 5 s to start, and it used to start on the first edit, which waited for it. It starts after the
  * first tools of the session instead: the model is writing its next message by then. Not over 1,000 files, where it reads
  * on demand.
  */
 function warmUp(deps: RouterDependencies): void {
-    if (warmed.has(deps) || !deps.kernel || deps.kernel.isBooted() || (deps.nrekiMode !== "file" && deps.nrekiMode !== "project")) return;
-    warmed.add(deps);
-    setTimeout(() => { void ensureKernelBooted(deps); }, 200).unref();
+    if (warmups.has(deps) || !deps.kernel || deps.kernel.isBooted() || (deps.nrekiMode !== "file" && deps.nrekiMode !== "project")) return;
+    warmups.set(deps, "scheduled");
+    setTimeout(() => {
+        if (warmups.get(deps) !== "scheduled") return;
+        warmups.set(deps, "attempted");
+        void ensureKernelBooted(deps);
+    }, 200).unref();
+}
+
+function rememberStartupFailure(session: EditedSession, review: Review): void {
+    session.deferred = review.unavailable.length > 0;
+    session.startupNotice = session.deferred
+        ? `NREKI could not check the types of ${review.unavailable.join(", ")}. The compiler did not start. Run the project's type checker.`
+        : undefined;
 }
 
 async function reviewBatch(deps: RouterDependencies, session: EditedSession): Promise<string> {
@@ -328,7 +343,7 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
     // every edited file to its first version, including fixes made in later messages.
     const hadOpen = session.open.size > 0;
     const pending = session.pending;
-    const edits = [...(hadOpen ? session.first : pending)];
+    const edits = [...(hadOpen || session.deferred ? session.first : pending)];
     session.pending = new Map();
     let review: Review;
     try {
@@ -338,6 +353,7 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
         for (const [rel, before] of pending) session.pending.set(rel, before);
         throw error;
     }
+    rememberStartupFailure(session, review);
     const found = new Map(review.errors.map(e => [keyOf(e), e]));
     const fresh = [...found].filter(([key]) => !session.open.has(key)).map(([, e]) => e);
     session.open = found;
@@ -365,6 +381,7 @@ async function reviewBatch(deps: RouterDependencies, session: EditedSession): Pr
     } else if (found.size === 0 && hadOpen) {
         lines.push("NREKI: the errors it reported are fixed.");
     }
+    if (session.startupNotice) lines.push(session.startupNotice);
     const unsaid = review.unchecked.filter(rel => !session.saidUnchecked.has(rel));
     if (unsaid.length > 0) {
         for (const rel of unsaid) session.saidUnchecked.add(rel);
@@ -395,25 +412,35 @@ function endTurn(session: EditedSession): HookOutput {
 async function reviewAtStop(deps: RouterDependencies, session: EditedSession): Promise<HookOutput> {
     session.previews.clear();
     // PostToolBatch may be absent, or it may have failed. Check pending edits here too.
-    if (session.open.size === 0 && !session.whole && session.pending.size === 0) return endTurn(session);
-    const whole = session.whole || session.pending.size > 0;
-    const review = await reviewEdits(deps, [...session.first], whole);
-    session.pending.clear();
-    session.open = new Map(review.errors.map(e => [keyOf(e), e]));
-    // Repeated Stops must see the same transitive error until a real fix lands.
-    session.whole = whole && session.open.size > 0;
+    const recheck = session.deferred ? deps.kernel?.isBooted() : session.whole || session.open.size > 0;
+    if (session.pending.size > 0 || recheck) {
+        const whole = session.whole || session.pending.size > 0 || session.deferred;
+        const review = await reviewEdits(deps, [...session.first], whole);
+        rememberStartupFailure(session, review);
+        session.pending.clear();
+        session.open = new Map(review.errors.map(e => [keyOf(e), e]));
+        // Repeated Stops must see the same transitive error until a real fix lands.
+        session.whole = whole && session.open.size > 0;
+    }
+    const notice = session.startupNotice;
+    session.startupNotice = undefined;
     const set = [...session.open.keys()].sort().join("\n\n");
-    if (set === "") return endTurn(session);
+    if (set === "") {
+        endTurn(session);
+        return notice ? { systemMessage: notice } : {};
+    }
     session.holds = set === session.heldFor ? session.holds + 1 : 1;
     session.heldFor = set;
     session.turnHolds++;
-    const left = `${review.errors.length} error(s)`;
+    const errors = [...session.open.values()];
+    const left = `${errors.length} error(s)`;
     if (session.holds > HOLDS_SAME || session.turnHolds > HOLDS_TURN) {
         const tries = session.turnHolds - 1;
         endTurn(session);
-        return { systemMessage: `NREKI: the agent's edits still leave ${left} after ${tries} tries to fix them.\n${errorLines(review.errors)}` };
+        return { systemMessage: `NREKI: the agent's edits still leave ${left} after ${tries} tries to fix them.\n${errorLines(errors)}${notice ? "\n" + notice : ""}` };
     }
-    return { decision: "block", reason: `NREKI: your edits leave ${left}.\n${errorLines(review.errors)}\nFix them before you finish. ${NEVER_RULE}` };
+    return { decision: "block", reason: `NREKI: your edits leave ${left}.\n${errorLines(errors)}\nFix them before you finish. ${NEVER_RULE}`,
+        ...(notice && { systemMessage: notice }) };
 }
 
 /**
