@@ -603,6 +603,10 @@ describe("an edit that adds an any or a suppression is refused before it is writ
             "python -c \"open('src/a.py', 'r+').write(x)\"",
             "[IO.File]::WriteAllText('src/price.ts', $text)",
             "bash -c 'git apply fix.diff'",
+            // The mark that ends a text of several lines in PowerShell opens no quote.
+            "@\"\nexport const a = 1;\n\"@ | Set-Content -Encoding utf8 \"src/price.ts\"",
+            "$text = @\"\nexport const a = 1;\n\"@; $text | Out-File \"src/price.ts\"",
+            "@\"\nexport const a = 1;\n\"@ > \"src/price.ts\"",
         ]) expect(refused(await shell(command)), command).toContain("writes a source file");
         for (const command of [
             "npx tsc --noEmit -p . 2>&1 | tail -20",
@@ -753,6 +757,11 @@ describe("an edit that adds an any or a suppression is refused before it is writ
             `Set-Location "${OUT}"; "x" > a.ts`,
             `Set-Location "${OUT}"; & node build.mjs > a.ts; if (Test-Path b) { "y" > b.ts }`,
             `$s = "${away}"; @'\nconst a = 1;\n'@ | Set-Content -NoNewline -Encoding utf8 "$s${path.sep}x.mjs"`,
+            // A copy that stays outside, or that is no source file, and a file that a variable names.
+            `F="${OUT}/x.ts"; ${doc(`"${OUT}/y.ts"`)}\necho x > "$F"; cp "$F" "${OUT}/y.ts" && mv "${OUT}/y.ts" "${OUT}/new/"`,
+            `${doc(`"${OUT}/x.mjs"`)}\nnode "${OUT}/x.mjs" > "${OUT}/x.json"; cp "${OUT}/x.json" data.json; cp "${OUT}"/*.wasm wasm/`,
+            `$f = "${OUT}/x.ts"; "x" > "${OUT}/y.ts"; [IO.File]::WriteAllText($f,$text); Copy-Item $f -Destination "${OUT}/z.ts" -Force`,
+            `"x" > "${OUT}/y.ts"; node build.mjs > $null 2> "$log.txt"; $n = 1`,
             // What was written before a file was sourced was settled.
             `S="${OUT}"; ${doc("\"$S/x.mjs\"")}\nsource "$S/env.sh"; node "$S/x.mjs"`,
             // A document whose new text names a source file.
@@ -835,6 +844,22 @@ describe("an edit that adds an any or a suppression is refused before it is writ
             `${made("fix.py", `W = '${IN}/src/'\nfor f in ['price.ts']:\n    open(W + f, 'w').write('x')`)}\ncd "${OUT}" && python fix.py`,
             `cat <<'EOF' | tee "${OUT}/fix.py" > /dev/null\nopen('src/price.ts', 'w').write('x')\nEOF\npython "${OUT}/fix.py"`,
             `@'\nfs.writeFileSync("src/price.ts", "x");\n'@ | Set-Content "${OUT}/fix.mjs"; node "${OUT}/fix.mjs"`,
+            // A script edited before it runs is still that script, and a variable can name what it is given.
+            `${made("fix.py", "open('src/price.ts', 'w').write('x')")}\nsed -i 's/x/y/' "${OUT}/fix.py"; python "${OUT}/fix.py"`,
+            `F=src/price.ts; ${made("fix.py", "import sys\nopen(sys.argv[1], 'w').write('x')")}\npython "${OUT}/fix.py" "$F"`,
+            // A second write, which a variable or a quote of several lines hides.
+            `F=src/x.ts; ${doc(`"${OUT}/y.ts"`)}\necho x > "$F"`,
+            `F=src/x.ts; echo x > "${OUT}/y.ts"; sed -i 's/a/b/' "$F"`,
+            `echo x > "${OUT}/y.ts"; echo "a\nb" && echo x > "src/x.ts"`,
+            `F="$(pwd)/src/x.ts"; echo x > "${OUT}/y.ts"; sed -i 's/a/b/' "$F"`,
+            `echo x > "${OUT}/y.ts"; for f in src/*.ts; do sed -i 's/a/b/' "$f"; done`,
+            `$f = "src/x.ts"; "x" > "${OUT}/y.ts"; Set-Content $f $text`,
+            `$f = "${IN}/src/x.ts"; "x" > "${OUT}/y.ts"; [IO.File]::WriteAllText($f,$text)`,
+            // One that is then copied or moved into the project.
+            `${doc(`"${OUT}/x.ts"`)}\ncp "${OUT}/x.ts" src/x.ts`,
+            `${doc(`"${OUT}/new/x.ts"`)}\ncp -r "${OUT}/new/." src/`,
+            `${doc(`"${OUT}/x.ts"`)}\nmv -f "${OUT}"/*.ts "${IN}/src"`,
+            `"x" > "${OUT}/x.ts"; Copy-Item -Destination src -Path "${OUT}/x.ts" -Force`,
             // Text that another shell runs.
             `cd "${OUT}" && bash -c 'cat > ${IN}/src/x.ts'`,
             `cd "${OUT}" && bash <<'EOF'\n${doc("src/x.ts")}\nEOF`,
@@ -855,6 +880,7 @@ describe("an edit that adds an any or a suppression is refused before it is writ
             `Set-Location "${OUT}"; [IO.File]::WriteAllText("src/x.ts", $text)`,
             `Set-Content "${OUT}/x.ts","${IN}/src/x.ts" $text`,
             `foreach ($d in $folders) { Set-Location $d; "x" > a.ts }`,
+            `[IO.File]::WriteAllText("${OUT}/x.ts", $text); @"\nx\n"@ | Set-Content "src/x.ts"`,
         ]) expect(refused(await shell(command)), command).toContain("writes a source file");
     });
 

@@ -794,7 +794,8 @@ function refuseShellWrite(args: JsonObject, root: string): HookOutput {
     // A quoted search for 'git apply' is data. The same is true of separators in a sed expression, spaces in a quoted
     // path and `r=>r.ts` in the code an interpreter runs, which the shell never reads. Script bodies are judged apart.
     const shellText = new RegExp(INTERPRETER).test(command) ? scriptBodies(command).shell : command;
-    const words = shellText.replace(/'[^'\n]*'|"(?:\\[^\n]|[^"\\\n])*"/g, quoted => quoted.replace(/[ |;&<>\t]/g, "_"));
+    // The `"@` that ends a text of several lines in PowerShell opens no quote.
+    const words = shellText.replace(/^["']@(?![\w/"'])|'[^'\n]*'|"(?:\\[^\n]|[^"\\\n])*"/gm, quoted => quoted.replace(/[ |;&<>\t]/g, "_"));
     const nested = /\b(?:bash|zsh|sh|pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-(?:[il]*c|command)\s/i.test(command);
     const inScript = (SCRIPT_RUN.test(words) || (nested && SCRIPT_RUN.test(command))) && SCRIPT_WRITE.test(command) && scriptWritesSource(command);
     // Where each write was seen: its command and the file.

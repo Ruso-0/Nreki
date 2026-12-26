@@ -51,6 +51,8 @@ interface Step {
     end: string;
     /** The folder it runs in; null when the text does not settle it. */
     folder: string | null;
+    /** It is what a .NET call that writes a file is given. */
+    call: boolean;
 }
 
 const CHANGES_FOLDER = /^(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)$/i;
@@ -58,6 +60,9 @@ const CHANGES_FOLDER = /^(?:cd|chdir|pushd|popd|sl|set-location|push-location|po
 const LEAD = /^(?:if|elif|while|until|then|do|else|!|time|command|builtin|exec|nohup|sudo|[A-Za-z_]\w*=.*)$/s;
 /** `[IO.File]::WriteAllText(`, up to its bracket: the file it writes is the first word of the next step. */
 const FILE_CALL = /::(?:Write|Append)All(?:Text|Lines)\($/i;
+const SETS_CONTENT = /^(?:set-content|add-content|out-file)$/;
+/** Programs that take files to another place. */
+const TAKES_FILES = /^(?:cp|copy|copy-item|cpi|mv|move|move-item|mi|ln|install|rsync)$/;
 /** Commands after which any variable or folder can be another. */
 const SETS_ANYTHING = /^(?:eval|source|\.|iex|invoke-expression)$/i;
 const INTERPRETER = /^(?:python[\d.]*|py|node|deno|bun|ruby)$/;
@@ -66,7 +71,7 @@ const CODE_FLAG = /^(?:-[a-zA-Z]*[cep]|--(?:eval|print)\b.*)$/s;
 /** Programs whose words or input are commands for another shell. */
 const RUNS_TEXT = /^(?:|bash|sh|zsh|dash|ksh|fish|pwsh|powershell|cmd|eval|source|\.|xargs|find|ssh|wsl|docker|env|parallel)$/;
 /** Programs that do not run a file they are given. */
-const READS = /^(?:\[|cat|chmod|cmp|copy-item|cp|cygpath|diff|echo|get-content|git|grep|head|ls|mkdir|mv|printf|remove-item|rg|rm|sed|stat|tail|tee|test|wc)$/;
+const READS = /^(?:\[|cat|chmod|cmp|cygpath|diff|echo|get-content|git|grep|head|ls|mkdir|printf|remove-item|rg|rm|sed|stat|tail|tee|test|wc)$/;
 /** What tells PowerShell from Bash, for a text the two read differently. */
 const POWERSHELL = /(?:^|[\s;({])\$\w+\s*=|\$env:|\b(?:Add|Convert\w*|Copy|ForEach|Get|Join|Measure|Move|New|Out|Remove|Rename|Resolve|Select|Set|Sort|Split|Start|Stop|Test|Where|Write)-[A-Z]\w+/;
 
@@ -76,11 +81,13 @@ class ShellReader {
     private readonly waiting: Array<{ step: Step; mark: string; tabs: boolean; plain: boolean }> = [];
     private brackets = 0;
     private blocks = 0;
-    private step = this.start(0);
+    private step: Step;
     /** The text was not read as the shell runs it: a quote left open, or one the two shells end at different places. */
     private lost = false;
 
-    constructor(private readonly text: string, private at = 0, private readonly depth = 0, private readonly powershell = POWERSHELL.test(text)) {}
+    constructor(private readonly text: string, private at = 0, private readonly depth = 0, private readonly powershell = POWERSHELL.test(text)) {
+        this.step = this.start(at);
+    }
 
     read(): Step[] | null {
         const { text } = this;
@@ -109,7 +116,8 @@ class ShellReader {
     }
 
     private start(from: number): Step {
-        return { from, to: from, words: [], sets: null, docs: [], nested: this.brackets + this.blocks > 0, end: "", folder: null };
+        const call = FILE_CALL.test(this.text.slice(Math.max(0, from - 40), from));
+        return { from, to: from, words: [], sets: null, docs: [], nested: this.brackets + this.blocks > 0, end: "", folder: null, call };
     }
 
     private lineEnd(from: number): number {
@@ -210,7 +218,8 @@ class ShellReader {
             if (piece === null) pieces = null;
             else pieces?.push(piece);
         };
-        while (this.at < text.length && !/[\s;|&<>()]/.test(text[this.at]) && !this.lost) {
+        const ends = this.step.call ? /[\s;|&<>(),]/ : /[\s;|&<>()]/;
+        while (this.at < text.length && !ends.test(text[this.at]) && !this.lost) {
             const c = text[this.at];
             const next = text[this.at + 1] ?? "";
             const plain = this.match(/[^\s;|&<>()'"$\\`*?[\]{}~@]+/y);
@@ -249,6 +258,7 @@ class ShellReader {
             }
         }
         if (this.at > from) this.step.words.push({ from, to: this.at, role, pieces, value: null, file: null });
+        if (this.step.call && text[this.at] === ",") this.at++;
     }
 
     /** What stands between double quotes. */
@@ -332,6 +342,22 @@ function fileNamed(value: string | null, folder: string | null): string | null {
     return path.isAbsolute(name) ? path.resolve(name) : folder === null ? null : path.resolve(folder, name);
 }
 
+/** What a word says: its value, or else its text. */
+function nameOf(w: Word, text: string): string {
+    return w.value ?? text.slice(w.from, w.to).replace(/["']+$/, "");
+}
+
+/** Whether a word names a file of another kind, or none: `out.json`, `$null`. A folder can hold source files. */
+function isOther(w: Word, text: string): boolean {
+    const name = nameOf(w, text);
+    return /\.\w+$|^\$null$/i.test(name) && !SOURCE_NAME.test(name);
+}
+
+/** Whether a word names a source file, or can: the `"$f"` of a loop. */
+function isSource(w: Word, text: string): boolean {
+    return w.value !== null ? SOURCE_NAME.test(w.value) : !isOther(w, text);
+}
+
 function isFolder(name: string): boolean {
     try { return fs.statSync(name).isDirectory(); } catch { return false; }
 }
@@ -390,7 +416,8 @@ function settle(steps: readonly Step[], text: string): void {
         for (const w of step.words) {
             const parts = w.pieces?.map(p => "text" in p ? p.text : valueOf(p.name)) ?? [null];
             w.value = parts.includes(null) ? null : parts.join("");
-            w.file = fileNamed(w.value, here);
+            // .NET does not follow Set-Location: only a full path is settled.
+            w.file = fileNamed(w.value, step.call ? null : here);
         }
         const { program, args } = programOf(step);
         if (step.sets !== null) {
@@ -434,18 +461,43 @@ function reaches(text: string, root: string): boolean {
 function contentFile(args: readonly Word[]): Word | undefined {
     const value = (i: number): string => args[i]?.value ?? "";
     const flag = args.findIndex((_, i) => /^-(?:path|literalpath|filepath)$/i.test(value(i)));
-    if (flag >= 0) return args[flag + 1];
     const at = args.findIndex((_, i) => !/^-(?:encoding|nonewline|force|append|noclobber)$/i.test(value(i)) && !/^-encoding$/i.test(value(i - 1)));
-    return value(at).startsWith("-") ? undefined : args[at];
+    const file = flag >= 0 ? args[flag + 1] : value(at).startsWith("-") ? undefined : args[at];
+    // Several, with commas.
+    return file?.value?.includes(",") ? { ...file, file: null } : file;
 }
 
-/** Whether all that a step writes lands outside the project. `seen`: the places where a write was seen in it. `lands`: whether a file is outside. */
+/** Whether a program writes the files that its arguments name. */
+function editsArguments(program: string, args: readonly Word[]): boolean {
+    return /^tee(?:-object)?$/.test(program) || (/^(?:sed|perl)$/.test(program) && args.some(w => /^-(?:[a-zA-Z]*i|-in-place)/.test(w.value ?? "")));
+}
+
+/** The words that name where a step puts source files: those it writes, and the place it copies or moves files to. */
+function targetsOf(step: Step, text: string): Word[] {
+    const { program, args } = programOf(step);
+    const files = step.words.filter(w => w.role === ">");
+    if (editsArguments(program, args)) files.push(...args);
+    const file = step.call ? step.words.at(0) : SETS_CONTENT.test(program) ? contentFile(args) : undefined;
+    if (file) files.push(file);
+    const targets = files.filter(w => isSource(w, text));
+    if (TAKES_FILES.test(program)) {
+        const given = args.filter(w => !w.value?.startsWith("-"));
+        const flag = args.findIndex(w => /^-(?:t|dest\w*)$/i.test(w.value ?? ""));
+        const to = flag < 0 ? given.at(-1) : args.at(flag + 1);
+        if (to && (given.length < 2 || !given.every(w => w === to || isOther(w, text)))) targets.push(to);
+    }
+    return targets;
+}
+
+/**
+ * Whether the writes seen in a step, at the places `seen`, land outside the project. `lands`: whether a file is outside.
+ * The source files that its words name were looked at before.
+ */
 function staysOutside(step: Step, seen: readonly number[], text: string, root: string, lands: (file: string | null) => boolean, scriptFiles: ScriptReader): boolean {
     const outside = (w: Word): boolean => lands(w.file);
-    const isSource = (w: Word): boolean => SOURCE_NAME.test(w.value ?? text.slice(w.from, w.to).replace(/["']+$/, ""));
     const settled = (words: readonly Word[]): boolean => words.every(w => w.value !== null);
     const holds = (r: { from: number; to: number }): boolean => seen.some(at => r.from <= at && at < r.to);
-    const written = step.words.filter(w => w.role === ">" && (isSource(w) || holds(w)));
+    const written = step.words.filter(w => w.role === ">" && (isSource(w, text) || holds(w)));
     if (!written.every(outside)) return false;
     const { program, args } = programOf(step);
     const inFolder = (): boolean => step.folder !== null && lands(step.folder) && !isSameOrInside(root, step.folder);
@@ -461,21 +513,17 @@ function staysOutside(step: Step, seen: readonly number[], text: string, root: s
         return inFolder() && settled(step.words) && ![code, ...step.words.map(w => w.value ?? "")].some(t => reaches(t, root));
     }
     if (RUNS_TEXT.test(program)) return false;
-    if (/^(?:tee|sed|perl)$/.test(program) && (program === "tee" || args.some(w => /^-(?:[a-zA-Z]*i|-in-place)/.test(w.value ?? "")))) {
+    if (editsArguments(program, args)) {
         // What `tee` takes from a heredoc also goes to the next program.
-        return settled(args) && args.filter(isSource).every(outside) && !(step.end === "|" && step.docs.some(holds));
+        return settled(args) && !(step.end === "|" && step.docs.some(holds));
     }
-    if (/^(?:set-content|add-content|out-file)$/.test(program)) {
-        const target = contentFile(args);
-        return target !== undefined && outside(target) && !target.value?.includes(",");
+    if (step.call || SETS_CONTENT.test(program)) {
+        const target = step.call ? step.words.at(0) : contentFile(args);
+        return target !== undefined && outside(target);
     }
     if (program === "patch" || (program === "git" && args[0]?.value === "apply")) {
         return inFolder() && (program === "git" ? settled(args) : args.every(outside))
             && !args.some(w => /^(?:-d|-o|--directory|--output|--unsafe-paths)/.test(w.value ?? ""));
-    }
-    if (FILE_CALL.test(text.slice(Math.max(0, step.from - 40), step.from))) {
-        // .NET does not follow Set-Location: only a full path is settled.
-        return lands(fileNamed(/^([^,]+),$/.exec(step.words[0]?.value ?? "")?.[1] ?? null, null));
     }
     // Any other program writes only where its output goes, and a heredoc is text only for `cat`, if the shell runs nothing in it.
     return written.length > 0 && step.docs.filter(holds).every(d => program === "cat" && (d.plain || !/\$\(|`/.test(text.slice(d.from, d.to))));
@@ -486,29 +534,34 @@ function staysOutside(step: Step, seen: readonly number[], text: string, root: s
  * it, by the files that the script spells out, or else by the source files that its text or its arguments name. The write
  * alone is not refused: neither is a native one.
  */
-function runsOnProject(steps: readonly Step[], writers: ReadonlyMap<Step, number[]>, text: string, lands: (file: string | null) => boolean, scriptFiles: ScriptReader): boolean {
-    const namesIn = (w: Word): string[] => (w.value ?? text.slice(w.from, w.to)).match(/[^\s\\/"'`()$]+/g) ?? [];
-    const scripts = new Map<string, ScriptFiles>();
+function runsOnProject(steps: readonly Step[], text: string, lands: (file: string | null) => boolean, scriptFiles: ScriptReader): boolean {
+    const namesIn = (w: Word): string[] => nameOf(w, text).match(/[^\s\\/"'`()$]+/g) ?? [];
+    // The text of each file written so far, by its name.
+    const scripts = new Map<string, string>();
     for (const [n, step] of steps.entries()) {
+        const { program } = programOf(step);
+        if (TAKES_FILES.test(program)) continue;
         const words = step.words.filter(w => w.role === "");
         const inside = (name: string): boolean => name.includes("$") || !lands(fileNamed(name, step.folder));
-        if (scripts.size > 0 && !READS.test(programOf(step).program)) {
+        if (scripts.size > 0 && !READS.test(program)) {
             for (const [i, w] of words.entries()) {
-                const script = namesIn(w).map(name => scripts.get(name)).find(s => s !== undefined);
-                if (!script) continue;
-                const given = words.slice(i + 1).some(a => new RegExp(SOURCE).test(text.slice(a.from, a.to)) && !lands(a.file));
-                if (script.files !== null ? script.files.some(f => SOURCE_NAME.test(f) && inside(f)) : given || (script.names.some(t => SOURCE_NAME.test(t)) && script.names.some(inside))) return true;
+                const name = namesIn(w).find(part => scripts.has(part));
+                if (name === undefined) continue;
+                const { files, names } = scriptFiles(scripts.get(name) ?? "", /\.[cm]?[jt]sx?$/.test(name));
+                const given = words.slice(i + 1).some(a => new RegExp(SOURCE).test(nameOf(a, text)) && !lands(a.file));
+                if (files !== null ? files.some(f => SOURCE_NAME.test(f) && inside(f)) : given || (names.some(t => SOURCE_NAME.test(t)) && names.some(inside))) return true;
             }
         }
-        if (!writers.has(step)) continue;
+        const made = targetsOf(step, text).flatMap(w => w.file ?? []);
+        if (made.length === 0) continue;
         let first = n;
         while (steps[first - 1]?.end === "|") first--;
         const feed = steps.slice(first, n + 1);
         const docs = feed.flatMap(s => s.docs.map(d => text.slice(d.from, d.to)));
         const code = (docs.length > 0 ? docs : feed.flatMap(s => s.words.map(w => w.value ?? ""))).join("\n");
-        for (const w of step.words) {
-            const name = w.file !== null && SOURCE_NAME.test(w.file) ? namesIn(w).at(-1) : undefined;
-            if (name !== undefined) scripts.set(name, scriptFiles(code, /\.[cm]?[jt]sx?$/.test(name)));
+        for (const file of made) {
+            const name = path.basename(file);
+            scripts.set(name, `${scripts.get(name) ?? ""}\n${code}`);
         }
     }
     return false;
@@ -532,20 +585,6 @@ export function writesOutside(command: string, places: readonly number[], root: 
     const steps = new ShellReader(command).read();
     if (steps === null || places.length === 0) return false;
     settle(steps, command);
-    // The step of each place: every step and every heredoc is a stretch of the text of its own.
-    const stretches = steps.flatMap((s, n) => [s, ...s.docs].map(({ from, to }) => ({ from, to, n }))).sort((a, b) => a.from - b.from);
-    const writers = new Map<Step, number[]>();
-    let i = 0;
-    for (const at of [...places].sort((a, b) => a - b)) {
-        while (i < stretches.length && stretches[i].to <= at) i++;
-        if (i === stretches.length || at < stretches[i].from) return false;
-        const seen = steps[stretches[i].n];
-        const step = FILE_CALL.test(command.slice(Math.max(seen.from, seen.to - 40), seen.to + 1)) ? steps.at(stretches[i].n + 1) : seen;
-        if (!step) return false;
-        const more = writers.get(step);
-        if (more) more.push(at);
-        else writers.set(step, [at]);
-    }
     // Links are followed on the disk: once for each file.
     const known = new Map<string, boolean>();
     const lands = (file: string | null): boolean => {
@@ -554,6 +593,22 @@ export function writesOutside(command: string, places: readonly number[], root: 
         known.set(file, answer);
         return answer;
     };
+    // Every step counts, also where nothing was seen: `F=src/a.ts; echo x > "$F"`, `cp /tmp/a.ts src/`.
+    if (!steps.every(s => targetsOf(s, command).every(w => lands(w.file)))) return false;
+    // The step of each place: every step and every heredoc is a stretch of the text of its own.
+    const stretches = steps.flatMap((s, n) => [s, ...s.docs].map(({ from, to }) => ({ from, to, n }))).sort((a, b) => a.from - b.from);
+    const writers = new Map<Step, number[]>();
+    let i = 0;
+    for (const at of [...places].sort((a, b) => a - b)) {
+        while (i < stretches.length && stretches[i].to <= at) i++;
+        if (i === stretches.length || at < stretches[i].from) return false;
+        const seen = steps[stretches[i].n];
+        const next = steps.at(stretches[i].n + 1);
+        const step = next?.call ? next : seen;
+        const more = writers.get(step);
+        if (more) more.push(at);
+        else writers.set(step, [at]);
+    }
     return [...writers].every(([step, seen]) => staysOutside(step, seen, command, root, lands, scriptFiles))
-        && !runsOnProject(steps, writers, command, lands, scriptFiles);
+        && !runsOnProject(steps, command, lands, scriptFiles);
 }
