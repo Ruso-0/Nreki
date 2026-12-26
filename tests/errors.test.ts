@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { asError, codeOf, messageOf } from "../src/utils/errors.js";
+import { asError, codeOf, messageOf, placeOf, sqliteCodeOf } from "../src/utils/errors.js";
 import { logger } from "../src/utils/logger.js";
 
 const missing = Object.assign(new Error("no such file"), { code: "ENOENT" });
@@ -16,6 +16,27 @@ describe("what a catch gets", () => {
     ])("is read when it is %s", (_what, thrown, text, code) => {
         expect(messageOf(thrown)).toBe(text);
         expect(codeOf(thrown)).toBe(code);
+    });
+
+    it("uses the same values it checked even if the thrown object has getters", () => {
+        let messages = 0, codes = 0, sqlite = 0, places = 0, lines = 0, columns = 0;
+        const thrown = {
+            get message() { return messages++ === 0 ? "denied" : null; },
+            get code() { return codes++ === 0 ? "EPERM" : false; },
+            get errcode() { return sqlite++ === 0 ? 261 : undefined; },
+        };
+        class ParseFailure extends Error {
+            get loc() {
+                return places++ === 0 ? {
+                    get line() { return lines++ === 0 ? 3 : "bad"; },
+                    get column() { return columns++ === 0 ? 0 : false; },
+                } : null;
+            }
+        }
+        expect(messageOf(thrown)).toBe("denied");
+        expect(codeOf(thrown)).toBe("EPERM");
+        expect(sqliteCodeOf(thrown)).toBe(5);
+        expect(placeOf(new ParseFailure())).toEqual({ line: 3, column: 0 });
     });
 
     it("stays the same Error, and anything else is told as the cause of one", () => {
