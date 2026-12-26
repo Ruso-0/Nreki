@@ -351,43 +351,6 @@ export class AstSandbox {
     }
 
     /**
-     * Validate new code against the original, showing what changed.
-     *
-     * Parses the NEW code only. If it has errors, enhances the
-     * error context by showing the original line vs the new line.
-     */
-    async validateDiff(
-        originalCode: string,
-        newCode: string,
-        language: string
-    ): Promise<ValidationResult> {
-        const result = await this.validateCode(newCode, language, originalCode);
-
-        if (!result.valid) {
-            const origLines = originalCode.split("\n");
-            const newLines = newCode.split("\n");
-
-            for (const error of result.errors) {
-                const lineIdx = error.line - 1;
-                if (lineIdx >= 0 && lineIdx < newLines.length) {
-                    const newLine = newLines[lineIdx];
-                    const origLine =
-                        lineIdx < origLines.length
-                            ? origLines[lineIdx]
-                            : "(new line)";
-                    if (newLine !== origLine) {
-                        error.context +=
-                            `\n  Was: ${origLine.trim()}` +
-                            `\n  Now: ${newLine.trim()}`;
-                    }
-                }
-            }
-        }
-
-        return result;
-    }
-
-    /**
      * Extract only AST comment node slices (joined by newline) for differential
      * suppression checks so string/template literals never cause false positives.
      */

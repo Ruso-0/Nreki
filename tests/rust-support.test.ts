@@ -138,9 +138,9 @@ describe("Rust AST support", () => {
         const before = "fn first() {}\nfn old() { let flag = ; }\nfn last() {}";
         const after = before.replace("first() {}", "first() {\n    let x = 0;\n}").replace("last() {}", "last() { let y = 1; }");
         expect((await sandbox.validateCode(before, "rust")).valid).toBe(false);
-        expect((await sandbox.validateDiff(before, after, "rust")).valid).toBe(true);
+        expect((await sandbox.validateCode(after, "rust", before)).valid).toBe(true);
         const bad = after.replace("let y = 1;", "let y = ;");
-        expect((await sandbox.validateDiff(before, bad, "rust")).valid).toBe(false);
+        expect((await sandbox.validateCode(bad, "rust", before)).valid).toBe(false);
     });
     it("discounts an existing diagnostic on an unchanged line of a declaration edited above and below it", async () => {
         // `builtin #` (nightly core syntax) is not in the grammar: the file already has that error.
@@ -154,14 +154,14 @@ describe("Rust AST support", () => {
         ].join("\n");
         expect((await sandbox.validateCode(before, "rust")).valid).toBe(false);
         const after = before.replace("let base = 1;", "let base = 2;").replace("base + off", "base + off + 1");
-        expect((await sandbox.validateDiff(before, after, "rust")).valid).toBe(true);
+        expect((await sandbox.validateCode(after, "rust", before)).valid).toBe(true);
         // A new error in the same declaration is still reported.
-        const broken = await sandbox.validateDiff(before, after.replace("let base = 2;", "let base = ;"), "rust");
+        const broken = await sandbox.validateCode(after.replace("let base = 2;", "let base = ;"), "rust", before);
         expect(broken.valid).toBe(false);
         expect(broken.errors.map(e => e.line)).toContain(2);
         // So is the same unsupported construct written again elsewhere.
         const copied = after + "fn other() -> usize {\n    let off = builtin # offset_of(Header, len);\n    off\n}\n";
-        expect((await sandbox.validateDiff(before, copied, "rust")).valid).toBe(false);
+        expect((await sandbox.validateCode(copied, "rust", before)).valid).toBe(false);
     });
     it("resolves grouped use trees, mod files, super and path dependency aliases within their own crates", async () => {
         const sources: Record<string, string> = {
