@@ -6,7 +6,10 @@ import { toPosix } from "../../utils/to-posix.js";
 const IS_INSTALLED = /[\\/]node_modules[\\/]/;
 
 /** What a program reads. */
-export type ReadHost = Pick<ts.System, "readFile" | "fileExists" | "directoryExists">;
+export interface ReadHost extends Pick<ts.System, "readFile" | "fileExists" | "directoryExists"> {
+    /** Whether a file is there and `fileExists` says that it is not: what it declares is shown in its place. */
+    hides?: (name: string) => boolean;
+}
 
 const realPath = (name: string): string => toPosix(ts.sys.realpath?.(name) ?? name);
 
@@ -52,10 +55,10 @@ export class LinkedFiles {
      * `preserveSymlinks` (`keepsLinks`), that leaves the file the name that it has in `node_modules`.
      */
     public follow(read: ReadHost, keepsLinks: () => boolean | undefined): ReadHost {
-        const nameOf = (name: string): string => this.movesImports || keepsLinks() ? this.nameOf(name) : name;
+        const nameOf = (name: string): string => this.movesImports || keepsLinks() ? this.nameOf(name) : name, { hides } = read;
         return {
             readFile: file => read.readFile(nameOf(file)), fileExists: file => read.fileExists(nameOf(file)),
-            directoryExists: folder => read.directoryExists(nameOf(folder)),
+            directoryExists: folder => read.directoryExists(nameOf(folder)), hides: hides && (file => hides(nameOf(file))),
         };
     }
 

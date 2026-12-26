@@ -39,6 +39,8 @@ export interface VfsAdapter {
     directoryExists(dirName: string): boolean;
     getScriptVersion(fileName: string): string;
     getScriptSnapshot(fileName: string): ts.IScriptSnapshot | undefined;
+    /** Whether a file is there and what it declares is shown in its place. Only a big project hides files. */
+    readonly hides?: (fileName: string) => boolean;
     /** What the edit has of each file, `null` for one that it deletes. */
     readonly texts?: ReadonlyMap<string, string | null>;
 }
@@ -252,6 +254,7 @@ import { isInsidePath } from "../../utils/project-filter.js";
 import { dependenciesMissing, withoutEnvironmentErrors } from "../missing-dependencies.js";
 import { TsErrorBaseline, errorText, withoutSuggestion } from "./ts-error-baseline.js";
 import { countHidden, noteFile } from "./ts-hidden-changes.js";
+import { lookBehind } from "./ts-hidden-files.js";
 import { InstalledFiles, shareable } from "./ts-installed-files.js";
 import { LinkedFiles, type ReadHost } from "./ts-links.js";
 import { MissingTypes, isErrorType } from "./ts-missing-types.js";
@@ -725,6 +728,7 @@ export class TsCompilerWrapper {
 
         const files = this.links.follow({
             readFile: file => vfsAdapter.readFile(file), fileExists: file => vfsAdapter.fileExists(file), directoryExists: folder => vfsAdapter.directoryExists(folder),
+            hides: vfsAdapter.hides,
         }, () => this.compilerOptions.preserveSymlinks);
         // Override with VfsAdapter (kernel's eyes)
         host.readFile = (fileName: string): string | undefined => {
@@ -747,6 +751,7 @@ export class TsCompilerWrapper {
             return files.directoryExists(dirName);
         };
 
+        if (files.hides) lookBehind(host, files.hides);
         countHidden(host);
         this.installSourceFileCache();
 
@@ -754,18 +759,7 @@ export class TsCompilerWrapper {
             ts.sys.useCaseSensitiveFileNames,
             projectRoot,
         );
-        this.language = ts.createLanguageService({
-            getCompilationSettings: () => this.compilerOptions,
-            getScriptFileNames: () => Array.from(this.rootNames),
-            getScriptVersion: (fileName: string) => vfsAdapter.getScriptVersion(fileName),
-            getScriptSnapshot: (fileName: string) => vfsAdapter.getScriptSnapshot(fileName),
-            getCurrentDirectory: () => projectRoot,
-            getDefaultLibFileName: defaultLibrary,
-            fileExists: host.fileExists,
-            readFile: host.readFile,
-            directoryExists: host.directoryExists,
-            readDirectory: ts.sys.readDirectory,
-        }, documents);
+        this.language = ts.createLanguageService(this.createLSHost(), documents);
     }
 
     /**
@@ -843,11 +837,12 @@ export class TsCompilerWrapper {
 
     /**
      * Create a LanguageServiceHost using the stored VfsAdapter.
-     * Used by updateProgram() during recovery (recreate after corruption).
+     * Used at boot, and by updateProgram() during recovery (recreate after corruption).
      * Extracted from NrekiKernel.createLSHost().
      */
-    public createLSHost(): ts.LanguageServiceHost {
+    public createLSHost(): ts.LanguageServiceHost & Pick<ts.CompilerHost, "getModuleResolutionCache"> {
         const files = present(this.vfsAdapter, "Cannot create LSHost: VfsAdapter not initialized. Call createCompilerInfra first.");
+        const { resolveModuleNameLiterals, getModuleResolutionCache, realpath } = this.host;
         return {
             getCompilationSettings: () => this.compilerOptions,
             getScriptFileNames: () => Array.from(this.rootNames),
@@ -859,6 +854,8 @@ export class TsCompilerWrapper {
             readFile: this.host.readFile,
             directoryExists: this.host.directoryExists,
             readDirectory: ts.sys.readDirectory,
+            // Where files are hidden, it finds them as the programs do. By the name of a link too, one file was two for it, and it failed.
+            ...(resolveModuleNameLiterals && { resolveModuleNameLiterals, getModuleResolutionCache, realpath }),
         };
     }
 
@@ -1914,7 +1911,7 @@ export class TsCompilerWrapper {
     private withEdit(): ReadHost {
         return {
             readFile: name => this.host.readFile(name), fileExists: name => this.host.fileExists(name),
-            directoryExists: name => this.host.directoryExists?.(name) ?? ts.sys.directoryExists(name),
+            directoryExists: name => this.host.directoryExists?.(name) ?? ts.sys.directoryExists(name), hides: this.vfsAdapter?.hides,
         };
     }
 
@@ -1976,6 +1973,7 @@ export class TsCompilerWrapper {
         const files = this.links.follow(read, () => options.preserveSymlinks);
         this.compilerHost = createProjectHost(options, { ...ts.sys, getCurrentDirectory: () => folder, realpath: name => this.links.placeOf(name), ...files });
         this.installed.shareWith(this.compilerHost, options);
+        if (files.hides) lookBehind(this.compilerHost, files.hides);
         countHidden(this.compilerHost);
         this.installSourceFileCache();
         return ts.createProgram(roots.filter(read.fileExists), options, this.host, old);

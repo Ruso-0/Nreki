@@ -639,6 +639,11 @@ export class NrekiKernel {
                 return self.tsBackend.originalFileExists(fileName);
             },
 
+            hides: this.mode !== "hologram" ? undefined : fileName => {
+                const posixPath = this.toPosix(path.resolve(this.projectRoot, fileName));
+                return this.prunedTsLookup.has(posixPath) && !this.currentEditTargets.has(posixPath) && !this.vfs.has(posixPath);
+            },
+
             getModifiedTime(fileName: string): Date {
                 const posixPath = self.toPosix(path.resolve(self.projectRoot, fileName));
                 return self.vfsClock.get(posixPath) ?? ts.sys.getModifiedTime?.(fileName) ?? new Date();
