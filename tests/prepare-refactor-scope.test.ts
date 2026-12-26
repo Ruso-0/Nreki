@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
 import { NrekiEngine } from "../src/engine.js";
@@ -24,6 +24,7 @@ describe("prepare_refactor resolves the declaration before finding callers", () 
         fs.mkdirSync(path.join(root, "shop"));
         fs.writeFileSync(path.join(root, "tsconfig.json"), '{"compilerOptions":{"strict":true,"types":[]}}');
         fs.writeFileSync(path.join(root, "archive.ts"), "export function price() { return 42; }");
+        fs.writeFileSync(path.join(root, "invoice.py"), "def calculate_tax(value):\n    return value * 2\n");
         fs.writeFileSync(path.join(root, "shop/math.ts"), "export function price(n: number) { return n * 4; }");
         fs.writeFileSync(path.join(root, "bill.ts"), 'import { price } from "./shop/math";\nexport const total = price(2);');
         fs.writeFileSync(path.join(root, "quotes.ts"),
@@ -104,6 +105,23 @@ describe("prepare_refactor resolves the declaration before finding callers", () 
         expect(text).toContain("hologram");
         expect(text).toContain("bill.ts");
         expect(text).not.toContain("Refactor Simulator");
+    });
+
+    it("does not start TypeScript to search a large workspace or a Python definition", async () => {
+        const kernel = new NrekiKernel();
+        const boot = vi.spyOn(kernel, "boot");
+        const impact = vi.spyOn(kernel, "predictBlastRadius");
+        const large = await prepare("shop/math.ts", { ...deps, kernel, nrekiMode: "hologram" });
+        expect(large.content[0].text).toContain("bill.ts");
+        expect(large.content[0].text).toContain("not checked by TypeScript");
+        expect(boot).not.toHaveBeenCalled();
+        const python = await handleNavigate("prepare_refactor", {
+            action: "prepare_refactor", symbol: "calculate_tax", path: "invoice.py",
+        }, { ...deps, kernel });
+        expect(python.content[0].text).toContain("invoice.py");
+        expect(python.content[0].text).toContain("not checked by TypeScript");
+        expect(boot).not.toHaveBeenCalled();
+        expect(impact).not.toHaveBeenCalled();
     });
 
     it("labels name-only matches when the kernel is unavailable", async () => {
