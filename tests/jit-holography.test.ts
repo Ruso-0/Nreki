@@ -331,4 +331,17 @@ describe("JIT Holography", () => {
         expect(kernel.isBooted()).toBe(true);
         expect(kernel.hasJitHologram()).toBe(true);
     });
+
+    it("16. An edit that breaks a file that imports the edited one is refused each time it is sent", async () => {
+        dir = createTempProject({
+            "size.ts": `export type Size = "small" | "big";\n`,
+            "make.ts": `import type { Size } from "./size";\n\nexport const size: Size = "small";\n`,
+            "use.ts": `import type { Size } from "./size";\nimport { size } from "./make";\n\nexport const used: Size = size;\n`,
+        });
+        const kernel = bootJitKernel(dir), edits = [{ targetFile: path.join(dir, "size.ts"), proposedContent: `export type Size = "other";\n` }];
+        for (let i = 0; i < 3; i++) {
+            const { safe, structured } = await kernel.interceptAtomicBatch(edits, ["make.ts", "use.ts"]);
+            expect({ safe, codes: structured?.map(e => e.code) }).toEqual({ safe: false, codes: ["TS2322"] });
+        }
+    });
 });

@@ -981,6 +981,7 @@ export class NrekiKernel {
                     const posixDep = this.toPosix(path.resolve(this.projectRoot, dep));
                     filesToEvaluate.add(posixDep);
                     if (this.prunedTsLookup.has(posixDep)) {
+                        this.currentEditTargets.add(posixDep); // Or it is hidden again when TypeScript asks for it, and not checked.
                         this.prunedTsLookup.delete(posixDep);
                         this.shadowDtsLookup.delete(posixDep.replace(/\.([mc]?)tsx?$/, ".d.$1ts"));
                         if (!this.rootNames.has(posixDep)) {
