@@ -26,7 +26,7 @@ const CART = 'import { quoteCents } from "./price";\n\nexport function cartTotal
 const RECEIPT = 'import { quoteCents as price } from "./price";\nexport const line = (u: number, n: number) => price(u) * n;\n';
 
 /** A project, and the events Claude Code sends when a native tool edits it. */
-async function session(files: Record<string, string>, mode: "file" | "project" | "syntax" = "file") {
+async function session(files: Record<string, string>, mode: "file" | "project" | "hologram" | "syntax" = "file") {
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "nreki-host-hooks-")));
     const at = (rel: string) => path.join(root, rel);
     const write = (rel: string, text: string) => { fs.mkdirSync(path.dirname(at(rel)), { recursive: true }); fs.writeFileSync(at(rel), text); };
@@ -58,7 +58,7 @@ async function session(files: Record<string, string>, mode: "file" | "project" |
 }
 
 describe("native edits are type-checked without a tool call", () => {
-    it.each(["file", "project"] as const)("says who a changed signature breaks, and when they are fixed (%s mode)", async mode => {
+    it.each(["file", "project", "hologram"] as const)("says who a changed signature breaks, and when they are fixed (%s mode)", async mode => {
         const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART, "src/receipt.ts": RECEIPT }, mode);
         await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
         const broken = await s.batch();
@@ -82,6 +82,29 @@ describe("native edits are type-checked without a tool call", () => {
         expect(await s.batch()).toContain("the errors it reported are fixed");
         expect(await s.send("stop", { active: "false" })).toEqual({});
         expect(s.deps.editChecks).toMatchObject({ reviewed: 3, reviewedWithErrors: 1 });
+    });
+
+    it.each(["file", "project", "hologram"] as const)("a good edit of another file does not say that the errors are fixed (%s mode)", async mode => {
+        const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART, "src/apart.ts": "export const apart = 1;\n" }, mode);
+        await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
+        expect(await s.batch()).toContain("src/cart.ts:4:12 TS2554");
+        await s.edit("src/apart.ts", "= 1", "= 2");
+        expect(await s.batch()).toBe("");
+        const held = await s.send("stop", { active: "false" });
+        expect(held.decision).toBe("block");
+        expect(held.reason).toContain("src/cart.ts:4:12 TS2554");
+    });
+
+    it("over 1,000 files it does not say that tsc is not needed: what a re-export takes further is not seen", async () => {
+        const s = await session({
+            "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/index.ts": 'export * from "./price";\n',
+            "src/page.ts": 'import { quoteCents } from "./index";\nexport const shown: number = quoteCents(3);\n',
+        }, "hologram");
+        await s.edit("src/price.ts", "): number {\n    return unit;", "): string {\n    return String(unit);");
+        const said = await s.batch();
+        expect(said).toContain("price.ts and 1 file(s) that import them): no new errors");
+        expect(said).not.toContain("do not run tsc");
+        expect(said).toContain("run tsc once at the end");
     });
 
     it("edits of one message are checked together: callers changed with the signature are not reported", async () => {
