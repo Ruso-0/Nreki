@@ -922,7 +922,7 @@ export class TsCompilerWrapper {
     private buildOf(
         program: ts.Program, before?: ts.EmitAndSemanticDiagnosticsBuilderProgram, saved?: ts.EmitAndSemanticDiagnosticsBuilderProgram,
     ): ts.EmitAndSemanticDiagnosticsBuilderProgram {
-        noteFile(program);
+        noteFile(program, this.host);
         const old = before?.getProgram(), isTrue = !old || !(losesReach(old, program) || changesPlaces(old, program));
         return ts.createEmitAndSemanticDiagnosticsBuilderProgram(program, this.host, isTrue ? before ?? saved : undefined);
     }
