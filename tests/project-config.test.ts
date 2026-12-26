@@ -764,6 +764,23 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
         expect(["TS2304", "TS6059", "TS6307"].filter(code => !said.includes(code))).toEqual([]);
     });
 
+    it("tells of a file that is not in the list of its package, new or not", async () => {
+        const TOOL = "packages/a/tool.config.ts", OTHER = "const old: string = 1;\n";
+        const root = monorepo({
+            "packages/a/tsconfig.json": JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { composite: true, outDir: "dist", types: [] }, files: ["tool.config.ts"] }),
+            [TOOL]: 'import { part } from "./part.js";\nexport const t = part;\n', "packages/a/part.ts": "export const part = 1;\n", "packages/a/other.ts": OTHER + "export const other = 1;\n",
+        });
+        const saysOfAll = async (texts: Record<string, string>): Promise<string[]> =>
+            ((await start(root).interceptAtomicBatch(Object.entries(texts).map(([targetFile, proposedContent]) => ({ targetFile, proposedContent })))).structured ?? []).map(e => `${path.basename(e.file)} ${e.code}`);
+        const uses = (name: string): string => `import { part } from "./part.js";\nimport { ${name} } from "./${name}.js";\nexport const t = part + ${name};\n`;
+        expect(await saysOfAll({ [TOOL]: uses("fresh"), "packages/a/fresh.ts": "export const fresh = 1;\n" })).toEqual(["tool.config.ts TS6307"]);
+        expect(await saysOfAll({ [TOOL]: uses("other") + "export const more = 1;\n", "packages/a/other.ts": OTHER + "export const other = 2;\n" })).toEqual(["tool.config.ts TS6307"]);
+        // It is an old error of the one that was there.
+        expect(await saysOfAll({ "packages/a/part.ts": "export const part = 2;\n" })).toEqual([]);
+        expect(await saysOfAll({ "packages/a/part.ts": "export const part = [2];\n" })).toEqual([]);
+        expect(await saysOfAll({ "packages/a/part.ts": "export const part: string = 2;\n" })).toEqual(["part.ts TS2322"]);
+    });
+
     it("holds JavaScript to its package when that one checks it, and else to what is surely wrong", async () => {
         const root = monorepo({ "packages/a/build.mjs": "export const build = 1;\n", "packages/a/src/plain.js": "export const plain = 1;\n" });
         for (const file of ["packages/a/build.mjs", "packages/a/src/plain.js"]) {

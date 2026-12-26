@@ -1993,10 +1993,13 @@ export class TsCompilerWrapper {
             const known = this.packages.find(one => isSameJudge(one.judge, judge)) ?? { judge, backend: this.backendOf() };
             this.packages = [known, ...this.packages.filter(one => one !== known)].slice(0, 2);
             const subWrapper = known.backend;
-            const roots = [...new Set([...configured, ...targetSet])];
-            const snapshot = (overlay: ReadonlyMap<string, string | null>) =>
+            const everyone = [...new Set([...configured, ...targetSet])];
+            // One that it has because its files import it is not in its list, and TypeScript tells of it.
+            const snapshot = (overlay: ReadonlyMap<string, string | null>, roots = governs ? configured : everyone) =>
                 subWrapper.buildSubconfigSnapshot(configDir, options, roots, overlay, norm);
-            const preBuilder = snapshot(beforeOverlay);
+            let preBuilder = snapshot(beforeOverlay);
+            // Until the edit imports it, it is not there: the errors that it has are old.
+            if ([...targetSet].some(file => before.get(file) !== null && !preBuilder.getProgram().getSourceFile(file))) preBuilder = snapshot(beforeOverlay, everyone);
             const preContracts = await subWrapper.extractCanonicalTypes(targetSet);
             const preProg = preBuilder.getProgram();
             const baseline = new TsErrorBaseline(this.projectRoot, preProg);
