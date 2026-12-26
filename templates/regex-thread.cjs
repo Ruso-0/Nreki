@@ -75,6 +75,7 @@ function serve(server) {
             const { texts, pattern } = objectOf(message);
             if (pattern) search = searchOf(pattern);
             if (!search || !areTexts(texts)) throw new Error("the regex thread got a batch without a pattern or without texts");
+            /** @type {RegexMatch[][]} */
             const matches = [];
             for (const text of texts) {
                 const found = scanText(search.regex, search.multiline, text);
