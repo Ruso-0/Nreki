@@ -282,7 +282,7 @@ export class NrekiDB {
             this._ready = false;
             this.closed = true;
             this.releaseCachedStatements();
-            this.db?.close();
+            this.image?.close();
             this.memoryStore?.close();
             this.memoryStore = null;
             throw error;
