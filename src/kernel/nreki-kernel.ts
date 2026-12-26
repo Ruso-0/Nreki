@@ -2922,11 +2922,6 @@ export class NrekiKernel {
         return this.jitClassifiedCache.size;
     }
 
-    /** The monotonic logical clock that stamps VFS writes. Read by tests only. */
-    public getLogicalTime(): number {
-        return this.logicalTime;
-    }
-
     /** Get the current TypeScript Program (for harvester .d.ts emission). */
     public getProgram(): ts.Program | undefined {
         return this.tsBackend.tsProgram;
