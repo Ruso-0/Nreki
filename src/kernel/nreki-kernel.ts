@@ -22,7 +22,7 @@ import type {
     NrekiInterceptResult, LspDependentsCoverage,
     TsHealingContext, LspHealingContext, TypeRegression,
 } from "./types.js";
-import { detectFileSignatureRegressions, isToxicType } from "./ttrd.js";
+import { detectFileSignatureRegressions } from "./ttrd.js";
 import { withoutEnvironmentErrors } from "./missing-dependencies.js";
 import { isFlowSource } from "../utils/syntax-second-opinion.js";
 import { attemptAutoHealing, attemptLspAutoHealing } from "./healer.js";
@@ -799,17 +799,6 @@ export class NrekiKernel {
      * Cost: O(K) where K = exports in the given files only.
      */
     // extractCanonicalTypes moved to backend (Strangler Fig Act 4)
-
-    /**
-     * Check if a type string contains toxic type patterns.
-     * Uses word boundaries to avoid false positives on identifiers
-     * like "Company" or "ManyToMany".
-     *
-     * Shared with file fragility tracker via static method.
-     */
-    public static isToxicType(typeStr: string): boolean {
-        return isToxicType(typeStr);
-    }
 
     /**
      * Walk a ts.Type tree and compute a toxicity score using TypeFlags.
