@@ -376,8 +376,8 @@ export class OtherConfigScanner {
     impact(
         mainConfig: string,
         mainOptions: ts.CompilerOptions,
-        mainFiles: Iterable<string>,
-        targets: Iterable<string>,
+        mainFiles: Iterable<string, void, void>,
+        targets: Iterable<string, void, void>,
     ): OtherConfigImpact {
         const started = Date.now();
         const overBudget = (): boolean => Date.now() - started > this.limits.timeBudgetMs;

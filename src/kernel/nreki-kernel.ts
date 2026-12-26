@@ -215,7 +215,7 @@ export class NrekiKernel {
      * Whether an import can lead elsewhere now. A package.json says where, and somebody can wait for a file that is not code
      * (`./data.json`). New code goes in as one more root.
      */
-    private canMoveImports(files: Iterable<string>): boolean {
+    private canMoveImports(files: Iterable<string, void, void>): boolean {
         return [...files].some(file => !this.isTypeScriptFile(file) && (path.posix.basename(file) === "package.json" || this.tsBackend.waitsFor(file)));
     }
 

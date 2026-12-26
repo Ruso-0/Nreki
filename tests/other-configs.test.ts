@@ -56,7 +56,7 @@ describe("whether another tsconfig can find what the main one does not", () => {
 
 describe("which tsconfigs hold an edited file or who uses it", () => {
     const OPTIONS = { strict: true, target: "es2022", module: "esnext", moduleResolution: "bundler", types: [] };
-    const config = (more: object, of: object = { include: ["src"] }): string => JSON.stringify({ compilerOptions: { ...OPTIONS, ...more }, ...of });
+    const config = (more: Readonly<Record<string, boolean>>, of: Readonly<Record<string, string[]>> = { include: ["src"] }): string => JSON.stringify({ compilerOptions: { ...OPTIONS, ...more }, ...of });
     const FILES = {
         "tsconfig.json": config({}, { include: ["packages/*/src"] }),
         "packages/a/src/list.ts": "export const list = [1];\n", "packages/a/src/index.ts": 'export * from "./list";\n', "packages/a/src/main.ts": 'import "./index";\n',

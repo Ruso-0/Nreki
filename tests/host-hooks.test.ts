@@ -176,7 +176,7 @@ describe("native edits are type-checked without a tool call", () => {
         const WHOLE = JSON.stringify({ compilerOptions: OPTIONS, include: ["packages/*/src"] });
         const LIST = "export const list: [number] = [1];\n", BROKEN = "packages/a/src/uses.ts:2:14 TS2322";
         const usesOf = (from: string): string => `import { list } from "${from}";\nexport const first: number = list[0];\n`;
-        const reasonOf = async (s: Awaited<ReturnType<typeof session>>): Promise<unknown> => (await s.send("stop", { active: "false" })).reason;
+        const reasonOf = async (s: Awaited<ReturnType<typeof session>>): Promise<string> => String((await s.send("stop", { active: "false" })).reason);
 
         it.each(["file", "project"] as const)("says before the turn ends whom a rule of its package breaks through another file (%s mode)", async mode => {
             const s = await session({

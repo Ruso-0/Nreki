@@ -779,7 +779,7 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
 
     it("reads the sources of a referenced project without checking them with it", async () => {
         const own = { rootDir: "src", composite: true, noEmit: false, outDir: "dist" };
-        const packages = (references: object[]): Record<string, string> => ({
+        const packages = (references: { path: string }[]): Record<string, string> => ({
             "packages/a/tsconfig.json": JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { ...own, types: [] }, include: ["src"], references }),
             "packages/b/tsconfig.json": JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { ...own, types: ["one"] }, include: ["src"] }),
         });

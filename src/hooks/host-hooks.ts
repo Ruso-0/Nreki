@@ -230,8 +230,8 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
     result ??= await kernel.reviewAppliedEdits(typed);
     review.importers = covered.length;
     review.ofOthers = !kernel.isAllAsked(review.checked, [...others.configs, ...others.ofUsers, ...others.unsearched]);
-    const theirs = others.importers.filter(file => kernel.isOfTheirPackage(file, review.checked));
-    review.unchecked.push(...others.importers.filter(file => !theirs.includes(file) && !importers.has(file)));
+    // Those of its package were checked with it, when no tsconfig is above them.
+    review.unchecked.push(...others.importers.filter(file => !importers.has(file) && !kernel.isOfTheirPackage(file, review.checked)));
     review.errors.push(...(result.structured ?? []).map(e => ({ ...e, file: path.relative(root, path.resolve(root, e.file)).replace(/\\/g, "/") })));
     // A weakened exported type is refused by batch_edit (TTRD): here it is an error too.
     const anyIn = new Set(review.errors.filter(e => e.code === "any" || e.code === "unsafe unknown").map(e => e.file));
@@ -248,8 +248,7 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
         }));
         review.checked = review.checked.filter(rel => !review.unchecked.includes(rel));
     }
-    review.reachesFurther = !whole && !servers && (result.declaresGlobals === true || result.programChanged === true
-        || importers.size + theirs.length > 0);
+    review.reachesFurther = !whole && !servers && (result.declaresGlobals === true || result.programChanged === true || importers.size > 0);
     return review;
 }
 

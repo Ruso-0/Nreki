@@ -1902,7 +1902,7 @@ export class TsCompilerWrapper {
     }
 
     /** The files of a config that the edit makes: they are not in its folders yet. */
-    private newFilesOf(config: string, edited: Iterable<string>): string[] {
+    private newFilesOf(config: string, edited: Iterable<string, void, void>): string[] {
         return [...edited].filter(name => !ts.sys.fileExists(name) && this.configs.selects(config, name));
     }
 
