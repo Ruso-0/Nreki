@@ -35,6 +35,18 @@ export interface SetupUiOptions {
     sessionTimeoutMs?: number;
 }
 
+/** What the program of the page (templates/voyage-setup.js) gets from here. */
+export interface SetupPage {
+    token: string;
+    hasSavedKey: boolean;
+    emptyField: string;
+    initialError: string;
+    showText: string;
+    hideText: string;
+    checkingText: string;
+    doneBody: string;
+}
+
 export interface SetupUiOutcome {
     choice: VoyageChoice;
     /** When `choice.kind === "key"`, the check already completed in `/api/submit`. */
@@ -87,10 +99,12 @@ function renderSetupHtml(texts: DialogTexts, token: string, es: boolean): string
     const logo = Buffer.from(readFileSync(new URL("../../templates/nreki-logo.svg", import.meta.url), "utf8")
         .replace("@media (prefers-color-scheme: dark)", "@media all"), "utf8").toString("base64");
     const icon = readFileSync(new URL("../../templates/nreki-icono.svg", import.meta.url), "base64");
-    const cfgJson = JSON.stringify({
+    const program = readFileSync(new URL("../../templates/voyage-setup.js", import.meta.url), "utf8");
+    const page: SetupPage = {
         token, hasSavedKey: texts.hasSavedKey, emptyField: texts.emptyField, initialError: texts.error ?? "",
         showText: ui.show, hideText: ui.hide, checkingText: ui.checking, doneBody: ui.doneBody,
-    }).replace(/</g, "\\u003c");
+    };
+    const pageJson = JSON.stringify(page).replace(/</g, "\\u003c");
 
     return `<!doctype html>
 <html lang="${es ? "es" : "en"}">
@@ -144,83 +158,8 @@ function renderSetupHtml(texts: DialogTexts, token: string, es: boolean): string
     </section>
   </main>
 <script>
-  const CFG = ${cfgJson};
-  const input = document.getElementById("keyInput");
-  const toggleBtn = document.getElementById("toggleBtn");
-  const saveBtn = document.getElementById("saveBtn");
-  const localBtn = document.getElementById("localBtn");
-  const statusBox = document.getElementById("statusBox");
-
-  if (CFG.initialError) statusBox.textContent = CFG.initialError;
-
-  fetch("/api/opened", {
-    method: "POST",
-    headers: { "x-nreki-token": CFG.token }
-  }).catch(() => {});
-
-  toggleBtn.addEventListener("click", () => {
-    const hidden = input.type === "password";
-    input.type = hidden ? "text" : "password";
-    toggleBtn.textContent = hidden ? CFG.hideText : CFG.showText;
-    input.focus();
-  });
-
-  function setBusy(busy, infoText) {
-    saveBtn.disabled = busy;
-    localBtn.disabled = busy;
-    toggleBtn.disabled = busy;
-    input.disabled = busy;
-    if (infoText !== undefined) {
-      statusBox.className = busy ? "status info" : "status";
-      statusBox.textContent = infoText;
-    }
-  }
-
-  async function submitChoice(payload) {
-    setBusy(true, payload.action === "key" ? CFG.checkingText : "");
-    try {
-      const res = await fetch("/api/submit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-nreki-token": CFG.token },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (!data.ok) {
-        setBusy(false, data.error || "Error");
-        input.focus();
-        return;
-      }
-      input.value = "";
-      document.getElementById("formView").hidden = true;
-      document.getElementById("doneBody").textContent = data.message || CFG.doneBody;
-      document.getElementById("doneView").hidden = false;
-      document.getElementById("doneTitle").focus();
-      setTimeout(() => { try { window.close(); } catch {} }, 1200);
-    } catch (err) {
-      setBusy(false, String(err));
-    }
-  }
-
-  saveBtn.addEventListener("click", () => {
-    const key = input.value.trim();
-    if (key) {
-      submitChoice({ action: "key", key });
-    } else if (CFG.hasSavedKey) {
-      submitChoice({ action: "use-saved" });
-    } else {
-      statusBox.className = "status";
-      statusBox.textContent = CFG.emptyField;
-      input.focus();
-    }
-  });
-
-  localBtn.addEventListener("click", () => {
-    submitChoice({ action: "local" });
-  });
-
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); saveBtn.click(); }
-  });
+${program}
+startSetupPage(${pageJson});
 </script>
 </body>
 </html>`;

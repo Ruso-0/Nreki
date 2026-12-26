@@ -339,6 +339,10 @@ describe("local browser Voyage API Key setup box", () => {
         const page = await ctrl.dispatch({ method: "GET", pathname: "/", queryToken: ctrl.token });
         expect(page.status).toBe(200);
         expect(page.body).toContain("Voyage API Key");
+        // Its program goes in whole: nothing in it ends the script of the page.
+        const program = fs.readFileSync(new URL("../templates/voyage-setup.js", import.meta.url), "utf8");
+        const scripts = [...page.body.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+        expect(scripts.map(([, text]) => text.startsWith(`\n${program}\nstartSetupPage({`))).toEqual([true]);
         const icon = fs.readFileSync(path.join(repoRoot, "templates", "nreki-icono.svg")).toString("base64");
         expect(page.body).toContain(`data:image/svg+xml;base64,${icon}`);
         // The always-dark card pins the wordmark's dark-scheme palette (tests/audit-20261207.test.ts).
