@@ -13,6 +13,8 @@
         "scripts/**/*.cjs",
         "bench/**/*.mjs",
         "bin/*.cjs",
-        "templates/**/*.mjs"
+        "templates/**/*.mjs",
+        "templates/**/*.cjs",
+        "templates/**/*.js"
     ]
 }

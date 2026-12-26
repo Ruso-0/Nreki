@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { registerTestResource } from "./test-resource-registry.js";
 import { asError } from "./errors.js";
@@ -103,65 +104,9 @@ export function findRegexMatchesInChunk(
 /**
  * A search owns its worker until its last batch. The first batch always sets
  * the pattern, including when the worker just served another search.
+ * Read as this module loads: after an update, the file on disk is that of another version.
  */
-const WORKER_SOURCE = `
-    const { parentPort } = require("node:worker_threads");
-    let multiline, regex;
-    /** The matches of one text, or null past 10 000 (an inventory that would be incomplete). */
-    function scanText(text) {
-        const result = [];
-        let match;
-        if (multiline) {
-            regex.lastIndex = 0;
-            while ((match = regex.exec(text)) !== null) {
-                result.push({ at: match.index, len: Math.max(1, match[0].length), value: match[0] });
-                if (match[0].length === 0) {
-                    if (regex.lastIndex >= text.length) break;
-                    regex.lastIndex++;
-                }
-                if (result.length >= 10000) return null;
-            }
-            return result;
-        }
-        let pos = 0;
-        while (pos < text.length) {
-            const nl = text.indexOf("\\n", pos);
-            const lineEnd = nl === -1 ? text.length : nl;
-            const cleanEnd = lineEnd > pos && text.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
-            const line = text.slice(pos, cleanEnd);
-            regex.lastIndex = 0;
-            while ((match = regex.exec(line)) !== null) {
-                result.push({ at: pos + match.index, len: Math.max(1, match[0].length), value: match[0] });
-                if (match[0].length === 0) {
-                    if (regex.lastIndex >= line.length) break;
-                    regex.lastIndex++;
-                }
-                if (result.length >= 10000) return null;
-            }
-            if (nl === -1) break;
-            pos = nl + 1;
-        }
-        return result;
-    }
-    parentPort.on("message", ({ texts, pattern }) => {
-        try {
-            if (pattern) {
-                multiline = pattern.multiline;
-                const flags = multiline ? pattern.flags.replace(/y/g, "") + "gm" : pattern.flags.replace(/[my]/g, "") + "g";
-                regex = new RegExp(pattern.source, [...new Set(flags)].join(""));
-            }
-            const matches = [];
-            for (const text of texts) {
-                const found = scanText(text);
-                if (found === null) return parentPort.postMessage({ matches: [], truncated: true });
-                matches.push(found);
-            }
-            parentPort.postMessage({ matches, truncated: false });
-        } catch (error) {
-            parentPort.postMessage({ error: error instanceof Error ? error.message : String(error) });
-        }
-    });
-`;
+const WORKER_SOURCE = readFileSync(new URL("../../templates/regex-thread.cjs", import.meta.url), "utf8");
 
 // Keep one thread warm. Concurrent searches get independent threads as before:
 // a stalled regex cannot delay another search or consume its timeout.
