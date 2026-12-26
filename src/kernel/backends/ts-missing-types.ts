@@ -68,7 +68,8 @@ const isOfNothing = ({ messageText }: ts.Diagnostic): boolean =>
         .test(ts.flattenDiagnosticMessageText(messageText, "\n"));
 
 /** Whether it is of a place in a file. */
-const isPlaced = (diag: ts.Diagnostic): diag is ts.DiagnosticWithLocation => diag.file !== undefined;
+const isPlaced = (diag: ts.Diagnostic): diag is ts.DiagnosticWithLocation =>
+    diag.file !== undefined && typeof diag.start === "number" && typeof diag.length === "number";
 
 /** One of the values that an expression can give. `isLeft`: the first one of `a ?? b` or `a || b`, given only if it is something. */
 interface Value {

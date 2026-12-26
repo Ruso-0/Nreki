@@ -8,6 +8,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import ts from "typescript";
+import { TsErrorBaseline } from "../src/kernel/backends/ts-error-baseline.js";
+import { MissingTypes } from "../src/kernel/backends/ts-missing-types.js";
 import { ensureHologramReady } from "../src/handlers/code/kernel-bridge.js";
 import { standaloneContractError } from "../src/kernel/backends/ts-compiler-wrapper.js";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
@@ -1014,6 +1017,23 @@ async function open(files: Files, mode: Mode = "project"): Promise<Check> {
 }
 const ACCEPTED = { safe: true, healed: false, errors: [] };
 const refusedFor = (...errors: string[]) => ({ safe: false, healed: false, errors });
+
+it("keeps a diagnostic without a complete span even when its suggestion points at a missing package", () => {
+    const root = project({ "package.json": PROJECT["package.json"], "index.ts": "process.exit();" });
+    const options = { noLib: true, types: [] }, host = ts.createCompilerHost(options);
+    const pathToSource = path.join(root, "index.ts");
+    const program = ts.createProgram([pathToSource], options, host);
+    const file = program.getSourceFile(pathToSource);
+    if (file === undefined) throw new Error("Missing source");
+    const filter = new MissingTypes(program, host, root, new TsErrorBaseline(root));
+    const diag = {
+        category: ts.DiagnosticCategory.Error, code: 2552, file, start: 0, length: 7,
+        messageText: "Cannot find name 'process'. Did you mean 'processor'?",
+        canonicalHead: { code: 2580, messageText: "Cannot find name 'process'." },
+    };
+    const incomplete = [{ ...diag, start: undefined }, { ...diag, length: undefined }];
+    expect(filter.without([diag, ...incomplete])).toEqual(incomplete);
+});
 
 describe("a project whose packages are not installed", () => {
     let check: Check;
