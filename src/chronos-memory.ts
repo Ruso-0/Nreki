@@ -254,42 +254,42 @@ export class ChronosMemory {
         const f = this.state.files[norm];
         if (f && f.cfiScore > 0) {
             f.cfiScore *= this.SUCCESS_DISCOUNT;
-            if (f.cfiScore < 1.0) delete this.state.files[norm];
+            if (f.cfiScore < 1.0 && !f.unpaidTypeDebts?.length) delete this.state.files[norm];
             this.schedulePersist();
         }
     }
 
-    /**
-     * Record type regressions with submodular penalty.
-     * Penalty grows logarithmically: 1 regression = 6 pts, 3 = 12, 15 = 24.
-     * Stores the original strict type in a debt ledger for future restoration guidance.
-     */
+    public hasTypeDebt(filePath: string): boolean {
+        return Boolean(this.state.files[this.normalize(filePath)]?.unpaidTypeDebts?.length);
+    }
+
+    /** Repeated reviews of the same on-disk change must not charge it again. */
     public recordRegressions(filePath: string, regressions: Array<{ symbol: string; oldType: string; newType: string }>): void {
         if (!regressions || regressions.length === 0) return;
         const f = this.getFile(filePath);
 
-        // Supermodular penalty: cost grows faster than linear.
-        // 1 reg = 3.45 pts | 3 reg = 12.5 pts | 5 reg = 22.5 pts | 10 reg = 47.5 pts
-        const penalty = this.W_ERROR * Math.pow(regressions.length, 1.2);
-        f.cfiScore += penalty;
-
+        let added = 0;
         // Debt ledger: store the original strict type so future agents
         // know exactly what to restore, instead of guessing.
         if (!f.unpaidTypeDebts) f.unpaidTypeDebts = [];
         for (const reg of regressions) {
             const existing = f.unpaidTypeDebts.find(d => d.symbol === reg.symbol);
             if (!existing) {
+                added++;
                 f.unpaidTypeDebts.push({
                     symbol: reg.symbol,
                     strictType: reg.oldType.substring(0, 150),
                     degradedType: reg.newType.substring(0, 150),
                     sessionIntroduced: this.state.currentSessionId,
                 });
-            } else {
+            } else if (existing.degradedType !== reg.newType.substring(0, 150)) {
                 // If degraded further, update current state but keep the original strict type
                 existing.degradedType = reg.newType.substring(0, 150);
+                this.schedulePersist();
             }
         }
+        if (added === 0) return;
+        f.cfiScore += this.W_ERROR * Math.pow(added, 1.2);
 
         // A-04: Cap debt ledger at 50 entries per file to prevent unbounded growth
         if (f.unpaidTypeDebts.length > 50) {

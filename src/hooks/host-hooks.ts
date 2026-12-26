@@ -186,7 +186,9 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
     for (const [rel, before] of edits) {
         const file = path.resolve(root, rel);
         const now = currentText(file);
-        if (now === null || now === before) continue;
+        // A full revert is also a payment. Only ask again for unchanged files
+        // when there is a contract to compare with the restored one.
+        if (now === null || (now === before && !deps.chronos?.hasTypeDebt(file))) continue;
         const language = deps.sandbox.detectLanguage(file);
         if (!language) continue;
         const syntax = await deps.sandbox.validateCode(now, language, before ?? undefined);
@@ -237,6 +239,18 @@ async function reviewEdits(deps: RouterDependencies, edits: ReadonlyArray<readon
         result = { ...result, structured: [...result.structured ?? [], ...structured.filter(e => !isSaid(e))] };
     }
     result ??= await kernel.reviewAppliedEdits(typed);
+    // Only native writes can leave a weakened contract on disk. A preview or a
+    // rejected MCP edit never reaches this point. Match whole exports only:
+    // a member description or "(new export)" is not a restorable type.
+    if (deps.chronos && result.postContracts) {
+        for (const [file, contracts] of result.postContracts) {
+            const weakened = (result.regressions ?? []).filter(r =>
+                r.filePath === file && r.oldType !== r.newType && !/^\(new (file|export)\)$/.test(r.oldType)
+                && contracts.get(r.symbol) === r.newType);
+            deps.chronos.assessDebtPayments(file, contracts);
+            deps.chronos.recordRegressions(file, weakened);
+        }
+    }
     review.importers = covered.length;
     review.ofOthers = !kernel.isAllAsked(review.checked, [...others.configs, ...others.ofUsers, ...others.unsearched]);
     // Those of its package were checked with it, when no tsconfig is above them.

@@ -4,6 +4,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AstSandbox } from "../src/ast-sandbox.js";
 import { CircuitBreaker } from "../src/circuit-breaker.js";
+import { ChronosMemory } from "../src/chronos-memory.js";
+import { handleCode } from "../src/router.js";
 import { NrekiEngine } from "../src/engine.js";
 import { handleHostHook } from "../src/hooks/host-hooks.js";
 import { hasDirectHooks, isDirectHook, mergeDirectHooks } from "../src/init/direct-hooks.js";
@@ -58,6 +60,45 @@ async function session(files: Record<string, string>, mode: "file" | "project" |
 }
 
 describe("native edits are type-checked without a tool call", () => {
+    it("charges a native regression once and rewards a real restoration through edit", async () => {
+        const rel = "src/limit.ts";
+        const s = await session({ "tsconfig.json": TSCONFIG, [rel]: "export const limit = 3;\n" });
+        const history = new ChronosMemory(s.root);
+        s.deps.chronos = history;
+        cleanups.push(() => history.forcePersist());
+        const patch = (search_text: string, replace_text: string) =>
+            handleCode("edit", { action: "edit", path: rel, mode: "patch", search_text, replace_text }, s.deps);
+        const loose = "JSON.parse('3')";
+        expect((await patch("= 3", "= " + loose)).isError).toBe(true);
+        expect(history.getFileCFI(rel)).toBe(0);
+        await s.edit(rel, "= 3", "= " + loose);
+        expect(await s.batch()).toContain("weaker type limit:");
+        const charged = history.getFileCFI(rel);
+        expect(charged).toBeGreaterThan(0);
+        expect((await s.send("stop")).decision).toBe("block");
+        expect(history.getFileCFI(rel)).toBe(charged);
+        const repair = await patch(loose, "3");
+        expect(repair.content[0].text).toContain("[TTRD BOUNTY]");
+        expect(history.getFileCFI(rel)).toBeLessThan(charged);
+        expect(await s.send("stop")).toEqual({});
+    });
+
+    it("settles a native regression on reverting even if no other files changed", async () => {
+        const rel = "src/limit.ts";
+        const s = await session({ "tsconfig.json": TSCONFIG, [rel]: "export const limit = 3;\n" });
+        const history = new ChronosMemory(s.root);
+        s.deps.chronos = history;
+        cleanups.push(() => history.forcePersist());
+        await s.edit(rel, "= 3", "= JSON.parse('3')");
+        await s.batch();
+        const charged = history.getFileCFI(rel);
+        expect(charged).toBeGreaterThan(0);
+        await s.edit(rel, "JSON.parse('3')", "3");
+        await s.batch();
+        expect(history.getFileCFI(rel)).toBeLessThan(charged);
+        expect(history.assessDebtPayments(rel, new Map([["limit", "3"]]))).toEqual([]);
+    });
+
     it.each(["file", "project", "hologram"] as const)("says who a changed signature breaks, and when they are fixed (%s mode)", async mode => {
         const s = await session({ "tsconfig.json": TSCONFIG, "src/price.ts": PRICE, "src/cart.ts": CART, "src/receipt.ts": RECEIPT }, mode);
         await s.edit("src/price.ts", "unit: number)", "unit: number, count: number)");
