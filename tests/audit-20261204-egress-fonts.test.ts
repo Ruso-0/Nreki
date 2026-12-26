@@ -8,7 +8,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
-import net, {  } from "node:net";
+import net from "node:net";
 import { auditEgressPolicy, startEgressProxy, vetDestination, type EgressLookup, type EgressPolicy } from "../src/utils/audit-egress.js";
 import { listenLocally } from "../src/utils/port-of.js";
 

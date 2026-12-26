@@ -6,10 +6,11 @@ import { expect, it, vi } from "vitest";
 import { NrekiDB } from "../src/database.js";
 
 const sqlite = vi.hoisted(() => ({ fails: false }));
-vi.mock("sql.js", async importOriginal => {
-    const { default: start } = await importOriginal<typeof import("sql.js")>();
-    return { default: () => (sqlite.fails ? Promise.reject(new RangeError("Cannot allocate Wasm memory")) : start()) };
-});
+vi.mock(import("sql.js"), async importOriginal => ({
+    default: new Proxy((await importOriginal()).default, {
+        apply: start => (sqlite.fails ? Promise.reject(new RangeError("Cannot allocate Wasm memory")) : start()),
+    }),
+}));
 
 it("says why SQLite did not start, and starts when it is asked again", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-start-"));

@@ -5,9 +5,16 @@ import { it, expect, vi } from "vitest";
 import { ProjectFilter } from "../src/utils/project-filter.js";
 import { NrekiEngine } from "../src/engine.js";
 import { WindowsWatcher } from "../src/engine/windows-watcher.js";
+import { asError } from "../src/utils/errors.js";
 import { setImmediate as yieldToIO } from "node:timers/promises";
 import chokidar from "chokidar";
 import { defined } from "./defined.js";
+
+/** It rejects when the watcher fails before that. */
+const whenReady = (watcher: WindowsWatcher) => new Promise<void>((resolve, reject) => {
+    watcher.once("error", err => reject(asError(err)));
+    watcher.once("ready", () => { watcher.removeAllListeners("error"); resolve(); });
+});
 
 it.skipIf(process.platform !== "win32")("only suppresses notifications covered by the initial file stamp", async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "watch-order-")));
@@ -145,7 +152,7 @@ it("coalesces overflow signals and consumes named access notices covered by that
     fs.writeFileSync(file, "before");
     const watcher = new WindowsWatcher([root], () => false);
     try {
-        await new Promise<void>(resolve => watcher.once("ready", () => resolve()));
+        await whenReady(watcher);
         const folder = defined(watcher["folders"].get(root));
         folder.handle.close();
         const before = folder.entries.get("a.ts");
@@ -185,7 +192,7 @@ it("reconciles a whole burst of writes, creates and renames after a missing file
     for (const [name, value] of mirror) fs.writeFileSync(name, value);
     const watcher = new WindowsWatcher([root], () => false);
     try {
-        await new Promise<void>(resolve => watcher.once("ready", () => resolve()));
+        await whenReady(watcher);
         const handle = defined(watcher["folders"].get(root)).handle;
         // No named notifications can rescue the test. Deliver only the kernel's
         // overflow signal through the very listener used in production.

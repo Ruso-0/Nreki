@@ -66,6 +66,8 @@ describe("batch_edit hologram path normalization", () => {
         const text = response.content[0].text ?? "";
         expect(text).toContain("1 direct importer(s) (hologram mode, under tsconfig.json)");
         expect(text).not.toContain("Semantic check passed");
+        expect(deps.engine.cancelInternalEdit).not.toHaveBeenCalled();
+        expect(deps.engine.getDependencyGraph).not.toHaveBeenCalled();
     });
 
     // NREKI-INT-06 regression: >50 importers outside the batch used to fall through
@@ -127,5 +129,7 @@ describe("batch_edit hologram path normalization", () => {
         expect(response.isError).not.toBe(true);
         expect(text).toContain("auto-patched collateral files: src/util.ts");
         expect(text).toContain("Shield OFFLINE for go files");
+        expect(deps.engine.cancelInternalEdit).not.toHaveBeenCalled();
+        expect(deps.engine.getDependencyGraph).not.toHaveBeenCalled();
     });
 });

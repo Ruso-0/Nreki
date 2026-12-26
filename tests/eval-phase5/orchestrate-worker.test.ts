@@ -81,7 +81,8 @@ async function runChildOnce(input: TaskBodyInput): Promise<{
         );
         child.once("message", msg => {
             clearTimeout(timer);
-            resolve(taskAnswer.parse(msg));
+            const answer = taskAnswer.safeParse(msg);
+            if (answer.success) resolve(answer.data); else reject(answer.error);
         });
         child.once("error", err => {
             clearTimeout(timer);

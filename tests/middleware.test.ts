@@ -295,7 +295,7 @@ describe("Circuit Breaker Middleware", () => {
             }
             const more = await edit("new", async () => ({ content: [{ type: "text", text: ANSWER }], structuredContent: { files: 1 } }));
             expect(more.content[0].text).toContain("[Repeated change]");
-            expect(more).toMatchObject({ structuredContent: { files: 1 } });
+            expect(more).toHaveProperty("structuredContent", { files: 1 });
             expect(await edit("something else")).toEqual(await answers(ANSWER)());
             expect(cb.getState()).toMatchObject({ tripped: false, escalationLevel: 0 });
             expect(trips).toEqual([]);

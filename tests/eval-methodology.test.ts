@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
     analyzePairedVoyage,
@@ -193,7 +193,8 @@ describe("Phase 6.0 methodology scripts", () => {
             ],
         };
         let out = "";
-        printConsoleSummary(report, line => { out += `${line}\n`; });
+        vi.stubGlobal("console", { log: (line: string) => { out += `${line}\n`; } });
+        try { printConsoleSummary(report); } finally { vi.unstubAllGlobals(); }
 
         expect(out).toContain("Information Retrieval (Aider excluded");
         expect(out).toContain("Mean disclosure (not headline)");

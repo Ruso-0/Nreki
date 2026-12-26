@@ -105,7 +105,10 @@ describe("memory and the index between NREKI processes", () => {
     it("never takes the index lock from a live holder however long it has held it, and takes a dead holder's at once", async () => {
         const marker = path.join(root, "holding");
         const holder = spawn(process.execPath, [tsxCli, helper, "hold-index", root, dbPath, marker], { cwd: repoRoot, stdio: "ignore" });
-        const exited = new Promise<void>(resolve => holder.once("exit", () => resolve()));
+        const exited = new Promise<void>((resolve, reject) => {
+            holder.once("error", reject);
+            holder.once("exit", () => resolve());
+        });
         try {
             await vi.waitFor(() => expect(fs.existsSync(marker)).toBe(true), { timeout: 60_000, interval: 50 });
             const db = new NrekiDB(dbPath, root);
