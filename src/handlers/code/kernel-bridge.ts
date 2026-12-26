@@ -257,19 +257,10 @@ export async function processKernelResult(
                 `Strict typing restored for: ${allPaid.join(" | ")}.\n` +
                 `Technical debt resolved. File friction score (CFI) reduced by ${totalCfiDiscount.toFixed(1)} points. Excellent engineering.`;
         }
-
-        deps.chronos.syncTechDebt(
-            kernel.getInitialErrorCount(),
-            kernel.getCurrentErrorCount(),
-        );
     } else if (deps.chronos) {
         for (const fp of committedFiles) {
             deps.chronos.recordSuccess(fp);
         }
-        deps.chronos.syncTechDebt(
-            kernel.getInitialErrorCount(),
-            kernel.getCurrentErrorCount(),
-        );
     }
 
     if (kernelResult.architectureDiff) {

@@ -129,7 +129,7 @@ describe.each(OPTIONS)("project mode checks the files that an edit does not touc
     it("does not blame an edit for the old errors of the files that it makes TypeScript check again", async () => {
         const old = 'export const old: number = "a";\nexport const same: number = "a";\n';
         const { kernel } = project(options, { ...FILES, "src/builds.ts": FILES["src/builds.ts"] + old, "src/reads.ts": FILES["src/reads.ts"] + old });
-        expect(kernel.getInitialErrorCount()).toBe(4);
+        expect(kernel.getBaselineErrorCount()).toBe(4);
         for (let turn = 0; turn < 2; turn++) expect(errorsOf(await check(kernel, OPTIONAL_FIELD))).toEqual([]);
         expect(errorsOf(await check(kernel, ONE_MORE_FIELD))).toEqual(["src/builds.ts TS2741"]);
     });

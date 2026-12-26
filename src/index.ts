@@ -728,12 +728,6 @@ async function buildWorkspaceRuntime(targetDir: string, source: WorkspaceSource)
             if (closed) return;
             closed = true;
             try {
-                if (kernel && kernel.isBooted()) {
-                    chronos.syncTechDebt(
-                        kernel.getInitialErrorCount(),
-                        kernel.getCurrentErrorCount(),
-                    );
-                }
                 chronos.forcePersist();
             } catch { /* never block shutdown on telemetry */ }
             try { removeSessionMarker?.(); } catch { /* already gone */ }

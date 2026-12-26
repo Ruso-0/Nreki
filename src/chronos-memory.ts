@@ -12,6 +12,7 @@ import { quarantineFile, signState, verifyState } from "./utils/trust.js";
 import { writeStateFile } from "./utils/path-jail.js";
 import { sawSymbol } from "./utils/qualified-name.js";
 import { messageOf } from "./utils/errors.js";
+import type { ProjectErrorCount } from "./kernel/types.js";
 
 export interface TypeDebtRecord {
     symbol: string;
@@ -33,8 +34,15 @@ export interface FileFragility {
 export interface ChronosState {
     version: 1;
     currentSessionId: number;
-    globalTechDebt: number;
+    /** The errors that the project had the first time that they were counted, and the day. */
+    firstErrors?: { count: number; day: string };
     files: Record<string, FileFragility>;
+}
+
+/** The day here, as 2026-12-26. */
+function today(): string {
+    const now = new Date(), two = (n: number): string => String(n).padStart(2, "0");
+    return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
 }
 
 const numberIn = (value: Json | undefined): number => typeof value === "number" ? value : 0;
@@ -46,7 +54,10 @@ function debtIn(value: Json): TypeDebtRecord | null {
         ? { symbol, strictType, degradedType, sessionIntroduced: numberIn(sessionIntroduced) } : null;
 }
 
-/** The history that a file signed on this machine holds. A field that is not there counts as nothing yet. */
+/**
+ * The history that a file signed on this machine holds. A field that is not there counts as nothing yet. The number that
+ * older versions saved as `globalTechDebt` did not come from the errors of the project: it is left out.
+ */
 function stateIn(saved: JsonObject): ChronosState {
     const files: ChronosState["files"] = {};
     for (const [file, data] of Object.entries(isJsonObject(saved.files) ? saved.files : {})) {
@@ -62,7 +73,11 @@ function stateIn(saved: JsonObject): ChronosState {
                 ? { unpaidTypeDebts: data.unpaidTypeDebts.map(debtIn).filter(debt => debt !== null) } : {}),
         };
     }
-    return { version: 1, currentSessionId: numberIn(saved.currentSessionId), globalTechDebt: numberIn(saved.globalTechDebt), files };
+    const first = isJsonObject(saved.firstErrors) ? saved.firstErrors : {}, { count, day } = first;
+    return {
+        version: 1, currentSessionId: numberIn(saved.currentSessionId),
+        ...(typeof count === "number" && typeof day === "string" ? { firstErrors: { count, day } } : {}), files,
+    };
 }
 
 export class ChronosMemory {
@@ -73,7 +88,6 @@ export class ChronosMemory {
     private persistWarned = false;
     private uncompressedReads = new Set<string>();
     private readonly readSymbols = new Map<string, Set<string>>();
-    private lastKnownErrors: number | null = null;
 
     // CFI Weights & Decay Configuration
     private readonly SESSION_DECAY = 0.85;
@@ -104,7 +118,7 @@ export class ChronosMemory {
                     (moved ? ` (old file moved to ${moved}).` : "."));
             } catch { /* Corrupt, start fresh */ }
         }
-        return { version: 1, currentSessionId: 0, globalTechDebt: 0, files: {} };
+        return { version: 1, currentSessionId: 0, files: {} };
     }
 
     /** Sessions recorded so far (signed history only). */
@@ -350,15 +364,6 @@ export class ChronosMemory {
         return paidSymbols;
     }
 
-    // Tech debt tracking
-    public syncTechDebt(initialErrors: number, currentErrors: number): void {
-        // AUDIT FIX: Accumulate delta since LAST sync, not since boot
-        const baseline = this.lastKnownErrors ?? initialErrors;
-        this.state.globalTechDebt += (currentErrors - baseline);
-        this.lastKnownErrors = currentErrors;
-        this.forcePersist();
-    }
-
     public getContextWarnings(filePath: string): string {
         const norm = this.normalize(filePath);
         const f = this.state.files[norm];
@@ -383,21 +388,34 @@ export class ChronosMemory {
         return warning;
     }
 
-    public getHealthReport(initialErrors: number, currentErrors: number): string {
-        const sessionDelta = currentErrors - initialErrors;
-        const trend = sessionDelta < 0 ? "🟢 IMPROVING (Debt Paid)" : sessionDelta > 0 ? "🔴 DEGRADING (Debt Added)" : "⚪ STABLE";
-
-        return [
-            `+--------------------------------------------------+`,
-            `|          NREKI CHRONOS HEALTH SCORE              |`,
-            `+--------------------------------------------------+`,
-            `|  Session ID:              ${String(this.state.currentSessionId).padStart(23)} |`,
-            `|  Initial Boot Errors:     ${String(initialErrors).padStart(23)} |`,
-            `|  Current Project Errors:  ${String(currentErrors).padStart(23)} |`,
-            `|  Session Delta:           ${String((sessionDelta > 0 ? '+' : '') + sessionDelta).padStart(23)} |`,
-            `|  Global Tech Debt:        ${String(this.state.globalTechDebt).padStart(23)} |`,
-            `|  Project Trend:           ${String(trend).padStart(23)} |`,
-            `+--------------------------------------------------+`
-        ].join("\n");
+    /** What the errors of the project say of the session. The first count of a project is kept, to tell how they go from then on. */
+    public getHealthReport(count: ProjectErrorCount): string {
+        const row = (label: string, value: string | number): string => `|  ${`${label}:`.padEnd(24)}${String(value).padStart(23)} |`;
+        const change = (n: number): string => n > 0 ? `+${n}` : String(n);
+        const rows = [row("Session ID", this.state.currentSessionId)];
+        let note: string;
+        if ("notCounted" in count) {
+            rows.push(row("Current Project Errors", "not counted"));
+            note = `Not counted: ${count.notCounted}.`;
+        } else {
+            const { errors, hidden, before, files, config } = count;
+            if (!this.state.firstErrors) {
+                this.state.firstErrors = { count: before ?? errors, day: today() };
+                this.schedulePersist();
+            }
+            const first = this.state.firstErrors, delta = errors - (before ?? errors);
+            rows.push(
+                row("Without Session Edits", before ?? "not compared"),
+                row("Current Project Errors", errors),
+                row("Session Delta", before === undefined ? "not compared" : change(delta)),
+                row("Global Tech Debt", `${change(errors - first.count)} since ${first.day}`),
+                ...(before === undefined ? [] : [row("Project Trend", delta < 0 ? "🟢 IMPROVING" : delta > 0 ? "🔴 DEGRADING" : "⚪ STABLE")]),
+            );
+            note = `Errors as \`tsc -p ${config}\` finds them in the ${files} files that it selects.`
+                + (hidden > 0 ? ` It shows ${hidden} of them only when the others are fixed.` : "")
+                + (before === undefined ? " This session changed the tsconfig, so what it added is not compared." : "");
+        }
+        const line = `+${"-".repeat(50)}+`;
+        return [line, "|          NREKI CHRONOS HEALTH SCORE              |", line, ...rows, line, note].join("\n");
     }
 }

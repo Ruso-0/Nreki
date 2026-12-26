@@ -436,6 +436,11 @@ function checksTypes({ allowJs, checkJs = false }: ts.CompilerOptions, file: str
 /** With more files than these, a program takes seconds to make. */
 const MANY_FILES = 1000;
 
+/** What TypeScript 5 has against the options of a config, and 6 and 7 do not: `bundler` with CommonJS, and `ignoreDeprecations: "6.0"`. */
+const ONLY_IN_5 = new Set([5095, 5103]);
+/** "Cannot find module", in the ways that TypeScript says it. */
+const MISSING_MODULE = new Set([2307, 2792, 2882]);
+
 interface CachedSourceFile {
     file: ts.SourceFile;
     languageVersion: ts.ScriptTarget;
@@ -1097,6 +1102,50 @@ export class TsCompilerWrapper {
 
     public getBaselineErrorCount(): number {
         return this.baseline.size;
+    }
+
+    /**
+     * How many errors `tsc -p` finds in the project, and how many of them it does not show until others are fixed. What an
+     * edit is compared with does not say it: that program has the files that the edits bring besides, and of the rest it
+     * knows the errors of some. This is another program, with the files that the config selects now. `from`: a build that
+     * can know a part of them. Undefined when the project has no config, or one without files.
+     */
+    public projectErrors(
+        from = this.usesSavedErrors ? undefined : this.builderProgram,
+    ): { errors: number; hidden: number; files: number; build: ts.EmitAndSemanticDiagnosticsBuilderProgram } | undefined {
+        const { configFile, configBase } = this;
+        if (!configFile || !configBase) return undefined;
+        this.lookAgain();
+        const config = readProjectConfig(configFile, configBase), selected = config.fileNames.map(name => this.toPosix(path.resolve(configBase, name)));
+        // One that is on the disk, and not for the host, is not in what is counted. The ones that nobody finds are an error.
+        const roots = [...new Set([...selected, ...this.newFilesOf(configFile, this.vfsAdapter?.texts?.keys() ?? [])])]
+            .filter(name => this.host.fileExists(name) || !ts.sys.fileExists(name));
+        if (roots.length === 0) return undefined;
+        // The types that the config asks for, that here can be all the installed ones.
+        const build = this.buildOf(ts.createProgram(roots, { ...this.compilerOptions, types: config.options.types }, this.host), from);
+        const counts = (diag: ts.Diagnostic): boolean => diag.category === ts.DiagnosticCategory.Error
+            && !(config.assumesNew && ONLY_IN_5.has(diag.code)) && !this.isMissingForNreki(diag)
+            // Of the projects that it sends to, `tsc` reads what they emit.
+            && !this.isAboutReference(configFile, diag) && !(diag.file && this.configs.isOfReference(configFile, diag.file.fileName));
+        const { noEmit, noEmitOnError, declaration, composite } = config.options;
+        const steps = [
+            [...config.error ? [config.error] : [], ...config.errors], build.getSyntacticDiagnostics(),
+            [...build.getOptionsDiagnostics(), ...build.getGlobalDiagnostics()], build.getSemanticDiagnostics(),
+            declaration || composite ? build.getDeclarationDiagnostics() : [],
+        ].map(step => step.filter(counts));
+        // `tsc` shows the ones of a step when the steps before it have none. If it writes files, that shows more: the ones of the
+        // declarations, or with `noEmitOnError` all but them.
+        const shown = steps.filter((_, i) => i < 2 || steps.slice(1, i).every(step => step.length === 0) || !noEmit && !!noEmitOnError === (i < 4));
+        const numberOf = (some: readonly ts.Diagnostic[][]): number => ts.sortAndDeduplicateDiagnostics(some.flat()).length, errors = numberOf(steps);
+        return { errors, hidden: errors - numberOf(shown), files: roots.length, build };
+    }
+
+    /** Whether an error says that a module is missing, and it is one that NREKI does not give to TypeScript: a file of secrets. */
+    private isMissingForNreki(diag: ts.Diagnostic): boolean {
+        const name = MISSING_MODULE.has(diag.code) ? /'([^']+)'/.exec(errorText(diag))?.[1] : undefined;
+        if (name === undefined || !diag.file) return false;
+        const file = ts.resolveModuleName(name, diag.file.fileName, this.compilerOptions, ts.sys).resolvedModule?.resolvedFileName;
+        return file !== undefined && !this.host.fileExists(file) && !this.vfsAdapter?.texts?.has(this.toPosix(file));
     }
 
     // ─── TTRD Methods (moved from kernel) ───
