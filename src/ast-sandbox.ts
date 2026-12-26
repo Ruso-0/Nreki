@@ -185,11 +185,6 @@ export class AstSandbox {
         this.loadGate = Promise.resolve();
     }
 
-    /** Get supported language names. */
-    getSupportedLanguages(): string[] {
-        return Object.keys(LANGUAGE_MAP);
-    }
-
     /** Detect language from a file extension. */
     detectLanguage(filePath: string): string | null {
         const ext = path.extname(filePath).toLowerCase();
