@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NrekiEngine } from "../src/engine.js";
-import { detectMode, detectModeAsync } from "../src/detect-mode.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 import { DEFAULT_EXTENSIONS, ProjectFilter, walkProjectFiles } from "../src/utils/project-filter.js";
 import { defined } from "./defined.js";
 
@@ -99,7 +99,6 @@ describe("shared project discovery", () => {
         write("target/compile.js");
         write("clone/.git", "gitdir: elsewhere\n");
         write("clone/detect.js");
-        expect(detectMode(root)).toBe("syntax");
         expect(await detectModeAsync(root)).toBe("syntax");
     });
 

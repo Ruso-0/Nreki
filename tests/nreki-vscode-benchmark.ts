@@ -20,7 +20,7 @@ import {
     type NrekiStructuredError,
     type TypeRegression,
 } from "../src/kernel/nreki-kernel.js";
-import { detectMode } from "../src/index.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 import { messageOf } from "../src/utils/errors.js";
 
 // ─── Config ────────────────────────────────────────────────────────
@@ -123,7 +123,7 @@ async function main() {
     // ── Phase 2: Mode Detection ─────────────────────────────────────
     console.log("--- PHASE 2: Mode Detection ---");
     const detectStart = performance.now();
-    const detectedMode = detectMode(VSCODE_SRC);
+    const detectedMode = await detectModeAsync(VSCODE_SRC);
     const detectLatencyMs = (performance.now() - detectStart).toFixed(1);
 
     console.log(`Detected mode:    ${detectedMode}`);
@@ -612,13 +612,13 @@ async function main() {
         `Generated: ${now}`,
         `NREKI Kernel: v5.3.0`,
         `VSCode: latest (depth 1 clone)`,
-        `Mode: ${detectedMode} (auto-detected via detectMode)`,
+        `Mode: ${detectedMode} (auto-detected via detectModeAsync)`,
         ``,
         `## 1. Mode Detection`,
         ``,
         `| Metric | Value |`,
         `|--------|-------|`,
-        `| detectMode() result | ${detectedMode} |`,
+        `| detectModeAsync() result | ${detectedMode} |`,
         `| Detection latency | ${detectLatencyMs}ms |`,
         `| Expected mode | file (>1000 TS files) |`,
         ``,

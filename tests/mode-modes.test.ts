@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { NrekiKernel } from "../src/kernel/nreki-kernel.js";
-import { detectMode } from "../src/detect-mode.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 import { defined } from "./defined.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────
@@ -50,33 +50,33 @@ function cleanupDir(dir: string): void {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
 }
 
-// ─── 1. detectMode Tests ─────────────────────────────────────────────
+// ─── 1. detectModeAsync Tests ─────────────────────────────────────────────
 
-describe("detectMode", () => {
+describe("detectModeAsync", () => {
     let dir: string;
     afterEach(() => { if (dir) cleanupDir(dir); });
 
-    it("1. returns 'syntax' for project with 30 .ts files", () => {
+    it("1. returns 'syntax' for project with 30 .ts files", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 30, ".ts");
-        expect(detectMode(dir)).toBe("syntax");
+        expect(await detectModeAsync(dir)).toBe("syntax");
     });
 
-    it("2. returns 'file' for project with 200 .ts files", () => {
+    it("2. returns 'file' for project with 200 .ts files", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 200, ".ts");
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
     });
 
-    it("2b. switches from 'file' to 'project' when 201 TS files get a root config", () => {
+    it("2b. switches from 'file' to 'project' when 201 TS files get a root config", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 201, ".ts");
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
         createTsconfig(dir);
-        expect(detectMode(dir)).toBe("project");
+        expect(await detectModeAsync(dir)).toBe("project");
     });
 
-    it("3. switches from 'file' to 'hologram' when 2000 TS files get a root config", () => {
+    it("3. switches from 'file' to 'hologram' when 2000 TS files get a root config", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         // Spread across subdirectories as in a workspace with multiple packages.
         for (let d = 0; d < 25; d++) {
@@ -84,12 +84,12 @@ describe("detectMode", () => {
             fs.mkdirSync(subDir);
             generateFiles(subDir, 80, ".ts");
         }
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
         createTsconfig(dir);
-        expect(detectMode(dir)).toBe("hologram");
+        expect(await detectModeAsync(dir)).toBe("hologram");
     });
 
-    it("4. ignores node_modules (200k files inside)", () => {
+    it("4. ignores node_modules (200k files inside)", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 10, ".ts"); // 10 real files
         // Create node_modules with many files - just create the dir marker
@@ -100,10 +100,10 @@ describe("detectMode", () => {
             fs.writeFileSync(path.join(nmDir, `mod${i}.ts`), `export default ${i};`);
         }
         // Should only count the 10 real files -> syntax
-        expect(detectMode(dir)).toBe("syntax");
+        expect(await detectModeAsync(dir)).toBe("syntax");
     });
 
-    it("5. stops counting at 1001 (does not read remaining dirs)", () => {
+    it("5. stops counting at 1001 (does not read remaining dirs)", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         createTsconfig(dir);
         // Spread across many subdirectories so count exceeds 1000
@@ -114,11 +114,11 @@ describe("detectMode", () => {
             generateFiles(subDir, 100, ".ts");
         }
         // Total: 1500 files, but counter stops at 1001
-        const result = detectMode(dir);
+        const result = await detectModeAsync(dir);
         expect(result).toBe("hologram");
     });
 
-    it("counts .js, .jsx, .tsx, .mts, .cts, .mjs, .cjs files", () => {
+    it("counts .js, .jsx, .tsx, .mts, .cts, .mjs, .cjs files", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 10, ".ts");
         generateFiles(dir, 10, ".js");
@@ -126,10 +126,10 @@ describe("detectMode", () => {
         generateFiles(dir, 10, ".jsx");
         generateFiles(dir, 10, ".mts");
         // 50 total -> file (>= 50 and <= 200)
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
     });
 
-    it("excludes .d.ts files from count", () => {
+    it("excludes .d.ts files from count", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 30, ".ts");
         // Add .d.ts files that should NOT be counted
@@ -137,10 +137,10 @@ describe("detectMode", () => {
             fs.writeFileSync(path.join(dir, `types${i}.d.ts`), `declare const t${i}: string;`);
         }
         // Only 30 .ts files counted -> syntax
-        expect(detectMode(dir)).toBe("syntax");
+        expect(await detectModeAsync(dir)).toBe("syntax");
     });
 
-    it("ignores .git, dist, build, .next, coverage directories", () => {
+    it("ignores .git, dist, build, .next, coverage directories", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 10, ".ts");
         for (const ignored of ["dist", "build", ".next", "coverage"]) {
@@ -149,57 +149,57 @@ describe("detectMode", () => {
             generateFiles(ignoredDir, 200, ".ts");
         }
         // Only 10 real files -> syntax
-        expect(detectMode(dir)).toBe("syntax");
+        expect(await detectModeAsync(dir)).toBe("syntax");
     });
 
-    it("forces 'file' mode when pyproject.toml exists (Python-only)", () => {
+    it("forces 'file' mode when pyproject.toml exists (Python-only)", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         fs.writeFileSync(path.join(dir, "pyproject.toml"), '[project]\nname = "test"\n');
         fs.writeFileSync(path.join(dir, "main.py"), "print('hi')\n");
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
     });
 
-    it("forces 'file' mode when requirements.txt exists", () => {
+    it("forces 'file' mode when requirements.txt exists", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         fs.writeFileSync(path.join(dir, "requirements.txt"), "requests==2.0\n");
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
     });
 
-    it("forces 'file' mode when go.mod exists (Go-only)", () => {
+    it("forces 'file' mode when go.mod exists (Go-only)", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         fs.writeFileSync(path.join(dir, "go.mod"), "module example.com/test\ngo 1.21\n");
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
     });
 
-    it("mixed TS + Python project: count still scales normally", () => {
+    it("mixed TS + Python project: count still scales normally", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 100, ".ts");
         fs.writeFileSync(path.join(dir, "pyproject.toml"), '[project]\nname = "test"\n');
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
     });
 
-    it("large Python-only project stays in 'file' mode (no TS count)", () => {
+    it("large Python-only project stays in 'file' mode (no TS count)", async () => {
         dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         fs.writeFileSync(path.join(dir, "pyproject.toml"), '[project]\nname = "test"\n');
         for (let i = 0; i < 250; i++) {
             fs.writeFileSync(path.join(dir, `mod${i}.py`), `x = ${i}\n`);
         }
-        expect(detectMode(dir)).toBe("file");
+        expect(await detectModeAsync(dir)).toBe("file");
     });
 });
 
 // ─── 2. Mode-aware Kernel Tests ──────────────────────────────────────
 
 describe("syntax mode", () => {
-    it("6. kernel is undefined in syntax mode, edits pass through Layer 1 only", () => {
-        // In syntax mode, detectMode returns "syntax".
+    it("6. kernel is undefined in syntax mode, edits pass through Layer 1 only", async () => {
+        // In syntax mode, detectModeAsync returns "syntax".
         // The actual index.ts code does NOT instantiate a kernel for syntax mode.
-        // We verify: detectMode returns "syntax", and simulating the index.ts logic
+        // We verify: detectModeAsync returns "syntax", and simulating the index.ts logic
         // means kernel stays undefined.
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nreki-mode-"));
         generateFiles(dir, 10, ".ts");
 
-        const mode = detectMode(dir);
+        const mode = await detectModeAsync(dir);
         expect(mode).toBe("syntax");
 
         // Simulate index.ts logic: only create kernel if mode is not syntax

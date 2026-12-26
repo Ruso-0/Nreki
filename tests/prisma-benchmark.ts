@@ -13,7 +13,7 @@ import {
     NrekiKernel,
     type NrekiInterceptResult,
 } from "../src/kernel/nreki-kernel.js";
-import { detectMode } from "../src/index.js";
+import { detectModeAsync } from "../src/detect-mode.js";
 import { defined } from "./defined.js";
 
 // ─── Config ────────────────────────────────────────────────────────
@@ -41,7 +41,7 @@ async function main() {
     // ── Phase 1: Mode Detection ────────────────────────────────────
     console.log("--- PHASE 1: Mode Detection ---");
     const detectStart = performance.now();
-    const detectedMode = detectMode(PRISMA_DIR);
+    const detectedMode = await detectModeAsync(PRISMA_DIR);
     const detectLatencyMs = (performance.now() - detectStart).toFixed(1);
     console.log(`Detected mode:     ${detectedMode}`);
     console.log(`Detection latency: ${detectLatencyMs}ms`);

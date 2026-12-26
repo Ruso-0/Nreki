@@ -58,7 +58,7 @@ import { onDiskCase } from "./utils/path-case.js";
 import { ensureGitExcludes, removeStaleTemps } from "./utils/state-hygiene.js";
 import { latencyTracker } from "./utils/latency-tracker.js";
 import { upgradeEnforcerHook } from "./init/hook-upgrade.js";
-import { detectMode as detectModePure, detectModeAsync } from "./detect-mode.js";
+import { detectModeAsync } from "./detect-mode.js";
 import { startNativeEditServer, type NativeEditServer } from "./hooks/native-edit-ipc.js";
 import { validateNativeEdit } from "./hooks/native-edit-validator.js";
 import { handleHostHook, HOST_HOOK_TOOL } from "./hooks/host-hooks.js";
@@ -80,16 +80,6 @@ import {
     sameDir,
 } from "./project-root.js";
 import { codeOf, messageOf } from "./utils/errors.js";
-
-
-// ─── Performance Mode Auto-Detection ────────────────────────────────
-
-// Bounded DFS. Uses stack.pop() which is O(1) in V8.
-// Array.shift() is O(N) in V8 because it reindexes the contiguous memory block.
-// Do not change pop() to shift().
-export function detectMode(dir: string): "syntax" | "file" | "project" | "hologram" {
-    return detectModePure(dir);
-}
 
 // ─── CLI Flag Parsing ───────────────────────────────────────────────
 
