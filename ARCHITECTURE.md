@@ -380,7 +380,6 @@ The spectral analysis uses power iteration with:
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `NREKI_DEBUG` | unset | Enable debug-level logging to stderr |
-| `NREKI_MODE` | `auto` | Force performance mode: `syntax`, `file`, `project`, `hologram` |
 | `NREKI_MAX_WORKSPACES` | `3` | Workspaces kept open after a switch, the current one included (1–10; `1` closes the old one, as before). A parked workspace keeps its index, kernel and session state, without session marker or native-edit endpoint, and closes after 10 minutes unused (`src/workspace-pool.ts`) |
 | `NREKI_NATIVE` | unset | `0` leaves the optional native accelerator unloaded: `fast_grep`'s regex and the Voyage top K run in JavaScript, as without the addon (`src/native/accelerator.ts`) |
 
