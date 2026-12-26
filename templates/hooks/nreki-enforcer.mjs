@@ -35,7 +35,7 @@
 //   - Bash / PowerShell: only a single plain command that prints one code file
 //     (no pipes except `| Select-Object -First N`, no chaining, redirection or
 //     substitution) is measured; everything else passes untouched.
-//   - Edit / MultiEdit / Write: silent IPC preview when supported. Without IPC,
+//   - Edit / MultiEdit / Write: IPC preview warns when the language server is offline. Without IPC,
 //     NREKI_ENFORCE_EDITS=1 redirects large edits to validated edit tools.
 //   - Only code files NREKI can outline are steered (not .md, .json, images).
 //   - Paths outside the project are left to Claude Code's own permissions
@@ -60,7 +60,7 @@ const HOOK_VERSION = 12;
 /** @typedef {"read" | "write" | "shell"} Kind  What a tool call does with a file. */
 /** @typedef {{ file: string, start: number, end: number, numbered: boolean }} Dump  The lines of a file that a shell command prints. */
 /** @typedef {{ whole: true } | { range: [number, number] }} Span  The lines of a file that the agent received. */
-/** @typedef {{ status: "allow" | "deny" | "skip", error?: string }} Preview  What a server says of a native edit. */
+/** @typedef {{ status: "allow" | "deny" | "skip", error?: string, lspOffline?: boolean }} Preview  What a server says of a native edit. */
 
 const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
 const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
@@ -489,9 +489,11 @@ function askServer(pid, request) {
                 const answer = JSON.parse(data.slice(0, end));
                 const status = field(answer, "status");
                 const error = field(answer, "error");
+                const lspOffline = field(answer, "lspOffline");
                 if ((status !== "allow" && status !== "deny" && status !== "skip")
+                    || (lspOffline !== undefined && typeof lspOffline !== "boolean")
                     || (error !== undefined && typeof error !== "string")) { failed(); return; }
-                finish({ status, error });
+                finish({ status, error, lspOffline });
             } catch { failed(); }
         });
     });
@@ -1139,7 +1141,14 @@ async function onPreToolUse(payload, tool) {
 
     if (kind === "write") {
         const result = await previewNativeEdit(tool, input);
-        if (result?.status === "allow") allow();
+        if (result?.status === "allow") {
+            if (result.lspOffline) {
+                // Leave permissions to the host and keep the text local to this hook.
+                const additionalContext = "NREKI: LSP offline. Only syntax was checked. Run the project's type checker.";
+                fs.writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext } }) + "\n");
+            }
+            allow();
+        }
         if (result?.status === "deny") deny(result.error || "NREKI: native edit rejected by validation.");
         if (pythonStub) allow(); // Stubs use the native preview when the server is available.
     }

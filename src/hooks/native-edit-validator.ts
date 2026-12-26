@@ -141,6 +141,7 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
         const lintErrors = await newReactViolations(file, original, proposed);
         if (lintErrors) return deny(`React/JSX Rule Violation in ${relative}:\n${lintErrors}`);
         let checkedByKernel = false;
+        let lspOffline = false;
         const { kernel } = deps;
         if (kernel && deps.nrekiMode !== "syntax") {
             if (!await ensureKernelBooted(deps)) return deny("NREKI: semantic kernel unavailable. Use batch_edit to retry.");
@@ -186,6 +187,7 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
                     }], checkedDependents);
                     if (!result.safe) return deny(result.errorText ?? "NREKI: native edit rejected by the kernel.");
                     checkedByKernel = true;
+                    lspOffline = (result.degradedLanguages?.length ?? 0) > 0;
                     const ttrdWarning = result.warnings?.find(w => w.includes("TTRD WARNING"));
                     if (ttrdWarning) return deny(`NREKI: ${ttrdWarning}`);
                     if (hasOutsideDependents) {
@@ -205,7 +207,7 @@ export async function validateNativeEdit(request: NativeEditRequest, deps: Route
         // Detect IDE saves/other agents during validation. Native tools still own the final write.
         safePath(deps.engine.getProjectRoot(), target);
         if (diskText(file) !== original) return deny(`NREKI: ${path.basename(file)} changed during validation. Read it again before editing.`);
-        return { status: "allow" };
+        return lspOffline ? { status: "allow", lspOffline } : { status: "allow" };
     } catch (err) {
         return deny(err instanceof Error ? err.message : "NREKI: native edit validation failed.");
     }
