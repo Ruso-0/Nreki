@@ -77,6 +77,11 @@ async function saysOf(root: string, file: string, proposedContent: string, usedB
 }
 
 const options = (root: string): ts.CompilerOptions => readProjectConfig(path.join(root, "tsconfig.json"), root).options;
+/** The config that has a file, or the nearest one when none selects it. */
+function ownerOf(file: string, root: string, configs = new ProjectConfigs()): string | undefined {
+    const found = configs.configOf(file, root, () => false);
+    return found && (found.governs ? "" : "none: ") + path.relative(root, found.file).replaceAll("\\", "/");
+}
 const names = (found: ts.CompilerOptions): string[] => (found.lib ?? []).map(file => path.basename(file));
 
 const MAP = 'export const m = new Map<string, number>();\nexport const p = async (): Promise<number> => m.size;\n';
@@ -265,7 +270,7 @@ describe("a file that is not of the config of the project", () => {
         const files = { "package.json": SEVEN, "scripts/build.ts": "export {};\n", ...TYPES }, text = `export const t: number = one;\n${LOOSE}`;
         expect(await saysOf(project({ ...files, "tsconfig.json": config({}) }), "scripts/build.ts", text)).toEqual(both());
         expect(await saysOf(project({ ...files, "tsconfig.json": config({}) }), "src/a.ts", text)).toEqual(both("TS2304", "TS7006"));
-        expect(await saysOf(project({ ...files, "tsconfig.json": config({ types: [], strict: true }) }), "scripts/build.ts", text)).toEqual(both("TS2304", "TS7006"));
+        expect(await saysOf(project({ ...files, "tsconfig.json": config({ types: [], strict: true }) }), "scripts/build.ts", text)).toEqual(both("TS7006"));
         // The one of the project does not know of `one`, and what comes from it can be anything.
         const hidden = project({ ...files, "tsconfig.json": config({}), "scripts/build.ts": "const n = one;\nexport const t: number = n;\n" });
         expect(await saysOf(hidden, "scripts/build.ts", "const n = one;\nexport const t: string = n;\n")).toEqual(both("TS2322"));
@@ -278,6 +283,46 @@ describe("a file that is not of the config of the project", () => {
         // One that is not edited.
         const used = project({ ...files, "tsconfig.json": config({}), "scripts/build.ts": `import { a } from "../src/a.js";\nexport const n: number = a;\n${LOOSE}` });
         expect((await saysOf(used, "src/a.ts", 'export const a = "";\n', ["scripts/build.ts"]))[0]).toEqual(["TS2322"]);
+    });
+
+    it("can use any type that is installed, and be where it is, when it is of none", async () => {
+        const root = project({
+            "tsconfig.json": config({ types: [], rootDir: "src", composite: true, noEmit: false, outDir: "dist", target: "es2022", module: "esnext", moduleResolution: "bundler" }), ...TYPES,
+            "tests/helper.ts": "export const helper = 1;\n", "tests/a.test.ts": "export {};\n",
+        });
+        for (const devDependencies of [{ typescript: "^7.1.2" }, {}]) {
+            write(root, { "package.json": JSON.stringify({ name: "x", type: "module", devDependencies }) });
+            const text = 'import { helper } from "./helper.js";\nexport const t: number = helper + one;\n';
+            expect(await saysOf(root, "tests/a.test.ts", text)).toEqual(both());
+            expect(await saysOf(root, "tests/a.test.ts", text.replace("number", "string"))).toEqual(both("TS2322"));
+            expect(await saysOf(root, "src/a.ts", "export const a = one;\n")).toEqual(both("TS2304"));
+        }
+    });
+
+    it("goes by the config whose files import it, and by none when they leave it", async () => {
+        const root = project({
+            "tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.app.json"},{"path":"./tsconfig.tool.json"}]}', "src/main.ts": 'import "./part.js";\n',
+            "tsconfig.app.json": config({ types: [], noUnusedLocals: true }, { include: ["src/main.ts"] }), "tsconfig.tool.json": config({ types: ["one"] }, { include: ["tools"] }),
+            "src/part.ts": 'export * from "./deep.js";\n', "src/deep.ts": "export const deep = 1;\n", "tools/t.ts": "export {};\n", "package.json": SEVEN, ...TYPES,
+        });
+        expect(await saysOf(root, "src/deep.ts", "const unused = 1;\nexport const deep = 1;\n")).toEqual(both("TS6133"));
+        expect(await saysOf(root, "src/deep.ts", "export const deep: number = one;\n")).toEqual(both("TS2304"));
+        write(root, { "src/part.ts": "export {};\n" });
+        expect(await saysOf(root, "src/deep.ts", "export const deep: number = one;\n")).toEqual(both());
+        // In the edit that takes the import out, it is still of the one that had it.
+        write(root, { "src/part.ts": 'export * from "./deep.js";\n' });
+        for (const mode of ["file", "project"] as const) {
+            const edits = [["src/part.ts", "export {};\n"], ["src/deep.ts", "export const deep: number = one;\n"]].map(([targetFile, proposedContent]) => ({ targetFile, proposedContent }));
+            expect((await start(root, mode).interceptAtomicBatch(edits)).safe).toBe(true);
+        }
+    });
+
+    it("tells of the type that it weakens after its config was asked about another file", async () => {
+        const root = project({ "package.json": SEVEN, "tsconfig.json": config({}), "scripts/a.ts": "export {};\n", "scripts/b.ts": 'export const b: string = "b";\n', ...TYPES });
+        const edits = [["scripts/a.ts", "export const a = one;\n"], ["scripts/b.ts", 'export const b: unknown = "b";\n']].map(([targetFile, proposedContent]) => ({ targetFile, proposedContent }));
+        for (const mode of ["file", "project"] as const) for (const batch of [edits, [...edits].reverse()]) {
+            expect((await start(root, mode).interceptAtomicBatch(batch)).regressions?.map(r => `${r.symbol}: ${r.newType}`)).toEqual(["b: unknown"]);
+        }
     });
 
     it("sees what a new file declares for all, when it is of its config", async () => {
@@ -396,9 +441,9 @@ describe("a file that is not of the config of the project", () => {
             "inside/packages/a/tsconfig.json": config({}, { exclude: ["src/made"] }), "inside/packages/a/tsconfig.lib.json": config({}, { include: ["lib"] }),
         });
         const root = path.join(outside, "inside");
-        const said = (file: string): string | undefined => new ProjectConfigs().configOf(path.join(root, file), root)?.slice(root.length + 1).replaceAll("\\", "/");
+        const said = (file: string): string | undefined => ownerOf(path.join(root, file), root);
         expect(["src/a.ts", "packages/a/src/b.ts", "packages/a/lib/b.ts"].map(said)).toEqual(["tsconfig.json", "packages/a/tsconfig.json", "packages/a/tsconfig.lib.json"]);
-        expect(["scripts/a.ts", "packages/a/src/made/b.ts", "packages/a/b.ts"].map(said)).toEqual([undefined, undefined, undefined]);
+        expect(["scripts/a.ts", "packages/a/src/made/b.ts", "packages/a/b.ts"].map(said)).toEqual(["none: tsconfig.json", "none: packages/a/tsconfig.json", "none: packages/a/tsconfig.json"]);
     });
 
     it("goes by a config that the one of the root sends to, in any folder", async () => {
@@ -407,8 +452,8 @@ describe("a file that is not of the config of the project", () => {
             ".made/tsconfig.app.json": config({ types: ["one"] }, { include: ["./all.d.ts", "../app/**/*"] }), ".made/all.d.ts": "declare const made: 1;\n",
             ".made/server/tsconfig.json": config({}, { include: ["../../server"] }), "app/b.ts": "export {};\n", "server/b.ts": "export {};\n", ...TYPES,
         });
-        const said = (file: string): string | undefined => new ProjectConfigs().configOf(path.join(root, file), root)?.slice(root.length + 1).replaceAll("\\", "/");
-        expect(["app/b.ts", "app/not/yet.ts", "server/b.ts", "src/a.ts"].map(said)).toEqual([".made/tsconfig.app.json", ".made/tsconfig.app.json", ".made/server/tsconfig.json", undefined]);
+        const said = (file: string): string | undefined => ownerOf(path.join(root, file), root);
+        expect(["app/b.ts", "app/not/yet.ts", "server/b.ts", "src/a.ts"].map(said)).toEqual([".made/tsconfig.app.json", ".made/tsconfig.app.json", ".made/server/tsconfig.json", "none: tsconfig.json"]);
         write(root, { "tsconfig.more.json": '{"files":[],"references":1}', "app/tsconfig.json": '{"files":[],"references":1}' });
         expect(said("app/b.ts")).toBe(".made/tsconfig.app.json");
         for (const manifest of [SEVEN, SEVEN.replace("^7.1.2", "^5.9.3")]) {
@@ -475,16 +520,17 @@ describe("a file that is not of the config of the project", () => {
     it("is read once for all the files of an edit, and again for the next one", () => {
         const root = project({ "tsconfig.json": '{"extends":"./base.json","files":[],"references":[{"path":"./tsconfig.app.json"}]}', "base.json": "{}", "tsconfig.app.json": config({}) });
         const configs = new ProjectConfigs(), read = vi.spyOn(ts.sys, "readFile");
-        const said = (): (string | undefined)[] => ["src/a.ts", "src/b.ts", "src/deep/c.ts", "lib/d.ts"].map(file => configs.configOf(path.join(root, file), root)).map(found => found && path.basename(found));
+        const said = (): (string | undefined)[] => ["src/a.ts", "src/b.ts", "src/deep/c.ts", "lib/d.ts"].map(file => ownerOf(path.join(root, file), root, configs));
         const times = (): number[] => ["tsconfig.json", "base.json", "tsconfig.app.json"].map(name => read.mock.calls.filter(([file]) => path.resolve(file) === path.join(root, name)).length);
         try {
-            expect([said(), times()]).toEqual([["tsconfig.app.json", "tsconfig.app.json", "tsconfig.app.json", undefined], [1, 1, 1]]);
+            const first = ["tsconfig.app.json", "tsconfig.app.json", "tsconfig.app.json", "none: tsconfig.json"];
+            expect([said(), times()]).toEqual([first, [1, 1, 1]]);
             configs.readAgain();
-            expect([said(), times()]).toEqual([["tsconfig.app.json", "tsconfig.app.json", "tsconfig.app.json", undefined], [2, 2, 2]]);
+            expect([said(), times()]).toEqual([first, [2, 2, 2]]);
             write(root, { "tsconfig.app.json": config({}, { include: ["lib"] }) });
-            expect(said()).toEqual(["tsconfig.app.json", "tsconfig.app.json", "tsconfig.app.json", undefined]);
+            expect(said()).toEqual(first);
             configs.readAgain();
-            expect(said()).toEqual([undefined, undefined, undefined, "tsconfig.app.json"]);
+            expect(said()).toEqual(["none: tsconfig.json", "none: tsconfig.json", "none: tsconfig.json", "tsconfig.app.json"]);
         } finally {
             read.mockRestore();
         }
@@ -586,6 +632,55 @@ describe.each(["^7.1.2", "^5.9.3"])("a project of TypeScript %s without a tsconf
             expect(await says(root, "packages/a/tool.config.ts", "export const t: number = one;\nfunction f(x) { return x; }\n")).toEqual([]);
             expect(await says(root, "packages/a/tool.config.ts", "export const t: string = one;\n")).toEqual(["TS2322"]);
         }
+    });
+
+    it("goes by the config whose files import it", async () => {
+        const root = monorepo({
+            "packages/a/tsconfig.json": JSON.stringify({ extends: "../../tsconfig.base.json", compilerOptions: { types: [], noUnusedLocals: true }, files: ["src/main.ts"] }),
+            "packages/a/src/main.ts": 'import "./part.js";\n', "packages/a/src/part.ts": 'export * from "./deep.js";\n', "packages/a/src/deep.ts": "export const deep = 1;\n", "packages/a/src/alone.ts": "export {};\n",
+        });
+        expect(await says(root, "packages/a/src/deep.ts", "const unused = 1;\nexport const deep = 1;\n")).toEqual(["TS6133"]);
+        expect(await says(root, "packages/a/src/deep.ts", "export const deep: number = one;\n")).toEqual(["TS2304"]);
+        expect(await says(root, "packages/a/src/alone.ts", "export const alone: number = one;\n")).toEqual([]);
+        // The rest of the package sees it too.
+        const deep = await start(root).interceptAtomicBatch([{ targetFile: "packages/a/src/deep.ts", proposedContent: null }]);
+        expect((deep.structured ?? []).map(e => `${e.file} ${e.code}`)).toEqual(["packages/a/src/part.ts TS2307"]);
+    });
+
+    it("does not hold a file of no config to where the files of its package are, nor to a language without Promise", async () => {
+        const root = monorepo({
+            "packages/a/tsconfig.json": JSON.stringify({ compilerOptions: { rootDir: "src", composite: true, outDir: "dist", types: ["one"] }, include: ["src"] }), "packages/a/tests/helper.ts": "export const helper = 1;\n",
+        });
+        const text = 'import { helper } from "./helper.js";\nimport { a } from "../src/a.js";\nexport const t = async (): Promise<number> => helper + a + one;\nawait t();\n';
+        expect(await says(root, "packages/a/tests/a.test.ts", text)).toEqual([]);
+        expect(await says(root, "packages/a/tests/a.test.ts", text.replace("<number>", "<string>"))).toEqual(["TS2322"]);
+        write(root, { "packages/a/tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.lib.json"}]}', "packages/a/tsconfig.lib.json": config({ types: [] }) });
+        expect(await says(root, "packages/a/tests/a.test.ts", text)).toEqual([]);
+    });
+
+    it("sees in each config of a package the new files that it selects", async () => {
+        const root = monorepo({
+            "packages/a/tsconfig.json": '{"files":[],"references":[{"path":"./tsconfig.lib.json"},{"path":"./tsconfig.spec.json"}]}',
+            "packages/a/tsconfig.lib.json": config({ types: [] }, { extends: "../../tsconfig.base.json", exclude: ["src/**/*.spec.ts"] }),
+            "packages/a/tsconfig.spec.json": config({ types: ["one"] }, { extends: "../../tsconfig.base.json", include: ["src/**/*.spec.ts", "src/**/*.d.ts"] }),
+        });
+        const says = async (globals: string): Promise<string[]> => ((await start(root).interceptAtomicBatch([
+            { targetFile: "packages/a/src/globals.d.ts", proposedContent: globals }, { targetFile: "packages/a/src/a.ts", proposedContent: "export const a: number = VERSION.length;\n" },
+            { targetFile: "packages/a/src/a.spec.ts", proposedContent: "export const s: string = VERSION + one;\n" },
+        ])).structured ?? []).map(e => `${path.basename(e.file)} ${e.code}`);
+        expect(await says("declare const VERSION: string;\n")).toEqual([]);
+        expect(await says("declare const VERSION: number;\n")).toEqual(["a.ts TS2339", "a.spec.ts TS2322"]);
+    });
+
+    it("asks about a file of no config apart from those of the package", async () => {
+        const root = monorepo({
+            "packages/a/tsconfig.json": config({ types: [] }), "packages/a/tool.config.ts": "export {};\n", "packages/a/src/globals.d.ts": "declare function timer(): number;\n",
+            "packages/a/node_modules/@types/one/index.d.ts": "declare const one: 1;\ndeclare function timer(): { ref(): void };\n",
+        });
+        // With the types that the tool can use, `timer` gives another thing, as `setTimeout` does with those of Node.
+        const edits = [["packages/a/src/a.ts", "export const a: number = timer();\n"], ["packages/a/tool.config.ts", "export const t = timer().ref();\nexport const n: number = one;\n"]]
+            .map(([targetFile, proposedContent]) => ({ targetFile, proposedContent }));
+        for (const batch of [edits.slice(0, 1), edits.slice(1), edits, [...edits].reverse()]) expect((await start(root).interceptAtomicBatch(batch)).structured ?? []).toEqual([]);
     });
 
     it("tells of what a package forbids after it adds an import", async () => {

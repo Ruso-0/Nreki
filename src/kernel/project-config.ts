@@ -10,6 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as ts from "typescript";
+import { isInsidePath } from "../utils/project-filter.js";
 import { toPosix } from "../utils/to-posix.js";
 
 /** What NREKI uses of a tsconfig. */
@@ -268,6 +269,19 @@ function writeOutDefaults(options: ts.CompilerOptions, version: ProjectTypeScrip
     options.libReplacement = false; // done here: TypeScript 5 does not find them by a path
 }
 
+/**
+ * What a config says of its own files does not bind the others: where they are, that they are all listed, the types that
+ * they ask for. And what TypeScript 5 takes when nobody writes it is a language without `Promise`.
+ */
+function leaveOutItsFiles(options: ts.CompilerOptions): void {
+    delete options.types;
+    delete options.rootDir;
+    delete options.composite;
+    options.target ??= ts.ScriptTarget.ESNext;
+    if (options.module === undefined) options.moduleResolution ??= ts.ModuleResolutionKind.Bundler;
+    options.module ??= ts.ModuleKind.ESNext;
+}
+
 const parseConfig = (file: string, text: string | undefined, base: string, host: ts.ParseConfigHost): ts.ParsedCommandLine =>
     ts.parseJsonSourceFileConfigFileContent(ts.parseJsonText(toPosix(file), text ?? "{}"), host, base, undefined, file);
 
@@ -276,7 +290,8 @@ const UNKNOWN_OPTION = new Set([5023, 5025]);
 
 /**
  * The options and the files of a tsconfig, with what its project's TypeScript understands. `governs`: whether it is the
- * one of the files that are checked with it. When it is of others, what it leaves out forbids them nothing.
+ * one of the files that are checked with it. When it is of others, what it leaves out forbids them nothing, nor does what
+ * it says of its own files.
  */
 export function readProjectConfig(file: string, base: string, host: ts.ParseConfigHost = ts.sys, governs = true): ProjectConfig {
     const folder = path.dirname(file), version = projectTypeScript(folder), isNew = version !== undefined && version.major >= 6;
@@ -298,6 +313,7 @@ export function readProjectConfig(file: string, base: string, host: ts.ParseConf
         writeOutDefaults(config.options, version, base, governs);
         config.errors = errors.filter(e => !UNKNOWN_OPTION.has(e.code)); // it can be an option that came after TypeScript 5
     }
+    if (!governs) leaveOutItsFiles(config.options);
     return config;
 }
 
@@ -334,6 +350,12 @@ const keyOf = (name: string): string => {
     return ts.sys.useCaseSensitiveFileNames ? posix : posix.toLowerCase();
 };
 
+/** A config that is asked about a file. `governs`: whether it has the file. When it has not, only what it writes counts. */
+export interface Judge {
+    file: string;
+    governs: boolean;
+}
+
 /** What a config says of which files are its own. */
 interface Selection {
     /** It and those that it extends, as they were read, and in which edit. */
@@ -341,6 +363,8 @@ interface Selection {
     edit: number;
     /** Whether it says itself which files are its own. When it does not, they are all the ones below it. */
     namesFiles: boolean;
+    /** Whether it can have any. The ones that only send to others have none. */
+    hasFiles: boolean;
     /** Those that it names one by one. */
     files: ReadonlySet<string>;
     /** Whether `include` and `exclude` take a file. */
@@ -349,6 +373,9 @@ interface Selection {
     references: readonly string[];
 }
 
+/** The config of a folder. */
+const MAIN_CONFIGS = ["tsconfig.json", "jsconfig.json"];
+
 /** The ends that a file of code can have. */
 const ENDS = [".ts", ".tsx", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts", ".js", ".jsx", ".mjs", ".cjs"];
 
@@ -356,12 +383,21 @@ const ENDS = [".ts", ".tsx", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts", ".js",
 export class ProjectConfigs {
     private readonly known = new Map<string, Selection>();
     private readonly folders = new Map<string, readonly string[]>();
+    private readonly projects = new Map<string, ProjectConfig>();
     private edit = 0;
 
     /** For another edit, or another look at the same one: they can have changed. */
     public readAgain(): void {
         this.edit++;
         this.folders.clear();
+        this.projects.clear();
+    }
+
+    /** A config with the list of its files, that it looks for in its folders once per edit. */
+    public project(config: string): ProjectConfig {
+        const found = this.projects.get(config) ?? readProjectConfig(config, path.dirname(config));
+        this.projects.set(config, found);
+        return found;
     }
 
     private read(config: string): Selection {
@@ -377,7 +413,7 @@ export class ProjectConfigs {
             return text;
         };
         const text = readFile(config), written = text === undefined ? undefined : ts.parseJsonText(toPosix(config), text).statements.at(0)?.expression;
-        let takes = (_file: string): boolean => false;
+        let takes: ((file: string) => boolean) | undefined;
         const { fileNames, projectReferences = [] } = parseConfig(config, text, path.dirname(config), {
             useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames, readFile, fileExists: name => ts.sys.fileExists(name),
             readDirectory: (folder, extensions, excludes, includes) => {
@@ -388,7 +424,8 @@ export class ProjectConfigs {
         const isRead = jsonMistake(config, () => text) === undefined;
         const found: Selection = {
             texts, edit: this.edit, namesFiles: (jsonProperty(written, "include") ?? jsonProperty(written, "files")) !== undefined,
-            files: new Set(isRead ? fileNames.map(keyOf) : []), takes: isRead ? takes : () => false,
+            hasFiles: isRead && (takes !== undefined || fileNames.length > 0),
+            files: new Set(isRead ? fileNames.map(keyOf) : []), takes: isRead && takes || (() => false),
             references: isRead ? projectReferences.map(one => path.resolve(ts.resolveProjectReferencePath(one))) : [],
         };
         this.known.set(config, found);
@@ -432,23 +469,36 @@ export class ProjectConfigs {
         if (known) return known;
         const others = ts.sys.readDirectory(folder, [".json"], undefined, ["tsconfig.*.json", "jsconfig.*.json"], 1).map(name => path.join(folder, path.basename(name)))
             .filter(config => !/\beslint\b/i.test(path.basename(config)) && this.read(config).namesFiles).sort();
-        const main = ["tsconfig.json", "jsconfig.json"].map(name => path.join(folder, name)).filter(config => ts.sys.fileExists(config));
+        const main = MAIN_CONFIGS.map(name => path.join(folder, name)).filter(config => ts.sys.fileExists(config));
         const found = [...new Set([...main, ...others, ...main.flatMap(config => [...this.referencesOf(config)])])];
         this.folders.set(folder, found);
         return found;
     }
 
-    /** The nearest config that selects a file, up to the root of the project. */
-    public configOf(file: string, root: string): string | undefined {
-        const top = path.resolve(root);
+    /**
+     * The config that answers for a file, up to the root of the project: of the nearest folder where one has it. A config has
+     * the files that it selects, and those that they import: the one of an Angular application only names `src/main.ts`.
+     * `brings` says whether one has the file so. When none has it, the nearest `tsconfig.json`, that does not govern it.
+     */
+    public configOf(file: string, root: string, brings: (config: string) => boolean): Judge | undefined {
+        const top = path.resolve(root), asked = new Set<string>();
+        let nearest: string | undefined;
         for (let folder = path.dirname(path.resolve(file)); ; folder = path.dirname(folder)) {
-            const found = this.configsIn(folder).find(config => this.selects(config, file));
-            if (found !== undefined || path.relative(top, folder) === "" || path.dirname(folder) === folder) return found;
+            const configs = this.configsIn(folder), own = configs.find(config => this.selects(config, file));
+            // Of a file that it sends to another one, TypeScript reads there what that one emits.
+            if (own !== undefined) return { file: [...this.referencesOf(own)].find(config => this.selects(config, file)) ?? own, governs: true };
+            for (const config of configs) {
+                if (asked.has(config) || !this.read(config).hasFiles || !isInsidePath(path.dirname(config), file)) continue;
+                asked.add(config);
+                if (brings(config)) return { file: config, governs: true };
+            }
+            nearest ??= configs.find(config => MAIN_CONFIGS.some(name => config === path.join(folder, name)));
+            if (path.relative(top, folder) === "" || path.dirname(folder) === folder) return nearest === undefined ? undefined : { file: nearest, governs: false };
         }
     }
 }
 
-const hasConfig = (folder: string): boolean => ["tsconfig.json", "jsconfig.json"].some(name => ts.sys.fileExists(path.posix.join(folder, name)));
+const hasConfig = (folder: string): boolean => MAIN_CONFIGS.some(name => ts.sys.fileExists(path.posix.join(folder, name)));
 
 /** Whether some files are below a config of their own, as the packages of a monorepo. The config of a project that has no files points to others. */
 export function haveOwnConfig(files: readonly string[], base: string): boolean {
