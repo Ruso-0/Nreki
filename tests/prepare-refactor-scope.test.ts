@@ -95,6 +95,17 @@ describe("prepare_refactor resolves the declaration before finding callers", () 
         expect(text).not.toContain("Refactor Simulator");
     });
 
+    it("declares the name search without asking a partial program for references", async () => {
+        const kernel = new NrekiKernel();
+        kernel.setShadows(new Map(), new Set(), []);
+        kernel.boot(root, "hologram");
+        const text = (await prepare("shop/math.ts", { ...deps, kernel, nrekiMode: "hologram" })).content[0].text;
+        expect(text).toContain("not checked by TypeScript");
+        expect(text).toContain("hologram");
+        expect(text).toContain("bill.ts");
+        expect(text).not.toContain("Refactor Simulator");
+    });
+
     it("labels name-only matches when the kernel is unavailable", async () => {
         const text = (await prepare("shop/math.ts", { ...deps, kernel: undefined })).content[0].text;
         expect(text).toContain("Name matches");
