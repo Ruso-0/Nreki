@@ -7,7 +7,7 @@
 - **`init` leaves a settings file of another shape alone.** With a `.claude/settings.json` that held a list, a text or a number, `nreki init` wrote over it, or said that it had added its hooks when it had not. With a `hooks` entry that Claude Code does not read, it stopped halfway. It now leaves both as they are and says so. Taking the hooks out removes only NREKI's own entries.
 - **A `package.json` that starts with a byte order mark is read.** Some Windows programs write that mark. The project then seemed to declare no packages, and NREKI refused edits that use one that is not installed yet.
 - **An error that a language server sends without its place is reported.** It raised an exception inside NREKI. It is now shown at the start of the file. A quick fix that cannot be read is left out whole.
-- **Damaged notes of the hook no longer stop every read.** The hook stops the first whole read of a large file and lets the next one through. If its notes held a list in the place of an object, it stopped all of them. It now starts the notes again.
+- **Damaged notes of the hook no longer stop every read.** The hook stops the first whole read of a large file and lets the next one through. If its notes held a list in the place of an object, it stopped all of them. It now starts the notes again. This is hook v12: `nreki init` puts it in the place of an older one.
 - **An entry without a date no longer spoils the monitor's rate.** One such line in the usage log turned the rate and the time left into NaN.
 - **NREKI's own code has no `any` left**, nor casts that hide one, in the server, the hook, the tests and the scripts. What it reads from the disk, the network and other programs is checked field by field before it is used.
 

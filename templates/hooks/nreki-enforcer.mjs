@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// nreki-enforcer:v11 — Claude Code PreToolUse/PostToolUse hook installed by `nreki init`.
+// nreki-enforcer:v12 — Claude Code PreToolUse/PostToolUse hook installed by `nreki init`.
+// v12: notes that hold a list in the place of an object are started again. Up to
+//     v11 they blocked every large Read, also the one that repeats a blocked one.
 // v11: large C/C++ reads show declaration anchors near the requested lines.
 // v10: Rust (.rs) files enter native-edit preview and large-Read outlining.
 // v9: a native write to a Python stub (.pyi) is previewed by the server like a
@@ -49,7 +51,7 @@ import os from "os";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 
-const HOOK_VERSION = 11;
+const HOOK_VERSION = 12;
 
 // The types are checked in NREKI's repository. They name nothing outside this file: it is installed alone.
 /** @typedef {Json[]} JsonList */

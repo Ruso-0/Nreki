@@ -182,7 +182,8 @@ function planForAgent(agent: DetectedAgent): FileAction[] {
                     // v9 previews native writes to Python stubs (.pyi) too.
                     // v10 previews native Rust (.rs) edits and outlines large .rs Reads.
                     // v11 shows local C/C++ declaration anchors on large reads.
-                    marker: "nreki-enforcer:v11",
+                    // v12 starts its notes again when they hold something else.
+                    marker: "nreki-enforcer:v12",
                     mode: "write",
                     executable: true,
                 },

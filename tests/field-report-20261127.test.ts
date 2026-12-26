@@ -490,7 +490,7 @@ describe("7c. installs", () => {
         const hook = write(root, ".claude/hooks/nreki-enforcer.mjs", "#!/usr/bin/env node\n// nreki-enforcer:v5 — older build\n");
         const template = fs.readFileSync(HOOK_TEMPLATE, "utf8");
         expect(upgradeEnforcerHook(root, () => template)).toBe("upgraded");
-        expect(fs.readFileSync(hook, "utf8")).toContain("nreki-enforcer:v11");
+        expect(fs.readFileSync(hook, "utf8")).toContain("nreki-enforcer:v12");
         fs.writeFileSync(hook, "// nreki-enforcer:v99 — from a newer init\n");
         expect(upgradeEnforcerHook(root, () => template)).toBe("current");
         expect(fs.readFileSync(hook, "utf8")).toContain("v99");
